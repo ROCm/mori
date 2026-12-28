@@ -4300,7 +4300,8 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                                              const std::vector<std::vector<const void*>>& srcs,
                                              const std::vector<std::vector<size_t>>& sizes,
                                              const std::vector<std::vector<size_t>>& dst_offsets,
-                                             const KeyClasses* classes) {
+                                             const KeyClasses* classes, size_t* duplicate_count) {
+  if (duplicate_count) *duplicate_count = 0;
   const size_t n = keys.size();
   std::vector<bool> results(n, false);
   if (!initialized_ || n == 0 || object_sizes.size() != n ||
@@ -4382,6 +4383,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     const auto& route = *routes[r];
     if (route.outcome == RoutePutOutcome::kAlreadyExists) {
       results[original] = true;
+      if (duplicate_count) ++*duplicate_count;
       continue;
     }
     if (route.node_id != config_.master_config.node_id) {

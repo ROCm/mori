@@ -185,7 +185,8 @@ class PoolClient {
                                    const std::vector<std::vector<const void*>>& srcs,
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& dst_offsets,
-                                   const KeyClasses* classes = nullptr);
+                                   const KeyClasses* classes = nullptr,
+                                   size_t* duplicate_count = nullptr);
 
   // BatchExists may lease local hits when LookupsLease permits, while BatchContains leaves them
   // unchanged.

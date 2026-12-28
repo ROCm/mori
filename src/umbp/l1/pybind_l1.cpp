@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
   m.doc() = "Client for UMBP-owned L1 (GPU) KV block pools";
   m.attr("OP_HOLD") = static_cast<uint32_t>(OpKind::kHold);
   m.attr("OP_RELEASE") = static_cast<uint32_t>(OpKind::kRelease);
+  m.attr("OWNERSHIP_NOTICE_VERSION") = 1;
   m.attr("OP_PUBLISH") = static_cast<uint32_t>(OpKind::kPublish);
   // Deprecated, and not to be changed again. MORI reads neither number:
   // `mori.umbp_l1.require_native_l1_support` tests for `export_fabric_memory`,
@@ -187,7 +189,8 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           "apply",
           [](L1Client& client, const std::string& pool_id, const std::vector<uint32_t>& kinds,
              const std::vector<uint32_t>& slots, const std::vector<std::string>& keys,
-             uint64_t stamp) {
+             uint64_t stamp,
+             const std::vector<std::tuple<bool, std::string, std::vector<std::string>>>& handoffs) {
             if (kinds.size() != slots.size()) {
               throw std::invalid_argument("kinds and slots differ in length");
             }
@@ -204,17 +207,22 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
               }
               ops.push_back(std::move(op));
             }
+            std::vector<OwnershipNotice> notices;
+            for (const auto& [decode, id, prefix] : handoffs) {
+              notices.push_back({decode, id, prefix});
+            }
             Status status;
             {
               py::gil_scoped_release release;
-              status = client.Apply(pool_id, ops, stamp);
+              status = client.Apply(pool_id, ops, stamp, notices);
             }
             Check(status);
           },
           py::arg("pool_id"), py::arg("kinds"), py::arg("slots"), py::arg("keys"),
-          py::arg("stamp") = 0,
+          py::arg("stamp") = 0, py::arg("handoffs") = py::tuple(),
           "Apply hold / release / publish ops in order; keys has one entry per publish. "
-          "Slots published or released stay unsettled until commit(stamp or later).")
+          "Slots published or released stay unsettled until commit(stamp or later). "
+          "Each handoff contains (is_decode, transfer_id, ordered_full_block_keys).")
       .def(
           "commit",
           [](L1Client& client, const std::string& pool_id, uint64_t committed, uint32_t part,

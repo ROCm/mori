@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -35,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -144,6 +146,10 @@ class LoopPeer final : public PeerApi {
     ++holds_answered;
     return result;
   }
+  PeerClaimResult ClaimPrefix(const PeerClaimRequest& request) override {
+    return on_claim ? on_claim(request) : owner->ClaimPrefix(request);
+  }
+  std::function<PeerClaimResult(const PeerClaimRequest&)> on_claim;
   PoolManager* owner;
   std::atomic<int> probes{0}, acquires{0}, releases{0}, holds{0}, holds_answered{0};
   std::atomic<bool> block_holds{false};
@@ -257,6 +263,184 @@ class AlwaysHitStore final : public BackingStore {
   int reads = 0;
   bool refuse_memory = false;
 };
+
+// A PP2 prefill and a single-part decode have the same two named regions.
+// Block one CLAIM at a time on the peer side, outside both manager locks.
+class L1ClaimFenceTest : public L1PeerTest {
+ protected:
+  enum class Gate { kBeforeGrant, kAfterGrant, kLostReply, kReject };
+
+  void SetUp() override {
+    L1PeerTest::SetUp();
+    ASSERT_TRUE(source->Detach("src").ok);
+    ASSERT_TRUE(dest->Detach("dst").ok);
+    source->ConfigurePeers({std::make_shared<LoopPeer>(dest.get())});
+    BackingStoreOptions opts;
+    opts.ownership_role = OwnershipRole::kPrefill;
+    source->SetBackingStore(std::make_shared<AlwaysHitStore>(), opts);
+    opts.ownership_role = OwnershipRole::kDecode;
+    opts.ahead = 0.01;  // Less than a slot. Observe the final write directly.
+    dest->SetBackingStore(std::make_shared<AlwaysHitStore>(), opts);
+    for (uint32_t i = 0; i < 2; i++) {
+      const auto handle = Descriptor(3 + i, kBytes);
+      (*directory)[handle].assign(kBytes, 0xDA);
+      ASSERT_TRUE(
+          source->Attach("src", "claims", i, kBytes, {handle, 0, "hip_fabric"}, {i, 2}).status.ok);
+      ASSERT_TRUE(source->BindLayout("src", {kSlots, {{0, i ? 4u : 16u, i ? "b" : "a"}}}, i).ok);
+    }
+    ASSERT_EQ(source->Open("src").num_slots, kSlots);
+    layout = {kSlots, {{0, 16, "a"}, {128, 4, "b"}}};
+    Attach(*dest, "dst", 2, "claims");
+  }
+
+  void TearDown() override {
+    Resume();
+    dest.reset();
+    source.reset();
+  }
+
+  void Resume() {
+    if (!resumed) proceed.set_value();
+    resumed = true;
+  }
+
+  void Begin(Gate gate) {
+    peer->on_claim = [this, gate](const PeerClaimRequest& r) {
+      PeerClaimResult result;
+      if (gate == Gate::kAfterGrant || gate == Gate::kLostReply) result = source->ClaimPrefix(r);
+      entered.set_value();
+      if (proceed.get_future().wait_for(std::chrono::seconds(3)) != std::future_status::ready)
+        return PeerClaimResult{Status::Error("test synchronization failed")};
+      if (gate == Gate::kBeforeGrant) return source->ClaimPrefix(r);
+      if (gate == Gate::kLostReply) throw std::runtime_error("injected lost acknowledgement");
+      return result;
+    };
+    ASSERT_EQ(source->Allocate("src", 1).slots, std::vector<uint32_t>{0});
+    ASSERT_TRUE(source
+                    ->Apply("src", {{OpKind::kPublish, 0, "a"}, {OpKind::kRelease, 0, ""}}, 1,
+                            {{false, "txn", {"a"}}})
+                    .ok);
+    ASSERT_TRUE(source->Commit("src", 1, 0).ok);
+    ASSERT_TRUE(source->Commit("src", 1, 1).ok);
+    ASSERT_EQ(dest->Allocate("dst", 3).slots.size(), 3u);
+    ASSERT_TRUE(dest->Apply("dst", {{OpKind::kPublish, 0, "a"}}, 1, {{true, "txn", {"a"}}}).ok);
+    ASSERT_TRUE(dest->Commit("dst", 1).ok);
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    // The claimed publication may become cached while the RPC is outstanding.
+    ASSERT_TRUE(dest->Apply("dst", {{OpKind::kRelease, 0, ""}}, 1).ok);
+  }
+
+  void CheckRemap(Gate gate) {
+    ASSERT_NO_FATAL_FAILURE(Begin(gate));
+    EXPECT_TRUE(dest->Apply("dst", {{OpKind::kPublish, 2, "x"}, {OpKind::kRelease, 2, ""}}, 1).ok);
+    std::promise<void> started;
+    auto remap = std::async(std::launch::async, [&] {
+      started.set_value();
+      return dest->Apply("dst", {{OpKind::kPublish, 1, "a"}, {OpKind::kRelease, 1, ""}}, 2);
+    });
+    started.get_future().wait();
+    EXPECT_EQ(remap.wait_for(std::chrono::milliseconds(15)), std::future_status::timeout);
+    // An uncommitted replacement cannot hide the committed original.
+    EXPECT_EQ(dest->Probe("claims", {"a"}, {16, 4}, "named-v1:1:a:16;1:b:4;").available, 1u);
+    EXPECT_EQ(dest->Stats().front().published_slots, 2u);
+    Resume();
+    ASSERT_TRUE(remap.get().ok);
+    ASSERT_TRUE(dest->Commit("dst", 2).ok);
+    const auto state = dest->Stats().front();
+    EXPECT_EQ(state.ownership_granted, gate == Gate::kAfterGrant || gate == Gate::kBeforeGrant);
+    EXPECT_EQ(state.ownership_uncertain, gate == Gate::kLostReply);
+    EXPECT_EQ(state.ownership_denied, gate == Gate::kReject);
+    EXPECT_EQ(state.ownership_debt, gate != Gate::kReject);
+    // Every slot can be reclaimed. Only one side owes a last-copy write.
+    ASSERT_EQ(dest->Allocate("dst", kSlots).slots.size(), kSlots);
+    ASSERT_EQ(source->Allocate("src", kSlots).slots.size(), kSlots);
+    EXPECT_EQ(dest->Stats().front().written_back_slots, gate != Gate::kReject);
+    EXPECT_EQ(source->Stats().front().written_back_slots, gate == Gate::kReject);
+    EXPECT_EQ(dest->Stats().front().lost_slots, 0u);
+    EXPECT_TRUE(dest->Detach("dst").ok);
+  }
+
+  std::promise<void> entered, proceed;
+  bool resumed = false;
+};
+
+TEST_F(L1ClaimFenceTest, HoldsIndexWhilePValidates) { CheckRemap(Gate::kBeforeGrant); }
+TEST_F(L1ClaimFenceTest, HoldsIndexUntilAcceptedReply) { CheckRemap(Gate::kAfterGrant); }
+TEST_F(L1ClaimFenceTest, LostReplyStillTransfersTheWriteAndDrainsPins) {
+  CheckRemap(Gate::kLostReply);
+}
+TEST_F(L1ClaimFenceTest, RejectedReplyLeavesPResponsibleAndDrainsPins) {
+  CheckRemap(Gate::kReject);
+}
+
+TEST_F(L1ClaimFenceTest, CannotEvictAReplacementBeforeTheReply) {
+  ASSERT_NO_FATAL_FAILURE(Begin(Gate::kAfterGrant));
+  ASSERT_EQ(source->Stats().front().ownership_granted, 1u);
+  // Hold no other slot than the one about to be published.
+  ASSERT_TRUE(dest->Apply("dst", {{OpKind::kRelease, 2, ""}}, 1).ok);
+  std::promise<void> started;
+  auto remap = std::async(std::launch::async, [&] {
+    started.set_value();
+    return dest->Apply("dst", {{OpKind::kPublish, 1, "a"}, {OpKind::kRelease, 1, ""}}, 1);
+  });
+  started.get_future().wait();
+  // Take everything the worker and publisher do not hold, including
+  // a cached replacement if it was made visible prematurely.
+  const auto status = remap.wait_for(std::chrono::milliseconds(15));
+  const size_t free = kSlots - 1 - (status == std::future_status::timeout ? 1 : 0);
+  EXPECT_EQ(dest->Allocate("dst", free).slots.size(), free);
+  EXPECT_EQ(dest->Probe("claims", {"a"}, {16, 4}, "named-v1:1:a:16;1:b:4;").available, 1u);
+  Resume();
+  ASSERT_TRUE(remap.get().ok);
+  // Before the fix the remap could finish even before Resume. Wait for
+  // the worker independently so a missing debt cannot be a timing artifact.
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (!dest->Stats().front().ownership_granted && std::chrono::steady_clock::now() < until)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_EQ(dest->Stats().front().ownership_granted, 1u);
+  EXPECT_EQ(dest->Stats().front().ownership_debt, 1u);
+  EXPECT_EQ(dest->Allocate("dst", kSlots - free).slots.size(), kSlots - free);
+  EXPECT_EQ(dest->Stats().front().written_back_slots, 1u);
+  EXPECT_TRUE(dest->Detach("dst").ok);
+}
+
+TEST_F(L1ClaimFenceTest, SiblingCanPublishTheKeyButMustWaitToResetTheGroup) {
+  Attach(*dest, "sibling", 5, "claims");
+  ASSERT_NO_FATAL_FAILURE(Begin(Gate::kAfterGrant));
+  ASSERT_EQ(dest->Allocate("sibling", 1).slots.size(), 1u);
+  EXPECT_TRUE(dest->Apply("sibling", {{OpKind::kPublish, 0, "a"}}, 1).ok);
+  std::promise<void> started;
+  auto clearing = std::async(std::launch::async, [&] {
+    started.set_value();
+    return dest->Clear("sibling");
+  });
+  started.get_future().wait();
+  EXPECT_EQ(clearing.wait_for(std::chrono::milliseconds(15)), std::future_status::timeout);
+  Resume();
+  EXPECT_TRUE(clearing.get().ok);
+  uint64_t granted = 0;
+  for (const auto& stats : dest->Stats()) granted += stats.ownership_granted;
+  EXPECT_EQ(granted, 1u);
+  EXPECT_TRUE(dest->Detach("dst").ok);
+  EXPECT_TRUE(dest->Detach("sibling").ok);
+}
+
+TEST_F(L1ClaimFenceTest, ExpiredRpcCannotSurrenderAnOtherwiseValidPrefill) {
+  ASSERT_EQ(source->Allocate("src", 1).slots.size(), 1u);
+  ASSERT_TRUE(source
+                  ->Apply("src", {{OpKind::kPublish, 0, "a"}, {OpKind::kRelease, 0, ""}}, 1,
+                          {{false, "txn", {"a"}}})
+                  .ok);
+  ASSERT_TRUE(source->Commit("src", 1, 0).ok);
+  ASSERT_TRUE(source->Commit("src", 1, 1).ok);
+  PeerClaimRequest r{"txn", {"a"}, "claims", "named-v1:1:a:16;1:b:4;", 0, dest->Incarnation()};
+  bool checked = false;
+  EXPECT_FALSE(source->ClaimPrefix(r, [&] { return checked = true; }).accepted);
+  EXPECT_TRUE(checked);
+  EXPECT_EQ(source->Stats().front().ownership_granted, 0u);
+  EXPECT_EQ(source->Allocate("src", kSlots).slots.size(), kSlots);
+  EXPECT_EQ(source->Stats().front().written_back_slots, 1u);
+}
 
 TEST_F(L1PeerTest, MultipartFabricDramOnlyReadsEveryPartWhenPeersDisabled) {
   ASSERT_TRUE(dest->Detach("dst").ok);
@@ -1829,6 +2013,768 @@ TEST_F(L1PeerLastCopyTest, SeveralWindowsAndTwoPeersStampTheSlotsOfTheKeysTheyHo
   EXPECT_EQ(in_store.size(), 3u);
   for (const char* key : {"a", "b", "e", "g", "h"}) EXPECT_FALSE(store->Has(key)) << key;
 }
+
+// Record complete logical blocks. A stalled write releases this test mutex,
+// allowing an independent read or another writer to demonstrate concurrency.
+class GuardStore final : public BackingStore {
+ public:
+  bool AddMemory(void*, uint64_t, int, std::string*, const ExternalMemory* = nullptr) override {
+    return true;
+  }
+  void RemoveMemory(void*) override {}
+  std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    return std::vector<bool>(keys.size(), true);
+  }
+  std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
+    ++reads;
+    for (const auto& block : blocks)
+      for (const auto& f : block.fragments) std::memset(f.address, 23, f.bytes);
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    std::unique_lock<std::mutex> lock(mutex);
+    peak = std::max(peak, ++active);
+    const size_t index = sizes.size();
+    sizes.push_back(blocks.size());
+    for (const auto& block : blocks) {
+      keys.push_back(block.key);
+      EXPECT_EQ(block.fragments.size(), 2u);
+    }
+    if (index == 0 && block_first) {
+      entered = true;
+      wake.notify_all();
+      if (!wake.wait_for(lock, std::chrono::seconds(5), [&] { return resumed; }))
+        ADD_FAILURE() << "stalled test writer was not released";
+    }
+    --active;
+    if (decide) return decide(index, blocks);
+    if (unknown) throw BackingStoreCompletionUnknown("injected uncertain completion");
+    std::vector<bool> result(blocks.size(), !refuse);
+    if (partial) result.back() = false;
+    return result;
+  }
+  size_t duplicate_reply = 0, accounted = 0;
+  bool malformed = false;
+  std::vector<bool> WriteAccounted(const std::string& space, const std::vector<Block>& blocks,
+                                   size_t* duplicates) override {
+    auto done = Write(space, blocks);
+    ++accounted;
+    *duplicates = duplicate_reply;
+    if (malformed) done.push_back(true);
+    return done;
+  }
+  bool WaitFirst() {
+    std::unique_lock<std::mutex> lock(mutex);
+    return wake.wait_for(lock, std::chrono::seconds(2), [&] { return entered; });
+  }
+  void Resume() {
+    std::lock_guard<std::mutex> lock(mutex);
+    resumed = true;
+    wake.notify_all();
+  }
+  std::mutex mutex;
+  std::condition_variable wake;
+  std::atomic<int> reads{0};
+  int active = 0, peak = 0;
+  bool entered = false, resumed = false, block_first = false;
+  bool refuse = false, partial = false, unknown = false;
+  std::function<std::vector<bool>(size_t, const std::vector<Block>&)> decide;
+  std::vector<size_t> sizes;
+  std::vector<std::string> keys;
+};
+
+class L1GuardTest : public L1PeerTest {
+ protected:
+  void SetUp() override {
+    L1PeerTest::SetUp();
+    ASSERT_TRUE(dest->Detach("dst").ok);
+    // Test the write path independently of the P rendezvous. The local D
+    // manager must still bind, publish, commit, pin and admit every key.
+    peer->on_claim = [](const PeerClaimRequest&) { return PeerClaimResult{{}, true}; };
+    options.ownership_role = OwnershipRole::kDecode;
+    options.owner_max_pct = 100;
+    options.ahead = 0.00001;  // fewer than one slot unless explicitly enabled
+    options.guard.mbps = 8000;
+    options.guard.slots = 2;
+  }
+  void TearDown() override {
+    store->Resume();
+    dest.reset();
+    source.reset();
+  }
+  void Start(unsigned ranks = 1, uint32_t capacity = kSlots, uint64_t bytes = 20) {
+    dest->SetBackingStore(store, options);
+    layout = {capacity, {{0, bytes - 4, "a"}, {capacity * (bytes - 4), 4, "b"}}};
+    arena_bytes = capacity * bytes;
+    for (unsigned i = 0; i < ranks; ++i) Attach(*dest, std::to_string(i), i + 3, "guard");
+  }
+  template <class F>
+  bool Wait(F ready) {
+    for (unsigned n = 0; n < 2000; ++n) {
+      if (ready()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  }
+  PoolStats State(const std::string& rank) {
+    for (const auto& s : dest->Stats())
+      if (s.pool_id == rank) return s;
+    ADD_FAILURE() << "missing pool " << rank;
+    return {};
+  }
+  void Claim(const std::string& rank, size_t count = kSlots) {
+    auto ids = dest->Allocate(rank, count).slots;
+    ASSERT_EQ(ids.size(), count);
+    std::vector<Op> ops;
+    std::vector<std::string> keys;
+    for (const auto id : ids) {
+      keys.push_back(rank + "/" + std::to_string(id));
+      ops.push_back({OpKind::kPublish, id, keys.back()});
+      ops.push_back({OpKind::kRelease, id, ""});
+    }
+    ASSERT_TRUE(dest->Apply(rank, ops, 1, {{true, "transfer-" + rank, keys}}).ok);
+    ASSERT_TRUE(dest->Commit(rank, 1).ok);
+    if (options.ownership_role == OwnershipRole::kDecode)
+      ASSERT_TRUE(Wait([&] { return State(rank).ownership_granted == count; }));
+  }
+  std::future<AllocateResult> Evict(const std::string& rank) {
+    return std::async(std::launch::async, [this, rank] { return dest->Allocate(rank, kSlots); });
+  }
+  std::shared_ptr<GuardStore> store = std::make_shared<GuardStore>();
+  BackingStoreOptions options;
+};
+
+TEST_F(L1GuardTest, SwitchAdmissionOnlyOnConfirmedLocalDropAndRearmOnClear) {
+  // Small opening window leaves the test primaries dirty and cached.
+  options.owner_initial_low_pct = 10;
+  options.owner_initial_high_pct = 15;
+  options.owner_pressure_slots = 2;
+  options.owner_steady_pressure_slots = 4;
+  Start(3);
+  const auto space = dest->StoreSpaces().at(0);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", 2));
+  ASSERT_EQ(State("0").ownership_idle_dirty, 2u);
+  auto slot = dest->Allocate("1", 1).slots.at(0);
+  ASSERT_TRUE(dest->Apply("1", {{OpKind::kPublish, slot, "key"}, {OpKind::kRelease, slot, ""}}, 1,
+                          {{true, "declined", {"key"}}})
+                  .ok);
+  ASSERT_TRUE(dest->Commit("1", 1).ok);
+  ASSERT_TRUE(Wait([&] { return State("1").ownership_pressure_denied == 1; }));
+  dest->StoreDropped("other-space", {"victim"}, {true});
+  dest->StoreDropped(space, {"victim"}, {false});
+  dest->StoreDropped(space, {"victim"}, {});
+  EXPECT_EQ(State("0").ownership_pressure_limit, 2u);
+  dest->StoreDropped(space, {"victim"}, {true});
+  EXPECT_EQ(State("0").ownership_pressure_limit, 4u);
+  ASSERT_TRUE(dest->Apply("1", {}, 2, {{true, "accepted", {"key"}}}).ok);
+  ASSERT_TRUE(dest->Commit("1", 2).ok);
+  ASSERT_TRUE(Wait([&] { return State("1").ownership_granted == 1; }));
+  EXPECT_EQ(State("1").ownership_debt, 3u);
+  dest->StoreCleared();
+  EXPECT_EQ(State("0").ownership_pressure_limit, 2u);
+  EXPECT_EQ(State("0").ownership_debt, 3u);
+  auto other = dest->Allocate("2", 1).slots.at(0);
+  ASSERT_TRUE(dest->Apply("2", {{OpKind::kPublish, other, "last"}, {OpKind::kRelease, other, ""}},
+                          1, {{true, "after-clear", {"last"}}})
+                  .ok);
+  ASSERT_TRUE(dest->Commit("2", 1).ok);
+  ASSERT_TRUE(Wait([&] { return State("2").ownership_pressure_denied == 1; }));
+}
+
+TEST_F(L1GuardTest, SteadyAdmissionCannotOverrideMalformedInitialWindow) {
+  options.owner_pressure_slots = 2;
+  options.owner_steady_pressure_slots = 100;
+  options.owner_initial_low_pct = 95;
+  options.owner_initial_high_pct = 85;
+  Start();
+  const auto space = dest->StoreSpaces().at(0);
+  dest->StoreDropped(space, {"victim"}, {true});
+  EXPECT_EQ(State("0").ownership_pressure_limit, 2u);
+  dest->StoreCleared();
+  EXPECT_EQ(State("0").ownership_pressure_limit, 2u);
+}
+
+TEST_F(L1GuardTest, SteadyAdmissionStillRejectsDuringOutstandingForegroundWrite) {
+  options.owner_pressure_slots = 2;
+  options.owner_steady_pressure_slots = 32768;
+  options.owner_initial_low_pct = 10;
+  options.owner_initial_high_pct = 15;
+  store->block_first = true;
+  Start(2);
+  dest->StoreDropped(dest->StoreSpaces().at(0), {"victim"}, {true});
+  ASSERT_EQ(State("0").ownership_pressure_limit, 32768u);
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  auto r = dest->Reserve("0", kSlots, kSlots);
+  ASSERT_TRUE(r.status.ok);
+  ASSERT_TRUE(store->WaitFirst());
+  ASSERT_EQ(State("1").ownership_idle_dirty, 0u);
+  ASSERT_EQ(State("1").ownership_foreground, kSlots);
+  auto slot = dest->Allocate("1", 1).slots.at(0);
+  ASSERT_TRUE(dest->Apply("1", {{OpKind::kPublish, slot, "new"}, {OpKind::kRelease, slot, ""}}, 1,
+                          {{true, "blocked", {"new"}}})
+                  .ok);
+  ASSERT_TRUE(dest->Commit("1", 1).ok);
+  ASSERT_TRUE(Wait([&] { return State("1").ownership_pressure_denied == 1; }));
+  store->Resume();
+  ASSERT_TRUE(dest->WaitWritable("0", r.reservation, r.pending_slots).ok);
+  EXPECT_EQ(State("1").ownership_foreground, 0u);
+}
+
+TEST_F(L1GuardTest, SwitchOnlyAfterReportedEvictionInThisSpaceAndRearmOnClear) {
+  options.owner_initial_low_pct = 85;
+  options.owner_initial_high_pct = 95;
+  options.owner_low_pct = 25;
+  options.ahead = 0.5;
+  Start(1);
+  const auto space = dest->StoreSpaces().at(0);
+  ASSERT_TRUE(State("0").ownership_initial);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", 3));
+  ASSERT_TRUE(Wait([&] { return State("0").written_ahead_slots == 3; }));
+  dest->StoreWillDrop(space, {"other"});
+  dest->StoreDropped(space, {"other"}, {false});
+  dest->StoreDropped("wrong-space", {"other"}, {true});
+  dest->StoreDropped(space, {"other"}, {});
+  EXPECT_TRUE(State("0").ownership_initial);
+  dest->StoreDropped(space, {"other"}, {true});
+  EXPECT_FALSE(State("0").ownership_initial);
+  dest->StoreDropped(space, {"0/0", "0/1", "0/2"}, {true, true, true});
+  EXPECT_EQ(State("0").ownership_idle_dirty, 3u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(State("0").written_ahead_slots, 3u);
+  dest->StoreCleared();
+  EXPECT_TRUE(State("0").ownership_initial);
+  ASSERT_TRUE(Wait([&] { return State("0").written_ahead_slots == 6; }));
+  EXPECT_EQ(State("0").ownership_idle_dirty, 0u);
+}
+
+TEST_F(L1GuardTest, MalformedInitialWindowStaysOffAfterClear) {
+  options.owner_initial_low_pct = 95;
+  options.owner_initial_high_pct = 85;
+  Start();
+  EXPECT_FALSE(State("0").ownership_initial);
+  dest->StoreCleared();
+  EXPECT_FALSE(State("0").ownership_initial);
+}
+
+TEST_F(L1GuardTest, ColdPressureExcludesHeldAndReplicatedKeysAndRecovers) {
+  options.owner_pressure_slots = 2;
+  Start(3);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", 2));
+  ASSERT_EQ(State("0").ownership_idle_dirty, 2u);
+  auto slot = dest->Allocate("1", 1).slots.at(0);
+  ASSERT_TRUE(dest->Apply("1", {{OpKind::kPublish, slot, "1/a"}, {OpKind::kRelease, slot, ""}}, 1,
+                          {{true, "denied", {"1/a"}}})
+                  .ok);
+  ASSERT_TRUE(dest->Commit("1", 1).ok);
+  ASSERT_TRUE(Wait([&] { return State("1").ownership_pressure_denied == 1; }));
+  EXPECT_EQ(State("1").ownership_granted, 0u);
+  ASSERT_TRUE(dest->Apply("0", {{OpKind::kHold, 0, ""}}).ok);
+  EXPECT_EQ(State("0").ownership_idle_dirty, 1u);
+  ASSERT_TRUE(dest->Apply("1", {}, 2, {{true, "now-accepted", {"1/a"}}}).ok);
+  ASSERT_TRUE(dest->Commit("1", 2).ok);
+  ASSERT_TRUE(Wait([&] { return State("1").ownership_granted == 1; }));
+  EXPECT_EQ(State("0").ownership_idle_dirty, 2u);
+  ASSERT_TRUE(dest->Apply("0", {{OpKind::kRelease, 0, ""}}).ok);
+  EXPECT_EQ(State("2").ownership_idle_dirty, 3u);
+  auto id = dest->Allocate("2", 1).slots.at(0);
+  ASSERT_TRUE(dest->Apply("2", {{OpKind::kPublish, id, "1/a"}, {OpKind::kRelease, id, ""}}, 1).ok);
+  ASSERT_TRUE(dest->Commit("2", 1).ok);
+  EXPECT_EQ(State("0").ownership_idle_dirty, 2u);
+  ASSERT_TRUE(dest->Detach("2").ok);
+  EXPECT_EQ(State("0").ownership_idle_dirty, 3u);
+  ASSERT_EQ(dest->Allocate("0", kSlots).slots.size(), kSlots);
+  ASSERT_EQ(dest->Allocate("1", kSlots).slots.size(), kSlots);
+  EXPECT_EQ(State("1").ownership_idle_dirty, 0u);
+  EXPECT_EQ(State("1").ownership_foreground, 0u);
+}
+
+TEST_F(L1GuardTest, QuotaRemainsGuardedThroughUnindexedReservations) {
+  options.owner_pressure_slots = 100;
+  store->block_first = true;
+  Start(3);
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  auto r = dest->Reserve("0", kSlots, kSlots);
+  ASSERT_TRUE(r.status.ok);
+  ASSERT_TRUE(store->WaitFirst());
+  EXPECT_EQ(State("0").ownership_debt, 0u);
+  EXPECT_EQ(State("0").ownership_idle_dirty, 0u);
+  EXPECT_EQ(State("1").ownership_foreground, kSlots);
+  auto id = dest->Allocate("1", 1).slots.at(0);
+  ASSERT_TRUE(dest->Apply("1", {{OpKind::kPublish, id, "new"}, {OpKind::kRelease, id, ""}}, 1,
+                          {{true, "declined", {"new"}}})
+                  .ok);
+  ASSERT_TRUE(dest->Commit("1", 1).ok);
+  ASSERT_TRUE(Wait([&] { return State("1").ownership_pressure_denied == 1; }));
+  store->Resume();
+  ASSERT_TRUE(dest->WaitWritable("0", r.reservation, r.pending_slots).ok);
+  EXPECT_EQ(State("1").ownership_foreground, 0u);
+  ASSERT_NO_FATAL_FAILURE(Claim("2", 1));
+}
+
+TEST_F(L1GuardTest, CancelledReservationRemovesOnlyUnsubmittedPendingKeys) {
+  options.owner_pressure_slots = 100;
+  store->block_first = true;
+  Start(2);
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  ASSERT_NO_FATAL_FAILURE(Claim("1"));
+  auto r = dest->Reserve("0", kSlots, kSlots);
+  ASSERT_TRUE(r.status.ok);
+  ASSERT_TRUE(store->WaitFirst());
+  auto b = dest->Reserve("1", kSlots, kSlots);
+  ASSERT_TRUE(b.status.ok);
+  EXPECT_EQ(State("0").ownership_foreground, 2 * kSlots);
+  ASSERT_TRUE(dest->WaitWritable("1", b.reservation, b.pending_slots, true).ok);
+  EXPECT_EQ(State("1").ownership_foreground, kSlots);
+  EXPECT_EQ(State("1").dropped_queued_slots, kSlots);
+  store->Resume();
+  ASSERT_TRUE(dest->WaitWritable("0", r.reservation, r.pending_slots).ok);
+  EXPECT_EQ(State("0").ownership_foreground, 0u);
+}
+
+TEST_F(L1GuardTest, ConfirmedDuplicateRetainsMetadataChargeForEveryChunk) {
+  options.guard.route_floor_us = 25;
+  options.guard.mbps = 1;
+  store->duplicate_reply = 2;
+  Start(1, 6, 1000);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", 6));
+  ASSERT_EQ(dest->Allocate("0", 6).slots.size(), 6u);
+  const auto g = dest->GuardStats();
+  EXPECT_EQ(store->accounted, 3u);
+  EXPECT_EQ(g.bytes, 6000u);
+  EXPECT_EQ(g.duplicate_slots, 6u);
+  EXPECT_EQ(g.duplicate_bytes, 6000u);
+  EXPECT_EQ(g.credited_us, 3u * (2000 - 25));
+  EXPECT_EQ(g.accepted_slots, 6u);
+}
+
+TEST_F(L1GuardTest, DuplicateNeverCreditsRefusedPeerOrUnverifiedPayload) {
+  options.guard.route_floor_us = 25;
+  options.guard.mbps = 1;
+  options.guard.slots = 3;
+  store->duplicate_reply = 1;
+  store->partial = true;
+  Start(1, 6, 1000);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", 6));
+  ASSERT_EQ(dest->Allocate("0", 6).slots.size(), 6u);
+  const auto g = dest->GuardStats();
+  EXPECT_EQ(g.bytes, 6000u);
+  EXPECT_EQ(g.duplicate_slots, 2u);
+  EXPECT_EQ(g.duplicate_bytes, 2000u);
+  EXPECT_EQ(g.credited_us, 2000u);
+  EXPECT_EQ(g.accepted_slots, 4u);
+  EXPECT_EQ(g.refused_slots, 2u);
+}
+
+TEST_F(L1GuardTest, RejectsImpossibleDuplicateCountAndMismatchedReplySize) {
+  options.guard.route_floor_us = 25;
+  options.guard.mbps = 1;
+  store->duplicate_reply = 2;
+  store->partial = true;
+  Start(2, 4, 1000);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", 4));
+  ASSERT_EQ(dest->Allocate("0", 4).slots.size(), 4u);
+  EXPECT_EQ(dest->GuardStats().duplicate_bytes, 0u);
+  store->duplicate_reply = 1;
+  store->malformed = true;
+  ASSERT_NO_FATAL_FAILURE(Claim("1", 4));
+  ASSERT_EQ(dest->Allocate("1", 4).slots.size(), 4u);
+  EXPECT_EQ(dest->GuardStats().credited_us, 0u);
+  EXPECT_EQ(dest->GuardStats().duplicate_slots, 0u);
+}
+
+TEST_F(L1GuardTest, DefaultBillsLogicalRequestsWithoutCollectingOutcomes) {
+  store->duplicate_reply = 2;
+  Start(1, 4, 1000);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", 4));
+  ASSERT_EQ(dest->Allocate("0", 4).slots.size(), 4u);
+  EXPECT_EQ(store->accounted, 0u);
+  EXPECT_EQ(dest->GuardStats().duplicate_slots, 0u);
+}
+
+TEST_F(L1GuardTest, LargeRequestKeepsOrderAndAttemptsEveryBlock) {
+  constexpr size_t count = 2054;
+  options.guard.slots = 8;
+  store->partial = true;
+  Start(1, count);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", count));
+  ASSERT_EQ(dest->Allocate("0", count).slots.size(), count);
+  const auto g = dest->GuardStats();
+  EXPECT_EQ(g.calls, 257u);
+  EXPECT_EQ(g.foreground_slots, count);
+  EXPECT_EQ(g.refused_slots, 257u);
+  EXPECT_EQ(g.shed_slots, 0u);
+  EXPECT_EQ(g.accepted_slots + g.refused_slots, count);
+  EXPECT_EQ(g.peak_slots, 8u);
+  EXPECT_EQ(g.bytes, count * 20);
+  EXPECT_EQ(State("0").lost_slots, 257u);
+  EXPECT_EQ(State("0").written_back_slots, count - 257);
+  ASSERT_EQ(store->keys.size(), count);
+  for (size_t i = 0; i < count; ++i) EXPECT_EQ(store->keys[i], "0/" + std::to_string(i));
+  EXPECT_EQ(store->sizes.back(), 6u);
+}
+
+TEST_F(L1GuardTest, BytesBoundChunksEvenWhenMoreSlotsFit) {
+  options.guard.slots = 32;
+  options.guard.bytes = 65;
+  Start();
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  EXPECT_EQ(dest->Allocate("0", kSlots).slots.size(), kSlots);
+  EXPECT_EQ(store->sizes, (std::vector<size_t>{3, 3, 2}));
+  EXPECT_EQ(dest->GuardStats().peak_bytes, 60u);
+}
+
+TEST_F(L1GuardTest, FifoAcrossFourRanksLeavesManagerAndStoreReadsAvailable) {
+  store->block_first = true;
+  Start(5);
+  for (const auto& rank : {"0", "1", "2", "3"}) ASSERT_NO_FATAL_FAILURE(Claim(rank));
+  std::vector<std::future<AllocateResult>> jobs;
+  jobs.push_back(Evict("0"));
+  ASSERT_TRUE(store->WaitFirst());
+  for (unsigned i = 1; i < 4; ++i) {
+    jobs.push_back(Evict(std::to_string(i)));
+    ASSERT_TRUE(Wait([&] { return dest->GuardStats().waiting == i; }));
+  }
+  EXPECT_EQ(dest->GuardStats().active_slots, 2u);
+  // Neither the active nor the queued victim may be published yet.
+  EXPECT_FALSE(dest->Apply("0", {{OpKind::kPublish, 0, "other"}}).ok);
+  EXPECT_FALSE(dest->Apply("3", {{OpKind::kPublish, 7, "other"}}).ok);
+  FetchOptions fetch;
+  fetch.dst_slots = dest->Allocate("4", 1).slots;
+  auto read = dest->Fetch("4", {"independent"}, fetch);
+  EXPECT_EQ(read.slots, fetch.dst_slots);
+  EXPECT_EQ(store->reads, 1);
+  EXPECT_EQ(dest->GuardStats().active_slots, 2u);
+  store->Resume();
+  for (auto& job : jobs) EXPECT_EQ(job.get().slots.size(), kSlots);
+  EXPECT_EQ(store->peak, 1);
+  ASSERT_EQ(store->keys.size(), 4 * kSlots);
+  for (unsigned i = 0; i < 4; ++i) EXPECT_EQ(store->keys[i * 2], std::to_string(i) + "/0");
+  EXPECT_EQ(dest->GuardStats().accepted_slots, 4 * kSlots);
+  EXPECT_EQ(dest->GuardStats().waiting, 0u);
+  EXPECT_EQ(dest->GuardStats().active_slots, 0u);
+}
+
+TEST_F(L1GuardTest, WriteAheadAndReservationShareOnePermitAndRetainPins) {
+  options.ahead = 0.5;
+  options.owner_low_pct = 25;
+  store->block_first = true;
+  Start(2);
+  ASSERT_NO_FATAL_FAILURE(Claim("0", 1));
+  ASSERT_NO_FATAL_FAILURE(Claim("1", 1));
+  ASSERT_EQ(dest->Allocate("0", kSlots - 1).slots.size(), kSlots - 1);
+  ASSERT_TRUE(store->WaitFirst());
+  auto grant = dest->Reserve("1", kSlots);
+  ASSERT_EQ(grant.pending_slots.size(), 1u);
+  ASSERT_TRUE(Wait([&] { return dest->GuardStats().waiting == 1; }));
+  auto fence = std::async(std::launch::async, [&] {
+    return dest->WaitWritable("1", grant.reservation, grant.pending_slots);
+  });
+  EXPECT_EQ(fence.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+  EXPECT_FALSE(dest->Apply("1", {{OpKind::kPublish, 0, "changed"}}).ok);
+  store->Resume();
+  ASSERT_TRUE(fence.get().ok);
+  EXPECT_TRUE(dest->Apply("1", {{OpKind::kPublish, 0, "changed"}}).ok);
+  EXPECT_EQ(store->peak, 1);
+  EXPECT_EQ(dest->GuardStats().ahead_slots, 1u);
+  EXPECT_EQ(dest->GuardStats().foreground_slots, 1u);
+}
+
+TEST_F(L1GuardTest, OptionalDeadlineShedsOnlyUnissuedTail) {
+  options.guard.wait_ms = 30;
+  store->block_first = true;
+  Start();
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  auto job = Evict("0");
+  ASSERT_TRUE(store->WaitFirst());
+  EXPECT_EQ(job.wait_for(std::chrono::milliseconds(60)), std::future_status::timeout);
+  EXPECT_FALSE(dest->Apply("0", {{OpKind::kPublish, 0, "changed"}}).ok);
+  store->Resume();
+  EXPECT_EQ(job.get().slots.size(), kSlots);
+  const auto g = dest->GuardStats();
+  EXPECT_EQ(g.calls, 1u);
+  EXPECT_EQ(g.shed_slots, 6u);
+  EXPECT_EQ(g.accepted_slots, 2u);
+  EXPECT_EQ(State("0").lost_slots, 6u);
+  EXPECT_EQ(State("0").offered_slots, 2u);
+}
+
+TEST_F(L1GuardTest, UnknownCompletionRetainsSourceAndNeverReissuesPermit) {
+  store->unknown = true;
+  store->block_first = true;
+  Start(2);
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  ASSERT_NO_FATAL_FAILURE(Claim("1"));
+  auto first = Evict("0");
+  ASSERT_TRUE(store->WaitFirst());
+  auto other = Evict("1");
+  ASSERT_TRUE(Wait([&] { return dest->GuardStats().waiting == 1; }));
+  store->Resume();
+  EXPECT_FALSE(first.get().status.ok);
+  EXPECT_FALSE(dest->Detach("0").ok);
+  EXPECT_FALSE(dest->Apply("0", {{OpKind::kPublish, 0, "changed"}}).ok);
+  EXPECT_EQ(other.get().slots.size(), kSlots);
+  EXPECT_EQ(store->keys.size(), 2u);
+  EXPECT_EQ(dest->GuardStats().unknown_slots, 2u);
+  EXPECT_EQ(dest->GuardStats().quarantined_tail, 6u);
+  EXPECT_EQ(dest->GuardStats().active_slots, 2u);
+  EXPECT_EQ(dest->GuardStats().stopped_slots, kSlots);
+  EXPECT_EQ(State("1").lost_slots, kSlots);
+}
+
+TEST_F(L1GuardTest, RejectedAttemptsAreStillPacedAndBackOff) {
+  options.guard.mbps = 100;
+  options.guard.refuse_ms = 1;
+  store->refuse = true;
+  Start(1, kSlots, 1ULL << 20);
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  const auto start = PoolManager::Clock::now();
+  EXPECT_EQ(dest->Allocate("0", kSlots).slots.size(), kSlots);
+  const auto elapsed = PoolManager::Clock::now() - start;
+  // Four 2 MiB calls. At 100 decimal MB/s each gap is at least 20 ms.
+  EXPECT_GE(elapsed, std::chrono::milliseconds(60));
+  const auto g = dest->GuardStats();
+  EXPECT_EQ(g.calls, 4u);
+  EXPECT_EQ(g.refused_slots, kSlots);
+  EXPECT_EQ(g.backoffs, 4u);
+  EXPECT_EQ(g.shed_slots, 0u);
+}
+
+TEST_F(L1GuardTest, OffLeavesOriginalWritePathUntouched) {
+  options.guard.mbps = 0;
+  Start();
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  EXPECT_EQ(dest->Allocate("0", kSlots).slots.size(), kSlots);
+  EXPECT_EQ(store->sizes, std::vector<size_t>{kSlots});
+  EXPECT_EQ(dest->GuardStats().calls, 0u);
+}
+
+TEST_F(L1GuardTest, PrefillNeverUsesTheDecodePermit) {
+  options.ownership_role = OwnershipRole::kPrefill;
+  Start();
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  EXPECT_EQ(dest->Allocate("0", kSlots).slots.size(), kSlots);
+  EXPECT_EQ(store->sizes, std::vector<size_t>{kSlots});
+  EXPECT_EQ(dest->GuardStats().calls, 0u);
+}
+
+TEST_F(L1GuardTest, OversizeSingleKeyIsNotSplitIntoPartialWrites) {
+  options.guard.bytes = 19;
+  Start();
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  EXPECT_EQ(dest->Allocate("0", kSlots).slots.size(), kSlots);
+  EXPECT_EQ(dest->GuardStats().peak_bytes, 20u);
+  EXPECT_EQ(dest->GuardStats().peak_slots, 1u);
+  EXPECT_EQ(dest->GuardStats().accepted_slots, kSlots);
+}
+
+TEST_F(L1GuardTest, InvalidOwnershipConfigurationKeepsRequestedSafetyGuard) {
+  options.ahead = 0;  // invalid for D ownership, normal writeback applies
+  Start();
+  options.ownership_role = OwnershipRole::kOff;  // no claim accepted in this fixture
+  ASSERT_NO_FATAL_FAILURE(Claim("0"));
+  ASSERT_EQ(dest->Allocate("0", kSlots).slots.size(), kSlots);
+  EXPECT_EQ(dest->GuardStats().calls, 4u);
+  EXPECT_EQ(dest->GuardStats().accepted_slots, kSlots);
+}
+
+// Four concurrent foreground bursts with uneven demand, partial tail chunks
+// and deterministic per-rank success counts for 20-byte payloads.
+class L1BurstTest : public L1GuardTest {
+ protected:
+  static constexpr uint32_t offered[] = {2054, 768, 1282, 1280};
+  static constexpr uint32_t taken[] = {1024, 384, 512, 640};
+
+  void Prefill(uint32_t total, bool capped) {
+    ASSERT_TRUE(source->Detach("src").ok);
+    source->ConfigurePeers({std::make_shared<LoopPeer>(dest.get())});
+    BackingStoreOptions p;
+    p.ownership_role = OwnershipRole::kPrefill;
+    source->SetBackingStore(std::make_shared<AlwaysHitStore>(), p);
+    peer->on_claim = {};  // Use real P-side validation and relinquishment.
+    for (uint32_t i = 0; i < 2; ++i) {
+      const uint64_t unit = i ? 4 : 16, bytes = total * unit;
+      const auto handle = Descriptor(10 + i, bytes);
+      (*directory)[handle].assign(bytes, 0xDA);
+      ASSERT_TRUE(
+          source->Attach("p", "guard", i, bytes, {handle, 0, "hip_fabric"}, {i, 2}).status.ok);
+      ASSERT_TRUE(source->BindLayout("p", {total, {{0, unit, i ? "b" : "a"}}}, i).ok);
+    }
+    ASSERT_EQ(source->Open("p").num_slots, total);
+    const auto slots = source->Allocate("p", total).slots;
+    ASSERT_EQ(slots.size(), total);
+    std::vector<Op> ops;
+    std::vector<OwnershipNotice> notices;
+    size_t next = 0;
+    for (unsigned r = 0; r < 4; ++r) {
+      const auto id = std::to_string(r);
+      notices.push_back({false, "transfer-" + id, {}});
+      for (uint32_t i = 0; i < (capped ? 8 : offered[r]); ++i) {
+        const auto key = id + "/" + std::to_string(i);
+        notices.back().keys.push_back(key);
+        ops.push_back({OpKind::kPublish, slots[next], key});
+        ops.push_back({OpKind::kRelease, slots[next++], ""});
+      }
+    }
+    ASSERT_TRUE(source->Apply("p", ops, 1, notices).ok);
+    for (uint32_t i = 0; i < 2; ++i) ASSERT_TRUE(source->Commit("p", 1, i).ok);
+  }
+
+  void NextClaim(const std::string& id) {
+    const std::vector<Op> ops{{OpKind::kPublish, 0, "next"}, {OpKind::kRelease, 0, ""}};
+    ASSERT_TRUE(source->Apply("p", ops, 2, {{false, "retry", {"next"}}}).ok);
+    for (uint32_t i = 0; i < 2; ++i) ASSERT_TRUE(source->Commit("p", 2, i).ok);
+    ASSERT_TRUE(dest->Apply(id, ops, 2, {{true, "retry", {"next"}}}).ok);
+    ASSERT_TRUE(dest->Commit(id, 2).ok);
+  }
+
+  void Burst(bool uncertain, bool capped = false) {
+    const uint32_t total = capped ? 32 : 5384, capacity = capped ? 200 : offered[0];
+    options.guard.slots = 8;
+    options.owner_max_pct = capped ? 1 : 90;
+    options.owner_low_pct = 50;
+    // With a 1% cap, vacant slots cover the low mark until Allocate.
+    // Force the uncapped wave through foreground irrespective of timing.
+    if (capped) options.ahead = 0.70;
+    store->block_first = true;
+    store->decide = [uncertain, capped](size_t index, const auto& blocks) {
+      if (uncertain && index == 4)
+        throw BackingStoreCompletionUnknown("no completion proof after four busy chunks");
+      std::vector<bool> ok(blocks.size(), capped);
+      if (capped || index < 4) return ok;
+      // Spread exactly the configured successes over each remaining suffix.
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto& key = blocks[i].key;
+        const unsigned r = key.at(0) - '0';
+        if (r >= 4) throw std::logic_error("invalid test rank");
+        const auto j = std::stoul(key.substr(2)) - 8;
+        const uint32_t span = offered[r] - 8;
+        ok[i] = (j + 1) * taken[r] / span > j * taken[r] / span;
+      }
+      return ok;
+    };
+    ASSERT_NO_FATAL_FAILURE(Start(4, capacity));
+    ASSERT_NO_FATAL_FAILURE(Prefill(total, capped));
+    if (!capped) {
+      for (unsigned r = 0; r < 4; ++r)
+        ASSERT_NO_FATAL_FAILURE(Claim(std::to_string(r), offered[r]));
+      EXPECT_EQ(State("0").ownership_debt, total);
+    }
+    std::vector<std::future<AllocateResult>> jobs(4);
+    unsigned queued = 0;
+    for (unsigned r : {1, 3, 0, 2}) {
+      const auto id = std::to_string(r);
+      if (capped) {
+        ASSERT_NO_FATAL_FAILURE(Claim(id, 8));
+        EXPECT_EQ(State(id).ownership_debt, 8u);  // 1% of four 200-slot pools.
+      }
+      jobs[r] = std::async(std::launch::async,
+                           [this, id, capacity] { return dest->Allocate(id, capacity); });
+      if (!queued) {
+        ASSERT_TRUE(store->WaitFirst());
+      } else {
+        ASSERT_TRUE(Wait([&] { return dest->GuardStats().waiting == queued; }));
+      }
+      ++queued;
+      // Unindexing releases indexed ownership debt before write admission.
+      if (capped) EXPECT_EQ(State(id).ownership_debt, 0u);
+    }
+    ASSERT_EQ(source->Allocate("p", total).slots.size(), total);
+    EXPECT_EQ(source->Stats().front().ownership_skipped, total);
+    EXPECT_EQ(source->Stats().front().offered_slots, 0u);
+    EXPECT_EQ(dest->GuardStats().active_slots, 8u);
+    EXPECT_EQ(dest->GuardStats().calls, 1u);
+    EXPECT_EQ(State("0").ownership_debt, 0u);
+    EXPECT_EQ(dest->GuardStats().waiting, 3u);
+    for (unsigned r = 0; r < 4; ++r) {
+      const auto id = std::to_string(r);
+      EXPECT_EQ(jobs[r].wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+      EXPECT_EQ(State(id).held, capacity);
+      for (uint32_t i = 0; i < (capped ? 8 : offered[r]); ++i)
+        ASSERT_FALSE(dest->Apply(id, {{OpKind::kPublish, i, "premature"}}).ok);
+    }
+    store->Resume();
+    unsigned quarantined = 4;
+    for (unsigned r = 0; r < 4; ++r) {
+      const auto result = jobs[r].get();
+      const auto id = std::to_string(r);
+      if (!result.status.ok) {
+        ASSERT_TRUE(uncertain);
+        ASSERT_EQ(quarantined, 4u);
+        quarantined = r;
+        EXPECT_TRUE(result.slots.empty());
+        EXPECT_FALSE(dest->Detach(id).ok);
+        EXPECT_FALSE(dest->Allocate(id, 1).status.ok);
+        continue;
+      }
+      ASSERT_EQ(result.slots.size(), capacity);
+      EXPECT_EQ(State(id).offered_slots, capped || uncertain ? 8u : offered[r]);
+      EXPECT_EQ(State(id).lost_slots, capped ? 0u : offered[r] - (uncertain ? 0 : taken[r]));
+      std::vector<Op> release;
+      for (const auto slot : result.slots) release.push_back({OpKind::kRelease, slot, ""});
+      ASSERT_TRUE(dest->Apply(id, release).ok);
+      ASSERT_EQ(dest->Allocate(id, capacity).slots.size(), capacity);
+    }
+    const auto g = dest->GuardStats();
+    EXPECT_EQ(store->peak, 1);
+    EXPECT_EQ(g.peak_slots, 8u);
+    EXPECT_EQ(g.peak_bytes, 8 * 20u);
+    EXPECT_EQ(g.waiting + g.shed_slots + g.ahead_slots, 0u);
+    EXPECT_EQ(g.bytes, g.foreground_slots * 20);
+    EXPECT_EQ(g.backoffs, capped ? 0u : 4u);
+    EXPECT_EQ(g.foreground_slots, g.accepted_slots + g.refused_slots + g.active_slots);
+    EXPECT_EQ(g.unissued_foreground, g.stopped_slots);
+    EXPECT_EQ(store->keys.size(), g.foreground_slots);
+    uint32_t seen[4] = {};
+    for (const auto& key : store->keys) {
+      const unsigned r = key.at(0) - '0';
+      ASSERT_LT(r, 4u);
+      ASSERT_EQ(key, std::to_string(r) + "/" + std::to_string(seen[r]++));
+    }
+    if (uncertain) {
+      ASSERT_LT(quarantined, 4u);
+      ASSERT_EQ(g.calls, 5u);
+      EXPECT_EQ(g.active_slots, 8u);
+      EXPECT_EQ(g.unknown_slots, 8u);
+      EXPECT_EQ(g.quarantined_tail, offered[quarantined] - 16);
+      EXPECT_EQ(g.stopped_slots, total - offered[quarantined] - 24);
+      EXPECT_EQ(g.foreground_slots + g.stopped_slots + g.quarantined_tail, total);
+
+      // The D-wide stop survives the loss of a single source pool. No
+      // unaffected sibling can safely ask P to surrender a fresh key.
+      const auto id = std::to_string((quarantined + 1) % 4);
+      const auto before = State(id);
+      ASSERT_NO_FATAL_FAILURE(NextClaim(id));
+      ASSERT_TRUE(Wait([&] {
+        const auto s = State(id);
+        return s.ownership_denied != before.ownership_denied ||
+               s.ownership_granted != before.ownership_granted;
+      }));
+      EXPECT_EQ(State(id).ownership_denied, before.ownership_denied + 1);
+      ASSERT_EQ(source->Allocate("p", 1).slots.size(), 1u);
+      EXPECT_EQ(source->Stats().front().written_back_slots, 1u);
+      ASSERT_EQ(dest->Allocate(id, 1).slots.size(), 1u);
+      EXPECT_EQ(State(id).lost_slots, before.lost_slots);
+      EXPECT_EQ(dest->GuardStats().stopped_slots, g.stopped_slots);
+      EXPECT_EQ(dest->GuardStats().calls, g.calls);
+      return;
+    }
+    EXPECT_EQ(g.calls, capped ? 4u : 674u);
+    EXPECT_EQ(g.foreground_slots, total);
+    EXPECT_EQ(g.accepted_slots, capped ? total : 2560u);
+    EXPECT_EQ(g.active_slots + g.stopped_slots + g.unknown_slots, 0u);
+    // A later healthy transfer must still drain and release its source.
+    store->decide = {};
+    const auto granted = State("0").ownership_granted;
+    ASSERT_NO_FATAL_FAILURE(NextClaim("0"));
+    ASSERT_TRUE(Wait([&] { return State("0").ownership_granted == granted + 1; }));
+    ASSERT_EQ(dest->Allocate("0", 1).slots.size(), 1u);
+    EXPECT_EQ(dest->GuardStats().accepted_slots, g.accepted_slots + 1);
+  }
+};
+
+TEST_F(L1BurstTest, FourRanksBusyPartialAndHealthyAgain) { Burst(false); }
+TEST_F(L1BurstTest, UnknownAfterBusyKeepsPermitAndQuarantinesOnlyItsSource) { Burst(true); }
+TEST_F(L1BurstTest, IndexedOnePercentAndPendingPinsAreSeparate) { Burst(false, true); }
 
 }  // namespace
 }  // namespace mori::umbp::l1

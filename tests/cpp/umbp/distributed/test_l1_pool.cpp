@@ -3814,5 +3814,342 @@ TEST(L1NamedLayout, PartiallyBoundPositionalLayoutRetiresWithItsPool) {
   EXPECT_TRUE(manager.BindLayout("dp", named).ok);
 }
 
+class OwnershipMemory final : public MemoryApi {
+ public:
+  bool SupportsFabric() const override { return true; }
+  bool Allocate(int, uint64_t, void**, ExportedMemory*, std::string*) override { return false; }
+  void Free(int, void*, uint64_t) override { ADD_FAILURE() << "Unexpected free"; }
+  std::string Descriptor(int device, uint64_t bytes) {
+    memory[device].assign(bytes, 0u);
+    std::string out = "L1FBR001";
+    out.append(64, static_cast<char>(device + 1));
+    for (uint64_t field : {bytes, uint64_t{0}, bytes, uint64_t{2}, uint64_t{4}})
+      for (int i = 0; i < 8; ++i) out.push_back(static_cast<char>(field >> (8 * i)));
+    return out + "test";
+  }
+  bool Import(int dev, const std::string&, uint64_t off, void** base, void** mapped,
+              std::string*) override {
+    *mapped = memory.at(dev).data();
+    *base = memory.at(dev).data() + off;
+    return true;
+  }
+  void Unimport(int, void*) override {}
+  bool Copy(int, void* d, int, const void* s, uint64_t n, std::string*) override {
+    std::memcpy(d, s, n);
+    return true;
+  }
+  bool Synchronize(int, std::string*) override { return true; }
+  std::map<int, std::vector<uint8_t>> memory;
+};
+
+class OwnershipPeer final : public PeerApi {
+ public:
+  explicit OwnershipPeer(PoolManager* target) : target(target) {}
+  PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& units, const std::string& layout) override {
+    return target->Probe(group, keys, units, layout);
+  }
+  PeerReadResult AcquireRead(const PeerReadRequest& r) override { return target->AcquireRead(r); }
+  PeerReleaseResult ReleaseRead(const std::string& op, const std::string& incarnation,
+                                bool drained) override {
+    return {target->ReleaseRead(op, incarnation, drained), target->Incarnation()};
+  }
+  PeerClaimResult ClaimPrefix(const PeerClaimRequest& req) override {
+    auto r = wire ? wire->ClaimPrefix(req) : target->ClaimPrefix(req);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      last = req;
+    }
+    if (wire && !r.status.ok) ADD_FAILURE() << "peer grpc failure " << r.status.error;
+    if (r.retry) ++retries;
+    ++calls;
+    if (r.accepted && discard_ack) return {Status::Error("injected lost response")};
+    return r;
+  }
+  PeerClaimRequest Request() {
+    std::lock_guard<std::mutex> lock(mu);
+    return last;
+  }
+  std::mutex mu;
+  PoolManager* target;
+  std::shared_ptr<PeerApi> wire;
+  std::atomic<int> retries{0}, calls{0};
+  std::atomic<bool> discard_ack{false};
+  PeerClaimRequest last;
+};
+
+class L1OwnershipTest : public ::testing::Test {
+ protected:
+  static constexpr uint32_t slots = 8;
+  struct Side {
+    std::shared_ptr<OwnershipMemory> memory = std::make_shared<OwnershipMemory>();
+    std::shared_ptr<FakeStore> store = std::make_shared<FakeStore>();
+    std::shared_ptr<PoolManager> mgr = std::make_shared<PoolManager>(memory);
+    std::unique_ptr<L1Client> client;
+    std::shared_ptr<OwnershipPeer> peer;
+    std::vector<uint32_t> held;
+    PoolStats Stats() { return mgr->Stats().at(0); }
+  };
+  Side p, d;
+  void Start(uint32_t quota = 90, bool mismatch = false, bool shared = true) {
+    for (auto* s : {&p, &d}) {
+      const bool decode = s == &d;
+      s->peer = std::make_shared<OwnershipPeer>(decode ? p.mgr.get() : d.mgr.get());
+      s->mgr->ConfigurePeers({s->peer});
+      BackingStoreOptions opt;
+      opt.ownership_role = decode ? OwnershipRole::kDecode : OwnershipRole::kPrefill;
+      opt.owner_max_pct = quota;
+      opt.store_shared = shared;
+      opt.peer_last_copy = true;
+      opt.write_at_eviction = true;
+      opt.write_at_publish = false;
+      opt.ahead =
+          decode ? 0.01 : 0.0;  // Nonzero with <1 slot per pass. Isolate last-copy eviction.
+      opt.owner_timeout_ms = 1500;
+      s->mgr->SetBackingStore(s->store, opt);
+      for (uint32_t i = 0; i < 2; i++) {
+        const int dev = (decode ? 2 : 0) + i;
+        uint64_t bytes = slots * 16;
+        auto handle = s->memory->Descriptor(dev, bytes);
+        auto a = s->mgr->Attach("q", "group", dev, bytes, {handle, 0, "hip_fabric"}, {i, 2});
+        ASSERT_TRUE(a.status.ok) << a.status.error;
+        std::string identity = (decode && mismatch ? "wrong-" : "field-") + std::to_string(i);
+        Layout layout{slots, {{0, 16, identity}}};
+        ASSERT_TRUE(s->mgr->BindLayout("q", layout, i).ok);
+      }
+      ASSERT_EQ(s->mgr->Open("q").num_slots, slots);
+    }
+  }
+  void TearDown() override {
+    d.mgr.reset();
+    p.mgr.reset();
+  }
+  void Publish(Side& side, std::vector<std::string> keys, std::string token = "t",
+               uint64_t stamp = 1) {
+    auto grant = side.mgr->Allocate("q", keys.size());
+    ASSERT_EQ(grant.slots.size(), keys.size());
+    side.held = grant.slots;
+    std::vector<Op> ops;
+    for (size_t n = 0; n < keys.size(); ++n) {
+      for (auto& item : side.memory->memory)
+        std::memset(item.second.data() + grant.slots[n] * 16, (item.first % 2) * 32 + n + 1, 16);
+      ops.push_back({OpKind::kPublish, grant.slots[n], keys[n]});
+    }
+    for (auto slot : grant.slots) ops.push_back({OpKind::kRelease, slot, ""});
+    const std::vector<OwnershipNotice> notices = {{&side == &d, token, keys}};
+    auto status = side.client ? side.client->Apply("q", ops, stamp, notices)
+                              : side.mgr->Apply("q", ops, stamp, notices);
+    ASSERT_TRUE(status.ok) << status.error;
+  }
+  void Commit(Side& side, uint64_t stamp = 1) {
+    ASSERT_TRUE(side.mgr->Commit("q", stamp, 0).ok);
+    ASSERT_TRUE(side.mgr->Commit("q", stamp, 1).ok);
+  }
+  void Evict(Side& s) {
+    auto all = s.mgr->Allocate("q", slots);
+    ASSERT_EQ(all.slots.size(), slots);
+    std::vector<Op> ops;
+    for (auto slot : all.slots) ops.push_back({OpKind::kRelease, slot, ""});
+    ASSERT_TRUE(s.mgr->Apply("q", ops).ok);
+  }
+  template <class F>
+  bool Wait(F check) {
+    for (int i = 0; i < 2000; ++i) {
+      if (check()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  }
+};
+
+TEST_F(L1OwnershipTest, RequiresBothCommitsOnBothSidesAndWritesCompleteBytesFromDecode) {
+  Start();
+  Publish(p, {"a", "b"});
+  Publish(d, {"a", "b"});
+  ASSERT_TRUE(p.mgr->Commit("q", 1, 1).ok);
+  ASSERT_TRUE(d.mgr->Commit("q", 1, 0).ok);
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  EXPECT_EQ(d.peer->calls, 0);
+  EXPECT_EQ(p.Stats().ownership_granted, 0u);
+  ASSERT_TRUE(d.mgr->Commit("q", 1, 1).ok);
+  ASSERT_TRUE(Wait([&] { return d.peer->retries > 0; }));
+  EXPECT_EQ(p.Stats().ownership_granted, 0u);
+  ASSERT_TRUE(p.mgr->Commit("q", 1, 0).ok);
+  ASSERT_TRUE(Wait([&] { return d.Stats().ownership_granted == 2; }));
+  EXPECT_EQ(p.Stats().ownership_granted, 2u);
+  EXPECT_EQ(d.Stats().ownership_debt, 2u);
+  Evict(p);
+  EXPECT_EQ(p.store->Objects(), 0u);
+  EXPECT_EQ(p.Stats().ownership_skipped, 2u);
+  Evict(d);
+  EXPECT_EQ(d.store->Objects(), 2u);
+  EXPECT_EQ(d.Stats().ownership_debt, 0u);
+  std::vector<uint8_t> expected(16, 1);
+  expected.insert(expected.end(), 16, 33);
+  EXPECT_EQ(d.store->Object("a"), expected);
+}
+
+TEST_F(L1OwnershipTest, IdempotentReceiptRejectsOtherOwnerReorderingAndGeneration) {
+  Start();
+  Publish(p, {"a", "b"});
+  Commit(p);
+  Publish(d, {"a", "b"});
+  Commit(d);
+  ASSERT_TRUE(Wait([&] { return d.Stats().ownership_granted == 2; }));
+  auto req = d.peer->Request();
+  EXPECT_TRUE(p.mgr->ClaimPrefix(req).accepted);
+  auto wrong = req;
+  wrong.owner += "-restart";
+  EXPECT_FALSE(p.mgr->ClaimPrefix(wrong).accepted);
+  wrong = req;
+  ++wrong.generation;
+  EXPECT_FALSE(p.mgr->ClaimPrefix(wrong).accepted);
+  wrong = req;
+  std::reverse(wrong.keys.begin(), wrong.keys.end());
+  EXPECT_FALSE(p.mgr->ClaimPrefix(wrong).accepted);
+  wrong = req;
+  wrong.keys.pop_back();
+  EXPECT_FALSE(p.mgr->ClaimPrefix(wrong).accepted);
+  EXPECT_EQ(p.Stats().ownership_granted, 2u);
+}
+
+TEST_F(L1OwnershipTest, DifferentNamedLayoutPreservesPrefillWrite) {
+  Start(90, true);
+  Publish(p, {"a"});
+  Commit(p);
+  Publish(d, {"a"});
+  Commit(d);
+  ASSERT_TRUE(Wait([&] { return d.Stats().ownership_denied > 0; }));
+  EXPECT_EQ(d.Stats().ownership_debt, 0u);
+  Evict(p);
+  EXPECT_EQ(p.store->Objects(), 1u);
+  EXPECT_EQ(p.Stats().ownership_skipped, 0u);
+}
+
+TEST_F(L1OwnershipTest, QuotaRejectsEntirePrefix) {
+  Start(20);
+  Publish(p, {"a", "b"});
+  Commit(p);
+  Publish(d, {"a", "b"});
+  Commit(d);
+  ASSERT_TRUE(Wait([&] { return d.Stats().ownership_denied == 2; }));
+  EXPECT_EQ(d.peer->calls, 0);
+  EXPECT_EQ(d.Stats().ownership_debt, 0u);
+  Evict(p);
+  EXPECT_EQ(p.store->Objects(), 2u);
+}
+
+TEST_F(L1OwnershipTest, LostAckRetainsTheDecodeWriteObligation) {
+  Start();
+  d.peer->discard_ack = true;
+  Publish(p, {"a"});
+  Commit(p);
+  Publish(d, {"a"});
+  Commit(d);
+  ASSERT_TRUE(Wait([&] { return d.Stats().ownership_uncertain == 1; }));
+  EXPECT_EQ(d.Stats().ownership_debt, 1u);
+  Evict(p);
+  Evict(d);
+  EXPECT_EQ(p.store->Objects(), 0u);
+  EXPECT_EQ(d.store->Objects(), 1u);
+}
+
+TEST_F(L1OwnershipTest, RepublishInvalidatesThePreviousPrefillTransfer) {
+  Start();
+  Publish(p, {"a"});
+  Commit(p);
+  auto first = p.held.at(0);
+  Publish(p, {"a"}, "fresh", 2);
+  ASSERT_NE(first, p.held.at(0));
+  Commit(p, 2);
+  Publish(d, {"a"});
+  Commit(d);
+  ASSERT_TRUE(Wait([&] { return d.Stats().ownership_denied > 0; }));
+  Evict(p);
+  EXPECT_EQ(p.store->Objects(), 1u);
+  EXPECT_EQ(p.Stats().ownership_granted, 0u);
+}
+TEST_F(L1OwnershipTest, LocalUnixRpcCarriesNoticesAndBinaryClaimKeys) {
+  Start();
+  const auto suffix = std::to_string(getpid()) + ".sock";
+  const std::string socket = "unix:///tmp/umbp_l1_claim_" + suffix;
+  // Engine and peer use distinct subchannels, as in different processes.
+  const std::string engine = "unix:///tmp/umbp_l1_engine_" + suffix;
+  auto service = MakeL1PoolService(p.mgr);
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(socket, grpc::InsecureServerCredentials());
+  builder.AddListeningPort(engine, grpc::InsecureServerCredentials());
+  builder.RegisterService(service.get());
+  auto server = builder.BuildAndStart();
+  ASSERT_TRUE(server != nullptr);
+  p.client = std::make_unique<L1Client>(engine);
+  d.peer->wire = MakeL1Peer(socket);
+  const std::string key("a\0b", 3);
+  Publish(p, {key});
+  Commit(p);
+  Publish(d, {key});
+  Commit(d);
+  EXPECT_TRUE(Wait([&] { return d.Stats().ownership_granted == 1; }));
+  auto q = d.peer->Request();
+  EXPECT_EQ(q.keys, std::vector<std::string>{key});
+  auto ack = d.peer->wire->ClaimPrefix(q);
+  EXPECT_TRUE(ack.accepted) << ack.status.error;
+  q.keys[0].push_back('!');
+  EXPECT_FALSE(d.peer->wire->ClaimPrefix(q).accepted);
+  Evict(p);
+  Evict(d);
+  EXPECT_EQ(p.store->Objects(), 0u);
+  EXPECT_EQ(d.store->Objects(), 1u);
+  p.client.reset();
+  server->Shutdown();
+  server->Wait();
+}
+
+TEST_F(L1OwnershipTest, DecodeWriteFailureCountsCacheLossExactlyOnce) {
+  Start();
+  d.store->refuse_writes = true;
+  Publish(p, {"a"});
+  Commit(p);
+  Publish(d, {"a"});
+  Commit(d);
+  ASSERT_TRUE(Wait([&] { return d.Stats().ownership_granted == 1; }));
+  Evict(p);
+  Evict(d);
+  EXPECT_EQ(p.Stats().lost_slots, 0u);
+  EXPECT_EQ(d.Stats().lost_slots, 1u);
+  EXPECT_EQ(d.Stats().ownership_debt, 0u);
+  EXPECT_EQ(d.store->Objects(), 0u);
+  EXPECT_EQ(p.store->Objects(), 0u);
+}
+
+TEST_F(L1OwnershipTest, PostGrantLocalHoldRestoresPrefillWriteDuty) {
+  Start();
+  Publish(p, {"a"});
+  Commit(p);
+  Publish(d, {"a"});
+  Commit(d);
+  ASSERT_TRUE(Wait([&] { return d.Stats().ownership_granted == 1; }));
+  const auto slot = p.held[0];
+  ASSERT_TRUE(p.mgr->Apply("q", {{OpKind::kHold, slot, ""}, {OpKind::kRelease, slot, ""}}, 2).ok);
+  Commit(p, 2);
+  Evict(p);
+  EXPECT_EQ(p.store->Objects(), 1u);
+  EXPECT_EQ(p.Stats().ownership_skipped, 0u);
+}
+
+TEST_F(L1OwnershipTest, IndependentStoresDisableOwnership) {
+  Start(90, false, false);
+  Publish(p, {"a"});
+  Commit(p);
+  Publish(d, {"a"});
+  Commit(d);
+  Evict(p);
+  Evict(d);
+  EXPECT_EQ(d.peer->calls, 0);
+  EXPECT_EQ(p.Stats().ownership_granted, 0u);
+  EXPECT_EQ(p.store->Objects(), 1u);
+  EXPECT_EQ(d.store->Objects(), 1u);
+}
+
 }  // namespace
 }  // namespace mori::umbp::l1
