@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <hip/hip_runtime_api.h>
 #include <limits.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -2242,6 +2243,59 @@ void CaseXgmiTransferAfterDeregisterIsRefused() {
           "the buffer must hold the first write and only it");
 }
 
+// Memory is registered with the NIC at its first transfer. When the NIC refuses it, on the
+// initiator or on the target, that transfer fails (with an exception, as whatever else stops
+// a session from being built); neither process may go down with it, and both engines keep
+// serving other memory.
+void CaseRdmaRegistrationFailureFailsTheTransfer() {
+  ConnectedEnginePair pair = CreateConnectedRdmaPair("rdma_reg_failure", false);
+  constexpr size_t kBytes = 64 * 1024;
+  auto hostPages = [](int prot) {
+    void* ptr = mmap(nullptr, kBytes, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(ptr != MAP_FAILED, "mmap failed");
+    return std::unique_ptr<void, void (*)(void*)>(ptr, [](void* p) { munmap(p, kBytes); });
+  };
+  auto src = hostPages(PROT_READ | PROT_WRITE);
+  auto dst = hostPages(PROT_READ | PROT_WRITE);
+  auto unmappable = hostPages(PROT_NONE);  // no provider can pin it
+  std::fill_n(static_cast<unsigned char*>(src.get()), kBytes, 0xCD);
+
+  auto onInitiator = [&](void* ptr) {
+    return pair.initiator->RegisterMemory(ptr, kBytes, -1, MemoryLocationType::CPU);
+  };
+  auto onTarget = [&](void* ptr) {
+    return pair.target->RegisterMemory(ptr, kBytes, -1, MemoryLocationType::CPU);
+  };
+  MemoryDesc local = onInitiator(dst.get());
+  MemoryDesc remote = onTarget(src.get());
+  MemoryDesc badLocal = onInitiator(unmappable.get());
+  MemoryDesc badRemote = onTarget(unmappable.get());
+
+  auto read = [&](const MemoryDesc& to, const MemoryDesc& from) {
+    TransferStatus status;
+    pair.initiator->Read(to, 0, from, 0, kBytes, &status,
+                         pair.initiator->AllocateTransferUniqueId());
+    std::string err;
+    if (!WaitTransferDone(&status, 3000, &err)) throw std::runtime_error(err);
+    if (!status.Succeeded()) throw std::runtime_error(status.Message());
+  };
+  auto refused = [&](const MemoryDesc& to, const MemoryDesc& from) {
+    try {
+      read(to, from);
+    } catch (const std::runtime_error&) {
+      return true;
+    }
+    return false;
+  };
+
+  Require(refused(badLocal, remote), "a read into memory the NIC refused must fail");
+  Require(refused(local, badRemote), "a read from memory the peer's NIC refused must fail");
+  read(local, remote);
+  const auto* got = static_cast<const unsigned char*>(dst.get());
+  Require(std::all_of(got, got + kBytes, [](unsigned char b) { return b == 0xCD; }),
+          "the payload did not arrive");
+}
+
 // Writes kXfer bytes from srcBase + offset to dstBase + offset over the dma-buf
 // registration path and checks the payload landed at dstBase + offset, not at
 // dstBase. Both bases point at allocations of at least allocSize bytes.
@@ -3057,6 +3111,7 @@ int main(int argc, char* argv[]) {
       {"rdma_backend_can_handle_rejects_sentinel_port_remote",
        CaseRdmaBackendCanHandleRejectsSentinelPortRemote},
       {"rdma_transfer_basic", CaseRdmaTransferBasic},
+      {"rdma_registration_failure_fails_the_transfer", CaseRdmaRegistrationFailureFailsTheTransfer},
       {"rdma_deregister_frees_qps_and_rebuilds", CaseRdmaDeregisterFreesQpsAndRebuilds},
       {"rdma_deregister_keeps_the_applications_fence", CaseRdmaDeregisterKeepsTheApplicationsFence},
       {"rdma_deregister_then_replaced_engine_gets_the_data",

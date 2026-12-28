@@ -468,7 +468,7 @@ static constexpr const char* kRegFailureHint =
 // A HIP GEM allocator buffer (see hip_gem_allocator.hpp) can only be registered through
 // the BO's own dma-buf: HIP reports no address range for it, ROCr cannot export it, and
 // the amdgpu peer-memory client behind ibv_reg_mr dereferences its NULL kfd_bo. Takes
-// ownership of gem.dmabufFd.
+// ownership of gem.dmabufFd. nullptr, with errno set and the reason logged, on failure.
 static ibv_mr* RegisterHipGemMr(ibv_pd* pd, void* ptr, size_t size, int accessFlag,
                                 const HipGemBuffer& gem) {
   const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
@@ -477,7 +477,8 @@ static ibv_mr* RegisterHipGemMr(ibv_pd* pd, void* ptr, size_t size, int accessFl
     close(gem.dmabufFd);
     MORI_APP_ERROR("RDMA registration of [{}, +{}) runs past its HIP GEM buffer [{}, +{})", ptr,
                    size, gem.base, gem.size);
-    std::abort();
+    errno = EINVAL;
+    return nullptr;
   }
   ibv_mr* mr = ibv_reg_dmabuf_mr(pd, addr - base, size, addr, gem.dmabufFd, accessFlag);
   const int err = errno;
@@ -487,7 +488,7 @@ static ibv_mr* RegisterHipGemMr(ibv_pd* pd, void* ptr, size_t size, int accessFl
         "dma-buf registration of HIP GEM buffer failed (addr:{}, size:{}, accessFlag:{}, "
         "errno:{} ({})); it cannot be registered through ibv_reg_mr",
         ptr, size, accessFlag, err, strerror(err));
-    std::abort();
+    errno = err;
   }
   return mr;
 }
@@ -681,11 +682,18 @@ static bool IsHostMemory(void* ptr) {
 application::RdmaMemoryRegion RdmaDeviceContext::RegisterRdmaMemoryRegionAuto(void* ptr,
                                                                               size_t size,
                                                                               int accessFlag) {
-  // A HIP GEM allocator buffer never takes the ibv_reg_mr leg; see RegisterHipGemMr.
-  HipGemBuffer gem;
-  if (HipGemLookup(ptr, &gem, /*wantFd=*/true)) {
-    ibv_mr* mr = RegisterHipGemMr(pd, ptr, size, MaybeAddRelaxedOrderingFlag(accessFlag), gem);
-    MORI_APP_TRACE("RegisterRdmaMemoryRegionAuto[hip-gem], addr:{}, size:{}, lkey:{}, rkey:{}", ptr,
+  std::optional<application::RdmaMemoryRegion> mr =
+      TryRegisterRdmaMemoryRegionAuto(ptr, size, accessFlag);
+  if (!mr.has_value()) std::abort();
+  return *mr;
+}
+
+std::optional<application::RdmaMemoryRegion> RdmaDeviceContext::TryRegisterRdmaMemoryRegionAuto(
+    void* ptr, size_t size, int accessFlag) {
+  int effectiveAccessFlag = MaybeAddRelaxedOrderingFlag(accessFlag);
+
+  auto makeHandle = [&](ibv_mr* mr, const char* how) {
+    MORI_APP_TRACE("RegisterRdmaMemoryRegionAuto[{}], addr:{}, size:{}, lkey:{}, rkey:{}", how, ptr,
                    size, mr->lkey, mr->rkey);
     mrPool.insert({ptr, mr});
     application::RdmaMemoryRegion handle;
@@ -694,22 +702,16 @@ application::RdmaMemoryRegion RdmaDeviceContext::RegisterRdmaMemoryRegionAuto(vo
     handle.rkey = mr->rkey;
     handle.length = mr->length;
     return handle;
+  };
+
+  // A HIP GEM allocator buffer never takes the ibv_reg_mr leg; see RegisterHipGemMr.
+  HipGemBuffer gem;
+  if (HipGemLookup(ptr, &gem, /*wantFd=*/true)) {
+    ibv_mr* mr = RegisterHipGemMr(pd, ptr, size, effectiveAccessFlag, gem);
+    if (!mr) return std::nullopt;
+    return makeHandle(mr, "hip-gem");
   }
 
-  // Host memory has no dma-buf exporter, so the dma-buf leg can only fail on it.
-  if (IsHostMemory(ptr)) return RegisterRdmaMemoryRegion(ptr, size, accessFlag);
-
-  int effectiveAccessFlag = MaybeAddRelaxedOrderingFlag(accessFlag);
-
-  auto makeHandle = [&](ibv_mr* mr) {
-    mrPool.insert({ptr, mr});
-    application::RdmaMemoryRegion handle;
-    handle.addr = reinterpret_cast<uintptr_t>(ptr);
-    handle.lkey = mr->lkey;
-    handle.rkey = mr->rkey;
-    handle.length = mr->length;
-    return handle;
-  };
   auto tryPlain = [&]() -> ibv_mr* { return ibv_reg_mr(pd, ptr, size, effectiveAccessFlag); };
   auto tryDmabuf = [&]() -> ibv_mr* {
     uint64_t dmabufOffset = 0;
@@ -724,16 +726,14 @@ application::RdmaMemoryRegion RdmaDeviceContext::RegisterRdmaMemoryRegionAuto(vo
   // Default: ibv_reg_mr first, dmabuf fallback (fast on bnxt). Set
   // MORI_ENABLE_DMABUF_REG=1 to prefer dmabuf first (payload MRs and, on Ionic,
   // CQ/SQ/RQ rings), falling back to ibv_reg_mr for payload.
+  // Host memory has no dma-buf exporter, so the dma-buf leg can only fail on it.
+  const bool host = IsHostMemory(ptr);
   int plainErr = 0;
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    bool useDmabuf = (attempt == 0) ? preferDmabufReg : !preferDmabufReg;
+  for (int attempt = 0; attempt < (host ? 1 : 2); ++attempt) {
+    bool useDmabuf = !host && ((attempt == 0) ? preferDmabufReg : !preferDmabufReg);
     const char* name = useDmabuf ? "dmabuf" : "ibv_reg_mr";
     ibv_mr* mr = useDmabuf ? tryDmabuf() : tryPlain();
-    if (mr) {
-      MORI_APP_TRACE("RegisterRdmaMemoryRegionAuto[{}], addr:{}, size:{}, lkey:{}, rkey:{}", name,
-                     ptr, size, mr->lkey, mr->rkey);
-      return makeHandle(mr);
-    }
+    if (mr) return makeHandle(mr, name);
     const int err = errno;
     if (!useDmabuf) plainErr = err;
     MORI_APP_WARN(
@@ -743,11 +743,13 @@ application::RdmaMemoryRegion RdmaDeviceContext::RegisterRdmaMemoryRegionAuto(vo
   }
 
   MORI_APP_ERROR(
-      "RegisterRdmaMemoryRegionAuto failed: ibv_reg_mr and dmabuf registration both failed "
-      "(addr:{}, size:{}, accessFlag:{}, ibv_reg_mr errno:{} ({}), RLIMIT_MEMLOCK:{}). {}",
+      "RegisterRdmaMemoryRegionAuto failed: {} (addr:{}, size:{}, accessFlag:{}, "
+      "ibv_reg_mr errno:{} ({}), RLIMIT_MEMLOCK:{}). {}",
+      host ? "ibv_reg_mr refused the host memory"
+           : "ibv_reg_mr and dmabuf registration both failed",
       ptr, size, effectiveAccessFlag, plainErr, strerror(plainErr), MemlockLimitString(),
       kRegFailureHint);
-  std::abort();
+  return std::nullopt;
 }
 
 void RdmaDeviceContext::DeregisterRdmaMemoryRegion(void* ptr) {
