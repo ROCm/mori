@@ -264,6 +264,12 @@
   rule: cq_stuck:op=write
   transfer: write
 
+- id: cq_stuck.write.event_mode
+  real_world: the same where completions raise an interrupt
+  rule: cq_stuck:op=write
+  transfer: write
+  env: MORI_IO_POLL_CQ_MODE=event
+
 - id: cq_stuck.read.mid_run
   real_world: the same after 10 good reads
   rule: cq_stuck:op=read

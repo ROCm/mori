@@ -23,8 +23,8 @@
 // Tests for the destructor wall-time bound.  A fake UMBPMaster service
 // that answers RegisterClient quickly but blocks Heartbeat /
 // UnregisterClient stands in for an unreachable master.  ~MasterClient
-// must return within (Heartbeat 3 s + UnregisterClient 3 s + slack)
-// thanks to the per-RPC ClientContext deadlines on the shutdown path.
+// must return within the deadline of the Heartbeat under way (3 s + slack):
+// a master that did not answer that one is not asked to unregister the node.
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/server_builder.h>
