@@ -793,7 +793,7 @@ class PoolManager {
     bool claiming = false;            // The D claim also protects this slot's index entry.
     uint64_t owner_version = 0;       // Fences outstanding notices against ABA slot reuse.
     Clock::time_point defer_until{};  // P background holdoff only.
-    uint32_t pins = 0;     // in-flight copies reading this slot
+    uint32_t pins = 0;                // in-flight copies reading this slot
     uint32_t writers = 0;  // held destinations may not be released or published while writing
     // Its neighbours in that list.
     uint32_t prev = kNoSlot;
