@@ -1095,8 +1095,57 @@ TEST_F(SimTest, StandaloneRegistrationAndReleaseDoNotWaitForALongDataCallOfAnoth
   EXPECT_TRUE(slow.get());
 }
 
-// For the test below, in a process of its own: a server that on SIGUSR1 leaves a
-// process behind which keeps its connections open.
+// A worker that dies leaves calls behind. Its memory is released once the server is done
+// with those, nobody else waits for that, and nothing that is still in the queue is
+// registered for it.
+TEST_F(SimTest, StandaloneServerIsDoneWithAClientThatExited) {
+  Profile(R"({"cpu_cpu":{"channel":"host","latency_ns":0,"bandwidth_bytes_per_second":16384}})");
+  const auto address = RankConfig().standalone_process->address;
+  standalone::StandaloneServer server(Config(), address);
+  ASSERT_TRUE(server.Start());
+  int death_notice = -1;
+  std::string error;
+  const int lifeline = standalone::OpenLifeline(standalone::DeriveFdSocketPath(address), "gone",
+                                                1000, &death_notice, &error);
+  ASSERT_GE(lifeline, 0) << error;
+  close(death_notice);
+  auto stub = ::umbp::UMBPStandalone::NewStub(
+      grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
+  const auto ptr = Buffer(8 * kPage);
+  const auto registers = [&] {
+    grpc::ClientContext context;
+    ::umbp::RegisterMemoryRequest request;
+    request.set_client_id("gone");
+    request.set_worker_base(ptr);
+    request.set_size(8 * kPage);
+    request.set_kind(::umbp::MEMORY_KIND_VIRTUAL);
+    request.set_device_id(-1);
+    ::umbp::BoolResponse response;
+    return stub->RegisterMemory(&context, request, &response).ok() && response.ok();
+  };
+  EXPECT_TRUE(registers());
+  auto left = std::async(std::launch::async, [&] {
+    grpc::ClientContext context;
+    ::umbp::PutRequest request;
+    request.set_key("left");
+    request.set_client_id("gone");
+    request.set_size(8 * kPage);  // 2 s
+    request.set_region_base(ptr);
+    ::umbp::BoolResponse response;
+    return stub->Put(&context, request, &response).ok() && response.ok();
+  });
+  std::this_thread::sleep_for(200ms);
+  const auto start = Clock::now();
+  close(lifeline);
+  EXPECT_TRUE(Await([&] { return !registers(); }));
+  auto next = CreateUMBPClient(RankConfig());
+  EXPECT_TRUE(next->RegisterMemory(ptr, kPage));
+  EXPECT_LT(Clock::now() - start, 1s);
+  EXPECT_TRUE(left.get());
+}
+
+// A process of the test below: a server that on SIGUSR1 leaves one behind which keeps
+// its connections open.
 TEST_F(SimTest, DISABLED_ServeAndLinger) {
   const char* address = std::getenv("UMBP_TEST_SERVER_ADDRESS");
   if (address == nullptr) GTEST_SKIP();
