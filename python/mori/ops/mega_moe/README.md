@@ -379,6 +379,24 @@ BF16 rows:
 | 8192 | +29% | +67% | +23% | +145% | +121% | +127% | +23% |
 | 16384 | +32% | +71% | +24% | +145% | +135% | +137% | - |
 
+## LPLB and Kernel-Initiated Async SDMA EPLB
+
+`MegaMoeOp` supports two complementary, CUDA-Graph-safe load balancers that share a single per-layer device tensor (`route_state`) and read exact per-expert landed row counts directly from the `MegaMoeOp` dispatch windows (`phys_cnt` 4-slot ring on both the big and small paths):
+
+1. **Fast-loop LPLB (`route_state.py`)**: redirects logical expert IDs across existing physical replicas (`fast_eplb_route`) and updates the per-layer routing LUT and demand EMA in-kernel right after each `MegaMoeOp` call (`route_state=rs, route_mode="auto" | "prefill" | "decode" | "off"`).
+   - `make_route_state(log2phy, replica_count, policy=LplbPolicy(...))`: allocates the flat `int32` device state tensor.
+   - `set_lplb_policy(state, ...)` / `get_lplb_policy(state)`: hot-swaps policy fields (`algo`, `update_mask`, `cd_rounds`, `ema_shift`, `sbm`, `reset_on_regime_shift`) with zero recompilation.
+   - `update_route_state_placement(state, log2phy, replica_count)`: refreshes static replica topology after an external placement update.
+   - `MegaMoeOp.warmup(..., use_route_state=True)` precompiles both `fast_eplb_route` and the runtime `route_state_update` kernels before CUDA Graph capture.
+
+2. **Slow-loop Kernel-Initiated Async SDMA EPLB (`async_eplb.py`)**: `AsyncExpertMigrator` migrates hot logical experts onto cold replica slots entirely on GPU without host syncs, using a dedicated CCO SDMA queue (`queue_id=2` by default, isolated from dispatch/combine) and double-buffered staging slots:
+   - `register_layer(layer_id, route_state, weights)` and `warmup()` bind per-layer state and weight buffers and precompile all FSM kernels.
+   - Per-step lockstep FSM (`IDLE -> QUIESCED -> COPYING -> IDLE`), callable inside CUDA Graph capture:
+     - `elect_and_quiesce(layer_id, ...)` — 0-comm deterministic 4-gate election (sustained skew, cold rank, anti-ping-pong, cooldown) and victim slot quiesce.
+     - `submit_async(layer_id)` — GPU kernel posts non-blocking SDMA pulls of W1/W2 (and scales) from source rank into local staging.
+     - `commit_async(layer_id)` — waits for SDMA completion, copies staging into the live `MegaMoeWeights` slot, and atomically publishes the updated `route_state` placement.
+   - `snapshot_telemetry()` reports hardware `s_memrealtime` tick timings across elect, submit, wait, and copy phases.
+
 ## Files
 
 | File | |
@@ -393,6 +411,8 @@ BF16 rows:
 | `combine.py` | the return window and the combine |
 | `small.py` | the small path: its window, capacity rule and launches |
 | `shared_small.py`, `shared_mx.py`, `shared_bf16.py` | the shared expert: small path; big path in MXFP8 / MXFP4; Kimi K3's in BF16 |
+| `route_state.py` | device-resident `route_state`, `LplbPolicy`, `fast_eplb_route`, and the in-kernel LPLB solver |
+| `async_eplb.py` | `AsyncExpertMigrator`: kernel-initiated async SDMA hot-expert weight migration FSM |
 | `device.py` | device helpers of the big path: barriers, lane moves, the row tiles' ready counters |
 | `internode/` | `MegaMoeInternodeOp` (`op.py`): the rail window, posts and landing checks (`rail.py`), regime D (`decode.py`), the legs of O and P (`prefill.py`), the shared expert (`shared.py`) |
 | `_vendor/` | aiter's small-input kernel (`small/`), the one of regime D (`small_node/`) and kernel helpers |

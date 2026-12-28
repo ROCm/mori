@@ -46,6 +46,7 @@ _PEER_REGIONS = (
     "count_done",
     "headers",
     "arrived",
+    "phys_cnt",
 )
 
 
@@ -71,9 +72,11 @@ def small_window_layout(layout: Layout, cap: int) -> dict:
         ("xdb", 8 * world),  # combine flags
     ]
     if epr <= cfg.ARRIVE_MAX_EPR:
+        pc_stride = ((epr * 4 + 127) // 128) * 128
         sizes += [
             ("headers", 4 * 2 * world * epr),  # every source's count an expert
             ("arrived", 4 * 2 * epr * slots),  # an arrival word a slot
+            ("phys_cnt", 4 * pc_stride),  # 4-slot ring of exact global received rows per local expert
         ]
     lay, off = {}, 0
     for name, n in sizes:
@@ -293,6 +296,12 @@ class SmallPath:
             local[slot] = torch.tensor(
                 [p + lay[region] for p in peers], dtype=torch.int64, device=dev
             )
+        self.phys_cnt_stride = ((epr * 4 + 127) // 128) * 128
+        self.p2p_phys_cnt = (
+            torch.tensor([p + lay["phys_cnt"] for p in peers], dtype=torch.int64, device=dev)
+            if "phys_cnt" in lay else None
+        )
+        self.epoch_word = local["LAUNCH_EPOCH"][K.EPOCH_WORD:]
         self._local = local  # the table holds their addresses
         words = dict(
             RUNNING=base + lay["running"],

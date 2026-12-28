@@ -48,6 +48,7 @@ from mori.tensor_utils import from_gpu_ptr
 from . import fused as _fused
 from . import gemm1 as _gemm1
 from . import gemm2 as _gemm2
+from . import route_state as _rs
 from ._vendor.gemm_util import GatedAct
 from ._vendor.tensor_shim import _run_compiled
 from .combine import ReturnLayout, build_combine, fin_words
@@ -552,6 +553,11 @@ class MegaMoeOp:
         # each peer's comb_inp: GEMM2 stores rows past the end of S there
         p2p = peer_ptrs(self.dev_comm, self.mem.ptr + self.off_comb, world)
         self.p2p_comb = torch.tensor(p2p, dtype=torch.int64, device=self.device)
+        p2p_pc = peer_ptrs(self.state.dev_comm, self.state.mem.ptr + a.off_phys_cnt, world)
+        self.p2p_phys_cnt = torch.tensor(p2p_pc, dtype=torch.int64, device=self.device)
+        self._rs_ids_buf = torch.empty((self.m_max, self.topk), dtype=torch.int32, device=self.device)
+        self._route_update: dict = {}
+        self._rs_policy_cache: dict[int, tuple[str, int]] = {}
         self.cdone = torch.zeros(cdone_words(self.tables.nvm), **i32)
         # [rows past the end of S, rows outside their cell's run], read by stats()
         self.row_stats = torch.zeros(2, **i32)
@@ -721,6 +727,7 @@ class MegaMoeOp:
                  expert_weights: MegaMoeWeights | None = None, max_tokens: int | None = None,
                  out: torch.Tensor | None = None, shared_dense=None, shared_x: torch.Tensor | None = None,
                  shared_out: torch.Tensor | None = None,
+                 route_state: torch.Tensor | None = None, route_mode: str | None = None,
                  stream: torch.cuda.Stream | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """One layer call. Collective: every rank calls, in the same order, with the same layer.
 
@@ -792,6 +799,10 @@ class MegaMoeOp:
                     stacklevel=2,
                 )
             dense = not fuse
+        if route_state is not None and tokens > 0:
+            topk_ids = _rs.fast_eplb_route(
+                topk_ids, route_state, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
+            )
         if small:
             self._call_small(x, topk_weights, topk_ids, w, out, st, fuse, second)
         else:
@@ -801,6 +812,8 @@ class MegaMoeOp:
                     out.copy_(shared_dense(x))
                 dense = False
             self._call_big(x, topk_weights, topk_ids, w, out, st, max_tokens, fuse, second)
+        if route_state is not None:
+            self._run_route_state_update(route_state, route_mode, tokens, small, st)
         if dense:
             with torch.cuda.stream(st):
                 out.add_(shared_dense(x))
@@ -858,7 +871,50 @@ class MegaMoeOp:
             *(fx.Int64(v) for v in (*shared_w, *plane)), fx.Stream(st.cuda_stream),
         )  # fmt: skip
 
-    def warmup(self, *, expert_weights: MegaMoeWeights | None = None) -> None:
+    def _run_route_state_update(
+        self, route_state: torch.Tensor, route_mode: str | None, tokens: int, small: bool, st: torch.cuda.Stream
+    ) -> None:
+        if small and route_mode == "prefill":
+            # Never pollute or slow down small-m Decode with route_state_update when in prefill-only LPLB mode.
+            return
+        if route_mode is not None:
+            rmode = ("decode" if small else "prefill") if route_mode == "auto" else route_mode
+            sbm = 64 if small else self._choose.tile_m(max(tokens, 1))
+            rs_key = id(route_state)
+            want = (rmode, int(sbm))
+            if self._rs_policy_cache.get(rs_key) != want and not torch.cuda.is_current_stream_capturing():
+                _rs.set_lplb_policy(route_state, algo=rmode, sbm=sbm)
+                self._rs_policy_cache[rs_key] = want
+        if small:
+            assert self._small is not None and self._small.p2p_phys_cnt is not None
+            p2p_ptr = self._small.p2p_phys_cnt.data_ptr()
+            exp_ptr = self._small.epoch_word.data_ptr()
+            stride = self._small.phys_cnt_stride
+        else:
+            p2p_ptr = self.p2p_phys_cnt.data_ptr()
+            exp_ptr = self.state.expected.data_ptr()
+            stride = self.state.arena.phys_cnt_stride
+        key = ("runtime", small, stride)
+        ru = self._route_update.get(key)
+        if ru is None:
+            ru = _rs.compile_route_state_update(
+                npes=self.world_size,
+                epr=self.epr,
+                phys_cnt_stride=stride,
+                num_slots=_rs.ROUTE_LUT_SLOTS,
+                mode="runtime",
+                slot_direct=small,
+            )
+            self._route_update[key] = ru
+        _run_compiled(
+            ru,
+            fx.Int64(route_state.data_ptr()),
+            fx.Int64(p2p_ptr),
+            fx.Int64(exp_ptr),
+            fx.Stream(st.cuda_stream),
+        )
+
+    def warmup(self, *, expert_weights: MegaMoeWeights | None = None, use_route_state: bool = False) -> None:
         """Compile every kernel variant a call of this instance can use, so that no call compiles while serving or inside a
         CUDA graph capture. Collective: it makes one call per variant, with every id ``-1`` (nothing routed), so every rank
         calls it at the same point. Uses ``expert_weights`` or the bound weights."""
@@ -890,6 +946,19 @@ class MegaMoeOp:
         self._warned = warned
         if self._second is not None and self._small is not None:
             self._second.warmup(w.shared)
+        if use_route_state:
+            _rs.compile_fast_eplb_route_kernel(num_slots=_rs.ROUTE_LUT_SLOTS)
+            if self._small is not None and self._small.p2p_phys_cnt is not None:
+                stride = self._small.phys_cnt_stride
+                self._route_update[("runtime", True, stride)] = _rs.compile_route_state_update(
+                    npes=self.world_size, epr=self.epr, phys_cnt_stride=stride,
+                    num_slots=_rs.ROUTE_LUT_SLOTS, mode="runtime", slot_direct=True,
+                )
+            stride = self.state.arena.phys_cnt_stride
+            self._route_update[("runtime", False, stride)] = _rs.compile_route_state_update(
+                npes=self.world_size, epr=self.epr, phys_cnt_stride=stride,
+                num_slots=_rs.ROUTE_LUT_SLOTS, mode="runtime", slot_direct=False,
+            )
         torch.cuda.synchronize(self.device)
 
     def stats(self, reset: bool = True) -> dict[str, int]:

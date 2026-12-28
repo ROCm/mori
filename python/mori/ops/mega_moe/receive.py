@@ -483,6 +483,13 @@ def layout_phase(*, arena, rank, tile_m, nb, block, tid, lds, win, at, merge=Non
                 put(at.expert_ids, m, fx.Int32(rank * epr) + e)
             if tid == fx.Int32(0):
                 put(at.expert_end, e, end)
+                pc_slot = (expected[fx.Int32(npes)] // fx.Int32(epr)) & fx.Int32(3)
+                comm_ops.store_i32_global_system_monotonic(
+                    win + fx.Int64(arena.off_phys_cnt)
+                    + fx.Int64(pc_slot * fx.Int32(arena.phys_cnt_stride))
+                    + fx.Int64(e) * fx.Int64(4),
+                    rows,
+                )
         if (block == fx.Int32(0)) & (tid == fx.Int32(0)):
             put(at.num_valid, fx.Int32(0), lld(words.total))
 

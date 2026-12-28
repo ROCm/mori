@@ -45,9 +45,15 @@ class Layout(NamedTuple):
 
 MINIMAX_M3_EP8 = Layout(8, 16, 6144, 3072, 4)
 MINIMAX_M3_EP4 = Layout(4, 32, 6144, 3072, 4)
+MINIMAX_M3_EP4_E34 = Layout(4, 34, 6144, 3072, 4)
+MINIMAX_M3_EP4_E36 = Layout(4, 36, 6144, 3072, 4)
+MINIMAX_M3_EP4_E40 = Layout(4, 40, 6144, 3072, 4)
+MINIMAX_M3_EP8_E18 = Layout(8, 18, 6144, 3072, 4)
+MINIMAX_M3_EP8_E20 = Layout(8, 20, 6144, 3072, 4)
 V4_PRO_EP8 = Layout(8, 48, 7168, 3072, 6)
 V4_PRO_EP4 = Layout(4, 96, 7168, 3072, 6)
 V41_FLASH_EP8 = Layout(8, 48, 5120, 2304, 6)
+V41_FLASH_EP8_E52 = Layout(8, 52, 5120, 2304, 6)
 V41_FLASH_EP4 = Layout(4, 96, 5120, 2304, 6)
 KIMI_K3_EP8 = Layout(8, 112, 3584, 3072, 16)
 # the node layers of the 2-node op (``internode``): 8 ranks on half of the model's experts
@@ -59,9 +65,15 @@ KIMI_K3_NODE = Layout(8, 56, 3584, 3072, 16)
 NAMES = {
     MINIMAX_M3_EP8: "MiniMax M3 EP8",
     MINIMAX_M3_EP4: "MiniMax M3 EP4",
+    MINIMAX_M3_EP4_E34: "MiniMax M3 EP4 (8 redundant)",
+    MINIMAX_M3_EP4_E36: "MiniMax M3 EP4 (16 redundant)",
+    MINIMAX_M3_EP4_E40: "MiniMax M3 EP4 (32 redundant)",
+    MINIMAX_M3_EP8_E18: "MiniMax M3 EP8 (16 redundant)",
+    MINIMAX_M3_EP8_E20: "MiniMax M3 EP8 (32 redundant)",
     V4_PRO_EP8: "DeepSeek V4 Pro EP8",
     V4_PRO_EP4: "DeepSeek V4 Pro EP4",
     V41_FLASH_EP8: "DeepSeek V4.1 Flash EP8",
+    V41_FLASH_EP8_E52: "DeepSeek V4.1 Flash EP8 (32 redundant)",
     V41_FLASH_EP4: "DeepSeek V4.1 Flash EP4",
     KIMI_K3_EP8: "Kimi K3 EP8",
 }
@@ -70,9 +82,15 @@ NAMES = {
 ACT = {
     MINIMAX_M3_EP8: "swigluoai",
     MINIMAX_M3_EP4: "swigluoai",
+    MINIMAX_M3_EP4_E34: "swigluoai",
+    MINIMAX_M3_EP4_E36: "swigluoai",
+    MINIMAX_M3_EP4_E40: "swigluoai",
+    MINIMAX_M3_EP8_E18: "swigluoai",
+    MINIMAX_M3_EP8_E20: "swigluoai",
     V4_PRO_EP8: "silu",
     V4_PRO_EP4: "silu",
     V41_FLASH_EP8: "silu",
+    V41_FLASH_EP8_E52: "silu",
     V41_FLASH_EP4: "silu",
     KIMI_K3_EP8: "situv2",
 }
@@ -81,9 +99,15 @@ ACT = {
 SHARED_MX = {
     MINIMAX_M3_EP8: ("1x32", 32),
     MINIMAX_M3_EP4: ("1x32", 32),
+    MINIMAX_M3_EP4_E34: ("1x32", 32),
+    MINIMAX_M3_EP4_E36: ("1x32", 32),
+    MINIMAX_M3_EP4_E40: ("1x32", 32),
+    MINIMAX_M3_EP8_E18: ("1x32", 32),
+    MINIMAX_M3_EP8_E20: ("1x32", 32),
     V4_PRO_EP8: ("128x128", 128),
     V4_PRO_EP4: ("128x128", 128),
     V41_FLASH_EP8: ("32x32", 32),
+    V41_FLASH_EP8_E52: ("32x32", 32),
     V41_FLASH_EP4: ("32x32", 32),
 }
 #: a BF16 shared expert on the full hidden states, a second output: (shared_hidden, shared_inter)
@@ -376,6 +400,16 @@ _BF16 = {
         early=(Early(2048, 4096, 96, 8), Early(4097, ANY, 128, 8)),
     ),
 }
+
+
+_FP8[V41_FLASH_EP8_E52] = _FP8[V41_FLASH_EP8]
+_BF16[V41_FLASH_EP8_E52] = _BF16[V41_FLASH_EP8]
+for _lay in (MINIMAX_M3_EP4_E34, MINIMAX_M3_EP4_E36, MINIMAX_M3_EP4_E40):
+    _FP8[_lay] = _FP8[MINIMAX_M3_EP4]
+    _BF16[_lay] = _BF16[MINIMAX_M3_EP4]
+for _lay in (MINIMAX_M3_EP8_E18, MINIMAX_M3_EP8_E20):
+    _FP8[_lay] = _FP8[MINIMAX_M3_EP8]
+    _BF16[_lay] = _BF16[MINIMAX_M3_EP8]
 
 
 def tuning(layout: Layout, b16: bool) -> Tuning:
