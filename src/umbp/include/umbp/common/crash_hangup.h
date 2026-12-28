@@ -23,6 +23,10 @@
 
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <initializer_list>
 
 namespace mori::umbp {
 
@@ -40,9 +44,10 @@ inline void HangUpOnCrash() {
     // The lowest free number is taken for each new fd, so this covers them all. What
     // is not a socket is left alone.
     for (int fd = 3; fd < 65536; ++fd) shutdown(fd, SHUT_RDWR);
-    // The default is back in place. A fault happens again on return, which leaves a
-    // core that shows it; a signal that was sent has to be sent again.
-    if (info->si_code <= 0) raise(signal);
+    // The default is back in place, and ends the process on return. The fault may not
+    // happen again by itself; sent like this, the core shows it all the same.
+    if (syscall(SYS_rt_tgsigqueueinfo, getpid(), syscall(SYS_gettid), signal, info) != 0)
+      raise(signal);
   };
   for (const int signal : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) {
     struct sigaction present{};

@@ -25,6 +25,7 @@
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -1264,7 +1265,10 @@ TEST_F(SimTest, StandaloneServerRefusesTheAddressOfALiveServer) {
 
 // The kernel closes the connections of a process that crashed only once its core is
 // written. Here a child of it is what keeps them open.
-TEST(HangUpOnCrashTest, ConnectionsEndBeforeTheProcessIsGone) {
+class HangUpOnCrashTest : public ::testing::TestWithParam<int> {};
+INSTANTIATE_TEST_SUITE_P(AbortAndFault, HangUpOnCrashTest, ::testing::Values(SIGABRT, SIGSEGV));
+
+TEST_P(HangUpOnCrashTest, ConnectionsEndBeforeTheProcessIsGone) {
   int sockets[2];
   ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
   const pid_t server = fork();
@@ -1273,10 +1277,20 @@ TEST(HangUpOnCrashTest, ConnectionsEndBeforeTheProcessIsGone) {
     setrlimit(RLIMIT_CORE, &no_core);
     setpgid(0, 0);
     close(sockets[0]);
-    if (fork() == 0)
-      while (true) pause();
+    if (fork() == 0) Linger();
     HangUpOnCrash();
-    std::abort();
+    if (GetParam() == SIGABRT) std::abort();
+    // A fault that is over by the time the handler returns still ends the process.
+    static char* page;
+    page = static_cast<char*>(mmap(nullptr, kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    std::thread([fd = sockets[1]] {
+      char byte;
+      while (recv(fd, &byte, 1, 0) != 0) {
+      }
+      mprotect(page, kPage, PROT_READ | PROT_WRITE);
+    }).detach();
+    *page = 1;
+    _exit(0);
   }
   close(sockets[1]);
   const timeval limit{5, 0};
@@ -1285,7 +1299,7 @@ TEST(HangUpOnCrashTest, ConnectionsEndBeforeTheProcessIsGone) {
   EXPECT_EQ(recv(sockets[0], &byte, 1, 0), 0);
   int end = 0;
   ASSERT_EQ(waitpid(server, &end, 0), server);
-  EXPECT_TRUE(WIFSIGNALED(end) && WTERMSIG(end) == SIGABRT);  // as without it
+  EXPECT_TRUE(WIFSIGNALED(end) && WTERMSIG(end) == GetParam()) << end;  // as without it
   kill(-server, SIGKILL);
   close(sockets[0]);
 }
