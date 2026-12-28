@@ -63,6 +63,13 @@ class PeerSsdManagerTest : public ::testing::Test {
     return cfg;
   }
 
+  PeerSsdConfig MakeOffsetConfig() const {
+    auto cfg = MakeConfig(3 * 8192);  // Three 4 KiB values plus their record headers.
+    cfg.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+    cfg.ssd.direct_io = false;
+    return cfg;
+  }
+
   static bool Put(PeerSsdManager& mgr, const std::string& key, const std::string& value) {
     return mgr.WriteBatch({key}, {value.data()}, {value.size()})[0];
   }
@@ -163,6 +170,72 @@ TEST_F(PeerSsdManagerTest, PrepareReadRejectsOverCapBeforeIo) {
   auto out = mgr.PrepareRead(key, staging.data(), staging.size());
   EXPECT_EQ(out.status, SsdReadStatus::kSizeTooLarge);
   EXPECT_EQ(out.size, value.size());
+}
+
+TEST_F(PeerSsdManagerTest, OffsetReuseBonusDefaultsToLru) {
+  const auto cfg = MakeOffsetConfig();
+  ASSERT_EQ(cfg.ssd.reuse_bonus_pct, 0u);
+  PeerSsdManager mgr(cfg);
+  std::string data(4096, 'a');
+  ASSERT_TRUE(Put(mgr, "A", data));
+  ASSERT_EQ(mgr.PrepareRead("A", data.data(), data.size()).status, SsdReadStatus::kOk);
+  ASSERT_TRUE(Put(mgr, "B", data));
+
+  const auto offers = mgr.EvictionCandidates(1);
+  ASSERT_EQ(offers.size(), 1u);
+  EXPECT_EQ(offers[0].key, "A");
+  EXPECT_EQ(offers[0].bytes, 8192u);
+}
+
+TEST_F(PeerSsdManagerTest, OffsetReuseBonusProtectsReadsForABoundedNumberOfAccesses) {
+  auto cfg = MakeOffsetConfig();
+  cfg.ssd.reuse_bonus_pct = 100;
+  PeerSsdManager mgr(cfg);
+  std::string data(4096, 'a');
+  ASSERT_TRUE(Put(mgr, "A", data));
+  ASSERT_TRUE(Put(mgr, "B", data));
+  ASSERT_TRUE(Put(mgr, "C", data));
+  ASSERT_EQ(mgr.PrepareRead("A", data.data(), data.size()).status, SsdReadStatus::kOk);
+  ASSERT_EQ(mgr.Touch({"B"}), 1u);
+  ASSERT_TRUE(Put(mgr, "C", data));
+
+  // Only A was read. A touch and a duplicate write refresh recency without earning reuse.
+  EXPECT_TRUE(mgr.EvictionCandidates(0).empty());
+  const auto offers = mgr.EvictionCandidates(3);
+  ASSERT_EQ(offers.size(), 3u);
+  EXPECT_EQ(offers[0].key, "B");
+  EXPECT_EQ(offers[1].key, "C");
+  EXPECT_EQ(offers[2].key, "A");
+  for (const auto& offer : offers) EXPECT_EQ(offer.bytes, 8192u);
+
+  // With three owned keys the bonus covers B's three-tick lead but not C's four.
+  ASSERT_EQ(mgr.Touch({"B", "C"}), 2u);
+  const auto limited = mgr.EvictionCandidates(2);
+  ASSERT_EQ(limited.size(), 2u);
+  EXPECT_EQ(limited[0].key, "B");
+  EXPECT_EQ(limited[1].key, "A");
+}
+
+TEST_F(PeerSsdManagerTest, SegmentReclaimOrderAndCreditTakePrecedenceOverReuse) {
+  auto cfg = MakeConfig();
+  cfg.ssd.layout_mode = UMBPSsdLayoutMode::SegmentedLog;
+  cfg.ssd.segment_size_bytes = 2 * 8192;
+  cfg.ssd.direct_io = false;
+  cfg.ssd.reuse_bonus_pct = 500;
+  PeerSsdManager mgr(cfg);
+  ASSERT_TRUE(mgr.OrdersEviction());
+  std::string data(4096, 'a');
+  ASSERT_TRUE(Put(mgr, "A", data));
+  ASSERT_TRUE(Put(mgr, "B", data));
+  ASSERT_TRUE(Put(mgr, "C", data));
+  ASSERT_TRUE(mgr.Evict("B"));
+  ASSERT_EQ(mgr.PrepareRead("A", data.data(), data.size()).status, SsdReadStatus::kOk);
+
+  // Even after the read, A frees the entire sealed segment. C is still in the active one.
+  const auto offers = mgr.EvictionCandidates(1);
+  ASSERT_EQ(offers.size(), 1u);
+  EXPECT_EQ(offers[0].key, "A");
+  EXPECT_EQ(offers[0].bytes, 2u * 8192);
 }
 
 }  // namespace

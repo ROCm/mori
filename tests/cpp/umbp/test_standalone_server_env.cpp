@@ -22,6 +22,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 
 #include "server_env.h"
@@ -54,6 +55,7 @@ void RoundTrip(const UMBPConfig& parent, const char* durability) {
   Check(actual.tier_io_threads == expected.tier_io_threads, "tier_io_threads");
   Check(actual.io.read_rings == expected.io.read_rings, "read_rings");
   Check(actual.direct_io == expected.direct_io, "direct_io");
+  Check(actual.reuse_bonus_pct == expected.reuse_bonus_pct, "reuse_bonus_pct");
   Check(actual.single_flight_reads == expected.single_flight_reads, "single_flight_reads");
   Check(actual.verify_crc == expected.verify_crc, "verify_crc");
   Check(actual.durability.mode == expected.durability.mode, "durability");
@@ -68,12 +70,23 @@ void RoundTrip(const UMBPConfig& parent, const char* durability) {
 int main() {
   // This executable owns its environment. Each export must override the previous one.
   Check(clearenv() == 0, "clearenv");
+  Check(UMBPConfig{}.ssd.reuse_bonus_pct == 0, "default reuse bonus");
+  for (const char* invalid : {"-1", "501", "3x", "9999999999999999999999999"}) {
+    Check(setenv("UMBP_SSD_REUSE_BONUS_PCT", invalid, 1) == 0, "setenv");
+    try {
+      UMBPConfig::FromEnvironment();
+      Check(false, "invalid reuse bonus accepted");
+    } catch (const std::invalid_argument&) {
+    }
+  }
+  Check(unsetenv("UMBP_SSD_REUSE_BONUS_PCT") == 0, "unsetenv");
   UMBPConfig config;
   auto& ssd = config.ssd;
   ssd.storage_dir = "/ssd/a,/ssd/b";
   ssd.capacity_bytes = 128ULL << 30;
   ssd.segment_size_bytes = 8ULL << 30;
   ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  ssd.reuse_bonus_pct = 500;
   ssd.high_watermark = 0.85;
   ssd.low_watermark = 0.65;
   ssd.shard_io_threads = 3;

@@ -55,8 +55,11 @@ PeerSsdManager::PeerSsdManager(const PeerSsdConfig& cfg) {
   // a reason to silently fall back to the file backend.
   if (ssd.ssd_backend == "file") {
     backend_ = MakeFileSsdBackend(ssd);
-    MORI_UMBP_INFO("[PeerSsdManager] SSDTier ready dir={} capacity={}B", ssd.storage_dir,
-                   ssd.capacity_bytes);
+    if (ssd.layout_mode == UMBPSsdLayoutMode::OffsetAllocator) {
+      reuse_bonus_pct_ = ssd.reuse_bonus_pct;
+    }
+    MORI_UMBP_INFO("[PeerSsdManager] SSDTier ready dir={} capacity={}B reuse_bonus_pct={}",
+                   ssd.storage_dir, ssd.capacity_bytes, reuse_bonus_pct_);
     return;
   }
 
@@ -86,9 +89,10 @@ PeerSsdManager::PeerSsdManager(const PeerSsdConfig& cfg) {
 }
 
 PeerSsdManager::PeerSsdManager(std::unique_ptr<TierBackend> backend, bool single_flight,
-                               FanoutCopy fanout_copy)
+                               FanoutCopy fanout_copy, size_t reuse_bonus_pct)
     : backend_(std::move(backend)),
       fanout_copy_(std::move(fanout_copy)),
+      reuse_bonus_pct_(reuse_bonus_pct),
       single_flight_(single_flight) {}
 
 bool PeerSsdManager::CopyFollower(void* dst, const void* src, size_t size) noexcept {
@@ -162,11 +166,17 @@ std::optional<RecordLocation> PeerSsdManager::LocateRecord(const std::string& ke
   return backend_->LocateRecord(key);
 }
 
-void PeerSsdManager::TouchLocked(const std::string& key) {
+void PeerSsdManager::TouchLocked(const std::string& key, bool from_read) {
   auto it = owned_.find(key);
   if (it == owned_.end()) return;
-  lru_.splice(lru_.begin(), lru_, it->second.lru_it);  // move-to-front; iterator stays valid
-  it->second.lru_it = lru_.begin();
+  auto& entry = it->second;
+  auto& source = entry.reused ? reused_lru_ : lru_;
+  if (reuse_bonus_pct_ != 0) {
+    entry.last_touch = ++touch_clock_;
+    if (from_read) entry.reused = true;
+  }
+  auto& target = entry.reused ? reused_lru_ : lru_;
+  target.splice(target.begin(), source, entry.lru_it);
 }
 
 std::vector<bool> PeerSsdManager::WriteBatch(const std::vector<std::string>& keys,
@@ -264,7 +274,8 @@ void PeerSsdManager::RecordWrittenLocked(const std::string& key, uint64_t size) 
     return;
   }
   lru_.push_front(key);
-  owned_.emplace(key, OwnedEntry{size, lru_.begin()});
+  const uint64_t now = reuse_bonus_pct_ ? ++touch_clock_ : 0;
+  owned_.emplace(key, OwnedEntry{size, lru_.begin(), now, false});
   if (event_publishing_) {
     pending_events_.push_back(KvEvent{KvEvent::Kind::ADD, key, TierType::SSD, size});
   }
@@ -321,7 +332,7 @@ bool PeerSsdManager::Evict(const std::string& key) {
   }
   auto it = owned_.find(key);
   if (it != owned_.end()) {  // still present (a racing ClearLocal could have dropped it)
-    lru_.erase(it->second.lru_it);
+    (it->second.reused ? reused_lru_ : lru_).erase(it->second.lru_it);
     owned_.erase(it);
     if (event_publishing_) {
       pending_events_.push_back(KvEvent{KvEvent::Kind::REMOVE, key, TierType::SSD, 0});
@@ -382,16 +393,36 @@ std::vector<EvictionOffer> PeerSsdManager::EvictionCandidates(size_t max_count) 
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
-  // Oldest first (LRU tail -> MRU front), skipping keys being read or evicted.
-  for (auto it = lru_.rbegin(); it != lru_.rend() && candidates.size() < max_count; ++it) {
-    const std::string& key = *it;
-    if (inflight_reads_.count(key) != 0) continue;
-    if (evicting_.count(key) != 0) continue;
-    auto owned_it = owned_.find(key);
-    if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
-    // Report the charge the tier will reclaim. Zero means unknown size.
-    const uint64_t size = owned_it->second.size;
+  // The same bonus applies to every reused key, so merging the two LRU
+  // tails gives the peer order without sorting or changing either list.
+  const uint64_t bonus = owned_.size() * reuse_bonus_pct_ / 100;
+  auto eligible = [&](auto& it, auto end) -> const OwnedEntry* {
+    for (; it != end; ++it) {
+      if (inflight_reads_.count(*it) || evicting_.count(*it)) continue;
+      auto found = owned_.find(*it);
+      if (found != owned_.end()) return &found->second;
+    }
+    return nullptr;
+  };
+  auto unread = lru_.rbegin();
+  auto reused = reused_lru_.rbegin();
+  const auto* unread_entry = eligible(unread, lru_.rend());
+  const auto* reused_entry = eligible(reused, reused_lru_.rend());
+  while (unread_entry || reused_entry) {
+    // Break ties in favor of retaining the read key. Compare the gap to
+    // avoid adding the bonus to the timestamp.
+    const bool take_unread =
+        unread_entry && (!reused_entry || unread_entry->last_touch <= reused_entry->last_touch ||
+                         unread_entry->last_touch - reused_entry->last_touch <= bonus);
+    const auto& key = take_unread ? *unread : *reused;
+    const auto size = (take_unread ? unread_entry : reused_entry)->size;
     candidates.push_back(EvictionOffer{key, size == 0 ? 0 : ChargedBytes(key, size)});
+    if (candidates.size() == max_count) break;
+    if (take_unread) {
+      unread_entry = eligible(++unread, lru_.rend());
+    } else {
+      reused_entry = eligible(++reused, reused_lru_.rend());
+    }
   }
   return candidates;
 }
@@ -411,6 +442,8 @@ void PeerSsdManager::ClearLocal() {
     std::unique_lock<std::mutex> lock(mutex_);
     owned_.clear();
     lru_.clear();
+    reused_lru_.clear();
+    touch_clock_ = 0;
     pending_events_.clear();
     evicting_.clear();
     // Read priority: new reads already miss (owned_ is empty), but a read that
@@ -543,7 +576,7 @@ SsdReadOutcome PeerSsdManager::PrepareRead(const std::string& key, void* staging
     std::lock_guard<std::mutex> lock(mutex_);
     auto rit = inflight_reads_.find(key);
     if (rit != inflight_reads_.end() && --rit->second->refs <= 0) inflight_reads_.erase(rit);
-    if (read_ok && owned_.find(key) != owned_.end()) TouchLocked(key);
+    if (read_ok) TouchLocked(key, /*from_read=*/true);
     if (inflight_reads_.empty()) reads_drained_cv_.notify_all();
   }
 
@@ -781,7 +814,7 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
     auto release = [&](const std::string& key, bool landed) {
       auto rit = inflight_reads_.find(key);
       if (rit != inflight_reads_.end() && --rit->second->refs <= 0) inflight_reads_.erase(rit);
-      if (landed && owned_.find(key) != owned_.end()) TouchLocked(key);
+      if (landed) TouchLocked(key, /*from_read=*/true);
     };
     for (size_t j = 0; j < todo.size(); ++j) release(keys[todo[j]], ok[j]);
     for (size_t w = 0; w < waits.size(); ++w) release(keys[waits[w]], wait_ok[w]);

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -218,6 +219,11 @@ struct UMBPSsdConfig {
   bool spdk_proxy_allow_borrow = false;
   size_t spdk_proxy_reserved_shared_bytes = 0;
 
+  // Offset SSD peer only. A successful read earns a recency allowance of
+  // floor(owned keys * reuse_bonus_pct / 100) logical accesses. Zero keeps LRU.
+  static constexpr size_t kMaxReuseBonusPct = 500;
+  size_t reuse_bonus_pct = 0;
+
   // Focused validation for the SSD tier alone (used by SSDTier, which depends
   // on UMBPSsdConfig rather than the whole UMBPConfig).  UMBPConfig::Validate()
   // remains the global validator.
@@ -226,6 +232,10 @@ struct UMBPSsdConfig {
     // when the tier is actually enabled (mirrors UMBPConfig::Validate's
     // `if (ssd.enabled)` gate).
     if (!enabled) return true;
+    if (reuse_bonus_pct > kMaxReuseBonusPct) {
+      if (error_message) *error_message = "ssd.reuse_bonus_pct must be in [0, 500]";
+      return false;
+    }
     if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy") {
       if (error_message) *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy";
       return false;
@@ -866,6 +876,16 @@ struct UMBPConfig {
         throw std::invalid_argument("UMBP_SSD_LAYOUT=" + layout +
                                     ": use 'segmented_log' or 'offset_allocator'");
       }
+    }
+    const auto bonus = getenv_str("UMBP_SSD_REUSE_BONUS_PCT", "");
+    if (!bonus.empty()) {
+      size_t pct = 0;
+      const char* end = bonus.data() + bonus.size();
+      const auto parsed = std::from_chars(bonus.data(), end, pct);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || pct > UMBPSsdConfig::kMaxReuseBonusPct) {
+        throw std::invalid_argument("UMBP_SSD_REUSE_BONUS_PCT must be an integer in [0, 500]");
+      }
+      cfg.ssd.reuse_bonus_pct = pct;
     }
     cfg.ssd.shard_io_threads = getenv_int("UMBP_SSD_SHARD_IO_THREADS", cfg.ssd.shard_io_threads);
     cfg.ssd.tier_io_threads = getenv_int("UMBP_SSD_TIER_IO_THREADS", cfg.ssd.tier_io_threads);

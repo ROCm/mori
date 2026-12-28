@@ -64,7 +64,7 @@ class PeerSsdManager {
   // Inject storage and follower copies while retaining the ownership/read protocol.
   using FanoutCopy = std::function<bool(void*, const void*, size_t)>;
   explicit PeerSsdManager(std::unique_ptr<TierBackend> backend, bool single_flight = true,
-                          FanoutCopy fanout_copy = {});
+                          FanoutCopy fanout_copy = {}, size_t reuse_bonus_pct = 0);
 
   ~PeerSsdManager();
 
@@ -126,10 +126,9 @@ class PeerSsdManager {
   bool Evict(const std::string& key);
 
   // Coldest first, skipping keys being read, pinned or evicted.  Frees nothing.
-  // When the tier orders its own eviction (OrdersEviction()), its order is used
-  // and each offer carries the bytes the tier credits it with; otherwise the
-  // order is this class's LRU and an offer carries what the tier charges for the
-  // key (ChargedBytes of its size).
+  // A tier that orders eviction supplies both the order and the reclaim credit.
+  // Otherwise use per-key LRU with the configured read preference and report
+  // the bytes the tier charges for each key (ChargedBytes of its size).
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count);
 
   // True when only the tier's own order frees space (the segment-log SSD tier
@@ -234,16 +233,18 @@ class PeerSsdManager {
   }
 
  private:
-  // One owned SSD key: its size plus a hook into the LRU recency list so that
-  // a touch is an O(1) splice and a victim lookup is an O(1) walk from the tail.
+  // A key is in exactly one recency list. The hook stays valid on promotion.
   struct OwnedEntry {
     uint64_t size = 0;
-    std::list<std::string>::iterator lru_it;  // position of this key in lru_
+    std::list<std::string>::iterator lru_it;
+    // Keep the list selector and logical time in one word per record.
+    uint64_t last_touch : 63;
+    uint64_t reused : 1;
   };
 
   // Splice |key| to the MRU (front) of the recency list.  Caller holds mutex_
   // and must have already inserted the key into owned_.
-  void TouchLocked(const std::string& key);
+  void TouchLocked(const std::string& key, bool from_read = false);
 
   // A write of `key` landed: own it (ADD event), or just touch it if a
   // concurrent writer already did.  Caller holds mutex_.
@@ -257,9 +258,14 @@ class PeerSsdManager {
   FanoutCopy fanout_copy_;
   bool CopyFollower(void* dst, const void* src, size_t size) noexcept;
 
-  // key -> {size, lru position}.  The authoritative owned-location map.
+  // Authoritative map of owned keys, their sizes and recency information.
   std::unordered_map<std::string, OwnedEntry> owned_;
-  std::list<std::string> lru_;  // front = most-recently-used, back = LRU
+  // With no bonus all keys stay in lru_. Otherwise, only a successful
+  // manager read moves a key to reused_lru_. Both lists are newest first.
+  std::list<std::string> lru_;
+  std::list<std::string> reused_lru_;
+  size_t reuse_bonus_pct_ = 0;
+  uint64_t touch_clock_ = 0;
   std::vector<KvEvent> pending_events_;
   // Guarded by mutex_ alongside pending_events_.  See SetEventPublishing.
   bool event_publishing_ = true;
