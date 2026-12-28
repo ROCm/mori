@@ -63,7 +63,12 @@ unless those are already set.
   again, and an engine set to start the server (`auto_start`) does so only once.
   The engines attach to a restarted server on their own. Its cache starts empty.
 - **Give the server a container of its own.** A server that an engine started
-  ends with the engine's container, and the cache with it.
+  ends with the engine's container, and the cache with it. The engines and the
+  server share the directory of its socket as a volume, `/run/umbp/standalone`
+  unless its address names another.
+- **With vLLM, set `kv_load_failure_policy` to `recompute`.** By default vLLM fails
+  a request whose cached blocks turn out not to be there, as happens when the
+  server is killed while it loads them. SGLang aborts such a request (503).
 - **Engines and server share GPU memory through HIP IPC**, which only works
   between containers if
   - `HSA_ENABLE_IPC_MODE_LEGACY` has the same value in all of them (some engine
