@@ -82,6 +82,18 @@ bool HsaBatchCopyRequested();
 // first HIP call, to put the value in the environment.
 const char* HsaSdmaLinearB2bValue();
 
+// Whether the copies a server makes over the fabric go to the SDMA engines when the
+// environment has neither MORI_IO_FABRIC_COPY_SDMA nor UMBP_L1_FABRIC_COPY_SDMA.  Yes for a
+// process that makes such copies (`kernel_path`, UMBP_FABRIC_KERNEL_PATH, is not empty) on a
+// host with gfx1250 GPUs alone, whose engines have been checked to reach memory imported from
+// another tray, in the ROCr mode the copies are fast in (`linear_b2b`, HSA_SDMA_LINEAR_B2B,
+// unset or "0"): in the other modes they reach about 40 % of the copy kernel's rate.
+bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
+                         const char* linear_b2b);
+// The same for this host and this process's environment.  Can be called before the first HIP
+// call, as HsaSdmaLinearB2bValue().  False when ROCr has no batch copy.
+bool FabricSdmaByDefault();
+
 // Fragments in one op of the batch copy: 4096.  Exposed for tests.
 size_t HsaBatchCopyEntriesPerOp();
 

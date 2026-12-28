@@ -84,6 +84,28 @@ void MarkNotTaken(HsaCopyBatch* batches, size_t count, const char* why) {
 
 const char* HsaSdmaLinearB2bValue() { return HostGpusAreGfx125() ? "0" : "1"; }
 
+bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
+                         const char* linear_b2b) {
+  return every_gpu_is_gfx1250 && kernel_path != nullptr && *kernel_path != '\0' &&
+         (linear_b2b == nullptr || std::strcmp(linear_b2b, "0") == 0);
+}
+
+bool FabricSdmaByDefault() {
+  if (!io::fabric::RocrHasBatchCopy()) return false;
+  const bool gfx1250 = HostGpusAreGfx125();
+  const char* kernel_path = std::getenv("UMBP_FABRIC_KERNEL_PATH");
+  const char* linear_b2b = std::getenv("HSA_SDMA_LINEAR_B2B");
+  if (FabricSdmaByDefault(gfx1250, kernel_path, linear_b2b)) return true;
+  if (FabricSdmaByDefault(gfx1250, kernel_path, nullptr)) {
+    MORI_UMBP_INFO(
+        "[HsaBatchCopy] HSA_SDMA_LINEAR_B2B={}: copies over the fabric stay on the copy kernel "
+        "unless MORI_IO_FABRIC_COPY_SDMA and UMBP_L1_FABRIC_COPY_SDMA ask for the SDMA engines; "
+        "with 0, or unset, they go to the engines",
+        linear_b2b);
+  }
+  return false;
+}
+
 // 4096 entries to an op.  Every op is a reservation in the engines' queues and a completion
 // signal, so fewer ops cost less: against ops of 1024, about 15 % on gfx1250 and 2 to 4 % on
 // gfx9 (one engine there) for fragments of 2 to 8 KiB.  Ops of 8192 or of all the fragments

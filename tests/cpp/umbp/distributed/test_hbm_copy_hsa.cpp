@@ -317,23 +317,24 @@ TEST(HsaBatchCopy, ManyBatchesToSeveralGpusEachLandOrAnswer) {
   for (void* d : device) (void)hipFree(d);
 }
 
-// Puts UMBP_HBM_COPY_HSA back as it was.
+// Puts a variable of the environment back as it was.
 class RestoreEnv {
  public:
-  RestoreEnv() {
-    const char* value = std::getenv("UMBP_HBM_COPY_HSA");
+  explicit RestoreEnv(const char* name = "UMBP_HBM_COPY_HSA") : name_(name) {
+    const char* value = std::getenv(name);
     had_ = value != nullptr;
     if (had_) saved_ = value;
   }
   ~RestoreEnv() {
     if (had_) {
-      ::setenv("UMBP_HBM_COPY_HSA", saved_.c_str(), 1);
+      ::setenv(name_, saved_.c_str(), 1);
     } else {
-      ::unsetenv("UMBP_HBM_COPY_HSA");
+      ::unsetenv(name_);
     }
   }
 
  private:
+  const char* const name_;
   bool had_ = false;
   std::string saved_;
 };
@@ -380,6 +381,35 @@ TEST(HsaBatchCopy, RequestedIgnoresEmptyZeroOffAndFalse) {
   EXPECT_FALSE(requested("0"));
   EXPECT_FALSE(requested("off"));
   EXPECT_FALSE(requested("false"));
+}
+
+// Which servers send their copies over the fabric to the SDMA engines untold.
+TEST(FabricSdmaByDefault, OnGfx1250ForAServerThatCopiesOverTheFabric) {
+  EXPECT_TRUE(FabricSdmaByDefault(true, "/k.hsaco", nullptr));
+  EXPECT_TRUE(FabricSdmaByDefault(true, "/k.hsaco", "0"));
+  EXPECT_FALSE(FabricSdmaByDefault(false, "/k.hsaco", nullptr));  // another GPU on the host
+  EXPECT_FALSE(FabricSdmaByDefault(false, "/k.hsaco", "0"));
+  EXPECT_FALSE(FabricSdmaByDefault(true, nullptr, nullptr));  // no copies over the fabric
+  EXPECT_FALSE(FabricSdmaByDefault(true, "", nullptr));
+  // ROCr is in a mode in which the engines are slower than the copy kernel.
+  EXPECT_FALSE(FabricSdmaByDefault(true, "/k.hsaco", "1"));
+  EXPECT_FALSE(FabricSdmaByDefault(true, "/k.hsaco", ""));
+}
+
+// Asked of this host: what the standalone server does at its start.
+TEST(FabricSdmaByDefault, FollowsTheHostAndTheEnvironment) {
+  RestoreEnv kernel("UMBP_FABRIC_KERNEL_PATH");
+  RestoreEnv mode("HSA_SDMA_LINEAR_B2B");
+  const bool can =
+      mori::io::fabric::RocrHasBatchCopy() && std::strcmp(HsaSdmaLinearB2bValue(), "0") == 0;
+  ::setenv("UMBP_FABRIC_KERNEL_PATH", "/k.hsaco", 1);
+  ::unsetenv("HSA_SDMA_LINEAR_B2B");
+  EXPECT_EQ(FabricSdmaByDefault(), can);
+  ::setenv("HSA_SDMA_LINEAR_B2B", "1", 1);
+  EXPECT_FALSE(FabricSdmaByDefault());
+  ::setenv("HSA_SDMA_LINEAR_B2B", "0", 1);
+  ::unsetenv("UMBP_FABRIC_KERNEL_PATH");
+  EXPECT_FALSE(FabricSdmaByDefault());
 }
 
 TransferItem Item(const TransferRef& src, const TransferRef& dst, uint64_t offset, size_t tag,
