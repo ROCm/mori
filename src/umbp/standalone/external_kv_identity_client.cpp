@@ -28,9 +28,9 @@
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
-#include "umbp.grpc.pb.h"
 #include "umbp/common/connection_watch.h"
 #include "umbp/common/grpc_limits.h"
+#include "umbp/distributed/master/external_kv_rpc.h"
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/tier_proto.h"
 
@@ -64,7 +64,8 @@ bool ExternalKvIdentityClient::Start() {
 
   {
     std::lock_guard lock(rpc_mu_);
-    RegisterLocked();
+    // What a server before this one had reported goes now, ahead of what others report.
+    if (RegisterLocked()) reports_.Restore([this](const auto& change) { return Send(change); });
   }
 
   running_.store(true);
@@ -95,12 +96,17 @@ bool ExternalKvIdentityClient::RegisterLocked() {
   grpc::ClientContext ctx;
   SetDeadline(&ctx);
   auto status = Stub(stub_.get())->RegisterClient(&ctx, req, &resp);
-  if (!NoteAnswer(status) && status.error_code() != grpc::StatusCode::ALREADY_EXISTS) {
+  const bool known = status.error_code() == grpc::StatusCode::ALREADY_EXISTS;
+  if (!NoteAnswer(status) && !known) {
     registered_ = false;
     return false;
   }
   if (resp.heartbeat_interval_ms() > 0) heartbeat_interval_ms_ = resp.heartbeat_interval_ms();
   registered_ = true;
+  // What is known can be of a server before this one, which has not revoked it.  A master that
+  // knows nothing lacks what others have reported for the id, too, and will not tell them.
+  reports_.Lost(/*others_left=*/known);
+  if (!known && config_.dropped) config_.dropped();
   MORI_UMBP_INFO("[ExternalKvIdentity] registered node_id={} peer={}", config_.node_id,
                  config_.peer_address);
   return true;
@@ -160,11 +166,18 @@ void ExternalKvIdentityClient::HeartbeatLoop() {
     // Before the next one is due there is something to do only if the master went
     // away: a new one is to know this worker as soon as it is up. While there is
     // none, the wait for a connection is the pause between two tries.
-    if (!connection.Lost() && Clock::now() < due) continue;
+    const bool more = answering_ && reports_.Stale();
+    if (!connection.Lost() && !more && Clock::now() < due) continue;
     channel.WaitForConnected(std::chrono::system_clock::now() + kRetry);
     std::lock_guard rpc_lock(rpc_mu_);
-    SendHeartbeatOnceLocked();
-    const milliseconds interval(heartbeat_interval_ms_);
+    const bool arrived = SendHeartbeatOnceLocked();
+    const milliseconds interval(heartbeat_interval_ms_);  // another master may want another
+    if (arrived) {
+      // The rest after another heartbeat, or the master would take the worker for dead.
+      const auto until = Clock::now() + interval / 2;
+      reports_.Restore(
+          [&](const auto& change) { return running_ && Clock::now() < until && Send(change); });
+    }
     due = Clock::now() + (answering_ ? interval : std::min(kRetry, interval));
   }
 }
@@ -178,46 +191,38 @@ bool ExternalKvIdentityClient::NoteAnswer(const grpc::Status& status) {
   return status.ok();
 }
 
+bool ExternalKvIdentityClient::Send(const ExternalKvReports::Change& change) {
+  using Kind = ExternalKvReports::Change::Kind;
+  if (!Reachable()) return false;
+  const bool arrived = NoteAnswer(TellMaster(Stub(stub_.get()), config_.node_id, change,
+                                             [](const char* /*name*/, const auto& rpc) {
+                                               grpc::ClientContext ctx;
+                                               SetDeadline(&ctx);
+                                               return rpc(&ctx);
+                                             }));
+  if (arrived && config_.dropped &&
+      (change.kind == Kind::kRevokeAll || change.kind == Kind::kRevokeTier))
+    config_.dropped();
+  return arrived;
+}
+
 bool ExternalKvIdentityClient::ReportExternalKvBlocks(const std::vector<std::string>& hashes,
                                                       TierType tier) {
   if (hashes.empty()) return true;
-  if (!Reachable()) return false;
-  ::umbp::ReportExternalKvBlocksRequest req;
-  req.set_node_id(config_.node_id);
-  req.set_tier(TierToProto(tier));
-  for (const auto& hash : hashes) req.add_hashes(hash);
-  ::umbp::ReportExternalKvBlocksResponse resp;
-  grpc::ClientContext ctx;
-  SetDeadline(&ctx);
-  auto status = Stub(stub_.get())->ReportExternalKvBlocks(&ctx, req, &resp);
-  return NoteAnswer(status);
+  return reports_.Apply({ExternalKvReports::Change::Kind::kReport, hashes, tier},
+                        [this](const auto& change) { return Send(change); });
 }
 
 bool ExternalKvIdentityClient::RevokeExternalKvBlocks(const std::vector<std::string>& hashes,
                                                       TierType tier) {
   if (hashes.empty()) return true;
-  if (!Reachable()) return false;
-  ::umbp::RevokeExternalKvBlocksRequest req;
-  req.set_node_id(config_.node_id);
-  req.set_tier(TierToProto(tier));
-  for (const auto& hash : hashes) req.add_hashes(hash);
-  ::umbp::RevokeExternalKvBlocksResponse resp;
-  grpc::ClientContext ctx;
-  SetDeadline(&ctx);
-  auto status = Stub(stub_.get())->RevokeExternalKvBlocks(&ctx, req, &resp);
-  return NoteAnswer(status);
+  return reports_.Apply({ExternalKvReports::Change::Kind::kRevoke, hashes, tier},
+                        [this](const auto& change) { return Send(change); });
 }
 
 bool ExternalKvIdentityClient::RevokeAllExternalKvBlocksAtTier(TierType tier) {
-  if (!Reachable()) return false;
-  ::umbp::RevokeAllExternalKvBlocksAtTierRequest req;
-  req.set_node_id(config_.node_id);
-  req.set_tier(TierToProto(tier));
-  ::umbp::RevokeAllExternalKvBlocksAtTierResponse resp;
-  grpc::ClientContext ctx;
-  SetDeadline(&ctx);
-  auto status = Stub(stub_.get())->RevokeAllExternalKvBlocksAtTier(&ctx, req, &resp);
-  return NoteAnswer(status);
+  return reports_.Apply({ExternalKvReports::Change::Kind::kRevokeTier, {}, tier},
+                        [this](const auto& change) { return Send(change); });
 }
 
 std::vector<IUMBPClient::ExternalKvMatch> ExternalKvIdentityClient::MatchExternalKv(

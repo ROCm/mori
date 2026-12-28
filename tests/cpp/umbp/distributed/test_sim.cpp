@@ -156,6 +156,7 @@ class StandaloneProxy final : public ::umbp::UMBPStandalone::Service {
   FORWARD(ConfigureKvIndexer, StandaloneKvIndexerConfig, BoolResponse, "")
   FORWARD(RegisterMemory, RegisterMemoryRequest, BoolResponse, "")
   FORWARD(DeregisterMemory, DeregisterMemoryRequest, Empty, "")
+  FORWARD(ReportExternalKvBlocks, StandaloneExternalKvMutationRequest, BoolResponse, "")
 #undef FORWARD
 
  private:
@@ -1044,20 +1045,27 @@ TEST_F(SimRestartTest, MemoryDeregisteredDuringTheOutageStaysOut) {
   EXPECT_FALSE(client_->Put("key", ptr_, kPage));
 }
 
-TEST_F(SimRestartTest, CloseEndsARegistrationThatIsNotAnswered) {
+class CloseDuringRecoveryTest : public SimRestartTest,
+                                public ::testing::WithParamInterface<std::string> {};
+INSTANTIATE_TEST_SUITE_P(Calls, CloseDuringRecoveryTest,
+                         ::testing::Values("RegisterMemory", "ReportExternalKvBlocks"),
+                         [](const auto& call) { return call.param; });
+
+TEST_P(CloseDuringRecoveryTest, EndsWhatIsNotAnswered) {
+  client_->ReportExternalKvBlocks({"hash"}, TierType::HBM);  // which it repeats
   struct State {
-    std::atomic<bool> registering{false}, release{false};
+    std::atomic<bool> called{false}, release{false};
   };
   const auto state = std::make_shared<State>();  // the hook outlives this test's locals
   Restart([state](const std::string& method, const std::string&, const auto& forward) {
-    if (method == "RegisterMemory") {
-      state->registering = true;
+    if (method == GetParam()) {
+      state->called = true;
       while (!state->release) std::this_thread::sleep_for(1ms);
     }
     return forward();
   });
   EXPECT_FALSE(client_->Put("first", ptr_, kPage));  // tells the client of the restart
-  ASSERT_TRUE(Await([&] { return state->registering.load(); }));
+  ASSERT_TRUE(Await([&] { return state->called.load(); }));
   auto closed = std::async(std::launch::async, [&] { client_->Close(); });
   EXPECT_EQ(closed.wait_for(3s), std::future_status::ready);
   state->release = true;
@@ -2071,8 +2079,8 @@ TEST_F(SimClusterTest, NodeThatNoLongerAnswersIsMissedNotWaitedFor) {
   EXPECT_TRUE(Await([&] { return reader->Get("key1", ptr_, kPage); }, 10s));
 }
 
-// A worker that makes no call finds its server again, and with it its place at the master; what
-// the server can do is learned anew.
+// A worker that makes no call finds its server again, and with it its place at the master and
+// what it had reported there; what the server can do is learned anew.
 TEST_F(SimClusterTest, IdleWorkerFindsItsRestartedServer) {
   const auto address = RankConfig().standalone_process->address;
   auto config = Node("server");
@@ -2089,16 +2097,45 @@ TEST_F(SimClusterTest, IdleWorkerFindsItsRestartedServer) {
     return worker.has_value() && worker->status == ClientStatus::ALIVE;
   };
   ASSERT_TRUE(registered());
+  EXPECT_TRUE(client->ReportExternalKvBlocks({"gone", "held"}, TierType::HBM));
 
   server->Shutdown();
   ASSERT_FALSE(registered());
+  EXPECT_FALSE(client->RevokeExternalKvBlocks({"gone"}, TierType::HBM));
+  EXPECT_FALSE(client->ReportExternalKvBlocks({"late"}, TierType::DRAM));
   config.distributed->ranged_scratch_size = 0;
   server = std::make_unique<standalone::StandaloneServer>(config, address);
   ASSERT_TRUE(server->Start());
   EXPECT_TRUE(Await(registered));
   EXPECT_FALSE(client->SupportsRangedIO());
-  EXPECT_TRUE(Await([&] { return client->ReportExternalKvBlocks({"hash"}, TierType::HBM); }));
-  EXPECT_EQ(client->MatchExternalKv({"hash"}).size(), 1u);
+  const std::map<TierType, std::vector<std::string>> held{{TierType::HBM, {"held"}},
+                                                          {TierType::DRAM, {"late"}}};
+  EXPECT_TRUE(Await([&] {
+    const auto matches = client->MatchExternalKv({"gone", "held", "late"});
+    return matches.size() == 1 && matches.front().hashes_by_tier == held;
+  }));
+}
+
+TEST_F(SimClusterTest, WorkersWithOneIdKeepWhatEachHasReported) {
+  auto server = std::make_unique<standalone::StandaloneServer>(
+      Node("server"), RankConfig().standalone_process->address);
+  ASSERT_TRUE(server->Start());
+  auto rank = RankConfig();
+  rank.standalone_process->worker_node_id = "worker";
+  rank.standalone_process->worker_node_address = "127.0.0.1";
+  auto one = CreateUMBPClient(rank), two = CreateUMBPClient(rank);
+  const auto tier = TierType::HBM;
+  const auto known = [&](const std::vector<std::string>& blocks) {
+    auto found = one->MatchExternalKv({"a", "b"});
+    return found.size() == 1 && found.front().hashes_by_tier[tier] == blocks;
+  };
+  ASSERT_TRUE(one->RegisterMemory(ptr_, kPage));
+  EXPECT_TRUE(one->ReportExternalKvBlocks({"a"}, tier));
+  ASSERT_TRUE(two->RegisterMemory(ptr_ + kPage, kPage));
+  EXPECT_TRUE(two->ReportExternalKvBlocks({"b"}, tier));
+  EXPECT_TRUE(Await([&] { return known({"a", "b"}); }));
+  EXPECT_TRUE(one->RevokeAllExternalKvBlocksAtTier(tier));
+  EXPECT_TRUE(Await([&] { return known({"b"}); }));
 }
 
 TEST_P(SimClusterApiTest, RemoteRangedIoRequiresScratch) {

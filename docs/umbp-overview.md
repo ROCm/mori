@@ -17,8 +17,8 @@ including in prefill-decode disaggregated serving.
   holds which block, routes puts to nodes, and answers external-KV queries. It
   keeps that metadata in memory, so a restarted master starts empty. The peers
   notice at once and report their blocks again, in about 1 s for 1.6 million
-  keys; external-KV registrations and hit counts are lost until the application
-  reports those blocks again.
+  keys, along with the external KV they had registered. Hit counts start at
+  zero.
 - **Peers** are each node's storage backends (DRAM, HBM, SSD) and the transfer
   engines that move data to and from them: MORI-IO for RDMA between nodes, local
   and HBM copy engines within a node, and POSIX or GDS for SSD.

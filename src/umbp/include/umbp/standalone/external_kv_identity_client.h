@@ -26,12 +26,14 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "umbp/distributed/master/external_kv_reports.h"
 #include "umbp/umbp_client.h"
 
 namespace mori::umbp::standalone {
@@ -48,6 +50,9 @@ class ExternalKvIdentityClient {
     std::string peer_address;
     std::vector<uint8_t> engine_desc_bytes;
     std::vector<std::string> tags;
+    // Called when the master has nothing left of what was reported for the node_id, or for a
+    // tier of it.  Others that share the id have to report theirs again.
+    std::function<void()> dropped;
   };
 
   explicit ExternalKvIdentityClient(Config config);
@@ -61,6 +66,7 @@ class ExternalKvIdentityClient {
   bool Start();
   void Stop();
   const std::string& node_id() const { return config_.node_id; }
+  void ReportAgain() { reports_.Lost(); }
 
   bool ReportExternalKvBlocks(const std::vector<std::string>& hashes, TierType tier);
   bool RevokeExternalKvBlocks(const std::vector<std::string>& hashes, TierType tier);
@@ -79,6 +85,7 @@ class ExternalKvIdentityClient {
   // deadline; the heartbeat thread finds out when it is back.
   bool Reachable() const { return registered_ && answering_; }
   bool NoteAnswer(const grpc::Status& status);  // of any call; true for OK
+  bool Send(const ExternalKvReports::Change& change);
 
   Config config_;
   std::shared_ptr<void> channel_;
@@ -92,6 +99,7 @@ class ExternalKvIdentityClient {
   std::atomic<bool> registered_{false};
   std::atomic<bool> answering_{true};  // the last call got an answer
   uint64_t heartbeat_interval_ms_ = 1000;
+  ExternalKvReports reports_;
 };
 
 }  // namespace mori::umbp::standalone

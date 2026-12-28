@@ -1748,6 +1748,22 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     cfg.node_address = request.worker_node_address();
     cfg.peer_address = BackendPeerAddress();
     cfg.tags.assign(request.tags().begin(), request.tags().end());
+    const auto others = [this, id = request.client_id(), node = cfg.node_id] {
+      std::vector<std::shared_ptr<ExternalKvIdentityClient>> same;
+      std::lock_guard<std::mutex> lock(external_identity_mu_);
+      for (const auto& [client_id, other] : external_identities_)
+        if (client_id != id && other && other->node_id() == node) same.push_back(other);
+      return same;
+    };
+    cfg.dropped = [others] {
+      for (const auto& other : others()) other->ReportAgain();
+    };
+    if (!others().empty()) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] several clients report their KV as worker {}: the master cannot tell "
+          "them apart",
+          cfg.node_id);
+    }
 
     auto identity = std::make_shared<ExternalKvIdentityClient>(std::move(cfg));
     if (!identity->Start()) return false;

@@ -28,10 +28,9 @@
 // reaper, the eviction manager and the gRPC handlers reach that state only
 // through this interface. There is one implementation,
 // InMemoryMasterMetadataStore, so the state lives in the master process and a
-// restarted master starts empty. Block locations and client records come back
-// when the peers, which notice at once, re-register and report their keys.
-// External-KV registrations and hit counts do not: they are lost until the
-// application reports those blocks again (ReportExternalKvBlocks).
+// restarted master starts empty. All but the hit counts and the access times
+// comes back when the peers, which notice at once, re-register and report what
+// they hold and what they had registered of external KV (ExternalKvReports).
 //
 // One interface lets the store coordinate client, block and external KV updates across lock
 // domains.

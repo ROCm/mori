@@ -217,26 +217,227 @@ TEST_F(MasterRestartTest, NodeStartedBeforeItsMasterJoinsWhenItAnswers) {
   EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 4s));
 }
 
-// The reports a worker makes through its standalone server.
-TEST_F(MasterRestartTest, WorkerIdentityRegistersWheneverTheMasterIsBack) {
+// What a worker has reported through its standalone server, and an engine that embeds
+// UMBP by itself, is known to the next master without being reported again.
+TEST_F(MasterRestartTest, NewMasterLearnsOfTheExternalKvAgain) {
   standalone::ExternalKvIdentityClient::Config config;
   config.master_address = Address();
   config.node_id = "worker";
   config.node_address = "127.0.0.1";
-  standalone::ExternalKvIdentityClient identity(config);
-  ASSERT_TRUE(identity.Start());  // no master yet
-  // A master answers OK to a report from a worker it does not know, and drops it.
-  const auto reported = [&] {
-    return identity.ReportExternalKvBlocks({"hash"}, TierType::HBM) &&
-           identity.MatchExternalKv({"hash"}).size() == 1;
+  standalone::ExternalKvIdentityClient worker(config);
+  Node node(Address(), "node");
+  ASSERT_TRUE(worker.Start());  // no master yet
+  node.client->RegisterWhenReachable();
+  node.client->StartHeartbeat();
+  const auto change = [&](auto what, const std::vector<std::string>& hashes, TierType tier) {
+    if (what == 'R') {
+      worker.ReportExternalKvBlocks(hashes, tier);
+      node.client->ReportExternalKvBlocks("node", hashes, tier);
+    } else {
+      worker.RevokeExternalKvBlocks(hashes, tier);
+      node.client->RevokeExternalKvBlocks("node", hashes, tier);
+    }
   };
-  EXPECT_FALSE(reported());
-  for (int round = 0; round < 2; ++round) {
+  // Whether the master knows exactly `expected` of the two.
+  const auto known = [&](std::map<TierType, std::vector<std::string>> expected) {
+    std::vector<MasterClient::ExternalKvNodeMatch> matches;
+    auto all = Keys("h", 40000);
+    all.push_back("early");
+    if (!node.client->MatchExternalKv(all, &matches).ok() || matches.size() != 2) return false;
+    for (auto& [tier, hashes] : expected) std::sort(hashes.begin(), hashes.end());
+    return std::all_of(matches.begin(), matches.end(), [&](auto& match) {
+      std::map<TierType, std::vector<std::string>> found;
+      for (auto& [tier, hashes] : match.hashes_by_tier) {
+        found[tier].assign(hashes.begin(), hashes.end());
+        std::sort(found[tier].begin(), found[tier].end());
+      }
+      return found == expected;
+    });
+  };
+  change('R', {"early"}, TierType::HBM);
+  StartMaster();
+  EXPECT_TRUE(WaitFor([&] { return known({{TierType::HBM, {"early"}}}); }, 5s));
+  auto held = Keys("h", 40000);  // more than one message takes
+  change('R', held, TierType::HBM);
+  change('R', {"h1", "h2"}, TierType::DRAM);
+  change('X', {"early"}, TierType::HBM);
+  EXPECT_TRUE(
+      WaitFor([&] { return known({{TierType::HBM, held}, {TierType::DRAM, {"h1", "h2"}}}); }, 5s));
+  StopMaster();
+  change('X', {"h0"}, TierType::HBM);
+  change('X', {"h1"}, TierType::DRAM);
+  held.erase(held.begin());
+  StartMaster();
+  EXPECT_TRUE(
+      WaitFor([&] { return known({{TierType::HBM, held}, {TierType::DRAM, {"h2"}}}); }, 5s));
+
+  // A standalone server that crashed has not unregistered the worker, and the next one
+  // does not know what the worker revoked meanwhile.
+  standalone::ExternalKvIdentityClient successor(config);
+  ASSERT_TRUE(successor.Start());
+  EXPECT_TRUE(WaitFor(
+      [&] {
+        std::vector<MasterClient::ExternalKvNodeMatch> matches;
+        return node.client->MatchExternalKv({"h2", "h3"}, &matches).ok() && matches.size() == 1 &&
+               matches.front().node_id == "node";
+      },
+      5s));
+}
+
+// Engines that share a server can have the same worker id, and what one of them drops at the
+// master is gone for all. Either can be the first to register.
+TEST_F(MasterRestartTest, WorkersWithOneIdKeepWhatEachHasReported) {
+  using Worker = standalone::ExternalKvIdentityClient;
+  Worker::Config config;
+  config.master_address = Address();
+  config.node_id = "worker";
+  config.node_address = "127.0.0.1";
+  std::unique_ptr<Worker> one, two;
+  config.dropped = [&] { two->ReportAgain(); };
+  one = std::make_unique<Worker>(config);
+  config.dropped = [&] { one->ReportAgain(); };
+  two = std::make_unique<Worker>(config);
+  ASSERT_TRUE(one->Start());  // no master yet
+  ASSERT_TRUE(two->Start());
+  one->ReportExternalKvBlocks({"a"}, TierType::HBM);
+  two->ReportExternalKvBlocks({"b"}, TierType::HBM);
+  const auto known = [&](size_t blocks) {
+    auto found = one->MatchExternalKv({"a", "b"});
+    return found.size() == 1 && found.front().hashes_by_tier[TierType::HBM].size() == blocks;
+  };
+  for (int round = 0; round < 3; ++round) {
     StartMaster();
-    EXPECT_TRUE(WaitFor(reported, 4s)) << "round " << round;
+    EXPECT_TRUE(WaitFor([&] { return known(2); }, 5s)) << "round " << round;
+    std::this_thread::sleep_for(300ms);
+    EXPECT_TRUE(known(2)) << "round " << round;
     StopMaster();
-    std::this_thread::sleep_for(700ms);  // at least one attempt fails in between
   }
+  StartMaster();
+  EXPECT_TRUE(WaitFor([&] { return known(2); }, 5s));
+  EXPECT_TRUE(one->RevokeAllExternalKvBlocksAtTier(TierType::HBM));
+  EXPECT_TRUE(WaitFor([&] { return known(1); }, 5s));
+  std::this_thread::sleep_for(300ms);
+  EXPECT_TRUE(known(1));
+  one->Stop();  // both use the other
+  two->Stop();
+}
+
+class ExternalKvReportsTest : public ::testing::Test {
+ protected:
+  using Change = ExternalKvReports::Change;
+  using Kind = Change::Kind;
+  static constexpr TierType kTier = TierType::HBM;
+
+  // A master that hears of it, one that does not, and one that must not be asked now.
+  const ExternalKvReports::Send arrives = [this](const Change& change) {
+    sent.push_back(change);
+    if (change.kind == Kind::kRevokeAll) known.clear();
+    if (change.kind == Kind::kRevokeTier) known.erase(change.tier);
+    for (const auto& hash : change.hashes) {
+      if (change.kind == Kind::kReport) known[change.tier].insert(hash);
+      if (change.kind == Kind::kRevoke) known[change.tier].erase(hash);
+    }
+    return true;
+  };
+  const ExternalKvReports::Send lost = [](const Change&) { return false; };
+  const ExternalKvReports::Send unexpected = [](const Change&) {
+    ADD_FAILURE() << "sent ahead of its turn";
+    return true;
+  };
+
+  ExternalKvReports reports;
+  std::map<TierType, std::set<std::string>> known;
+  std::vector<Change> sent;
+};
+
+TEST_F(ExternalKvReportsTest, OnlyWhatWasMissedIsToldAgain) {
+  EXPECT_TRUE(reports.Apply({Kind::kReport, {"a", "b"}, kTier}, arrives));
+  EXPECT_FALSE(reports.Apply({Kind::kRevoke, {"a"}, kTier}, lost));
+  EXPECT_FALSE(reports.Apply({Kind::kReport, {"d"}, kTier}, lost));
+  EXPECT_FALSE(reports.Apply({Kind::kRevoke, {"d"}, kTier}, lost));
+  EXPECT_TRUE(reports.Apply({Kind::kReport, {"c"}, kTier}, arrives));
+  EXPECT_EQ(known[kTier], (std::set<std::string>{"a", "b", "c"}));
+  EXPECT_TRUE(reports.Stale());
+  EXPECT_FALSE(reports.Restore(lost));
+
+  sent.clear();
+  EXPECT_TRUE(reports.Restore(arrives));
+  EXPECT_EQ(known[kTier], (std::set<std::string>{"b", "c"}));
+  ASSERT_EQ(sent.size(), 1u);
+  EXPECT_EQ(sent.front().hashes.size(), 2u);  // "a" and "d"
+  EXPECT_FALSE(reports.Stale());
+
+  // A tier's revocation names no block, so everything is told.
+  EXPECT_TRUE(reports.Apply({Kind::kReport, {"e"}, TierType::DRAM}, arrives));
+  EXPECT_FALSE(reports.Apply({Kind::kRevokeTier, {}, kTier}, lost));
+  EXPECT_TRUE(reports.Restore(arrives));
+  EXPECT_TRUE(known[kTier].empty());
+  EXPECT_EQ(known[TierType::DRAM], (std::set<std::string>{"e"}));
+}
+
+TEST_F(ExternalKvReportsTest, ChangesMadeMeanwhileAreToldAfterwards) {
+  EXPECT_FALSE(reports.Apply({Kind::kReport, {"a", "b"}, kTier}, lost));
+  EXPECT_TRUE(reports.Restore([&](const Change& change) {
+    if (sent.empty()) {
+      EXPECT_FALSE(reports.Apply({Kind::kReport, {"c", "d"}, kTier}, unexpected));
+      EXPECT_FALSE(reports.Apply({Kind::kRevoke, {"b", "c"}, kTier}, unexpected));
+      EXPECT_FALSE(reports.Restore(unexpected));
+    }
+    return arrives(change);
+  }));
+  EXPECT_EQ(known[kTier], (std::set<std::string>{"a", "d"}));
+  EXPECT_TRUE(reports.Apply({Kind::kRevoke, {"a"}, kTier}, arrives));
+  EXPECT_EQ(known[kTier], (std::set<std::string>{"d"}));
+}
+
+TEST_F(ExternalKvReportsTest, ANewMasterIsToldEverythingInSmallMessages) {
+  Change held{Kind::kReport, {}, kTier};
+  for (int i = 0; i < 10000; ++i) held.hashes.push_back("held-" + std::to_string(i));
+  EXPECT_TRUE(reports.Apply(held, arrives));
+  known.clear();
+  sent.clear();
+  reports.Lost();
+  // One that does not get through is repeated, and those before it are not.
+  int messages = 0;
+  EXPECT_FALSE(reports.Restore([&](const Change& c) { return ++messages < 2 && arrives(c); }));
+  EXPECT_TRUE(reports.Restore(arrives));
+  EXPECT_EQ(sent.size(), 3u);
+  EXPECT_EQ(known[kTier].size(), held.hashes.size());
+
+  // One that kept what an earlier process had reported forgets that first.
+  known[TierType::DRAM] = {"old"};
+  reports.Lost(/*others_left=*/true);
+  EXPECT_TRUE(reports.Restore(arrives));
+  EXPECT_EQ(known[TierType::DRAM].size(), 0u);
+  EXPECT_EQ(known[kTier].size(), held.hashes.size());
+}
+
+// One that a node starts over with can be the one from before.
+TEST_F(ExternalKvReportsTest, WhatWasRevokedMeanwhileIsToldToTheSameMasterToo) {
+  EXPECT_TRUE(reports.Apply({Kind::kReport, {"a", "b"}, kTier}, arrives));
+  EXPECT_FALSE(reports.Apply({Kind::kRevoke, {"a"}, kTier}, lost));
+  reports.Lost();
+  EXPECT_TRUE(reports.Restore(arrives));
+  EXPECT_EQ(known[kTier], (std::set<std::string>{"b"}));
+  EXPECT_FALSE(reports.Apply({Kind::kRevokeTier, {}, kTier}, lost));
+  reports.Lost();
+  EXPECT_TRUE(reports.Restore(arrives));
+  EXPECT_TRUE(known[kTier].empty());
+}
+
+TEST_F(ExternalKvReportsTest, AMasterThatStaysAwayTakesNoMemory) {
+  EXPECT_TRUE(reports.Apply({Kind::kReport, {"held"}, kTier}, arrives));
+  for (int i = 0; i < 100; ++i) {
+    Change change{Kind::kReport, {}, kTier};
+    for (int k = 0; k < 1000; ++k) change.hashes.push_back(std::to_string(i * 1000 + k));
+    EXPECT_FALSE(reports.Apply(change, lost));
+    change.kind = Kind::kRevoke;
+    EXPECT_FALSE(reports.Apply(change, lost));
+  }
+  sent.clear();
+  EXPECT_TRUE(reports.Restore(arrives));
+  EXPECT_LT(sent.size(), 20u);
+  EXPECT_EQ(known[kTier], (std::set<std::string>{"held"}));
 }
 
 // ---------------------------------------------------------------------------
@@ -284,8 +485,10 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   grpc::Status Heartbeat(grpc::ServerContext* ctx, const ::umbp::HeartbeatRequest* req,
                          ::umbp::HeartbeatResponse* resp) override {
     WhileStuck(ctx);
-    while (req->is_full_sync() && hold_full_syncs && !ctx->IsCancelled())
+    while (req->is_full_sync() && hold_full_syncs && !ctx->IsCancelled()) {
+      holding = true;
       std::this_thread::sleep_for(5ms);
+    }
     std::lock_guard<std::mutex> lock(mu);
     if (away) return Away();
     ++heartbeats;
@@ -345,15 +548,18 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
       grpc::ServerContext*, const ::umbp::RevokeAllExternalKvBlocksForNodeRequest*,
       ::umbp::RevokeAllExternalKvBlocksForNodeResponse*) override {
     std::lock_guard<std::mutex> lock(mu);
-    if (away || refuse_revocations) return Away();
+    if (away) return Away();
     ++external_revocations;
+    external.clear();
     return grpc::Status::OK;
   }
   grpc::Status ReportExternalKvBlocks(grpc::ServerContext*,
-                                      const ::umbp::ReportExternalKvBlocksRequest*,
+                                      const ::umbp::ReportExternalKvBlocksRequest* req,
                                       ::umbp::ReportExternalKvBlocksResponse*) override {
     std::lock_guard<std::mutex> lock(mu);
-    return away ? Away() : grpc::Status::OK;
+    if (away) return Away();
+    external.insert(req->hashes().begin(), req->hashes().end());
+    return grpc::Status::OK;
   }
 
   bool Has(const std::vector<std::string>& expected) {
@@ -367,13 +573,12 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   }
 
   std::atomic<bool> stuck{false};  // takes calls, answers none
-  std::atomic<bool> hold_full_syncs{false};
+  std::atomic<bool> hold_full_syncs{false}, holding{false};
   std::mutex mu;
   bool known = false;
   bool away = false;  // answers nothing but UNAVAILABLE
   bool refuse_full_syncs = false;
-  bool refuse_revocations = false;  // of external KV
-  bool lose_registration = false;   // takes the next one, but answers it with an error
+  bool lose_registration = false;  // takes the next one, but answers it with an error
   bool name_taken = false;  // by another process, once the node has heard that it is unknown
   int lost_answers = 0;     // heartbeats applied, but answered with an error
   uint64_t applied = 0;
@@ -385,7 +590,7 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   int external_revocations = 0;  // of all that a node registered
   double counted = 0;            // of "test_counter"
   size_t events = 0;
-  std::set<std::string> keys;
+  std::set<std::string> keys, external;
   std::string address_;
 
  private:
@@ -633,36 +838,21 @@ TEST_F(HeartbeatRecoveryTest, ClearDuringAnOutageKeepsTheNodeUsable) {
   EXPECT_EQ(revoked(), 1);
 }
 
-// What was cleared while the master was away is revoked once it is back, all of the node's
-// external KV: also what an engine had reported in between.
-TEST_F(HeartbeatRecoveryTest, NothingIsReportedBeforeTheMasterHasDroppedWhatWasCleared) {
-  const auto report = [&] {
-    return node_.client->ReportExternalKvBlocks("node", {"hash"}, TierType::HBM).ok();
+// The clear ends with the revocation of all that was reported. What was reported after it
+// had begun is told again.
+TEST_F(HeartbeatRecoveryTest, WhatIsReportedWhileTheNodeClearsStays) {
+  const auto report = [&](const std::string& hash) {
+    return node_.client->ReportExternalKvBlocks("node", {hash}, TierType::HBM).ok();
   };
-  EXPECT_TRUE(report());
-  master_.Set(&master_.refuse_revocations, true);
-  master_.Set(&master_.away, true);
-  EXPECT_FALSE(node_.client->ClearFullSync());
-  master_.Set(&master_.away, false);
-  std::vector<bool> found;
-  ASSERT_TRUE(WaitFor([&] { return node_.client->BatchLookup({"k"}, &found).ok(); }, 5s));
-  EXPECT_FALSE(report());
-  master_.Set(&master_.refuse_revocations, false);
-  EXPECT_TRUE(WaitFor(report, 5s));
-  EXPECT_EQ(master_.external_revocations, 1);
-}
-
-TEST_F(HeartbeatRecoveryTest, NothingIsReportedWhileTheNodeClears) {
-  const auto report = [&] {
-    return node_.client->ReportExternalKvBlocks("node", {"hash"}, TierType::HBM).ok();
-  };
-  EXPECT_TRUE(report());
+  EXPECT_TRUE(report("before"));
   master_.hold_full_syncs = true;
   auto cleared = std::async(std::launch::async, [&] { return node_.client->ClearFullSync(); });
-  EXPECT_TRUE(WaitFor([&] { return !report(); }, 2s));
+  ASSERT_TRUE(WaitFor([&] { return master_.holding.load(); }, 5s));
+  EXPECT_TRUE(report("meanwhile"));
   master_.hold_full_syncs = false;
   EXPECT_TRUE(cleared.get());
-  EXPECT_TRUE(report());
+  std::lock_guard<std::mutex> lock(master_.mu);
+  EXPECT_EQ(master_.external, std::set<std::string>{"meanwhile"});
 }
 
 // Runs `call` a number of times against a stuck master: what an engine that looks

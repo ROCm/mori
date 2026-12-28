@@ -465,10 +465,12 @@ standalone server over gRPC.
 
 For placement writes, use ``UMBPMasterClient.report_external_kv_blocks(node_id,
 hashes, tier)`` when a scheduler or sidecar reports on behalf of a registered
-worker.  In-process distributed clients use the two-argument synchronous
+worker.  The master keeps such reports in memory only, so repeat them once it
+has restarted.  In-process distributed clients use the two-argument synchronous
 methods ``mori.cpp.UMBPClient.report_external_kv_blocks(hashes, tier)``,
 ``revoke_external_kv_blocks(hashes, tier)``, and
-``revoke_all_external_kv_blocks_at_tier(tier)`` for their own node.
+``revoke_all_external_kv_blocks_at_tier(tier)`` for their own node.  A client
+remembers what was reported this way and tells a restarted master by itself.
 
 ----
 
