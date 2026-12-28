@@ -389,13 +389,10 @@ BF16 rows:
    - `update_route_state_placement(state, log2phy, replica_count)`: refreshes static replica topology after an external placement update.
    - `MegaMoeOp.warmup(..., use_route_state=True)` precompiles both `fast_eplb_route` and the runtime `route_state_update` kernels before CUDA Graph capture.
 
-2. **Slow-loop Kernel-Initiated Async SDMA EPLB (`async_eplb.py`)**: `AsyncExpertMigrator` migrates hot logical experts onto cold replica slots entirely on GPU without host syncs, using a dedicated CCO SDMA queue (`queue_id=2` by default, isolated from dispatch/combine) and double-buffered staging slots:
-   - `register_layer(layer_id, route_state, weights)` and `warmup()` bind per-layer state and weight buffers and precompile all FSM kernels.
-   - Per-step lockstep FSM (`IDLE -> QUIESCED -> COPYING -> IDLE`), callable inside CUDA Graph capture:
-     - `elect_and_quiesce(layer_id, ...)` — 0-comm deterministic 4-gate election (sustained skew, cold rank, anti-ping-pong, cooldown) and victim slot quiesce.
-     - `submit_async(layer_id)` — GPU kernel posts non-blocking SDMA pulls of W1/W2 (and scales) from source rank into local staging.
-     - `commit_async(layer_id)` — waits for SDMA completion, copies staging into the live `MegaMoeWeights` slot, and atomically publishes the updated `route_state` placement.
-   - `snapshot_telemetry()` reports hardware `s_memrealtime` tick timings across elect, submit, wait, and copy phases.
+2. **Slow-loop Kernel-Initiated Async SDMA EPLB (`async_eplb.py`)**: `AsyncExpertMigrator` migrates hot logical experts onto cold replica slots entirely on GPU with **zero host scheduling logic** after initialization, using a dedicated CCO SDMA queue (`queue_id=2` by default, isolated from dispatch/combine) and double-buffered staging slots:
+   - **Zero-host-logic fused mode (recommended)**: register each layer via `migrator.register_layer(layer_id, w1, w1_scale, w2, w2_scale)` and call `op.warmup(expert_weights=w, use_route_state=True, migrator=migrator)`. On every forward pass (inside or outside CUDA Graph), simply pass `op(..., route_state=rs, route_mode="auto", migrator=migrator, layer_id=layer_id)`. One single fused GPU kernel launch executes LPLB (`route_state_update`) + `commit` (wait + parallel multi-WG staging→weight copy + publish) + 4-gate 0-comm `elect_and_quiesce` + non-blocking SDMA `submit_async`.
+   - Policy knobs (`min_ratio_num/den`, `commit_delay`, `skew_num/den`, `min_skew_streak`, `min_total_ema`, `cooldown_steps`, `elect_interval`) live in device memory (`migrator.set_policy(...)`) and are hot-swappable without recompilation.
+   - Standalone phase methods (`elect_and_quiesce`, `submit_async`, `commit_async`, `quiesce_slot`) remain available for manual scheduling and unit tests; `snapshot_telemetry()` reports hardware `s_memrealtime` tick timings.
 
 ## Files
 
