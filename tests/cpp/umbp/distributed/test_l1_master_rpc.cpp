@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "l1_master_test_utils.h"
+#include "reserved_port.h"
 #include "umbp.grpc.pb.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_server.h"
@@ -72,9 +73,9 @@ class L1MasterRpcTest : public ::testing::Test {
     if (old_master) old_master->Shutdown();
   }
 
-  void StartMaster(uint16_t port = 0) {
+  void StartMaster() {
     MasterServerConfig config;
-    config.listen_address = "127.0.0.1:" + std::to_string(port);
+    config.listen_address = port.Address();
     master = std::make_unique<MasterServer>(std::move(config));
     master_thread = std::thread([this] { master->Run(); });
     ASSERT_TRUE(Eventually([&] { return master->GetBoundPort() != 0; }));
@@ -252,6 +253,7 @@ class L1MasterRpcTest : public ::testing::Test {
   std::shared_ptr<SharedStore> store;
   std::unique_ptr<MasterServer> master;
   std::thread master_thread;
+  ReservedPort port;
   uint16_t master_port = 0;
   ::umbp::UMBPMaster::Service old_service;
   class Hanging final : public ::umbp::UMBPMaster::Service {
@@ -348,7 +350,7 @@ TEST_F(L1MasterRpcTest, WhileTheMasterIsAwayEveryLastCopyIsWrittenAndItIsToldAga
   EXPECT_EQ(Stats(p).left_to_peer_evictions, 0u);
   // It comes back empty, on the same address. Both servers say again what
   // they hold, and keys are left to d as before.
-  StartMaster(master_port);
+  StartMaster();
   ASSERT_TRUE(Eventually([&] { return p.client->Connected() && d.client->Connected(); }));
   ASSERT_TRUE(Synced(d));
   Cache(p, {"c"});

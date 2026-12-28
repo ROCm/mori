@@ -26,6 +26,7 @@
 #include <csignal>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <thread>
 
 #include "mori/utils/mori_log.hpp"
@@ -95,11 +96,17 @@ int main(int argc, char** argv) {
   });
 
   MORI_UMBP_INFO("[Master] Starting UMBP master on {}, metrics port {}", address, metrics_port);
-  server.Run();  // blocks until Shutdown
+  int code = 0;
+  try {
+    server.Run();  // blocks until Shutdown
+  } catch (const std::exception& e) {
+    MORI_UMBP_ERROR("[Master] {}", e.what());
+    code = 1;
+  }
 
   stop_signal_waiter = true;
   signal_waiter.join();
 
-  MORI_UMBP_INFO("[Master] Exited cleanly");
-  return 0;
+  if (code == 0) MORI_UMBP_INFO("[Master] Exited cleanly");
+  return code;
 }

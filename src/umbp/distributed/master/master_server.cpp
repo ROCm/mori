@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1092,6 +1093,9 @@ void MasterServer::Run() {
 
   grpc::ServerBuilder builder;
   ApplyGrpcLimits(&builder);
+  // Not shared with another master, as gRPC would have it: each would get some of the
+  // nodes, and those of one would never find the keys of the other's.
+  builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
   // Size the sync-server poller/handler thread pool to the client fan-out.
   // The default sync server runs only a couple of poller threads, which also
   // execute the RPC handlers; under many concurrent clients a burst of large
@@ -1118,6 +1122,10 @@ void MasterServer::Run() {
                            &selected_port);
   builder.RegisterService(service_.get());
   server_ = builder.BuildAndStart();
+  if (!server_ || selected_port == 0) {
+    throw std::runtime_error("cannot listen on " + config_.listen_address +
+                             "; is another master running there?");
+  }
   bound_port_.store(static_cast<uint16_t>(selected_port));
 
   MORI_UMBP_INFO("[Master] Listening on {}", config_.listen_address);

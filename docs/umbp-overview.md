@@ -59,8 +59,11 @@ unless those are already set.
 ## Deploying the standalone server
 
 - **Run the server and the master under a supervisor**: Kubernetes, systemd
-  (`Restart=always`) or `docker run --restart=always`. UMBP does not start them
-  again, and an engine set to start the server (`auto_start`) does so only once.
+  (`Restart=always` in `[Service]` and `StartLimitIntervalSec=0` in `[Unit]`) or
+  `docker run --restart=always`. UMBP does not start them again, and an engine set to
+  start the server (`auto_start`) does so only once. Without the second setting systemd
+  gives up on a service that ends five times in ten seconds, as a master does whose port
+  another one still has.
   The engines attach to a restarted server on their own. Its cache starts empty.
 - **Give the master an address that stays**: an IP, or a name that resolves while the
   master is down as well, such as a Kubernetes Service with a cluster IP and not a
