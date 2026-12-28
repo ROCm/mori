@@ -16,7 +16,10 @@ description: >-
   heap losing memory, or hipMemSetAccess invalid argument on an import; (9) ROCm 10 shmem VMM
   heap import failing with hipError 1 at the open-file limit; (10) free memory low right after
   a VMM release (ROCm 7.2.x, kernel 5.15); (11) one AINIC fails every ibv_reg_mr with ENODEV
-  though its port is ACTIVE, and its DCQCN reads Disabled.
+  though its port is ACTIVE, and its DCQCN reads Disabled; (12) HIP IPC between containers
+  failing with invalid argument, device context or device pointer, e.g. an engine that cannot
+  register its KV cache with umbp_standalone_server (pids, network namespace,
+  HSA_ENABLE_IPC_MODE_LEGACY).
 ---
 
 # MORI Known Issues
@@ -580,9 +583,10 @@ and then through `ibv_reg_mr` on 6.16.6 + ionic crashed its node.
 
 **Affects:** MORI-IO RDMA READ transfers, and so UMBP remote reads, on AMD Pollara (AINIC)
 1.117.5 firmware after a-45. Seen on 1.117.5-a-77 (bare metal) and 1.117.5-a-196 (KVM
-guest, SR-IOV VF); not seen on 1.117.5-a-45. Until a build with the fix is known, treat
-every later 1.117.5 build as affected. A firmware bug: a libibverbs-only test reproduces
-it without MORI.
+guest, SR-IOV VF). Until a build with the fix is known, treat every later 1.117.5 build as
+affected. A firmware bug: a libibverbs-only test reproduces it without MORI. On 1.117.5-a-45 it
+was seen only when a connection between two live processes failed (`transport retry counter
+exceeded`): READs on it then reported success with packets missing (measured through MORI-IO).
 
 **Symptoms** (only while READs are being retransmitted, i.e. the reader is backpressured):
 
@@ -872,6 +876,54 @@ tried. Then repeat the detection and `mori check --json --only qos,dcqcn`.
 - Until then, leave the NIC out: `MORI_RDMA_DEVICES=^ionic_7` on every host of the job.
 - To avoid it, back large host buffers with hugepages, or register at most 1 GiB per region on
   4 KiB pages. For UMBP: `UMBP_DRAM_USE_HUGEPAGES`, or `UMBP_DRAM_MAX_MR_BYTES=1073741824`.
+
+---
+
+## Issue 12 — HIP IPC between containers: pids, network namespace, legacy mode
+
+**Affects:** processes in different containers that share GPU memory through HIP IPC handles,
+such as an engine and `umbp_standalone_server`. Within one container it works.
+
+**Root cause:** ROCm tells processes apart by their pids, and every container counts its own.
+
+- HIP takes an exporter with the importer's own pid for the importer itself.
+- ROCr hands the memory over through an abstract Unix socket named after the exporter's pid
+  (`@hsa<pid>` in `/proc/net/unix`). Such a socket is visible in its network namespace only,
+  and there a second process with that pid cannot have one.
+- With `HSA_ENABLE_IPC_MODE_LEGACY=1` ROCr goes through the driver instead of a socket.
+  Neither mode can open a handle of the other. Some images set the variable, others do not.
+
+Measured with a small exporter and importer in two containers (ROCm 7.2.4 and 10.0, amdgpu
+6.14.14, MI355X):
+
+| the two containers | default mode | `HSA_ENABLE_IPC_MODE_LEGACY=1` |
+|---|---|---|
+| one network namespace, different pids | works | works |
+| ROCm 7.2.4 in one, 10.0 in the other | works | works |
+| exporter and importer have the same pid | open: `invalid device context` | open: `invalid device context` |
+| different network namespaces | open: `invalid device pointer` | works |
+| a second exporter with the same pid in the network namespace | get: `invalid argument` | works |
+| the variable is `1` in one of them only | open: `invalid device pointer` | |
+
+"get" is `hipIpcGetMemHandle`, "open" is `hipIpcOpenMemHandle`.
+
+**Symptoms:** an engine fails to register its KV cache with the standalone server and exits
+while it starts. Its log has `[StandaloneProcessClient] hipIpcGetMemHandle failed for ptr=...`
+or `GPU RegisterMemory failed: hipIpcOpenMemHandle failed: ...` with one of these errors. It
+can depend on which engine starts first, and go away when another one ends.
+
+**Detection:**
+
+```bash
+docker inspect -f '{{.Name}} net={{.HostConfig.NetworkMode}} pid={{.HostConfig.PidMode}}' <engine> <server>
+docker exec <engine> printenv HSA_ENABLE_IPC_MODE_LEGACY   # the same in the server's container
+grep -ao '@hsa[0-9]*' /proc/net/unix | sort | uniq -c       # who exports memory in this network namespace
+```
+
+**Workaround:** give all of them the host's network and pid namespaces (`docker run --network
+host --pid host`; `hostNetwork: true` and `hostPID: true` in Kubernetes), or put them in one
+pod with `shareProcessNamespace: true`, and set `HSA_ENABLE_IPC_MODE_LEGACY` to one value
+everywhere.
 
 ---
 
