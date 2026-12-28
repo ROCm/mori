@@ -6,15 +6,20 @@ owner's FABRIC HBM and copies directly into its held KV slots. gRPC carries
 metadata. The peer copy uses no staging buffer or persistent mapping cache.
 An [optional backing store](multipart-fabric-dram.md) can restore missing blocks
 after the source pool detaches.
-Local sharing runs first; peers extend the prefix in windows of up to 128 keys.
-Each window selects one peer and is pinned, copied and released before the next
-window. Peer discovery stops at the first valid full-window hit. Fetch stops at
-an incomplete window, an unrecovered read/copy failure, or an unconfirmed release,
-returning the confirmed prefix unless completion is unknown.
+Local sharing runs first; peers extend the prefix a window at a time, of up to
+1,024 keys. Each window selects one peer and is pinned, copied and released
+before the next window: one grant, one mapping of the owner's memory and one
+copy per destination GPU, side by side, for all its keys. The owner answers with
+where the regions of its pools lie, once per pool, and a slot per key. Peer
+discovery stops at the first valid full-window hit. Fetch stops at an incomplete
+window, an unrecovered read/copy failure, or an unconfirmed release, returning
+the confirmed prefix unless completion is unknown.
 Probe-only Fetch counts the same windowed prefix without acquiring read pins.
-Limits are eight peers, 4,096 layout regions, and 8,192 region entries per
-read window, with serialized mapping/copy operations. A 380-region layout
-therefore uses at most 21 keys per window.
+Limits are eight peers, 4,096 layout regions and 1,024 keys per window. A peer
+from before this limit is asked for at most 128 keys and 8,192 region entries at
+a time, 21 keys of a 380-region layout. Copies on the SDMA engines
+(`UMBP_L1_FABRIC_COPY_SDMA=1`) of different fetches run side by side as well; the
+copy kernel makes one at a time.
 
 Probe-only Fetch saves one first-remote-window hint per destination pool. Fetch
 consumes it only when its current window fits the proved key prefix; AcquireRead

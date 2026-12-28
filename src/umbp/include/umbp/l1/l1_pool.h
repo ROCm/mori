@@ -325,7 +325,7 @@ struct FetchResult {
   uint32_t available = 0;
 };
 
-// Direct native-HBM peer protocol. Regions are key-major, then layout-region-major.
+// Direct native-HBM peer protocol. A read names a run of keys and is granted a leading part of it.
 // A grant pins the original slots until an explicit drained ReleaseRead; no TTL.
 struct PeerProbeResult {
   Status status;
@@ -333,6 +333,7 @@ struct PeerProbeResult {
   uint32_t available = 0;
   uint64_t read_epoch = 0;  // Owner-issued admission epoch, not a lease on active pins.
   std::string layout;       // Echo the complete logical schema; empty for legacy single-part pools.
+  uint32_t max_keys = 0;    // Keys one Probe or AcquireRead may name; 0: a peer that does not say.
 };
 struct PeerReadRequest {
   std::string operation_id;
@@ -342,16 +343,23 @@ struct PeerReadRequest {
   std::vector<uint64_t> unit_bytes;
   std::string layout;
 };
+// Slot 0 of a region of one of the owner's pools; slot i is i * bytes further on.
 struct PeerReadRegion {
   uint32_t handle_index = 0;  // Zero-based index into PeerReadResult::handles.
   uint64_t offset = 0;
   uint64_t bytes = 0;
 };
+struct PeerReadSlot {
+  uint32_t source = 0;  // Zero-based index into PeerReadResult::sources.
+  uint32_t slot = 0;
+};
 struct PeerReadResult {
   Status status;
   std::string incarnation;
   uint32_t available = 0;
-  std::vector<PeerReadRegion> regions;
+  // The pools read from, each as its regions in region order, and where each key is.
+  std::vector<std::vector<PeerReadRegion>> sources;
+  std::vector<PeerReadSlot> slots;
   // Own the descriptors: a returned/replayed result can outlive its read grant.
   std::vector<std::string> handles;
   std::string layout;
@@ -734,6 +742,7 @@ class PoolManager {
     std::shared_ptr<PeerApi> peer;
     std::string incarnation;
     uint64_t read_epoch = 0;
+    uint32_t max_keys = 0;  // as in PeerProbeResult
   };
 
   // One allocation of a pool, on one device.
@@ -915,8 +924,21 @@ class PoolManager {
                          const FetchOptions& options, bool allow_store = false);
   FetchResult FetchPeers(const std::string& pool_id, const std::vector<std::string>& keys,
                          const FetchOptions& options);
+  // Makes one batch a part, side by side: the parts are on different devices.
+  // Returns when none is running any more, or cannot be told to have ended.
+  std::vector<CopyOutcome> CopyParts(
+      const Pool& pool, const std::vector<std::vector<MemoryApi::Fragment>>& fragments);
+  // The copy of a granted read into the first of `dst_slots`, a batch per part
+  // in the order of the destination addresses. Every range is checked against
+  // the view it lies in. What was mapped for it is in `mappings`, also when
+  // this fails.
+  bool PlanPeerCopy(const Pool& pool, const PeerReadResult& read, const uint32_t* dst_slots,
+                    std::vector<std::pair<int, void*>>* mappings,
+                    std::vector<std::vector<MemoryApi::Fragment>>* fragments, std::string* error);
+  // `same`: the pool last found to have `layout`, for a caller with many keys:
+  // the string names every region, and is compared once instead of per key.
   const Holder* PeerSourceLocked(const std::string& group, const std::string& key,
-                                 const std::string& layout);
+                                 const std::string& layout, const Pool** same = nullptr);
   bool PeerShapeLocked(const std::string& group, const std::vector<uint64_t>& units,
                        const std::string& layout) const;
   static std::vector<uint64_t> Units(const Pool& pool);
@@ -1170,6 +1192,8 @@ class PoolManager {
   const std::string incarnation_;
   uint64_t next_read_ = 0;
   std::vector<std::shared_ptr<PeerApi>> peers_;
+  // Per peer, how many keys one call may name, as its last answer said.
+  std::vector<uint32_t> peer_max_keys_;
   // Peer last copy: per peer, when it may be asked again after a Holds call
   // of it failed (an old or unreachable peer is not asked every round).
   std::vector<Clock::time_point> peer_holds_retry_;

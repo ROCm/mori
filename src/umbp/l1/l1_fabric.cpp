@@ -217,8 +217,10 @@ struct CopyDevice {
   hipFunction_t large = nullptr;
 };
 
-// A single mutex deliberately serializes import/copy/unimport in this first
-// implementation. In particular, an error cannot race mapping destruction.
+// `mutex_` guards the mappings and the copy kernel, not the copies the SDMA
+// engines make: those run side by side, on one GPU or several. Both ends of a
+// copy stay mapped until it has returned because its caller sees to that: no
+// Unimport takes away what a copy may still touch, whatever became of another.
 class FabricMemoryApi final : public MemoryApi {
  public:
   explicit FabricMemoryApi(std::string kernel_path) : kernel_path_(std::move(kernel_path)) {
@@ -311,7 +313,7 @@ class FabricMemoryApi final : public MemoryApi {
   }
 
   CopyOutcome CopyBatchTracked(int dst_device, const std::vector<Fragment>& fragments) override {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     if (unknown_) return {false, false, "previous FABRIC copy completion unknown"};
     if (fragments.empty()) return {true, true, {}};
     DeviceScope scope(dst_device);
@@ -319,80 +321,25 @@ class FabricMemoryApi final : public MemoryApi {
     std::string error;
     CopyDevice* copy = GetCopyDevice(dst_device, &error);
     if (!copy) return Failed(std::move(error));
+    lock.unlock();
 
+    // These are host-side address/length metadata. No allocation here holds any
+    // KV payload; the only payload addresses are the imported source allocation
+    // and the caller's final destination slots.
     std::vector<fabric::CopySegment> segments;
-    segments.reserve(fragments.size());
-    // Compare allocation-relative ranges as well as VAs: a caller can attach
-    // two views of one allocation, and different mappings can alias payloads.
-    using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
-    std::map<std::array<unsigned char, kHandleBytes>, Ranges> destinations, sources;
-    for (const auto& f : fragments) {
-      if (!f.bytes) continue;
-      Mapping* dst_mapping = Find(f.dst, f.bytes);
-      Mapping* src_mapping = Find(f.src, f.bytes);
-      if (!dst_mapping || dst_mapping->device != dst_device || !src_mapping) {
-        return Failed("copy fragment is outside registered native FABRIC memory");
-      }
-      auto view = src_mapping->views.find(dst_device);
-      if (view == src_mapping->views.end()) {
-        View alias;
-        if (!Map(src_mapping->descriptor, dst_device, &alias, &error)) return Failed(error);
-        view = src_mapping->views.emplace(dst_device, alias).first;
-      }
-      const auto delta =
-          reinterpret_cast<uintptr_t>(f.src) - reinterpret_cast<uintptr_t>(src_mapping->data);
-      const auto source = reinterpret_cast<uintptr_t>(view->second.base) +
-                          src_mapping->descriptor.offset + src_mapping->offset + delta;
-      segments.push_back({source, reinterpret_cast<uintptr_t>(f.dst), f.bytes});
-      const auto src_start = src_mapping->descriptor.offset + src_mapping->offset + delta;
-      const auto dst_start = dst_mapping->descriptor.offset + dst_mapping->offset +
-                             reinterpret_cast<uintptr_t>(f.dst) -
-                             reinterpret_cast<uintptr_t>(dst_mapping->data);
-      sources[src_mapping->descriptor.token].emplace_back(src_start, src_start + f.bytes);
-      destinations[dst_mapping->descriptor.token].emplace_back(dst_start, dst_start + f.bytes);
-    }
-    // Distinct slots/regions must not produce overlapping destination writes.
-    std::sort(segments.begin(), segments.end(),
-              [](const auto& a, const auto& b) { return a.dst < b.dst; });
-    for (size_t i = 1; i < segments.size(); ++i) {
-      if (segments[i].dst - segments[i - 1].dst < segments[i - 1].size) {
-        return Failed("native FABRIC copy destinations overlap");
-      }
-    }
-    for (auto& [token, ranges] : destinations) {
-      std::sort(ranges.begin(), ranges.end());
-      for (size_t i = 1; i < ranges.size(); ++i) {
-        if (ranges[i].first < ranges[i - 1].second) {
-          return Failed("native FABRIC destination views alias");
-        }
-      }
-      auto src = sources.find(token);
-      if (src == sources.end()) continue;
-      for (const auto& range : src->second) {
-        auto next = std::lower_bound(ranges.begin(), ranges.end(), range.second,
-                                     [](const auto& r, uint64_t end) { return r.first < end; });
-        if (next != ranges.begin() && std::prev(next)->second > range.first) {
-          return Failed("native FABRIC source and destination views overlap");
-        }
-      }
-    }
-    // These are host-side address/length metadata, passed as kernel arguments.
-    // No allocation here holds any KV payload; the only payload addresses are
-    // the imported source allocation and the caller's final destination slots.
-    // Match the MORI-IO multi-segment copy budget.
-    auto plan = fabric::PlanCopy(std::move(segments), 1536, true, true);
-    if (!plan.error.empty()) return Failed(plan.error);
-    // UMBP_L1_FABRIC_COPY_SDMA: the same merged segments on the destination
-    // GPU's SDMA engines, which leaves its compute units to the engine serving
-    // on it. A copy the engines did not take, or did not finish, is done again
-    // by the kernel below: by then none of it is in flight.
+    if (!Resolve(dst_device, fragments, &segments, &error)) return Failed(std::move(error));
+    // UMBP_L1_FABRIC_COPY_SDMA: the segments on the destination GPU's SDMA
+    // engines, which leaves its compute units to the engine serving on it. A
+    // copy the engines did not take, or did not finish, is done again by the
+    // kernel below: by then none of it is in flight.
     if (sdma_ && fabric::SdmaCopyUsable()) {
       std::string sdma_error;
-      if (auto sdma = fabric::SdmaCopy::Submit(dst_device, plan.segments, &sdma_error)) {
+      if (auto sdma = fabric::SdmaCopy::Submit(dst_device, segments, &sdma_error)) {
         switch (sdma->Wait()) {
           case fabric::SdmaCopy::State::kDone:
             return {true, true, {}};
           case fabric::SdmaCopy::State::kUnknown:
+            lock.lock();
             return Unknown("FABRIC SDMA copy: " + sdma->error());
           default:
             sdma_error = sdma->error();
@@ -400,6 +347,12 @@ class FabricMemoryApi final : public MemoryApi {
       }
       MORI_UMBP_WARN("[L1Fabric] SDMA copy not done ({}), using the copy kernel", sdma_error);
     }
+    lock.lock();
+    if (unknown_) return {false, false, "previous FABRIC copy completion unknown"};
+    // Match the MORI-IO multi-segment copy budget. The segments come in the
+    // order of their destinations, which finds every pair to merge.
+    auto plan = fabric::PlanCopy(std::move(segments), 1536, true, /*remoteIsSrc=*/false);
+    if (!plan.error.empty()) return Failed(plan.error);
     bool submitted = false;
     for (auto& dispatch : plan.dispatches) {
       const hipError_t err = std::visit(
@@ -450,16 +403,115 @@ class FabricMemoryApi final : public MemoryApi {
     unknown_ = true;
     return {false, false, std::move(error)};
   }
-  Mapping* Find(const void* ptr, uint64_t bytes) {
-    const auto address = reinterpret_cast<uintptr_t>(ptr);
+  // A mapping as one copy uses it: its addresses, those the destination GPU
+  // reaches it under, and what bytes of which allocation they are.
+  struct Span {
+    uintptr_t begin = 0;
+    uintptr_t view = 0;
+    uint64_t bytes = 0;
+    uint64_t offset = 0;
+    std::array<unsigned char, kHandleBytes> allocation{};
+    static bool Within(uintptr_t base, uint64_t length, uintptr_t address, uint64_t size) {
+      return address >= base && address - base <= length && size <= length - (address - base);
+    }
+    bool Covers(const void* ptr, uint64_t size) const {
+      return Within(begin, bytes, reinterpret_cast<uintptr_t>(ptr), size);
+    }
+  };
+  // The mapping a range lies in, as `device` reaches it: mapped there now if it
+  // was not. What is written has to be `device`'s own.
+  bool Locate(int device, const void* ptr, uint64_t bytes, bool written, Span* span,
+              std::string* error) {
+    std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& [token, mapping] : mappings_) {
-      const auto begin = reinterpret_cast<uintptr_t>(mapping->data);
-      const uint64_t length = mapping->descriptor.bytes - mapping->offset;
-      if (address >= begin && address - begin <= length && bytes <= length - (address - begin)) {
-        return mapping.get();
+      const Descriptor& descriptor = mapping->descriptor;
+      span->begin = reinterpret_cast<uintptr_t>(mapping->data);
+      span->bytes = descriptor.bytes - mapping->offset;
+      if (!span->Covers(ptr, bytes)) continue;
+      if (written && mapping->device != device) break;
+      auto view = mapping->views.find(device);
+      if (view == mapping->views.end()) {
+        View alias;
+        if (!Map(descriptor, device, &alias, error)) return false;
+        view = mapping->views.emplace(device, alias).first;
+      }
+      span->offset = descriptor.offset + mapping->offset;
+      span->view = reinterpret_cast<uintptr_t>(view->second.base) + span->offset;
+      span->allocation = descriptor.token;
+      return true;
+    }
+    *error = "copy fragment is outside registered native FABRIC memory";
+    return false;
+  }
+  // The fragments as `device` addresses them, in the order of their
+  // destinations. Fails when one is outside the registered memory, or when two
+  // meet where one of them writes. There can be hundreds of thousands: they
+  // are looked at one after the other, and sorted only if they come unsorted.
+  bool Resolve(int device, const std::vector<Fragment>& fragments,
+               std::vector<fabric::CopySegment>* segments, std::string* error) {
+    std::vector<Span> written, read;
+    size_t to = 0, from = 0;  // the spans the last fragment was in: the next one is, too
+    const auto find = [&](std::vector<Span>& spans, size_t* at, const void* ptr, uint64_t bytes) {
+      if (*at < spans.size() && spans[*at].Covers(ptr, bytes)) return true;
+      for (*at = 0; *at < spans.size(); ++*at)
+        if (spans[*at].Covers(ptr, bytes)) return true;
+      Span span;
+      if (!Locate(device, ptr, bytes, &spans == &written, &span, error)) return false;
+      spans.push_back(span);
+      return true;
+    };
+    segments->reserve(fragments.size());
+    for (const auto& f : fragments) {
+      if (!f.bytes) continue;
+      if (!find(written, &to, f.dst, f.bytes) || !find(read, &from, f.src, f.bytes)) return false;
+      segments->push_back(
+          {read[from].view + (reinterpret_cast<uintptr_t>(f.src) - read[from].begin),
+           reinterpret_cast<uintptr_t>(f.dst), f.bytes});
+    }
+    // Distinct slots/regions must not produce overlapping destination writes.
+    const auto by_dst = [](const auto& a, const auto& b) { return a.dst < b.dst; };
+    if (!std::is_sorted(segments->begin(), segments->end(), by_dst))
+      std::sort(segments->begin(), segments->end(), by_dst);
+    for (size_t i = 1; i < segments->size(); ++i) {
+      if ((*segments)[i].dst - (*segments)[i - 1].dst < (*segments)[i - 1].size) {
+        *error = "native FABRIC copy destinations overlap";
+        return false;
       }
     }
-    return nullptr;
+    // Compare allocation-relative ranges as well as VAs: a caller can attach
+    // two views of one allocation, and different mappings can alias payloads.
+    for (const Span& target : written) {
+      for (const auto* spans : {&written, &read}) {
+        for (const Span& other : *spans) {
+          if (&other == &target || other.allocation != target.allocation ||
+              !Meet(*segments, target, other, spans == &read))
+            continue;
+          *error = spans == &read ? "native FABRIC source and destination views overlap"
+                                  : "native FABRIC destination views alias";
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  // Whether the segments write in `target` what they read, or write as well,
+  // in `other`, a view of the same allocation.
+  static bool Meet(const std::vector<fabric::CopySegment>& segments, const Span& target,
+                   const Span& other, bool read) {
+    std::vector<std::pair<uint64_t, uint64_t>> writes;  // in order, as the segments are
+    for (const auto& s : segments) {
+      if (!Span::Within(target.view, target.bytes, s.dst, s.size)) continue;
+      const uint64_t start = s.dst - target.view + target.offset;
+      writes.emplace_back(start, start + s.size);
+    }
+    return std::any_of(segments.begin(), segments.end(), [&](const auto& s) {
+      const uint64_t at = read ? s.src : s.dst;
+      if (!Span::Within(other.view, other.bytes, at, s.size)) return false;
+      const uint64_t start = at - other.view + other.offset;
+      auto next = std::lower_bound(writes.begin(), writes.end(), start + s.size,
+                                   [](const auto& w, uint64_t end) { return w.first < end; });
+      return next != writes.begin() && std::prev(next)->second > start;
+    });
   }
   CopyDevice* GetCopyDevice(int device, std::string* error) {
     auto found = devices_.find(device);
