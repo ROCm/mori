@@ -67,6 +67,8 @@ _STEP_K = 128
 _SLOT = 1024
 # Cache policy (sc0|nt) of GEMM1's weight-scale loads and output stores.
 _G1_CM = 3
+# A GEMM1 tile's gate loads its flags this many K steps before it checks them: the load's latency stays off the K loop.
+GATE_AHEAD = 3
 
 
 def _load_w(buf, unit, soff_dw, cm, width=4):
@@ -279,6 +281,7 @@ def make_ring_gemm1(
     w_gap=0,
     a_ahead=None,
     act_rows=None,
+    gate_step=0,
 ):
     """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``TILE_N // 2`` intermediate columns),
     traced in the kernel by the returned ``tile``; its output m-tiles are ``tile_rows`` rows apart.
@@ -288,7 +291,12 @@ def make_ring_gemm1(
     K loop covers 1/S of K from the tile's ``k_base``. ``w_gap``, ``a_ahead`` (None: at most 4 row tiles):
     _Ring.run's. ``act_rows`` (for m-tiles of at most that many rows): the unit of ``bm`` rows with its ring, DMA,
     weight loads and K order, but only the first ``act_rows`` rows' MFMAs, activation, quantization and stores.
+    ``gate_step`` (rows that land in two column parts; 0: none): the tile's ``gate`` = (pre, check) runs ``check(v)``
+    before a wave issues this K step's activation loads, ``v`` the value of ``pre()``, which it ran ``GATE_AHEAD`` steps
+    earlier.
     """
+    if gate_step:
+        assert k_split == 1 and nbuf + GATE_AHEAD <= gate_step < model_dim // _STEP_K
     n_wave = TILE_N // NUM_WAVES
     ni = n_wave // 32
     assert model_dim % 512 == 0
@@ -333,6 +341,7 @@ def make_ring_gemm1(
         k_base=None,
         finish=None,
         pre_rows=None,
+        gate=None,
     ):
         """``x`` / ``sx``: the token rows and their scales, out of bounds from ``x_bytes``; ``srcmap``: the slot words;
         ``q`` / ``qs``: the GEMM1 output and scales. Tile row r is slot ``tile_row_base + r * row_stride``, real below
@@ -474,9 +483,15 @@ def make_ring_gemm1(
             for (c, r, col), word in zip(sc_rows, words[len(a_rows) :])
         ]
 
+        gate_v = []
+
         def issue(t):
             if t >= ring.kt:
                 return
+            if gate_step and t == gate_step - GATE_AHEAD:
+                gate_v.append(gate[0]())
+            if gate_step and t == gate_step:
+                gate[1](gate_v.pop())
             for d, src in a_src:
                 _dma(
                     ring.atom,

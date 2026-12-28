@@ -198,6 +198,11 @@ def main():
                 us = table.setdefault(label, {})[n] = round(v[len(v) // 2], 1)
                 rec = dict(arm=n, net=args.net, T=label, routing=args.routing, us=us)
                 log("RESULT " + json.dumps(dict(rec, min=v[0], max=v[-1])))
+                if rank == 0 and len(ops) == 1 and len(set(ts)) == 1:
+                    fmt = args.shared and (
+                        args.shared_fmt or ("bf16" if wide else "fp8")
+                    )
+                    worker.record_layer(args.net, fmt, str(world), label, us)
         torch.cuda.synchronize()
         dist.barrier()
         for op in ops.values():

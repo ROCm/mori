@@ -107,12 +107,13 @@ class Config:
         self.TILE_M, self.CHUNK_TILES = b.tile_m, chunk_tiles
         self.B16, self.WIDE, self.PAD_SKIP = b16, b.wide, b.pad_skip
         self.STREAM_W2, self.LATE = b.stream_weights, b.late_claims
+        self.EPI_CLAIMS = b.epilogue_claims
         self.ROW_TILES, self.MAX_ROW_TILES = row_tiles
         self.BLOCK_M, self.BLOCK_N = (128, 512) if b.wide else (256, 256)
         N = self.N
         assert self.K % 256 == 0 and N % self.BLOCK_N == 0
         assert layout.row_bytes == (2 * N if b16 else N + N // 32)
-        assert not b.late_claims or b.wide
+        assert not b.late_claims or (b.wide and not b.epilogue_claims)
         self.row_bytes = layout.row_bytes
         self.send_bytes = layout.send_rows * layout.row_bytes
         # S's end as an i32 of the same bits (byte offsets into S are unsigned: bf16 rows pass 2 GiB): no row's place

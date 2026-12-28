@@ -31,8 +31,9 @@
 kernel, 66f3ad1ee5: only the definitions the MegaMoE operator uses. mori does not depend on aiter, so they are copied
 rather than imported.
 
-mori's: ``traced``, ``load_i64_global_agent``, ``spin_until_ge_i64_agent``,
-``store_i64_global_system_monotonic``, and the signed differences of ``spin_until_ge_i32_system`` / ``_agent``.
+mori's: ``traced``, ``load_i64_global``, ``load_i64_global_agent``, ``spin_until_ge_i64_agent``,
+``spin_until_ge_i64_system``, ``store_i64_global``, ``store_i64_global_system_monotonic``, and the signed differences of
+``spin_until_ge_i32_system`` / ``_agent``.
 """
 
 from __future__ import annotations
@@ -259,6 +260,28 @@ def spin_until_ge_i64_agent(addr_i64, val, *, sleep=True):
         if fx.const_expr(sleep):
             fx.rocdl.s_sleep(1)
         cur = fx.Int64(load_i64_global_agent(addr_i64))
+    return cur
+
+
+def load_i64_global(addr_i64):
+    """Plain i64 load."""
+    return fx.Int64(fx.ptr_load(_to_ptr_global(addr_i64, fx.Int64, 8)))
+
+
+def store_i64_global(addr_i64, val):
+    """Plain i64 store."""
+    fx.ptr_store(fx.Int64(val), _to_ptr_global(addr_i64, fx.Int64, 8))
+
+
+@flyc.jit
+def spin_until_ge_i64_system(addr_i64, val):
+    """Spin on a system-visible i64 word until it reaches ``val``; returns it. The polls are monotonic (so is
+    ``load_i64_acquire``, for all its name): what the word announces must be loaded past the caches.
+    """
+    cur = fx.Int64(load_i64_acquire(addr_i64))
+    while cur < fx.Int64(val):
+        fx.rocdl.s_sleep(1)
+        cur = fx.Int64(load_i64_acquire(addr_i64))
     return cur
 
 

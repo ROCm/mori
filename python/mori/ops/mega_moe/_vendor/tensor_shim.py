@@ -29,10 +29,13 @@
 
 """Vendored from aiter ``aiter/ops/flydsl/kernels/tensor_shim.py`` at bc55ab2cc and, for the small-path kernel, 66f3ad1ee5: only the definitions the
 MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
-copied rather than imported."""
+copied rather than imported. mori's: ``launcher`` and ``start``."""
+
+import inspect
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import fly, llvm
 from flydsl.compiler.protocol import extract_to_ir_values
@@ -40,6 +43,8 @@ from flydsl.expr import ptrtoint
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.utils import env
+
+from .kernels_common import set_slp_vectorize_once_used
 
 
 _BUF_COPY_ATOM = {
@@ -214,6 +219,41 @@ def _run_compiled(exe, *args, specialization_key=None):
         if not hasattr(exe, "_cf_by_specialization"):
             exe._cf_by_specialization = {}
         exe._cf_by_specialization[specialization_key] = cf
+
+
+def launcher(
+    fn, name: str, block: int = 256, attrs: dict | None = None, slp: bool = True
+):
+    """The launcher of kernel body ``fn``, for :func:`start`: its arguments, the number of workgroups (``block`` threads
+    each), the stream. ``slp`` False: without LLVM's slp-vectorize-once-used."""
+    kernel, attrs = (
+        flyc.kernel(name=name, known_block_size=[block, 1, 1])(fn),
+        dict(attrs or {}),
+    )
+
+    def launch(**args):
+        groups, stream = args.pop("groups"), args.pop("stream")
+        kernel(*args.values(), **attrs).launch(
+            grid=(fx.Int64(groups), 1, 1), block=(block, 1, 1), stream=stream
+        )
+
+    params = list(inspect.signature(fn, eval_str=True).parameters.values())
+    for k, v in (("groups", fx.Int32), ("stream", fx.Stream)):
+        params.append(params[0].replace(name=k, annotation=v))
+    launch.__signature__ = inspect.Signature(params)
+    launch = flyc.jit(launch)
+    launch.kinds = [p.annotation for p in params]
+    return launch if slp else set_slp_vectorize_once_used(launch, False)
+
+
+def start(launch, *args) -> None:
+    """``launch(*args, current stream)`` through its compiled function (a direct call traces the kernel anew)."""
+    args += (fx.Stream(torch.cuda.current_stream().cuda_stream),)
+    if len(args) != len(launch.kinds):
+        raise TypeError(f"{len(args)} arguments for a launcher of {len(launch.kinds)}")
+    _run_compiled(
+        launch, *(a if isinstance(a, k) else k(a) for a, k in zip(args, launch.kinds))
+    )
 
 
 def _to_raw(v):
