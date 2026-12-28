@@ -24,6 +24,7 @@ import gc
 import json
 import weakref
 
+import numpy as np
 import pytest
 
 umbp = pytest.importorskip("mori.umbp")
@@ -198,6 +199,46 @@ def test_batch_put_get_ranges_round_trip_and_shape_failure():
         [[4, 4], [4]],
         [[0], [0]],
     ) == [False, False]
+    assert client.clear()
+
+
+def test_batch_get_ranges_from_arrays():
+    client = _make_client()
+    objects = [ctypes.create_string_buffer(bytes([65 + i]) * 8, 8) for i in range(2)]
+    ptrs = [ctypes.addressof(obj) for obj in objects]
+    assert client.batch_put_from_ptr(["a", "b"], ptrs, [8, 8]) == [True, True]
+    ctypes.memmove(ptrs[0], b"01234567", 8)
+    assert client.batch_put_from_ptr(["digits"], ptrs[:1], [8]) == [True]
+
+    keys = ["digits", "missing", "b"]
+    out = np.zeros((3, 8), dtype=np.uint8)
+    rows = out.ctypes.data + np.arange(3, dtype=np.uint64)[:, None] * np.uint64(8)
+    dsts = np.concatenate([rows, rows + np.uint64(3)], axis=1).astype(np.uint64)
+    sizes = np.array([3, 5], dtype=np.uint64)
+    offsets = np.array([5, 0], dtype=np.uint64)
+
+    # One shared row of sizes and offsets, then one row per key.
+    for shape in (lambda row: row, lambda row: np.tile(row, (3, 1))):
+        out[:] = 0
+        assert client.batch_get_ranges_from_arrays(
+            keys, dsts, shape(sizes), shape(offsets)
+        ) == [True, False, True]
+        assert [row.tobytes() for row in out] == [b"56701234", bytes(8), b"B" * 8]
+
+    with pytest.raises(TypeError, match="uint64"):
+        client.batch_get_ranges_from_arrays(keys, dsts.astype(np.int64), sizes, offsets)
+    with pytest.raises(ValueError, match="C-contiguous"):
+        client.batch_get_ranges_from_arrays(
+            keys, np.asfortranarray(dsts), sizes, offsets
+        )
+    for bad in (
+        (keys[:2], dsts, sizes, offsets),
+        (keys, dsts[0], sizes, offsets),
+        (keys, dsts, sizes[:1], offsets),
+        (keys, dsts, sizes, np.tile(offsets, (2, 1))),
+    ):
+        with pytest.raises(ValueError, match="shape"):
+            client.batch_get_ranges_from_arrays(*bad)
     assert client.clear()
 
 

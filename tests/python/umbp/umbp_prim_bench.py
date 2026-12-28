@@ -23,13 +23,14 @@
 
 One primitive per timed window and nothing else in it: every argument list is
 built during an untimed prepare, so a measurement is the client call and not
-the Python that assembles its arguments.  Five primitives:
+the Python that assembles its arguments.  Six primitives:
 
     put         batch_put_from_ptr              whole object write
     get         batch_get_into_ptr              whole object read
     exists      batch_exists                    presence probe, moves no bytes
     put_ranges  batch_put_ranges_from_ptr       write R ranges of one object
     get_ranges  batch_get_ranges_into_ptr       read R ranges of one object
+    get_arrays  batch_get_ranges_from_arrays    get_ranges, from NumPy arrays
 
 Each runs at every rank count in --ranks, which is the axis that matters most
 here: a shared-lock control plane and an exclusive-lock one look identical at
@@ -54,11 +55,13 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 
+import numpy as np
+
 # ---------------------------------------------------------------------------
 #  Configuration
 # ---------------------------------------------------------------------------
 
-OPS = ("put", "get", "exists", "put_ranges", "get_ranges")
+OPS = ("put", "get", "exists", "put_ranges", "get_ranges", "get_arrays")
 
 
 @dataclass(frozen=True)
@@ -471,6 +474,9 @@ class PutRangesOp(RangedOp):
 class GetRangesOp(RangedOp):
     name = "get_ranges"
 
+    def call(self, keys, ptrs, sizes, offsets) -> Callable:
+        return lambda: self.client.batch_get_ranges_into_ptr(keys, ptrs, sizes, offsets)
+
     def prepare(self, generation: int) -> list[Batch]:
         cfg, out = self.cfg, []
         keys = cfg.keys(self.name, self.ranks, self.rank, generation)
@@ -479,9 +485,7 @@ class GetRangesOp(RangedOp):
             ptrs, sizes, offsets = self.tables(len(kb))
             out.append(
                 Batch(
-                    lambda k=kb, p=ptrs, s=sizes, f=offsets: (
-                        self.client.batch_get_ranges_into_ptr(k, p, s, f)
-                    ),
+                    self.call(kb, ptrs, sizes, offsets),
                     len(kb),
                     len(kb) * cfg.object_bytes,
                     key_names=tuple(kb),
@@ -490,8 +494,17 @@ class GetRangesOp(RangedOp):
         return out
 
 
+class GetArraysOp(GetRangesOp):
+    name = "get_arrays"
+
+    def call(self, keys, ptrs, sizes, offsets) -> Callable:
+        p, s, f = (np.array(t, dtype=np.uint64) for t in (ptrs, sizes[0], offsets[0]))
+        return lambda: self.client.batch_get_ranges_from_arrays(keys, p, s, f)
+
+
 OP_TYPES: dict[str, type[Op]] = {
-    cls.name: cls for cls in (PutOp, GetOp, ExistsOp, PutRangesOp, GetRangesOp)
+    cls.name: cls
+    for cls in (PutOp, GetOp, ExistsOp, PutRangesOp, GetRangesOp, GetArraysOp)
 }
 
 
@@ -593,7 +606,7 @@ def _run_op(
         result.wall += time.perf_counter() - start
         barrier.wait()
 
-    if cfg.verify and name in ("get", "get_ranges"):
+    if cfg.verify and name in ("get", "get_ranges", "get_arrays"):
         result.mismatches += _verify(cfg, op, buf)
     return result
 

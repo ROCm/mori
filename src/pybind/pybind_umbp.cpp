@@ -20,6 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include <pybind11/functional.h>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -49,6 +50,52 @@ KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
                      const std::vector<uint64_t>& labels) {
   if (!pool.empty() && tags.empty()) return KeyClasses{pool, {0}, labels};
   return KeyClasses{pool, tags, labels};
+}
+
+// One row of `columns` values per key, or a 1D array for one row that every key shares.
+// A dtype or layout that would need a conversion is refused, so a call never pays for one.
+void CheckRangeArray(const py::array& array, size_t rows, size_t columns) {
+  if (!array.dtype().equal(py::dtype::of<uint64_t>())) {
+    throw py::type_error("range arrays must be uint64");
+  }
+  if (!(array.flags() & py::array::c_style)) {
+    throw py::value_error("range arrays must be C-contiguous");
+  }
+  const bool shared = array.ndim() == 1 && static_cast<size_t>(array.shape(0)) == columns;
+  const bool per_key = array.ndim() == 2 && static_cast<size_t>(array.shape(0)) == rows &&
+                       static_cast<size_t>(array.shape(1)) == columns;
+  if (!shared && !per_key) {
+    throw py::value_error(
+        "sizes and src_offsets must have the shape of ptrs or of one of its rows");
+  }
+}
+
+std::vector<std::vector<uint64_t>> RangeRows(const py::array& array, size_t rows, size_t columns) {
+  const auto* data = static_cast<const uint64_t*>(array.data());
+  const size_t stride = array.ndim() == 2 ? columns : 0;
+  std::vector<std::vector<uint64_t>> out;
+  out.reserve(rows);
+  for (size_t i = 0; i < rows; ++i) {
+    out.emplace_back(data + i * stride, data + i * stride + columns);
+  }
+  return out;
+}
+
+std::vector<bool> BatchGetRangesFromArrays(IUMBPClient& client,
+                                           const std::vector<std::string>& keys,
+                                           const py::array& ptrs, const py::array& sizes,
+                                           const py::array& src_offsets) {
+  if (ptrs.ndim() != 2 || static_cast<size_t>(ptrs.shape(0)) != keys.size()) {
+    throw py::value_error("ptrs must have shape (len(keys), ranges per key)");
+  }
+  const size_t rows = keys.size();
+  const size_t columns = static_cast<size_t>(ptrs.shape(1));
+  for (const auto* array : {&ptrs, &sizes, &src_offsets}) CheckRangeArray(*array, rows, columns);
+  // The caller's references keep the arrays alive, and reading their buffers needs no GIL.
+  py::gil_scoped_release release;
+  return client.BatchGetRanges(keys, RangeRows(ptrs, rows, columns),
+                               RangeRows(sizes, rows, columns),
+                               RangeRows(src_offsets, rows, columns));
 }
 
 }  // namespace
@@ -420,6 +467,11 @@ void RegisterMoriUmbp(py::module_& m) {
       .def("batch_get_ranges_into_ptr", &IUMBPClient::BatchGetRanges, py::arg("keys"),
            py::arg("ptrs"), py::arg("sizes"), py::arg("src_offsets"),
            py::call_guard<py::gil_scoped_release>())
+      .def("batch_get_ranges_from_arrays", &BatchGetRangesFromArrays, py::arg("keys"),
+           py::arg("ptrs"), py::arg("sizes"), py::arg("src_offsets"),
+           "batch_get_ranges_into_ptr for ranges held in uint64 NumPy arrays, which are read "
+           "without the GIL. ptrs is (keys, ranges); sizes and src_offsets are the same, or one "
+           "row that every key shares.")
       .def(
           "batch_put_ranges_from_ptr",
           [](IUMBPClient& client, const std::vector<std::string>& keys,
