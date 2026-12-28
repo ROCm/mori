@@ -80,7 +80,9 @@ class LplbPolicy:
     cd_rounds: int = 1  # 0, 1, 2, 3 (coupled coordinate descent passes)
     ema_shift: int = 2  # 0 (no EMA), 1 (1/2), 2 (1/4), 3 (1/8)
     sbm: int = 64  # Decode fixed weight-load cost weight
-    regime_reset: bool = True  # Instant EMA reset on >4x batch-size regime jump
+    regime_reset: bool = (
+        True  # Decode solver only: instant EMA reset on >4x batch-size jump
+    )
 
 
 def _parse_algo(algo: str | int) -> int:
@@ -238,10 +240,14 @@ def set_lplb_policy(
     sbm: int | None = None,
     regime_reset: bool | None = None,
     reset_step_cnt: bool = False,
+    stream: torch.cuda.Stream | None = None,
 ) -> torch.Tensor:
     """Hot-update runtime LPLB policy fields inside ``state[8..13]`` on GPU.
 
-    Zero kernel recompilation, safe to call between CUDA Graph replays.
+    Collective across all EP ranks: every rank must invoke this with identical
+    values at the same forward call index and ordered on the forward ``stream``
+    (e.g. between CUDA Graph replays on that stream) so ranks never diverge in
+    routing or EPLB election. ``regime_reset`` applies to the Decode solver only.
     """
     if state.numel() < ROUTE_STATE_HDR or state.dtype != torch.int32:
         raise ValueError(
@@ -255,59 +261,68 @@ def set_lplb_policy(
         sbm = policy.sbm if sbm is None else sbm
         regime_reset = policy.regime_reset if regime_reset is None else regime_reset
 
-    if (
-        algo is not None
-        and update_every is not None
-        and cd_rounds is not None
-        and ema_shift is not None
-        and sbm is not None
-        and regime_reset is not None
-        and not (state.is_cuda and torch.cuda.is_current_stream_capturing())
-    ):
-        algo_id = _validate_policy_fields(
-            algo=algo,
-            update_every=update_every,
-            cd_rounds=cd_rounds,
-            ema_shift=ema_shift,
-            sbm=sbm,
-        )
-        vals = torch.tensor(
-            [
-                algo_id,
-                int(update_every) - 1,
-                int(cd_rounds),
-                int(ema_shift),
-                int(sbm) * 16,
-                1 if regime_reset else 0,
-            ],
-            dtype=torch.int32,
-        )
-        state[8:14].copy_(vals)
+    def _apply() -> None:
+        capturing = state.is_cuda and torch.cuda.is_current_stream_capturing()
+        if (
+            algo is not None
+            and update_every is not None
+            and cd_rounds is not None
+            and ema_shift is not None
+            and sbm is not None
+            and regime_reset is not None
+            and not capturing
+        ):
+            algo_id = _validate_policy_fields(
+                algo=algo,
+                update_every=update_every,
+                cd_rounds=cd_rounds,
+                ema_shift=ema_shift,
+                sbm=sbm,
+            )
+            vals = torch.tensor(
+                [
+                    algo_id,
+                    int(update_every) - 1,
+                    int(cd_rounds),
+                    int(ema_shift),
+                    int(sbm) * 16,
+                    1 if regime_reset else 0,
+                ],
+                dtype=torch.int32,
+            )
+            state[8:14].copy_(vals)
+        else:
+            if algo is not None:
+                state[8:9].fill_(_parse_algo(algo))
+            if update_every is not None:
+                if update_every <= 0 or (update_every & (update_every - 1)):
+                    raise ValueError(
+                        f"update_every must be a power of two, got {update_every}"
+                    )
+                state[9:10].fill_(int(update_every) - 1)
+            if cd_rounds is not None:
+                if cd_rounds < 0:
+                    raise ValueError(f"cd_rounds must be >= 0, got {cd_rounds}")
+                state[10:11].fill_(int(cd_rounds))
+            if ema_shift is not None:
+                if ema_shift < 0 or ema_shift > 8:
+                    raise ValueError(f"ema_shift must be in [0, 8], got {ema_shift}")
+                state[11:12].fill_(int(ema_shift))
+            if sbm is not None:
+                if sbm < 0:
+                    raise ValueError(f"sbm must be >= 0, got {sbm}")
+                state[12:13].fill_(int(sbm) * 16)
+            if regime_reset is not None:
+                state[13:14].fill_(1 if regime_reset else 0)
+        if reset_step_cnt:
+            state[7:8].zero_()
+
+    if state.is_cuda:
+        st = torch.cuda.current_stream(state.device) if stream is None else stream
+        with torch.cuda.stream(st):
+            _apply()
     else:
-        if algo is not None:
-            state[8:9].fill_(_parse_algo(algo))
-        if update_every is not None:
-            if update_every <= 0 or (update_every & (update_every - 1)):
-                raise ValueError(
-                    f"update_every must be a power of two, got {update_every}"
-                )
-            state[9:10].fill_(int(update_every) - 1)
-        if cd_rounds is not None:
-            if cd_rounds < 0:
-                raise ValueError(f"cd_rounds must be >= 0, got {cd_rounds}")
-            state[10:11].fill_(int(cd_rounds))
-        if ema_shift is not None:
-            if ema_shift < 0 or ema_shift > 8:
-                raise ValueError(f"ema_shift must be in [0, 8], got {ema_shift}")
-            state[11:12].fill_(int(ema_shift))
-        if sbm is not None:
-            if sbm < 0:
-                raise ValueError(f"sbm must be >= 0, got {sbm}")
-            state[12:13].fill_(int(sbm) * 16)
-        if regime_reset is not None:
-            state[13:14].fill_(1 if regime_reset else 0)
-    if reset_step_cnt:
-        state[7:8].zero_()
+        _apply()
     return state
 
 
@@ -347,34 +362,56 @@ def update_route_state_placement(
     replica_count: torch.Tensor,
     *,
     reset_ema: bool = False,
+    migrator=None,
+    layer_id: int | None = None,
+    stream: torch.cuda.Stream | None = None,
 ) -> torch.Tensor:
     """Update ``log2phy``, ``replica_count``, and pre-baked ``multi_list`` in-place
-    after slow-loop EPLB migration."""
-    e_log = int(state[0].item())
-    max_rep = int(state[1].item())
-    if tuple(log2phy.shape) != (e_log, max_rep):
-        raise ValueError(
-            f"expected log2phy shape {(e_log, max_rep)}, got {tuple(log2phy.shape)}"
+    after slow-loop EPLB migration.
+
+    Collective across all EP ranks on the forward ``stream``. If an
+    ``AsyncExpertMigrator`` is active on this ``state``, pass ``migrator`` (and
+    optional ``layer_id``) so any in-flight migration is drained before the
+    placement table is overwritten.
+    """
+    if migrator is not None:
+        migrator.drain(layer_id=layer_id, stream=stream)
+
+    def _apply() -> None:
+        e_log = int(state[0].item())
+        max_rep = int(state[1].item())
+        if tuple(log2phy.shape) != (e_log, max_rep):
+            raise ValueError(
+                f"expected log2phy shape {(e_log, max_rep)}, got {tuple(log2phy.shape)}"
+            )
+        lut_off = int(state[2].item())
+        l2p_off = int(state[3].item())
+        rcnt_off = int(state[4].item())
+        ema_off = int(state[5].item())
+        l2p_i32 = log2phy.to(device=state.device, dtype=torch.int32).contiguous()
+        rc_i32 = replica_count.to(device=state.device, dtype=torch.int32).contiguous()
+        state[l2p_off:rcnt_off].copy_(l2p_i32.reshape(-1))
+        state[rcnt_off:ema_off].copy_(rc_i32)
+        state[lut_off:l2p_off].copy_(
+            _fill_uniform_lut(l2p_i32, rc_i32, ROUTE_LUT_SLOTS).reshape(-1)
         )
-    lut_off = int(state[2].item())
-    l2p_off = int(state[3].item())
-    rcnt_off = int(state[4].item())
-    ema_off = int(state[5].item())
-    l2p_i32 = log2phy.to(device=state.device, dtype=torch.int32).contiguous()
-    rc_i32 = replica_count.to(device=state.device, dtype=torch.int32).contiguous()
-    state[l2p_off:rcnt_off].copy_(l2p_i32.reshape(-1))
-    state[rcnt_off:ema_off].copy_(rc_i32)
-    state[lut_off:l2p_off].copy_(
-        _fill_uniform_lut(l2p_i32, rc_i32, ROUTE_LUT_SLOTS).reshape(-1)
-    )
-    multi_off = ema_off + e_log
-    multi_idx = torch.nonzero(rc_i32 > 1, as_tuple=False).reshape(-1).to(torch.int32)
-    n_multi = int(multi_idx.numel())
-    state[6] = n_multi
-    if n_multi > 0:
-        state[multi_off : multi_off + n_multi].copy_(multi_idx)
-    if reset_ema:
-        state[ema_off : ema_off + e_log].zero_()
+        multi_off = ema_off + e_log
+        multi_idx = (
+            torch.nonzero(rc_i32 > 1, as_tuple=False).reshape(-1).to(torch.int32)
+        )
+        n_multi = int(multi_idx.numel())
+        state[6] = n_multi
+        if n_multi > 0:
+            state[multi_off : multi_off + n_multi].copy_(multi_idx)
+        if reset_ema:
+            state[ema_off : ema_off + e_log].zero_()
+
+    if state.is_cuda:
+        st = torch.cuda.current_stream(state.device) if stream is None else stream
+        with torch.cuda.stream(st):
+            _apply()
+    else:
+        _apply()
     return state
 
 
@@ -736,7 +773,10 @@ def _emit_prefill_solve(
                             k0 - fx.Int32(1), k0
                         )
                         my_rl = (tid == o0).select(
-                            l0 + k0 * chunk,
+                            l0
+                            + (o0 == o1).select(
+                                fx.Int32(RLUT_SLOTS) * chunk, k0 * chunk
+                            ),
                             (tid == o1).select(
                                 l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk, my_rl
                             ),
@@ -997,7 +1037,10 @@ def _emit_prefill_solve(
                                 k0 - fx.Int32(1), k0
                             )
                             my_rl = (tid == o0).select(
-                                l0 + k0 * chunk,
+                                l0
+                                + (o0 == o1).select(
+                                    fx.Int32(RLUT_SLOTS) * chunk, k0 * chunk
+                                ),
                                 (tid == o1).select(
                                     l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk, my_rl
                                 ),
@@ -1299,7 +1342,10 @@ def _emit_prefill_solve(
                                 k0 - fx.Int32(1), k0
                             )
                             my_rl = (tid == o0).select(
-                                l0 + k0 * chunk,
+                                l0
+                                + (o0 == o1).select(
+                                    fx.Int32(RLUT_SLOTS) * chunk, k0 * chunk
+                                ),
                                 (tid == o1).select(
                                     l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk, my_rl
                                 ),

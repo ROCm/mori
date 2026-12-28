@@ -165,7 +165,7 @@ AREAS = [
         "mega_moe",
         {"fused", "mega_moe"},
         r"^python/mori/ops/(mega_moe|gemm_ar)/|^tests/python/cco/(test_)?mega_moe"
-        r"|^tools/run_mega_moe_internode\.sh$",
+        r"|^tests/python/ops/test_async_sdma_eplb\.py$|^tools/run_mega_moe_internode\.sh$",
     ),
     (
         "fused",

@@ -727,7 +727,7 @@ class MegaMoeOp:
                  out: torch.Tensor | None = None, shared_dense=None, shared_x: torch.Tensor | None = None,
                  shared_out: torch.Tensor | None = None,
                  route_state: torch.Tensor | None = None, route_mode: str | None = None,
-                 migrator=None, layer_id: int = 0,
+                 migrator=None, layer_id: int | None = None,
                  stream: torch.cuda.Stream | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """One layer call. Collective: every rank calls, in the same order, with the same layer.
 
@@ -775,6 +775,12 @@ class MegaMoeOp:
                 w = self._bind(expert_weights)
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
+        if migrator is not None:
+            if route_state is None:
+                raise ValueError("migrator requires route_state to be provided")
+            if layer_id is None:
+                raise ValueError("layer_id is required when migrator is provided")
+            migrator.validate_layer_weights(layer_id, w)
         tokens = self._check_inputs(x, topk_ids, topk_weights)
         if max_tokens is not None:
             max_tokens = int(max_tokens)
@@ -894,7 +900,7 @@ class MegaMoeOp:
         *,
         num_passes: int = 1,
         migrator=None,
-        layer_id: int = 0,
+        layer_id: int | None = None,
     ) -> None:
         if small and route_mode == "prefill":
             # Never pollute or slow down small-m Decode with route_state_update when in prefill-only LPLB mode.
