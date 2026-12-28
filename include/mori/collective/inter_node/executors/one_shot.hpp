@@ -27,6 +27,7 @@
 #include <cstring>
 
 #include "mori/application/utils/check.hpp"
+#include "mori/collective/collective_pub.hpp"
 #include "mori/collective/core/all2all_config.hpp"
 #include "mori/collective/core/all2all_executor.hpp"
 #include "mori/collective/core/allreduce_config.hpp"
@@ -98,7 +99,7 @@ int OneShotAllReduceExecutor<T>::Execute(T* input, T* output, size_t count, hipS
     shmem::ShmemFree(scratchBuffer);
     return -1;
   }
-  std::memset(flagsBuffer, 0, flagsBytes);
+  ZeroDevice(flagsBuffer, flagsBytes);
   application::SymmMemObjPtr flagsMemObj = shmem::ShmemQueryMemObjPtr(flagsBuffer);
   if (!flagsMemObj.IsValid()) {
     shmem::ShmemFree(flagsBuffer);
@@ -185,7 +186,7 @@ int OneShotAll2allExecutor<T>::Execute(T* input, T* output, size_t count, hipStr
     shmem::ShmemFree(scratchBuffer);
     return -1;
   }
-  std::memset(flagsBuffer, 0, flagsBytes);
+  ZeroDevice(flagsBuffer, flagsBytes);
   application::SymmMemObjPtr flagsMemObj = shmem::ShmemQueryMemObjPtr(flagsBuffer);
   if (!flagsMemObj.IsValid()) {
     shmem::ShmemFree(flagsBuffer);

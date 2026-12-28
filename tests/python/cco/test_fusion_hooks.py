@@ -309,7 +309,7 @@ def test_segment_args_and_validation():
 # fails test_abi_version_covers_the_signatures until the version is bumped (here,
 # in ops.py's FUSION_ABI_VERSION and in the C++'s CCO_FUSION_ABI_VERSION) and the
 # new fingerprint is recorded under it.
-ABI_FINGERPRINTS = {1: "2f46f3f51c21ea71"}
+ABI_FINGERPRINTS = {1: "2f46f3f51c21ea71", 2: "d3d0769105a86374"}
 
 
 def _hooks_source():

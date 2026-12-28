@@ -70,6 +70,7 @@ from mori.cco import (
 )
 from mori.tensor_utils import from_gpu_ptr
 from mori.cco.device.flydsl.launch import PinnedLaunch
+from mori.cco.device.fusion import PRODUCER_FENCES
 
 from mori.ops.gemm_ar import preshuffle_a_scale
 from mori.ops.gemm_a2a import (
@@ -371,6 +372,17 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     num_cus = torch.cuda.get_device_properties(local_rank).multi_processor_count
     use_triton = args.gemm_impl == "triton"
     bf16 = args.quant == "bf16"
+    # The publication's defaults are GemmA2AOp's, write-through and no fence,
+    # except that the copy staging store cannot be write-through, and cached
+    # stores take the leader fence unless --fence names another. The Triton GEMM
+    # stores C itself (no --staging-store) and resolves what is not given
+    # itself (compile_triton_gemm_a2a): write-through where its C stores
+    # compile to it, which it checks; the record takes what ran.
+    if not use_triton:
+        if args.peer_uncached is None:
+            args.peer_uncached = args.staging_store != "copy"
+        if args.fence is None:
+            args.fence = "none" if args.peer_uncached else "leader"
     if args.block_n == 0:
         # 256: the fp8 GEMM's only N tile, and the bf16 one's at a shard that is
         # not whole 256-wide tiles too (a ragged shard; --block-n 128 for the
@@ -392,9 +404,10 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
         n_tile = triton_cfg["BLOCK_SIZE_N"]
     if args.block_m == 0:
-        # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
-        # the call is link-bound, else the larger tile whenever there are at
-        # least two waves of it -- GemmA2AOp's rule.
+        # mxfp8's 256 is a property of the packed A scale and bf16's is its
+        # GEMMs' tile at every M, the 4-wave one's only tile; ptpc's is 128
+        # when the call is link-bound, else the larger tile whenever there are
+        # at least two waves of it -- GemmA2AOp's rule.
         args.block_m = default_block_m(
             args.m,
             args.n,
@@ -556,11 +569,14 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
 
     use_triton = args.gemm_impl == "triton"
     bf16 = args.quant == "bf16"
+    if args.waves != 8 and (not bf16 or use_triton):
+        raise SystemExit("--waves 4 is the FlyDSL bf16 GEMM's")
     if bf16 and not use_triton:
-        # The bf16 GEMM (kernels_fused_bf16.py): the same walk, staging map and
-        # tail as the fp8 one; on gemm-only's unstaged config, the plain GEMM.
-        # Its launch takes no scales.
+        # The bf16 GEMM (kernels_fused_bf16.py, or kernels_fused_bf16_4w.py on
+        # four waves): the same walk, staging map and tail as the fp8 one; on
+        # gemm-only's unstaged config, the plain GEMM. Its launch takes no scales.
         from mori.ops.gemm_a2a.kernels_fused_bf16 import compile_bf16_gemm_a2a
+        from mori.ops.gemm_a2a.kernels_fused_bf16_4w import compile_bf16_gemm_a2a_4w
 
         if args.mode == "gemm-to-window" or args.staging_store != "buffer":
             raise SystemExit(
@@ -568,14 +584,19 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             )
         if stamp_off:
             raise SystemExit("--quant bf16 has no --timeline")
+        if args.waves == 4:
+            compile_bf16, occupancy = compile_bf16_gemm_a2a_4w, {}
+        else:
+            compile_bf16 = compile_bf16_gemm_a2a
+            occupancy = {"waves_per_eu": args.waves_per_eu}
         launch_bf16 = PinnedLaunch(
-            compile_bf16_gemm_a2a(
+            compile_bf16(
                 cfg,
                 rank,
                 K=args.k,
                 BLOCK_M=args.block_m,
                 BLOCK_N=args.block_n,
-                waves_per_eu=args.waves_per_eu,
+                **occupancy,
                 xcd_swizzle=args.xcd_swizzle,
                 rotated=args.rotated,
                 n_stripe=args.n_stripe,
@@ -587,6 +608,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
                 emit_put=not args.no_put,
                 ctr_order=args.ctr_order,
                 sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+                fence=args.fence,
+                peer_uncached=args.peer_uncached,
             )
         )
 
@@ -613,6 +636,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             ctr_order=args.ctr_order,
             config=P.triton_cfg,
             order=args.triton_order,
+            fence=args.fence,
+            peer_uncached=args.peer_uncached,
         )
     elif needs_staging:
         # The same kernel for every staging mode, differing only in whether the
@@ -642,6 +667,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             emit_put=not args.no_put,
             ctr_order=args.ctr_order,
             sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+            fence=args.fence,
+            peer_uncached=args.peer_uncached,
         )
     else:
         gemm = compile_gemm_local(
@@ -656,6 +683,19 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             swap_ab=args.swap_ab,
             permlane=args.permlane,
         )
+    # Cached stores with no fence publish only into uncached memory; as
+    # GemmA2AOp, ask the window the kernel stores to. The Triton kernel resolves
+    # its own defaults, so ask it what it compiled; its fallback keeps the fence.
+    if args.mode == "fused-sdma":
+        if use_triton:
+            publication = gemm.publication
+        else:
+            publication = (args.peer_uncached, args.fence)
+        if publication == (False, "none") and not mem.uncached:
+            raise SystemExit(
+                "--fence none with cached stores leaves the staged C in L2 on a "
+                "cached window, where the copy engine cannot see it"
+            )
     if not (use_triton or bf16):
         gemm = PinnedLaunch(gemm)  # an unpinned eager call re-traces on FlyDSL 0.5
     if use_triton and needs_staging:
@@ -882,6 +922,16 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
                 },
                 f,
             )
+    if args.mode != "fused-sdma":
+        publication = None
+    elif use_triton:
+        # As the launches ran it: at the benchmark's fixed operands they run
+        # one compiled kernel, so one publication.
+        if len(gemm.publications) != 1:
+            raise RuntimeError(f"the launches ran {gemm.publications}, not one")
+        publication = gemm.publications[0]
+    else:
+        publication = (args.peer_uncached, args.fence)
     if rank == 0:
         result = {
             "mode": args.mode,
@@ -889,6 +939,7 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "n": args.n,
             "k": args.k,
             "quant": args.quant,
+            "waves": args.waves,
             "gemm_impl": args.gemm_impl,
             "triton_order": args.triton_order if args.gemm_impl == "triton" else None,
             "gemm_config": P.triton_cfg,
@@ -899,6 +950,9 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "chunk_plan": list(cfg.chunk_tiles) if needs_sdma else [],
             "chunk_rule": args.chunk_rule,
             "ctr_order": args.ctr_order,
+            # The fused tail's publication.
+            "fence": publication[1] if publication else None,
+            "peer_uncached": publication[0] if publication else None,
             "schedule": "boundary" if P.sched_codes is not None else "rotated",
             "us": max(g["us"] for g in gathered),
             "rel_l2": rel_l2,
@@ -969,7 +1023,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="0: 256, or 128 for --quant bf16 when n/world is not a multiple of 256",
     )
-    p.add_argument("--waves-per-eu", type=int, default=2)
+    p.add_argument(
+        "--waves",
+        type=int,
+        choices=(8, 4),
+        default=8,
+        help="the GEMM's waves per block; 4 is --quant bf16's 4-wave GEMM "
+        "(kernels_fused_bf16_4w.py, 256x256 only, which --block-m 0 picks), "
+        "GemmA2AOp(waves=4)",
+    )
+    p.add_argument(
+        "--waves-per-eu",
+        type=int,
+        default=2,
+        help="the 8-wave GEMMs' occupancy hint; the 4-wave one runs one wave per SIMD",
+    )
     p.add_argument("--xcd-swizzle", type=int, default=0)
     p.add_argument("--swap-ab", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--permlane", action=argparse.BooleanOptionalAction, default=True)
@@ -980,7 +1048,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunk-plan",
         default="",
         help="row tiles per chunk, comma-separated, e.g. 1,3,8,3,1; must sum to "
-        "m/block_m and overrides --chunks",
+        "the row tiles, ceil(m/block_m), and overrides --chunks",
     )
     p.add_argument(
         "--chunk-rule",
@@ -1022,6 +1090,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="the chunk counter's ordering; acq_rel is the earlier default",
     )
     p.add_argument("--staging-store", choices=("buffer", "copy"), default="buffer")
+    p.add_argument(
+        "--fence",
+        choices=tuple(PRODUCER_FENCES),
+        default=None,
+        help="fused-sdma's publication fence after the staged C stores "
+        "(cco_fusion_gemm_a2a_tile_done's fence). Default: none with write-through, "
+        "leader with cached stores, the publication before write-through. Cached "
+        "stores with none are correct only on an uncached window: refused on a "
+        "cached one, as GemmA2AOp refuses them, whether the cached stores were "
+        "asked for or are --gemm-impl triton's default",
+    )
+    p.add_argument(
+        "--peer-uncached",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="fused-sdma stores the staged C write-through (sc0|sc1), so no fence "
+        "is needed; --no-peer-uncached stores it cached. Default: write-through, "
+        "except with --staging-store copy, which stores through C and cannot be. "
+        "--gemm-impl triton: write-through on gfx942 and gfx950, where the "
+        "compiled C stores are checked and the default falls back to cached "
+        "stores with --fence, or leader, if they are not write-through (with "
+        "--peer-uncached or --fence none it stops instead); cached elsewhere",
+    )
     p.add_argument("--sdma-queues", type=int, default=1)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--iters", type=int, default=20)

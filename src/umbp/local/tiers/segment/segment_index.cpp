@@ -62,7 +62,8 @@ void Index::UnlinkKey(const KeyEntry* entry) {
 }
 
 bool Index::PrepareWrite(const std::string& key, size_t size, size_t key_len, uint32_t crc32,
-                         Meta* seg, WriteReservation* out, bool crc_valid) {
+                         Meta* seg, WriteReservation* out, bool crc_valid,
+                         std::optional<uint64_t> at) {
   if (!seg || !out) return false;
 
   // Admission is decided in on-disk bytes, the padded footprint, because that
@@ -71,7 +72,7 @@ bool Index::PrepareWrite(const std::string& key, size_t size, size_t key_len, ui
   // dead record keeps its bytes until its segment is deleted.  Charging live
   // bytes only is what let the tier outgrow its capacity on disk (#755).
   const size_t on_disk = static_cast<size_t>(RecordBytes(key_len, size));
-  if (disk_used_ + on_disk > capacity_) return false;
+  if (!at && disk_used_ + on_disk > capacity_) return false;
 
   const uint64_t generation = generation_counter_++;
   auto existing = key_meta_.find(key);
@@ -83,10 +84,13 @@ bool Index::PrepareWrite(const std::string& key, size_t size, size_t key_len, ui
   // starting the record at write_offset already gives an aligned record_offset;
   // the padded prefix then puts the value on an aligned boundary too.  Both are
   // preconditions for reading or writing this record with O_DIRECT.
-  out->record_offset = seg->write_offset;
+  out->placed = at.has_value();
+  out->record_offset = at.value_or(seg->write_offset);
   out->previous_write_offset = seg->write_offset;
-  seg->write_offset += on_disk;
-  disk_used_ += on_disk;
+  if (!at) {
+    seg->write_offset += on_disk;
+    disk_used_ += on_disk;
+  }
 
   out->meta.segment_id = seg->id;
   out->meta.value_offset = out->record_offset + PrefixBytes(key_len);
@@ -129,7 +133,8 @@ void Index::RollbackWrite(const WriteReservation& reservation) {
     // Rewinding past a later reservation would hand its bytes to the next
     // writer; the hole instead stays dead until the segment is deleted.
     const uint64_t end = reservation.record_offset + reservation.meta.disk_bytes;
-    if (seg->second.write_offset == end && end >= reservation.previous_write_offset) {
+    if (!reservation.placed && seg->second.write_offset == end &&
+        end >= reservation.previous_write_offset) {
       const uint64_t released = end - reservation.previous_write_offset;
       disk_used_ = disk_used_ >= released ? disk_used_ - released : 0;
       seg->second.write_offset = reservation.previous_write_offset;

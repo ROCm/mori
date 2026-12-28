@@ -20,6 +20,9 @@ message TierCapacity {
   uint64   total_capacity_bytes     = 2;   // Total capacity on this tier
   uint64   available_capacity_bytes = 3;   // Current free capacity on this tier
   uint64   max_allocatable_bytes    = 4;   // Largest value one backend can admit
+  // Largest value one backend can take after it evicts to make a free range.
+  // 0: not reported (an older peer, or a tier with no such difference).
+  uint64   object_limit_bytes       = 5;
 }
 
 message LogicalTierCapacity {
@@ -37,6 +40,7 @@ message LogicalTierCapacity {
   double   peak_member_utilization  = 7;
   // Objects smaller than this would land only under a member's min_object_size.
   uint64   min_object_bytes         = 8;
+  uint64   object_limit_bytes       = 9;   // As in TierCapacity
 }
 
 // One page slot inside one of a node's DRAM/HBM buffers.  Carried by the

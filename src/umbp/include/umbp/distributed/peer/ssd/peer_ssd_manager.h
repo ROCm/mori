@@ -143,6 +143,12 @@ class PeerSsdManager {
   // Forwards to the tier: see TierBackend::SetRetiredFileHook.
   void SetRetiredFileHook(std::function<void(int fd)> on_close, std::chrono::milliseconds grace);
   TierSpaceStats SpaceStats() const { return backend_ ? backend_->SpaceStats() : TierSpaceStats{}; }
+  // Forwards to the tier: see TierBackend::ContiguousNeedBytes.
+  uint64_t ContiguousNeedBytes() const { return backend_ ? backend_->ContiguousNeedBytes() : 0; }
+  // Forwards to the tier: see TierBackend::LargestPlaceableBytes.
+  uint64_t LargestPlaceableBytes() const {
+    return backend_ ? backend_->LargestPlaceableBytes() : 0;
+  }
 
   // Distributed Clear: drop the logical owned-location map + undrained events,
   // then delete the physical SSD bytes (a user Clear means the cache is no

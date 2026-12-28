@@ -83,7 +83,7 @@ AllgatherSdma<T>::AllgatherSdma(int myPe, int npes, size_t input_buffer_size,
     throw std::runtime_error("Failed to allocate flags memory");
   }
   flags_.reset(static_cast<uint64_t*>(flags));
-  memset(flags_.get(), 0, flagsSize);
+  ZeroDevice(flags_.get(), flagsSize);
   flagsObj_ = shmem::ShmemQueryMemObjPtr(flags_.get());
   if (!flagsObj_.IsValid()) {
     throw std::runtime_error("Failed to get valid flags memory object");
@@ -97,7 +97,7 @@ AllgatherSdma<T>::AllgatherSdma(int myPe, int npes, size_t input_buffer_size,
     throw std::runtime_error("Failed to allocate generation counter");
   }
   gen_.reset(static_cast<uint64_t*>(gen));
-  memset(gen_.get(), 0, kGenCounterBytes);
+  ZeroDevice(gen_.get(), kGenCounterBytes);
 
   // 2. Allocate input transit buffer
   input_transit_buffer_ = shmem::ShmemMalloc(input_transit_buffer_size_);
@@ -619,10 +619,10 @@ void AllgatherSdma<T>::resetFlags() {
   // every peer already above it and skip the wait entirely.
   if (flags_) {
     size_t flagsSize = npes_ * sizeof(uint64_t);
-    memset(flags_.get(), 0, flagsSize);
+    ZeroDevice(flags_.get(), flagsSize);
   }
   if (gen_) {
-    memset(gen_.get(), 0, kGenCounterBytes);
+    ZeroDevice(gen_.get(), kGenCounterBytes);
   }
 }
 

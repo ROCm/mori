@@ -63,7 +63,10 @@ only ever showed up on ``--quant ptpc``.
 
 The staging stores are made by every block, and the copy engine reads them, so
 on the fused path every block must publish its own before its chunk can be
-elected: ``wait_barrier(0)`` then a system fence from one wave (see the tail).
+elected. By default the stores are write-through (``sc0|sc1``) and the tail's
+``wait_barrier(0)`` is the whole publication: it waits for them to reach memory,
+where the copy engine reads. ``peer_uncached=False`` stores them cached, and then
+``fence`` has to write them back (``compile_fused_gemm_a2a``).
 
 The LSA transports (C stored straight into the peers, or a copy kernel doing
 so after the GEMM) were measured and removed: they lose to the copy engines on
@@ -86,7 +89,7 @@ import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
 
 from mori.cco.device.flydsl.buffer import create_buffer_resource_from_addr
-from mori.cco.device.fusion import MAX_PLAN_CHUNKS
+from mori.cco.device.fusion import MAX_PLAN_CHUNKS, PRODUCER_FENCES
 from ..gemm_ar._compat import (
     wave_uniform_i64,
 )
@@ -137,11 +140,23 @@ class _A2aPeerStoreC(_PermlaneStoreC):
     ``elem_base`` is 0, unlike ``gemm_ar``'s peer store: there the peer
     descriptor covers the whole ``[M, N]`` and the base rebases onto the
     destination's row slice, whereas here the descriptor *is* the slab.
+
+    ``peer_uncached`` stores with ``sc0|sc1`` (write-through) instead of the
+    class's cached policy: the fused path's publication (``compile_fused_gemm_a2a``).
     """
 
-    def __init__(self, *args, dest_col_base=None, b_scale=None, n=None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        dest_col_base=None,
+        b_scale=None,
+        n=None,
+        peer_uncached=False,
+        **kwargs,
+    ):
         super().__init__(*args, elem_base=fx.Int32(0), **kwargs)
         self._dest_col_base = dest_col_base
+        self._peer_uncached = peer_uncached
         # See the module docstring: the inherited descriptor was sized from
         # c_cols, which is shard_n here, and B's per-channel scale is indexed by
         # the global column. Rebuild it at the full width. Only ptpc reads it.
@@ -249,6 +264,8 @@ def compile_fused_gemm_a2a(
     war_credit: bool = True,
     ctr_order: str = "monotonic",
     sched_off: int = 0,
+    fence: str = "none",
+    peer_uncached: bool = True,
 ):
     """The GEMM with its C staged per destination and pushed by the copy engines.
 
@@ -259,6 +276,20 @@ def compile_fused_gemm_a2a(
     ``ctr_order`` is the memory ordering of the chunk counter's increment (fused
     path; see the epilogue). ``acq_rel`` was the ordering before ``monotonic``
     and is kept for comparison.
+
+    ``peer_uncached`` and ``fence`` are the fused path's publication: how the
+    staged C reaches the copy engine before a chunk's put. The default stores C
+    with ``sc0|sc1`` (write-through) and fences nothing, as hipBLASLt's fused
+    GemmA2A does: the tail's ``s_waitcnt vmcnt(0)`` has then already waited for
+    the stores to reach memory, where the copy engine reads them.
+    ``peer_uncached=False, fence="leader"`` is the publication before it: cached
+    stores and thread 0's system fence on every tile, which on gfx950 writes
+    back and invalidates the XCD's L2 (``buffer_wbl2`` + ``buffer_inv``) each
+    time; ``fence`` takes ``cco_fusion_gemm_a2a_tile_done``'s other values
+    (``PRODUCER_FENCES``) too. Cached stores with ``fence="none"`` are correct
+    only on an uncached window (``AllocatedMemory.uncached``), and the
+    ``copy`` staging store cannot be write-through. ``fuse=False`` ignores both:
+    its scatter kernel publishes the staged C itself.
 
     ``sched_off`` is the byte offset in this rank's window of a host-built tile
     schedule (``layout.boundary_schedule``): block ``b`` computes the tile in
@@ -278,12 +309,12 @@ def compile_fused_gemm_a2a(
     because the shared ``StoreC`` builds a descriptor from it -- and a cross-rank
     barrier still has to follow the launch before ``recv`` may be read.
 
-    ``emit_put=False`` runs the whole epilogue -- the release fence, the
-    completion counter, the submit lock -- and simply does not post. The result
-    is wrong by construction and it exists only to price the bookkeeping
-    separately from the transfer, which matters because at M=16384 this path is
-    26% *slower* than its own split baseline and a transfer that is genuinely
-    overlapped cannot do that.
+    ``emit_put=False`` runs the whole epilogue -- the publication (with
+    ``fence``, if any), the completion counter, the submit lock -- and simply
+    does not post. The result is wrong by construction and it exists only to
+    price the bookkeeping separately from the transfer, which matters because at
+    M=16384 this path is 26% *slower* than its own split baseline and a transfer
+    that is genuinely overlapped cannot do that.
 
     ``rotated`` walks the destinations round-robin, offset by ``rank``, instead
     of finishing destination 0's columns before starting 1's. Linear order makes
@@ -304,6 +335,15 @@ def compile_fused_gemm_a2a(
         raise ValueError(f"quant must be ptpc, blockscale or mxfp8, got {quant!r}")
     if ctr_order not in ("monotonic", "acq_rel"):
         raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
+    if fence not in PRODUCER_FENCES:
+        raise ValueError(
+            f"fence must be one of {tuple(PRODUCER_FENCES)}, got {fence!r}"
+        )
+    if fuse and peer_uncached and staging_store == "copy":
+        raise ValueError(
+            "staging_store='copy' stores through the C tensor, which cannot be "
+            "write-through: pass peer_uncached=False and a fence"
+        )
     if (BLOCK_M, BLOCK_N) != (cfg.block_m, cfg.block_n):
         raise ValueError(
             f"tile ({BLOCK_M}, {BLOCK_N}) disagrees with the config's "
@@ -405,6 +445,10 @@ def compile_fused_gemm_a2a(
     a_lds_size = LDS_BLOCK_M * BLOCK_K
     b_lds_size = LDS_BLOCK_N * BLOCK_K
 
+    # The fused path's publication in the name: write-through (U) or cached (C)
+    # staged C, then the fence's initial.
+    write_through = bool(fuse and peer_uncached)
+    publication = f"_{'U' if write_through else 'C'}{fence[0]}" if fuse else ""
     _kname = (
         f"mori_a2a_{'sdma' if fuse else 'stage'}_8w_"
         f"{BLOCK_M}x{BLOCK_N}x{BLOCK_K}_k{K}_"
@@ -416,6 +460,7 @@ def compile_fused_gemm_a2a(
         f"{'p' if emit_put else 'x'}"
         f"{'_ts' if stamp_off else ''}{'' if credit or not fuse else '_nc'}"
         f"{'_ar' if fuse and ctr_order == 'acq_rel' else ''}"
+        f"{publication}"
         f"{f'_sc{sched_off}' if sched_off else ''}_r{rank}"
     )
 
@@ -641,6 +686,7 @@ def compile_fused_gemm_a2a(
                 dest_col_base=dest_blk * fx.Int32(shard_n),
                 b_scale=B_scale,
                 n=N,
+                peer_uncached=write_through,
             )
 
         # Bound unconditionally: the kernel body is re-parsed by FlyDSL's AST
@@ -922,6 +968,7 @@ def compile_fused_gemm_a2a(
                 stamp_off=stamp_off,
                 stamp_grid=stamp_grid,
                 stamp_chunk0=stamp_chunk0,
+                fence=PRODUCER_FENCES[fence],
             )
         else:
             # The staging GEMM: retire this block's stores and agree block-wide

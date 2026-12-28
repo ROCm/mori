@@ -19,8 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-#include <google/protobuf/struct.pb.h>
-#include <google/protobuf/util/json_util.h>
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <sys/mman.h>
@@ -39,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "pool_rules_test_utils.h"
 #include "umbp/local/host_mem_allocator.h"
 #include "umbp/standalone/ipc.h"
 #include "umbp/standalone/standalone_server.h"
@@ -47,6 +46,8 @@
 
 namespace mori::umbp {
 namespace {
+
+using test::ClassNumber;
 
 TEST(StandaloneShmIpcTest, AnonymousShmRegistryLookupMapsSameMemory) {
   HostMemAllocator allocator;
@@ -228,28 +229,55 @@ TEST(StandaloneShmIpcTest, GpuRegistrationRejectsSsdBackedServer) {
   std::filesystem::remove_all(ssd_path);
 }
 
+class ScopedStandaloneServer {
+ public:
+  explicit ScopedStandaloneServer(const std::string& name, size_t capacity = 1 << 20)
+      : config_(MakeConfig(name, capacity)),
+        server_(config_, config_.standalone_process->address) {}
+
+  bool Start() {
+    if (!server_.Start()) return false;
+    thread_ = std::thread([this] { server_.Run(); });
+    return true;
+  }
+
+  ~ScopedStandaloneServer() {
+    server_.Shutdown();
+    if (thread_.joinable()) thread_.join();
+    // Shutdown can retain resources while L1 copies are pending.
+    unlink(standalone::UnixPathFromGrpcAddress(server_.address()).c_str());
+    unlink(standalone::DeriveFdSocketPath(server_.address()).c_str());
+  }
+
+  auto Connect() const { return CreateUMBPClient(config_); }
+
+  auto NewStub() const {
+    return ::umbp::UMBPStandalone::NewStub(
+        grpc::CreateChannel(server_.address(), grpc::InsecureChannelCredentials()));
+  }
+
+ private:
+  static UMBPConfig MakeConfig(const std::string& name, size_t capacity) {
+    UMBPConfig config;
+    config.dram.capacity_bytes = capacity;
+    config.ssd.enabled = false;
+    auto& process = config.standalone_process.emplace();
+    process.address =
+        "unix:///tmp/umbp_standalone_" + name + "_" + std::to_string(getpid()) + ".grpc.sock";
+    process.startup_timeout_ms = 5000;
+    return config;
+  }
+
+  UMBPConfig config_;
+  standalone::StandaloneServer server_;
+  std::thread thread_;
+};
+
 TEST(StandaloneShmIpcTest, WorkerRegistrationUsesNonZeroOffsetsAndCanReregister) {
-  const std::string address =
-      "unix:///tmp/umbp_standalone_e2e_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig server_cfg;
-  server_cfg.dram.capacity_bytes = 1 << 20;
-  server_cfg.ssd.enabled = false;
-  UMBPStandaloneProcessConfig sp_cfg;
-  sp_cfg.address = address;
-  sp_cfg.startup_timeout_ms = 5000;
-  server_cfg.standalone_process = sp_cfg;
-
-  standalone::StandaloneServer server(server_cfg, address);
+  ScopedStandaloneServer server("e2e");
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
 
-  UMBPConfig client_cfg = server_cfg;
-  auto client = CreateUMBPClient(client_cfg);
+  auto client = server.Connect();
   ASSERT_EQ(client->GetDeploymentMode(), UMBPDeploymentMode::StandaloneProcess);
   // The server's backend is a DistributedClient with no master -- there is no
   // Local backend any more, and an embedded deployment is not a separate mode.
@@ -283,34 +311,13 @@ TEST(StandaloneShmIpcTest, WorkerRegistrationUsesNonZeroOffsetsAndCanReregister)
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
   client->Close();
   allocator.Free(handle);
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
 TEST(StandaloneShmIpcTest, WorkerRegistrationResolvesAcrossMultipleRegions) {
-  const std::string address =
-      "unix:///tmp/umbp_standalone_multiregion_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig server_cfg;
-  server_cfg.dram.capacity_bytes = 1 << 20;
-  server_cfg.ssd.enabled = false;
-  UMBPStandaloneProcessConfig sp_cfg;
-  sp_cfg.address = address;
-  sp_cfg.startup_timeout_ms = 5000;
-  server_cfg.standalone_process = sp_cfg;
-
-  standalone::StandaloneServer server(server_cfg, address);
+  ScopedStandaloneServer server("multiregion");
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
 
-  UMBPConfig client_cfg = server_cfg;
-  auto client = CreateUMBPClient(client_cfg);
+  auto client = server.Connect();
   ASSERT_EQ(client->GetDeploymentMode(), UMBPDeploymentMode::StandaloneProcess);
 
   // Two distinct, non-contiguous host shm regions from one client, mirroring a
@@ -392,8 +399,7 @@ TEST(StandaloneShmIpcTest, WorkerRegistrationResolvesAcrossMultipleRegions) {
   }
 
   // Malformed flattened range arrays are rejected before address resolution.
-  auto raw_stub = ::umbp::UMBPStandalone::NewStub(
-      grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
+  auto raw_stub = server.NewStub();
   grpc::ClientContext malformed_context;
   ::umbp::BatchRangeDataRequest malformed_request;
   malformed_request.add_keys("malformed");
@@ -420,10 +426,6 @@ TEST(StandaloneShmIpcTest, WorkerRegistrationResolvesAcrossMultipleRegions) {
   allocator.Free(region_a);
   allocator.Free(region_b);
   allocator.Free(unregistered);
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
 TEST(StandaloneShmIpcTest, DeregistrationCannotUnmapAnInFlightDataOperation) {
@@ -552,24 +554,8 @@ TEST(StandaloneShmIpcTest, DeregistrationCannotUnmapAnInFlightDataOperation) {
 TEST(StandaloneShmIpcTest, WritersCompleteUnderContinuousReaderLoad) {
   constexpr int kReaderCount = 8;
   constexpr size_t kValueSize = 2ULL << 20;
-  const std::string address =
-      "unix:///tmp/umbp_standalone_writer_liveness_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig config;
-  config.dram.capacity_bytes = 8 * kValueSize;
-  config.ssd.enabled = false;
-  UMBPStandaloneProcessConfig standalone_config;
-  standalone_config.address = address;
-  standalone_config.startup_timeout_ms = 5000;
-  config.standalone_process = standalone_config;
-
-  standalone::StandaloneServer server(config, address);
+  ScopedStandaloneServer server("writer_liveness", 8 * kValueSize);
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
 
   HostMemAllocator allocator;
   HostBufferOptions options;
@@ -583,7 +569,7 @@ TEST(StandaloneShmIpcTest, WritersCompleteUnderContinuousReaderLoad) {
   for (int i = 0; i < kReaderCount; ++i) {
     reader_buffers.push_back(allocator.Alloc(kValueSize, options));
     ASSERT_TRUE(reader_buffers.back().valid());
-    auto client = CreateUMBPClient(config);
+    auto client = server.Connect();
     ASSERT_TRUE(client->RegisterMemory(reinterpret_cast<uintptr_t>(reader_buffers.back().ptr),
                                        reader_buffers.back().mapped_size));
     readers.push_back(std::move(client));
@@ -591,7 +577,7 @@ TEST(StandaloneShmIpcTest, WritersCompleteUnderContinuousReaderLoad) {
 
   HostBufferHandle writer_buffer = allocator.Alloc(2 * kValueSize, options);
   ASSERT_TRUE(writer_buffer.valid());
-  auto writer = CreateUMBPClient(config);
+  auto writer = server.Connect();
   ASSERT_TRUE(writer->RegisterMemory(reinterpret_cast<uintptr_t>(writer_buffer.ptr),
                                      writer_buffer.mapped_size));
   auto* writer_bytes = static_cast<unsigned char*>(writer_buffer.ptr);
@@ -659,11 +645,6 @@ TEST(StandaloneShmIpcTest, WritersCompleteUnderContinuousReaderLoad) {
   writer->DeregisterMemory(reinterpret_cast<uintptr_t>(writer_buffer.ptr));
   writer->Close();
   allocator.Free(writer_buffer);
-
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
 TEST(StandaloneShmIpcTest, ShutdownDoesNotHangOnHalfOpenFdConnection) {
@@ -711,33 +692,12 @@ TEST(StandaloneShmIpcTest, ShutdownDoesNotHangOnHalfOpenFdConnection) {
   unlink(fd_path.c_str());
 }
 
-// A layer-wise reader asks about one key set once per layer group, changing
-// only which bytes it wants. The keys are then the one part of the request that
-// is worth not sending again -- and the handle that stands in for them has to
-// be an optimisation only: never able to name the wrong list, and never able to
-// turn a readable batch into a failure just because the server forgot it.
+// If the server forgets a handle, retry with the original keys. Never read a different key set.
 TEST(StandaloneShmIpcTest, RangedGetKeyHandleReplacesTheKeysAndFailsSafe) {
-  const std::string address =
-      "unix:///tmp/umbp_standalone_keyhandle_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig server_cfg;
-  server_cfg.dram.capacity_bytes = 1 << 20;
-  server_cfg.ssd.enabled = false;
-  UMBPStandaloneProcessConfig sp_cfg;
-  sp_cfg.address = address;
-  sp_cfg.startup_timeout_ms = 5000;
-  server_cfg.standalone_process = sp_cfg;
-
-  standalone::StandaloneServer server(server_cfg, address);
+  ScopedStandaloneServer server("keyhandle");
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
 
-  UMBPConfig client_cfg = server_cfg;
-  auto client = CreateUMBPClient(client_cfg);
+  auto client = server.Connect();
   ASSERT_EQ(client->GetDeploymentMode(), UMBPDeploymentMode::StandaloneProcess);
 
   HostMemAllocator allocator;
@@ -766,9 +726,7 @@ TEST(StandaloneShmIpcTest, RangedGetKeyHandleReplacesTheKeysAndFailsSafe) {
   }
   ASSERT_EQ(client->BatchPut(keys, srcs, put_sizes), std::vector<bool>(kKeys, true));
 
-  // Read the same key set twice, each pass asking for the other half. The
-  // second pass is the one that rides on a handle; both must land the bytes
-  // the object actually holds.
+  // The second pass reuses the handle for a different range.
   for (size_t pass = 0; pass < 2; ++pass) {
     const size_t object_offset = pass * kHalf;
     std::vector<std::vector<uintptr_t>> dsts(kKeys);
@@ -823,8 +781,7 @@ TEST(StandaloneShmIpcTest, RangedGetKeyHandleReplacesTheKeysAndFailsSafe) {
   // itself and to offer one the client would never construct. This stub has
   // registered no memory of its own, so no bytes move for it -- what it can
   // observe is how the handle table answers, which is the point.
-  auto raw_stub = ::umbp::UMBPStandalone::NewStub(
-      grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
+  auto raw_stub = server.NewStub();
   const auto build = [&](::umbp::BatchRangeDataRequest* req, size_t key_count) {
     req->set_client_id("raw-wire-client");
     for (size_t k = 0; k < key_count; ++k) {
@@ -926,49 +883,16 @@ TEST(StandaloneShmIpcTest, RangedGetKeyHandleReplacesTheKeysAndFailsSafe) {
 
   client->Close();
   allocator.Free(region);
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
-// A reader does not hold one key set: it chunks a pool's keys to fit a range
-// budget and walks the chunks in order, once per layer group, so the sets come
-// round as a cycle. This mints a cycle far longer than the eight the table used
-// to hold and then asks for every one of them back.
-//
-// It is a guard against both halves of that regression. A small capacity fails
-// it outright. An LRU of any capacity below the cycle fails it in the specific
-// way that matters -- the eviction lands on the set that comes round next, so
-// the hit rate is 0 rather than reduced -- which is why the sets are asked for
-// in the same order they were minted rather than in reverse.
+// Replaying in creation order makes an undersized LRU evict the next handle on every miss.
 TEST(StandaloneShmIpcTest, RangedGetKeyHandlesSurviveALongerCycleThanTheOldCapacity) {
-  const std::string address =
-      "unix:///tmp/umbp_standalone_keycycle_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig server_cfg;
-  server_cfg.dram.capacity_bytes = 1 << 20;
-  server_cfg.ssd.enabled = false;
-  UMBPStandaloneProcessConfig sp_cfg;
-  sp_cfg.address = address;
-  sp_cfg.startup_timeout_ms = 5000;
-  server_cfg.standalone_process = sp_cfg;
-
-  standalone::StandaloneServer server(server_cfg, address);
+  ScopedStandaloneServer server("keycycle");
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
 
-  auto raw_stub = ::umbp::UMBPStandalone::NewStub(
-      grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
+  auto raw_stub = server.NewStub();
 
-  // Comfortably past the old capacity of eight, and inside the current one, so
-  // the assertion is "every set survived" rather than a rate to be tuned. No
-  // memory is registered for this stub, so no bytes move; what is under test is
-  // which key list the handle stands for.
+  // This stub registers no memory because the test only checks handle identity.
   constexpr size_t kCycle = 40;
   constexpr size_t kKeysPerSet = 2;
   const auto build = [&](::umbp::BatchRangeDataRequest* req) {
@@ -1010,55 +934,20 @@ TEST(StandaloneShmIpcTest, RangedGetKeyHandlesSurviveALongerCycleThanTheOldCapac
     EXPECT_FALSE(resp.key_handle_unknown()) << "set " << set << " was dropped from the table";
     EXPECT_EQ(resp.ok_size(), static_cast<int>(kKeysPerSet)) << "set " << set;
   }
-
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
-// Turning the handles off has to turn off what they cost the server too.
-//
-// The client keeps none when UMBP_KEY_HANDLE_SLOTS=0, but it used to send a
-// fingerprint anyway, and a fingerprint is precisely the server's instruction
-// to remember the key set. The result was a table filled to capacity on behalf
-// of a client that would never name any of it -- the switch turned off the
-// cache and left the bill.
-//
-// The handle counter is what makes this observable without reaching into the
-// server: handles are issued from 1 and never reused, so if the client's whole
-// run minted nothing, the first handle a raw stub can get is still 1.
-//
-// Self-gating on the variable it is about: an assertion at slots=0, and stated
-// as skipped otherwise, because the slot count is read once per process and a
-// test cannot change it for a client another test already built.
+// With UMBP_KEY_HANDLE_SLOTS=0 the client must send no fingerprints.
+// The first handle minted for a raw request must therefore still be 1.
 TEST(StandaloneShmIpcTest, DisablingKeyHandlesAlsoStopsTheServerRemembering) {
   const char* raw_slots = std::getenv("UMBP_KEY_HANDLE_SLOTS");
   if (raw_slots == nullptr || std::string(raw_slots) != "0") {
     GTEST_SKIP() << "run with UMBP_KEY_HANDLE_SLOTS=0 to exercise the off path";
   }
 
-  const std::string address =
-      "unix:///tmp/umbp_standalone_noslots_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig server_cfg;
-  server_cfg.dram.capacity_bytes = 1 << 20;
-  server_cfg.ssd.enabled = false;
-  UMBPStandaloneProcessConfig sp_cfg;
-  sp_cfg.address = address;
-  sp_cfg.startup_timeout_ms = 5000;
-  server_cfg.standalone_process = sp_cfg;
-
-  standalone::StandaloneServer server(server_cfg, address);
+  ScopedStandaloneServer server("noslots");
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
 
-  UMBPConfig client_cfg = server_cfg;
-  auto client = CreateUMBPClient(client_cfg);
+  auto client = server.Connect();
   ASSERT_EQ(client->GetDeploymentMode(), UMBPDeploymentMode::StandaloneProcess);
 
   HostMemAllocator allocator;
@@ -1084,11 +973,7 @@ TEST(StandaloneShmIpcTest, DisablingKeyHandlesAlsoStopsTheServerRemembering) {
   }
   ASSERT_EQ(client->BatchPut(keys, srcs, put_sizes), std::vector<bool>(kKeys, true));
 
-  // Several passes over the same set: with handles on this is exactly the
-  // shape that mints one and then rides it, so it is the shape that would
-  // leave something behind if the switch were only half a switch. The bytes
-  // still have to arrive -- turning the mechanism off must not cost
-  // correctness.
+  // Repeated requests would normally create and reuse a handle.
   for (size_t pass = 0; pass < 3; ++pass) {
     std::vector<std::vector<uintptr_t>> dsts(kKeys);
     for (size_t k = 0; k < kKeys; ++k) {
@@ -1111,8 +996,7 @@ TEST(StandaloneShmIpcTest, DisablingKeyHandlesAlsoStopsTheServerRemembering) {
 
   // Nothing the client did should have consumed a handle, so the first one the
   // server ever hands out is still the first one.
-  auto raw_stub = ::umbp::UMBPStandalone::NewStub(
-      grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
+  auto raw_stub = server.NewStub();
   {
     ::umbp::BatchRangeDataRequest req;
     req.set_client_id("raw-wire-client");
@@ -1134,34 +1018,14 @@ TEST(StandaloneShmIpcTest, DisablingKeyHandlesAlsoStopsTheServerRemembering) {
 
   client->Close();
   allocator.Free(region);
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
 // The recency hint crosses the process boundary and reaches the server's
 // paged medium, whose order an embedded deployment tracks for local eviction.
 TEST(StandaloneShmIpcTest, BatchTouchCountsTheKeysTheServerHolds) {
-  const std::string address =
-      "unix:///tmp/umbp_standalone_touch_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig server_cfg;
-  server_cfg.dram.capacity_bytes = 1 << 20;
-  server_cfg.ssd.enabled = false;
-  UMBPStandaloneProcessConfig sp_cfg;
-  sp_cfg.address = address;
-  sp_cfg.startup_timeout_ms = 5000;
-  server_cfg.standalone_process = sp_cfg;
-
-  standalone::StandaloneServer server(server_cfg, address);
+  ScopedStandaloneServer server("touch");
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
-  auto client = CreateUMBPClient(server_cfg);
+  auto client = server.Connect();
 
   HostMemAllocator allocator;
   HostBufferOptions opts;
@@ -1183,34 +1047,12 @@ TEST(StandaloneShmIpcTest, BatchTouchCountsTheKeysTheServerHolds) {
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
   client->Close();
   allocator.Free(handle);
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
-// The removal crosses the process boundary and drops the server's copy, so
-// the key is free for a new object.
 TEST(StandaloneShmIpcTest, BatchRemoveDropsTheKeysTheServerHolds) {
-  const std::string address =
-      "unix:///tmp/umbp_standalone_remove_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig server_cfg;
-  server_cfg.dram.capacity_bytes = 1 << 20;
-  server_cfg.ssd.enabled = false;
-  UMBPStandaloneProcessConfig sp_cfg;
-  sp_cfg.address = address;
-  sp_cfg.startup_timeout_ms = 5000;
-  server_cfg.standalone_process = sp_cfg;
-
-  standalone::StandaloneServer server(server_cfg, address);
+  ScopedStandaloneServer server("remove");
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
-  auto client = CreateUMBPClient(server_cfg);
+  auto client = server.Connect();
 
   HostMemAllocator allocator;
   HostBufferOptions opts;
@@ -1225,7 +1067,6 @@ TEST(StandaloneShmIpcTest, BatchRemoveDropsTheKeysTheServerHolds) {
   ASSERT_TRUE(client->Put("remove-b", reinterpret_cast<uintptr_t>(bytes + 32), 32));
   ASSERT_TRUE(client->Put("remove-kept", reinterpret_cast<uintptr_t>(bytes + 64), 32));
 
-  // Named twice, a key is freed once; a missing key frees nothing.
   EXPECT_EQ(client->BatchRemove({"remove-a", "remove-missing", "remove-b", "remove-a"}), 2u);
   EXPECT_EQ(client->BatchRemove({}), 0u);
   EXPECT_EQ(client->BatchExists({"remove-a", "remove-b", "remove-kept"}),
@@ -1241,32 +1082,12 @@ TEST(StandaloneShmIpcTest, BatchRemoveDropsTheKeysTheServerHolds) {
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
   client->Close();
   allocator.Free(handle);
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
 TEST(StandaloneShmIpcTest, PoolRulesReachTheServerThroughTheClient) {
-  const std::string address =
-      "unix:///tmp/umbp_standalone_rules_" + std::to_string(getpid()) + ".grpc.sock";
-  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
-  const std::string fd_path = standalone::DeriveFdSocketPath(address);
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
-
-  UMBPConfig server_cfg;
-  server_cfg.dram.capacity_bytes = 1 << 20;
-  server_cfg.ssd.enabled = false;
-  UMBPStandaloneProcessConfig sp_cfg;
-  sp_cfg.address = address;
-  sp_cfg.startup_timeout_ms = 5000;
-  server_cfg.standalone_process = sp_cfg;
-
-  standalone::StandaloneServer server(server_cfg, address);
+  ScopedStandaloneServer server("rules");
   ASSERT_TRUE(server.Start());
-  std::thread server_thread([&]() { server.Run(); });
-  auto client = CreateUMBPClient(server_cfg);
+  auto client = server.Connect();
 
   HostMemAllocator allocator;
   HostBufferOptions opts;
@@ -1315,27 +1136,13 @@ TEST(StandaloneShmIpcTest, PoolRulesReachTheServerThroughTheClient) {
   EXPECT_EQ(client->BatchExists({"b0", "b1", "d0", "d1", "r0", "r1", "m0", "m1"}),
             (std::vector<bool>{false, true, true, true, false, true, false, false}));
 
-  const auto class_number = [](const std::string& json, const std::string& tag,
-                               const std::string& field) -> double {
-    google::protobuf::Struct root;
-    if (!google::protobuf::util::JsonStringToMessage(json, &root).ok()) return -1;
-    const google::protobuf::Struct* node = &root;
-    for (const std::string& name :
-         {std::string("pools"), std::string("state"), std::string("classes"), tag}) {
-      auto it = node->fields().find(name);
-      if (it == node->fields().end()) return -1;
-      node = &it->second.struct_value();
-    }
-    auto it = node->fields().find(field);
-    return it == node->fields().end() ? -1 : it->second.number_value();
-  };
   std::string state = client->GetPoolRulesState();
   EXPECT_NE(state.find("\"policy\":\"test\""), std::string::npos) << state;
-  EXPECT_EQ(class_number(state, "7", "declined"), 3) << state;
-  EXPECT_EQ(class_number(state, "7", "admitted"), 0) << state;
-  EXPECT_EQ(class_number(state, "1", "admitted"), 1) << state;
-  EXPECT_EQ(class_number(state, "2", "admitted"), 3) << state;
-  EXPECT_EQ(class_number(state, "3", "admitted"), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "7", {"declined"}), 3) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "7", {"admitted"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"admitted"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "2", {"admitted"}), 3) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "3", {"admitted"}), 1) << state;
 
   // Re-tagging reaches the server: stored keys with a class change it, the
   // key stored without one and the key that is not stored do not.
@@ -1347,7 +1154,7 @@ TEST(StandaloneShmIpcTest, PoolRulesReachTheServerThroughTheClient) {
   EXPECT_TRUE(client->Exists("kept")) << "a table change must not touch stored keys";
   state = client->GetPoolRulesState();
   EXPECT_NE(state.find("\"version\":2"), std::string::npos) << state;
-  EXPECT_EQ(class_number(state, "7", "admitted"), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "7", {"admitted"}), 1) << state;
 
   // The eviction watermarks are replaced through the same server, and the
   // state shows the pair in force.
@@ -1398,10 +1205,6 @@ TEST(StandaloneShmIpcTest, PoolRulesReachTheServerThroughTheClient) {
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
   client->Close();
   allocator.Free(handle);
-  server.Shutdown();
-  server_thread.join();
-  unlink(grpc_path.c_str());
-  unlink(fd_path.c_str());
 }
 
 }  // namespace

@@ -561,11 +561,17 @@ def case_changing_data(op, rank, world, m, n, k, calls):
     _emit(rank, case="changing_data", **out)
 
 
-#: counter_wrap's shapes at TP4 mxfp8 (BLOCK_M 256, the default schedule): 8 and 3
-#: chunks, which pipe_groups=3 runs in 2 and 3 groups, and 1 chunk, which the
-#: case keeps on the default sequence.
-WRAP_MS = (8192, 3072, 1024)
-WRAP_DEFAULT_M = 1024
+#: counter_wrap's shapes (mxfp8, BLOCK_M 256, the default schedule), as row bands
+#: per destination: 8 and 3 chunks, which pipe_groups=3 runs in 2 and 3 groups,
+#: and 1 chunk, which the case keeps on the default sequence. M is the bands times
+#: world_size * 256: 8192, 3072 and 1024 at 4 ranks, 16384, 6144 and 2048 at 8.
+WRAP_BANDS = (8, 3, 1)
+
+
+def _wrap_ms(world: int) -> tuple[int, ...]:
+    return tuple(bands * world * 256 for bands in WRAP_BANDS)
+
+
 WRAP_PIPE_GROUPS = 3
 #: Rounds per pass; a round calls every M twice, eagerly and by graph replay.
 WRAP_ROUNDS = 40
@@ -754,20 +760,22 @@ def case_counter_wrap(comm, rank, world, n, k):
     from mori.ops.gemm_ar.kernels_sdma import build_sdma_phases
 
     fails, worst = [], 0.0
+    wrap_ms = _wrap_ms(world)
+    wrap_default_m = wrap_ms[-1]
     with GemmAllReduceOp(
         comm,
         n=n,
         k=k,
-        m_max=max(WRAP_MS),
+        m_max=max(wrap_ms),
         quant="mxfp8",
         pipe_groups=WRAP_PIPE_GROUPS,
     ) as op:
         groups_for = op._pipe_groups_for
         op._pipe_groups_for = lambda cfg, plan: (
-            0 if plan.m_pad == WRAP_DEFAULT_M else groups_for(cfg, plan)
+            0 if plan.m_pad == wrap_default_m else groups_for(cfg, plan)
         )
         calls, flips, outs, fresh, groups = {}, {}, {}, {}, {}
-        for m in WRAP_MS:
+        for m in wrap_ms:
             a, b, ea, eb = _mxfp8_operands(rank, m, n, k)
             bp = preshuffle_b(b)
             sa, sb = preshuffle_a_scale(ea), eb.t().reshape(-1).contiguous()
@@ -787,11 +795,11 @@ def case_counter_wrap(comm, rank, world, n, k):
             flip()
             worst = max(worst, _rel_l2(fresh[m][1], ref), _rel_l2(fresh[m][-1], -ref))
             groups[m] = op._pipe_groups_for(op._make_cfg(m), op._row_plan(m))
-        graphs = {m: _capture(calls[m]) for m in WRAP_MS}
-        ctl, slots = _control(op, WRAP_MS[0]), _sdma_signal_slots(op)
+        graphs = {m: _capture(calls[m]) for m in wrap_ms}
+        ctl, slots = _control(op, wrap_ms[0]), _sdma_signal_slots(op)
         _check_zero(ctl, "fresh op", fails)
 
-        sign = dict.fromkeys(WRAP_MS, 1)
+        sign = dict.fromkeys(wrap_ms, 1)
         expect = {}
 
         def one(m, how, graphs=None) -> bool:
@@ -808,9 +816,9 @@ def case_counter_wrap(comm, rank, world, n, k):
             return torch.equal(outs[m], fresh[m][sign[m]])
 
         def run(label, rounds, graphs):
-            bad = dict.fromkeys(WRAP_MS, 0)
+            bad = dict.fromkeys(wrap_ms, 0)
             for i in range(rounds):
-                for m in WRAP_MS:
+                for m in wrap_ms:
                     for how in ("eager", "graph"):
                         if not one(m, how, graphs):
                             if not bad[m]:
@@ -839,12 +847,12 @@ def case_counter_wrap(comm, rank, world, n, k):
         _preset(ctl, slots, rank, value, start=behind)
         expect.update(flag=value, start=behind, end=value, consumed=value)
         label = "start row behind"
-        for m in (WRAP_MS[0], WRAP_DEFAULT_M):
+        for m in (wrap_ms[0], wrap_default_m):
             if not one(m, "eager"):
                 fails.append(f"{label}: M={m} differs from the fresh op's output")
             _check_counters(ctl, slots, rank, f"{label}, after M={m}", expect, fails)
 
-        for m in WRAP_MS:
+        for m in wrap_ms:
             if groups[m]:
                 key = op._row_plan(m)
                 plan = op._compiled(m)
@@ -860,7 +868,7 @@ def case_counter_wrap(comm, rank, world, n, k):
                     tail=tuple(PinnedLaunch(parts[p]) for p in parts[op._FUSED_ORDER]),
                 )
         kick_graphs = {}
-        for m in WRAP_MS:
+        for m in wrap_ms:
             kick_graphs[m] = _capture(calls[m])
             _advance(expect, groups[m])  # the warm call
         run("kick on every poll", WRAP_KICK_ROUNDS, kick_graphs)
@@ -939,7 +947,7 @@ def main() -> int:
         # The cases carry their own shapes; the command line has none.
         m_max = max(max(kw.get("m", 0), kw.get("m_large", 0)) for _, kw in ALL_CASES)
     elif args.case == "counter_wrap":
-        m_max = max(WRAP_MS)
+        m_max = max(_wrap_ms(world))
     else:
         m_max = max(args.m, args.m_large, args.m_small)
     vmm = 2 * GemmAllReduceOp.window_bytes_for(world, m_max=m_max, n=args.n) + (

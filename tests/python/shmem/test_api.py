@@ -229,6 +229,22 @@ def _ipc_export_frees_memory():
     return before - torch.cuda.mem_get_info()[0] < size // 2
 
 
+def _settled_free_memory():
+    """Free device memory once it stops rising: some kernels return a freed VMM chunk a few ms
+    after hipMemRelease."""
+    import time
+
+    best = torch.cuda.mem_get_info()[0]
+    deadline = time.monotonic() + 2.0
+    quiet_until = time.monotonic() + 0.2
+    while time.monotonic() < min(deadline, quiet_until):
+        time.sleep(0.02)
+        free = torch.cuda.mem_get_info()[0]
+        if free > best:
+            best, quiet_until = free, time.monotonic() + 0.2
+    return best
+
+
 def _checks_free_memory(rank, mode):
     if mode == "vmm_heap" or _ipc_export_frees_memory():
         return True
@@ -264,7 +280,7 @@ def _test_finalize_with_live_allocations(rank, world_size, port, mode, sdma):
             assert torch.ones(1024, device="cuda").sum().item() == 1024
             torch.distributed.barrier()
             torch.cuda.synchronize()
-            free.append(torch.cuda.mem_get_info()[0])
+            free.append(_settled_free_memory())
         # Every rank freed its allocations and closed its mappings of the peers' memory.
         assert not check_free or abs(free[1] - free[0]) < (
             256 << 20
@@ -315,7 +331,7 @@ def _test_register_shmem_buffer(rank, world_size, port, mode):
             assert torch.ones(1024, device="cuda").sum().item() == 1024
             torch.distributed.barrier()
             torch.cuda.synchronize()
-            free.append(torch.cuda.mem_get_info()[0])
+            free.append(_settled_free_memory())
         del ag
         assert _hip_last_error() == "hipSuccess"
         assert not check_free or abs(free[1] - free[0]) < (
@@ -423,6 +439,47 @@ def _test_reregister_after_free(rank, world_size, port):
         assert _hip_last_error() == "hipSuccess"
 
 
+def _test_init_fails_on_every_pe(rank, world_size, port):
+    """With rank 0 short of fds, the VMM heap cannot allocate its internal sync buffer: init
+    fails on every PE, and once rank 0 closes the fds a retry succeeds with a stream barrier.
+    """
+    import os
+    import resource
+
+    os.environ["MORI_SHMEM_MODE"] = "vmm_heap"
+    os.environ["MORI_SHMEM_HEAP_SIZE"] = str(256 << 20)
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        old = resource.getrlimit(resource.RLIMIT_NOFILE)
+        held = []
+        if rank == 0:
+            # Above the limit init raises to, so only the fds held below decide.
+            lim = min(old[1], 4096)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (lim, old[1]))
+            # Fill the top of the table: 60 slots stay free, below the 64-fd margin VMM
+            # allocation keeps, and init's own fds keep low numbers.
+            null = os.open(os.devnull, os.O_RDONLY)
+            used = {int(f) for f in os.listdir("/proc/self/fd")}
+            free = [fd for fd in range(lim - 1, -1, -1) if fd not in used]
+            held = [os.dup2(null, fd) for fd in free[: len(free) - 60]] + [null]
+        ret = shmem.shmem_torch_process_group_init("default")
+        for fd in held:
+            os.close(fd)
+        rets = [None] * world_size
+        torch.distributed.all_gather_object(rets, ret)
+        assert all(r != 0 for r in rets), f"init results {rets}"
+
+        assert shmem.shmem_torch_process_group_init("default") == 0
+        ptr = shmem.shmem_malloc(1 << 20)
+        assert ptr != 0
+        stream = torch.cuda.Stream()
+        shmem.shmem_barrier_on_stream(stream)
+        stream.synchronize()
+        shmem.shmem_barrier_all()
+        shmem.shmem_free(ptr)
+        shmem.shmem_finalize()
+        resource.setrlimit(resource.RLIMIT_NOFILE, old)
+
+
 @pytest.mark.parametrize("world_size", (2, 4, 8))
 def test_shmem_apis(world_size):
     """Test shmem APIs (init, malloc, barrier, stream barrier, buffer register)"""
@@ -458,8 +515,7 @@ def test_finalize_with_live_allocations(world_size, mode, sdma):
     )
 
 
-# Not vmm_heap: AllgatherSdma moves data with SDMA, and VMM heap objects carry no SDMA resources.
-@pytest.mark.parametrize("mode", ("static_heap", "isolation"))
+@pytest.mark.parametrize("mode", ("static_heap", "vmm_heap", "isolation"))
 @pytest.mark.parametrize("world_size", (2, 8))
 def test_register_shmem_buffer(world_size, mode):
     """Symmetric registration of a shmem_malloc'd buffer (AllgatherSdma's own buffers)"""
@@ -487,6 +543,17 @@ def test_reregister_after_free(world_size):
     """Registering memory at a freed, deregistered buffer's address maps the new memory"""
     torch.multiprocessing.spawn(
         _test_reregister_after_free,
+        args=(world_size, get_free_port()),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("world_size", (2, 8))
+def test_init_fails_on_every_pe(world_size):
+    """A PE that cannot allocate the internal sync buffer fails init on every PE"""
+    torch.multiprocessing.spawn(
+        _test_init_fails_on_every_pe,
         args=(world_size, get_free_port()),
         nprocs=world_size,
         join=True,

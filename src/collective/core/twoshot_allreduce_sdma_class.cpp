@@ -104,7 +104,7 @@ AllreduceSdma<T>::AllreduceSdma(int myPe, int npes, size_t input_buffer_size,
   void* flags = shmem::ShmemMalloc(flagsSize);
   if (!flags) throw std::runtime_error("Failed to allocate flags memory");
   flags_.reset(static_cast<uint64_t*>(flags));
-  memset(flags_.get(), 0, flagsSize);
+  ZeroDevice(flags_.get(), flagsSize);
   flagsObj_ = shmem::ShmemQueryMemObjPtr(flags_.get());
   if (!flagsObj_.IsValid()) throw std::runtime_error("Failed to get valid flags memory object");
 
@@ -243,7 +243,7 @@ bool AllreduceSdma<T>::allreduce_inplace(T* /*data*/, size_t /*total_count*/,
 template <typename T>
 void AllreduceSdma<T>::resetFlags() {
   if (flags_) {
-    memset(flags_.get(), 0, 2 * npes_ * sizeof(uint64_t));
+    ZeroDevice(flags_.get(), 2 * npes_ * sizeof(uint64_t));
   }
 }
 

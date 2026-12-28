@@ -326,7 +326,7 @@ _add(
 # old behaviour, so existing calls stay valid. A change to a signature, or to
 # what an argument means, bumps FUSION_ABI_VERSION and CCO_FUSION_ABI_VERSION
 # in the C++; the bindings refuse a bitcode of another version.
-FUSION_ABI_VERSION = 1
+FUSION_ABI_VERSION = 2
 
 #: A segment's seven uint64, in the hooks' order: the fields of
 #: CCO_FUSION_SEG_PARAMS, which the tests read from the C++
@@ -408,9 +408,11 @@ for _name, _sig, _pure, _defaults in (
         " recv_off:u64 staging_off:u64 cap_slab_bytes:u64 counter_off:u64"
         " lock_off:u64 credit_off:u64 flag_off:u64 queues:i32 credit:i32"
         " emit_put:i32 ctr_acq_rel:i32 stamp_off:u64 stamp_grid:i32"
-        " stamp_chunk0:i32",
+        " stamp_chunk0:i32 fence:i32",
         False,
-        {"stamp_off": 0, "stamp_grid": 0, "stamp_chunk0": 0},
+        # fence: PRODUCER_FENCES; 1 (thread 0's system fence) is the tail
+        # before the parameter existed.
+        {"stamp_off": 0, "stamp_grid": 0, "stamp_chunk0": 0, "fence": 1},
     ),
     # All-gather + GEMM (ag_gemm).
     ("ag_gemm_epoch", "win:u64 rank:i32 epoch_off:u64", False, {}),

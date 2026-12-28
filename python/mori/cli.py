@@ -218,6 +218,13 @@ def _cmd_netmon_import(rest: List[str]) -> int:
     return netmon_entry.import_main(rest)
 
 
+def _cmd_umbp(rest: List[str]) -> int:
+    """Inspect and tune UMBP pool rules."""
+    from . import umbp_entry
+
+    return umbp_entry.main(rest) or 0
+
+
 def _cmd_version(_rest: List[str]) -> int:
     try:
         from . import __version__  # type: ignore[attr-defined]
@@ -251,6 +258,10 @@ _COMMANDS = {
         _cmd_xgmi_netmon,
         "XGMI bandwidth recorder (same as `xgmi-netmon`)",
     ),
+    "umbp": (
+        _cmd_umbp,
+        "inspect or tune pool rules (state | apply | objects | profile | tune | settings)",
+    ),
     "version": (_cmd_version, "print mori version"),
 }
 
@@ -274,6 +285,7 @@ def _print_usage() -> None:
             "  mori path check              # print path to env_check.sh",
             "  mori netmon record -o DIR -d 60s   # record AINIC counters (see tools/netmon)",
             "  mori xgmi-netmon record -o DIR -d 60s   # record XGMI bandwidth (see tools/xgmi_netmon)",
+            "  mori umbp state --address unix:/tmp/umbp.sock   # a UMBP store's pool-rules state",
         ]
     )
     print("\n".join(lines))

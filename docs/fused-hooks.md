@@ -14,9 +14,9 @@ on the hooks. The modules are under `mori.ops.<operator>`:
 |---|---|---|
 | gemm_ar / gemm_rs | `kernels_fused` (ptpc, blockscale, mxfp8), `kernels_fused_bf16` | `kernels_triton_fp8` (ptpc, blockscale, mxfp8), `kernels_triton_bf16` |
 | gemm_ag | `kernels_fused` (ptpc, blockscale, mxfp8), `_gemm_a16w16_8wave` (BF16) | `kernels_triton` (ptpc, blockscale, mxfp8, BF16) |
-| gemm_a2a | `kernels_fused` (ptpc, blockscale, mxfp8) | `kernels_triton` (ptpc, blockscale, mxfp8) |
+| gemm_a2a | `kernels_fused` (ptpc, blockscale, mxfp8), `kernels_fused_bf16` and `kernels_fused_bf16_4w` (BF16, 8 and 4 waves) | `kernels_triton` (ptpc, blockscale, mxfp8) |
 | ag_gemm | `kernels` (ptpc) | `kernels_triton` (ptpc) |
-| a2a_gemm | `kernels` (ptpc) | `kernels_triton` (ptpc) |
+| a2a_gemm | `kernels` (ptpc), `kernels_bf16` and `kernels_bf16_4w` (BF16, 8 and 4 waves) | `kernels_triton` (ptpc) |
 
 A Triton kernel takes the formats its FlyDSL counterpart takes, the same
 window and the same launch signature, so the two multiply the same operands
@@ -69,7 +69,7 @@ checks that they do. A change to a signature, or to what an argument means,
 bumps the ABI version: `CCO_FUSION_ABI_VERSION` in the C++ and
 `FUSION_ABI_VERSION` in `ops.py`. The test records each version's signatures,
 so a signature that changes without a bump fails it. The bitcode carries its
-version in a function name (`cco_fusion_abi_v1`). A binding checks it before
+version in a function name (`cco_fusion_abi_v2`). A binding checks it before
 its first call into that bitcode, so a stale bitcode (`MORI_CCO_BC`, a
 prebuilt one) is refused rather than called with misplaced arguments. A
 parameter added later gets the default that keeps the old behaviour, so the
@@ -134,7 +134,10 @@ whose arguments cover the operator's options:
 - `gemm_ag_tile_done`: the producer fence (`fence`, as `PRODUCER_FENCES`) and
   `post="lanes"` or `"serial"`.
 - `gemm_a2a_tile_done`: an even or uneven chunk plan (`chunk_plan_args`), either
-  counter ordering (`ctr_order`), and the timeline stamps.
+  counter ordering (`ctr_order`), the timeline stamps, and the producer fence
+  (`fence`, as `PRODUCER_FENCES`; ABI v2). Its default, `leader`, keeps v1's
+  behaviour, the publication for cached C stores. `gemm_a2a`'s FlyDSL kernels
+  store their staged C write-through and pass `none`.
 - `ag_gemm_wait_tile`: keyed by the row tile, so it serves the hook's walk and a
   GEMM's own order alike.
 

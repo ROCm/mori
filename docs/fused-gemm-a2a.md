@@ -90,7 +90,8 @@ one whole GQA group per rank. `A` and `B` are `torch.float8_e4m3fn`, or
 ## 2. How it works
 
 The GEMM is `gemm_ar`'s 8-wave fp8 kernel, or with `quant="bf16"` the 8-wave
-bf16 kernel `gemm_ag` uses; only where C goes is different.
+bf16 kernel `gemm_ag` uses, or with `waves=4` a 4-wave bf16 kernel on the same
+tile (`kernels_fused_bf16_4w.py`); only where C goes is different.
 
 1. **Staging.** Tiles are 256 columns wide and `s` is a whole number of tiles,
    so each tile belongs to one destination. In bf16, `s` need only be whole
@@ -109,7 +110,10 @@ bf16 kernel `gemm_ag` uses; only where C goes is different.
    destination (section 8). A counter per (destination, chunk) finds the block
    that finishes a chunk's last outstanding tile; that block posts one SDMA put
    of the chunk, and the copy engine moves it while the GEMM computes later
-   tiles.
+   tiles. The staging stores are write-through (`sc0|sc1`), so by the time a
+   block counts its tile its bytes are in memory, where the copy engine reads
+   them: the wait that retires the stores is the publication, and no cache is
+   flushed (`fence` and `peer_uncached` below).
 3. **Close.** A one-block kernel waits for this rank's puts to drain and meets
    every peer at a barrier. The receive region then holds all `P` blocks.
 
@@ -139,7 +143,7 @@ For this operator:
 
 | Requirement | Detail |
 |---|---|
-| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s FlyDSL 8-wave fp8 kernel or the 8-wave bf16 one, both gfx950 only. |
+| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s FlyDSL 8-wave fp8 kernel, the 8-wave bf16 one, or the 4-wave bf16 one, all gfx950 only. |
 | FlyDSL | `pip install 'amd_mori[flydsl]'`. `import mori.ops.gemm_a2a` works without it; importing `GemmA2AOp` raises `ModuleNotFoundError`. |
 | SDMA | MORI built with `BUILD_CCO_SDMA=ON` (the default), and `MORI_ENABLE_SDMA=1` set before the communicator is created. The constructor raises if the communicator has fewer SDMA queues than `sdma_queues`; `self_test()` checks that bytes actually move. |
 | Ranks | P from 2 to 8, all in one node (one LSA domain), one process per GPU. Set the device before constructing: the operator reads its CU count, which the tile, the chunks and the schedule depend on. |
@@ -150,7 +154,8 @@ For this operator:
 ```python
 GemmA2AOp(comm, *, n, k, m_max, quant="ptpc", mode="fused",
           sdma_queues=1, max_shapes=8, chunks=None, war_credit=True,
-          chunk_rule="waves", ctr_order="monotonic", schedule="auto")
+          chunk_rule="waves", ctr_order="monotonic", schedule="auto",
+          fence="none", peer_uncached=True)
 ```
 
 Collective: every rank passes the same arguments. It allocates and zeroes the
@@ -165,14 +170,17 @@ can share one instance.
 | `k` | `int` | *(required)* | K, the hidden size. fp8: a multiple of 128, at least 256. bf16: a multiple of 64, at least 128. |
 | `m_max` | `int` | *(required)* | The largest per-rank M any call passes, at least 1. Rounded up to the M granule (128, or 256 for mxfp8). Sizes the window, which cannot grow. |
 | `quant` | `str` | `"ptpc"` | `"ptpc"`: fp32 per-token A scale and per-channel B scale. `"mxfp8"`: ue8m0 scales, 1x32 blocks for A and 32x32 for B; raises the M granule to 256. `"bf16"`: bf16 A and B as stored, no scales, a 256x256 tile, and a last row tile that may be partial (M in 128-row granules). |
+| `waves` | `int` | `8` | The GEMM's waves per block. `4`, with `quant="bf16"` only: a 4-wave mainloop on the same 256x256 tile, walk and chunks, which returns the same bytes. At MiniMax-H3's N and K, from M = 256 to 13696, its GEMM was 3.8-5.8% faster and the fused path 1.2-4.6% with the publication before write-through (README, "BF16 on four waves"); with write-through on both, the fused path was 2.4-3.1% faster at M = 4736 to 13696 ("The publication"). |
 | `mode` | `str` | `"fused"` | `"fused"`: puts posted from the GEMM epilogue, chunk by chunk. `"split"`: the GEMM, then one put per destination. Same window, same result. |
 | `sdma_queues` | `int` | `1` | SDMA queues per peer, at least 1. The first dev-comm on the communicator that asks for SDMA queues fixes the count, and the constructor raises if it has fewer. Leave it at 1 (section 8). |
 | `max_shapes` | `int` | `8` | How many distinct padded M values the instance serves, at least 1. Each takes a counter set and a tile-order table in the window; `self_test()` takes one for `m_max`. Pass the same value to `window_bytes_for`. |
 | `chunks` | `int` or `None` | `None` | Puts per destination per call, at least 1. `None` lets `chunk_rule` pick per M (section 8). A number means that many even chunks, at most 16, the most a fused chunk plan holds: a larger one is capped at 16, then rounded down per M to a divisor of the row tiles. No effect with `mode="split"`. It does not change the window. |
 | `war_credit` | `bool` | `True` | The receive-reuse credit. `False` exists only as the race test's negative control: a peer can then overwrite a result this rank has not read. |
 | `chunk_rule` | `str` | `"waves"` | How the chunks are picked when `chunks` is `None`. `"waves"`: one per GEMM wave, the rows that wave completes for every destination, at most 16 (section 8). `"even"`: the earlier default, the largest count up to 8 that divides the row tiles and keeps every put at least 1 MiB. No effect with `mode="split"`. |
-| `ctr_order` | `str` | `"monotonic"` | The memory ordering of the fused epilogue's chunk counter. `"monotonic"` (relaxed): each block's system fence, issued before the increment, is its release. `"acq_rel"`: the earlier ordering, which adds an L2 writeback and invalidate per block; kept for comparison. The relaxed counter was 0.3-3.6% faster in every measured cell. |
+| `ctr_order` | `str` | `"monotonic"` | The memory ordering of the fused epilogue's chunk counter. `"monotonic"` (relaxed): what precedes the increment publishes the block's tile, by default the wait that retires its write-through stores (`fence`, `peer_uncached`). `"acq_rel"`: the earlier ordering, which adds an L2 writeback and invalidate per block; kept for comparison. The relaxed counter was 0.3-3.6% faster in every measured cell. |
 | `schedule` | `str` | `"auto"` | The fused GEMM's tile order. `"rotated"`: the kernel's own (section 2). `"boundary"`: a host-built order that leaves about half as many rows to send in the last wave, where it applies, else the kernel's own. `"auto"`: `"boundary"` where `P * K >= 60000` and the grid is at least 5 waves, else `"rotated"` (section 8). When the first call at an M that would run the host-built order is under CUDA graph capture, `"auto"` runs the kernel's own order at that M and warns, and `"boundary"` raises (section 5). No effect with `mode="split"`. |
+| `fence` | `str` | `"none"` | The fused path's fence after a block's staging stores, before it counts its tile: `"none"`, `"leader"` (thread 0's system fence), `"all"` (every thread's), or `"release"` (thread 0's system-scope release). Keep the default with `peer_uncached=True`. |
+| `peer_uncached` | `bool` | `True` | Store the staged C write-through (`sc0|sc1`). `False` stores it cached, which then needs a fence: with `fence="leader"` it is the earlier publication, a writeback and invalidate of the L2 on every tile; the default is 0.8-4.6% faster, and 3.6-7.3% on the 4-wave bf16 GEMM at MiniMax-H3's rows (the README's "The publication"). `False` with `fence="none"` is refused unless the op's window is uncached (the default, `CCO_UNCACHED_WINDOW` unset). |
 
 ### window_bytes_for()
 
@@ -287,6 +295,7 @@ constructor arguments are kept under their own names.
 | N | fp8: a multiple of `P * 256` (2048 at P=8); bf16: a multiple of `P * 128`, `N/P` at least 256 | `ValueError`: `n=... must be a multiple of world_size*256=...` (bf16: `world_size*128=... and give each destination at least 256 columns`) |
 | K | fp8: a multiple of 128, at least 256; bf16: a multiple of 64, at least 128 | `ValueError`: `k=... must be a multiple of 128` (64), or `k=... is below the minimum 256` (128) |
 | `quant`, `mode`, `chunk_rule`, `ctr_order`, `schedule` | `ptpc`, `mxfp8` or `bf16`; `fused` or `split`; `waves` or `even`; `monotonic` or `acq_rel`; `auto`, `rotated` or `boundary` | `ValueError`: `... is not one of ...` |
+| `waves` | 8 or 4; 4 with `quant="bf16"` only, and A (`m_max` rows, in 256-row tiles) and B under 2^31 elements each | `ValueError`: `waves=... is not one of (8, 4)`, `waves=4 is the bf16 GEMM's; quant=... runs 8 waves`, or `waves=4 addresses A and B with 32-bit offsets: ...` |
 | `m_max`, `sdma_queues`, `max_shapes`, `chunks` | at least 1 (`chunks` may be `None`) | `ValueError`: `... must be >= 1` |
 | SDMA queues on the communicator | at least `sdma_queues` | `RuntimeError`: `GemmA2AOp needs 1 SDMA queue(s) per peer but the communicator has 0: build mori with BUILD_CCO_SDMA=ON, set MORI_ENABLE_SDMA=1, ...` |
 | VMM reservation | holds the window | `RuntimeError`: `ccoMemAlloc failed`, with `slot exhausted` in the log |
@@ -312,6 +321,7 @@ Ulysses at P=8 would have to replicate KV.
 | `quant="ptpc"` | fp32 per-token and per-channel scales. | Use the format your checkpoint is in. At the same tile, mxfp8's GEMM is 13-22% slower than ptpc's and its best fused path 10-21% slower: its scale loads stall the tile prefetch. `blockscale` is not accepted. |
 | `sdma_queues=1` | One queue per (source, destination) pair, so every peer already has its own. | Leave it. Asking for P makes P per peer and uses one; in a process that already holds SDMA engines, queue creation then fails (`hsaKmtCreateQueueExt`, `anvil.cpp`). |
 | `m_max`, `max_shapes=8` | The window is about `4 * m_max * N` bytes and cannot grow; each distinct padded M is one counter set, one tile-order table and one compile. | Set `m_max` to the largest S/P you serve. If M varies, pad to a few buckets, or raise `max_shapes`. |
+| `fence="none"`, `peer_uncached=True` | The staged C is stored write-through and no tile flushes the L2; correct on cached and uncached cco windows alike. | Leave them. `peer_uncached=False, fence="leader"` is the publication before it, kept for comparison. |
 
 The operator reads no environment variables itself. MORI needs
 `MORI_ENABLE_SDMA=1`, read once when its context is created (with the
@@ -463,11 +473,16 @@ pytest tests/python/cco/test_gemm_a2a_op.py   # GemmA2AOp on 8 ranks
 
 `test_gemm_a2a_op.py` needs 8 GPUs and FlyDSL, and skips without them. It runs
 `self_test()`; both modes in each quantisation at two M values, eager and
-through a CUDA graph (bf16 with a ragged shard and a partial row tile); on the
-fused path, even chunks with the `acq_rel` counter, the boundary schedule, a
-`chunks=` above 16 and bf16 in several chunks; the receive-reuse race (with
-`war_credit=False` as the negative control); and the constructor's refusals.
-Each runs through `tests/python/cco/gemm_a2a_op_worker.py` under
+through a CUDA graph (bf16 with a ragged shard and a partial row tile, on 8 and
+4 waves); on the fused path, even chunks with the `acq_rel` counter, the
+boundary schedule, a `chunks=` above 16 and bf16 in several chunks (on 8 and 4
+waves, and the boundary schedule on 4); the receive-reuse race (with
+`war_credit=False` as the negative control); the constructor's refusals; and the
+publication, bf16 on 8 and 4 waves: the earlier one (`peer_uncached=False,
+fence="leader"`), and the default on a cached window (`CCO_UNCACHED_WINDOW=0`),
+once plainly and once over 400 back-to-back calls at the H3 and 70B shapes
+compared bit for bit, with cached stores and no fence as that stress's negative
+control. Each runs through `tests/python/cco/gemm_a2a_op_worker.py` under
 `torch.distributed.run`. CI runs both files from `/tmp` with absolute paths, so
 the installed `mori` is tested.
 
@@ -476,12 +491,14 @@ not `GemmA2AOp`, and not all its defaults are the operator's: `--chunks`
 defaults to 1 and `--schedule` to `rotated`. Pass
 `--chunk-rule waves --schedule auto` for the operator's fused defaults, or
 `--chunks` with the count you want. `--block-m 0` (the default) applies the
-operator's fp8 tile rule; in bf16 pass `--block-m 256`, the operator's tile.
+operator's tile rule (`layout.default_block_m`), in bf16 too.
 `--mode` is `gemm-only`, `gemm-staging`, `split-sdma`, `split-rccl`,
 `fused-sdma` or `gemm-to-window`; other flags include `--quant`,
-`--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`, `--timeline PATH`
-and `--no-war-credit`. The transfer modes check what arrived from every source
-against a host reference; each run prints one `RESULT_JSON` line.
+`--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`, `--timeline PATH`,
+`--no-war-credit`, `--fence` and `--[no-]peer-uncached`; `--waves 4` runs the
+4-wave bf16 GEMM (`--quant bf16`; its tile, 256x256, is what `--block-m 0`
+picks). The transfer modes check what arrived from every source against a host
+reference; each run prints one `RESULT_JSON` line.
 `sweep_inproc.py` runs a whole table in one process and skips rows its `--out`
 already holds, so a stopped sweep resumes.
 
@@ -523,6 +540,7 @@ on a pure GEMM and changed which chunk count won.
 | A call hangs, or rows land in the wrong place | The ranks did not make the same calls, with the same M, in the same order. Every call waits on every peer. |
 | The result changes after you read it | It was read after this rank's next call, or on a stream not ordered before it. Read it on the same stream, or clone it. |
 | Wrong values, no error | B differs between ranks; a scale is in the wrong layout (mxfp8 `a_scale` not through `preshuffle_a_scale`, `b_scale` not K-block major); or the scales were computed before padding. |
+| `ValueError: fence='none' with peer_uncached=False leaves the staged C in L2 ...` | Cached staging stores with no fence, on a cached cco window (`CCO_UNCACHED_WINDOW=0`): the copy engine would read memory the L2 has not written back. Keep the defaults, or pass `fence="leader"`. |
 | Any other `ValueError` | An argument check; [7. Shapes and limits](#7-shapes-and-limits) lists them. |
 
 ## Further reading

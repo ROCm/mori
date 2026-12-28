@@ -78,6 +78,13 @@ class ShardedSsdTier : public TierBackend {
   void SetRetiredFileHook(std::function<void(int fd)> on_close,
                           std::chrono::milliseconds grace) override;
   TierSpaceStats SpaceStats() const override;
+  // The largest need of a shard, or 0 when a shard has a free range for it.
+  // Placement then puts a new record of that size on that shard
+  // (PickShardLocked), so no eviction is necessary.  An overwrite cannot move:
+  // when a shard refused an overwrite, its need is reported in all cases.
+  uint64_t ContiguousNeedBytes() const override;
+  // A record goes to one shard: the largest answer of a shard.
+  uint64_t LargestPlaceableBytes() const override;
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;
@@ -109,9 +116,15 @@ class ShardedSsdTier : public TierBackend {
   std::vector<bool> FanOutRead(const char* label, const std::vector<std::string>& keys,
                                const std::vector<size_t>& key_bytes, ShardOp&& op);
 
-  // With map_mu_ held exclusively, choose the fitting shard with most projected free space or
-  // return -1. ReserveLocked updates used_hint_.
-  int PickShardLocked(size_t size) const;
+  // Shard for a new key of @p size: the one with the most projected free space
+  // that can still fit it, or -1 when none can.  Caller holds map_mu_ exclusively
+  // and passes the projected reservation through used_hint_ (see ReserveLocked).
+  // @p key_len sizes the record for the offset_allocator fallback.
+  int PickShardLocked(size_t size, size_t key_len) const;
+  // Adds or removes a write of @p record bytes to unwritten_bytes_.  Caller
+  // holds map_mu_ exclusively.
+  void StartWriteLocked(int shard, uint64_t record) { unwritten_bytes_[shard] += record; }
+  void EndWriteLocked(int shard, uint64_t record) { unwritten_bytes_[shard] -= record; }
 
   // Resolve an existing key's shard; -1 when the key is unknown here.  Caller
   // holds at least a shared lock on map_mu_.
@@ -128,6 +141,9 @@ class ShardedSsdTier : public TierBackend {
   void RefreshHintsLocked();
   // Drops the placement of a key its shard no longer holds (a failed write).
   void ForgetIfGone(const std::string& key, int shard);
+  // Records the need of @p shard after it refused an overwrite of a key it
+  // holds (see overwrite_need_).  Caller holds map_mu_ exclusively.
+  void NoteOverwriteNeedLocked(int shard);
 
   // Shard assignment + the byte count needed to release the placement hint on
   // evict, so eviction never has to re-read a key just to learn its size.
@@ -143,6 +159,14 @@ class ShardedSsdTier : public TierBackend {
   mutable std::shared_mutex map_mu_;
   std::unordered_map<std::string, KeyLoc> key_shard_;
   std::vector<size_t> used_hint_;  // guarded by map_mu_
+  // Per shard, the record bytes of the writes that have a shard but have not
+  // ended.  The shard's largest free range does not show them yet.  Guarded by
+  // map_mu_.
+  std::vector<uint64_t> unwritten_bytes_;
+  // Per shard, the need that the shard reported when it last refused an
+  // overwrite.  While the shard reports the same need, ContiguousNeedBytes()
+  // does not hide it.  Guarded by map_mu_.
+  std::vector<uint64_t> overwrite_need_;
 };
 
 }  // namespace mori::umbp

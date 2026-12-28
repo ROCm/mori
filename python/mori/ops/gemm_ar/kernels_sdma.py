@@ -111,7 +111,7 @@ from ._compat import (
 )
 from .kernels_lsa import _spin_until
 from ._gemm_a8w8_8wave import wait_barrier
-from .layout import MAX_WORLD, PACK_BYTES
+from .layout import MAX_WORLD, PACK_BYTES, PIPE_TICKETS, pipe_counter_slots
 from .kernels_fused import _acquire_peer_lock
 
 #: e4m3's largest finite magnitude. ``scale = amax / FP8_E4M3_MAX`` puts a row's
@@ -359,17 +359,18 @@ def build_sdma_phases(
         raise ValueError(
             "pipe_groups is for the BF16 wire, and replaces fuse_reduce_push"
         )
-    if pipe_groups and (pipe_groups > 4 or ws > 4 or cfg.packs_per_rank % pipe_groups):
+    if pipe_groups and (pipe_groups > PIPE_TICKETS or cfg.packs_per_rank % pipe_groups):
         raise ValueError(
-            f"pipe_groups={pipe_groups} must be <= 4 and divide the slice's packs, at "
-            f"world_size <= 4 (got {ws})"
+            f"pipe_groups={pipe_groups} must be <= {PIPE_TICKETS} and divide the "
+            f"slice's packs"
         )
-    if pipe_groups and cfg.gather_bands < 8:
+    if pipe_groups and cfg.gather_bands < pipe_counter_slots(ws):
         # The group tickets and the posted counts live in the gather's band
         # counters (pg_ctr_off below), as compile_fused_gemm_scatter checks too.
         raise ValueError(
             "pipe_groups keeps its counters in the gather's band counters: "
-            f"gather_bands must be >= 8, got {cfg.gather_bands}"
+            f"gather_bands must be >= {pipe_counter_slots(ws)} at world_size {ws}, "
+            f"got {cfg.gather_bands}"
         )
     if cfg.fp8_scatter and (fuse_quantize or fuse_reduce_push):
         # These fused reducers still consume BF16 receive data. FP8 decoding

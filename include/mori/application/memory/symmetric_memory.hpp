@@ -84,6 +84,7 @@ class SymmMemManager {
   void VMMDeregisterSymmMemObj(void* localPtr);
   SymmMemObjPtr GetVMMHeapObj() const { return vmmHeapObj; }
   size_t GetVMMChunkSize() const { return vmmChunkSize; }
+  size_t GetVMMHeapSize() const { return vmmVirtualSize; }  // rounded up to whole chunks
 
   // Per-NIC keys for send-side routing (proxy mode).
   // perNicLkeys[nic] = lkey for MY buffer registered on nic's PD.
@@ -95,6 +96,8 @@ class SymmMemManager {
   // redundant ibv_reg_mr + Allgather for each shmem_malloc.
   uint32_t heapLkey_{0};
   std::vector<uint32_t> heapRkeys_;
+  uintptr_t heapAddr_{0};  // the registered static heap
+  size_t heapBytes_{0};
 
   // Common Utilities
   SymmMemObjPtr Get(void* localPtr) const;
@@ -121,6 +124,8 @@ class SymmMemManager {
   SymmMemObjPtr AddToPool(void* localPtr, SymmMemObjPtr obj, ObjKind kind, uint64_t key);
   void DropPoolObj(void* localPtr);
   void ReleaseSymmMemObj(void* localPtr, SymmMemObjPtr memObjPtr);
+  void SetupSdmaResources(SymmMemObj* cpuMemObj, SymmMemObj* gpuMemObj);
+  void CloseSdmaPeerSignals(SymmMemObj* cpuMemObj);
 
   // VMM Heap State
   struct VMMChunkInfo {
@@ -163,6 +168,7 @@ class SymmMemManager {
   SymmMemObjPtr vmmHeapObj{nullptr, nullptr};
   std::vector<void*> vmmPeerBasePtrs;
   size_t vmmPerPeerSize{0};
+  size_t vmmReservedSize{0};  // VA reserved for this PE and its same-node peers
 
   // VA Manager (used by both VMM and Static heap)
   std::unique_ptr<HeapVAManager> heapVAManager;
@@ -180,10 +186,11 @@ class SymmMemManager {
   bool VerifyVAConsistency(uintptr_t allocAddr, size_t size, size_t offset, int rank,
                            int worldSize);
   void CleanupAllocatedChunks(size_t startChunk, size_t numToClean);
+  void CloseExportedFd(VMMChunkInfo& chunk);
   hipMemAllocationProp ConfigureAllocationProp(HeapType heapType, int deviceId);
   bool AllocateSingleChunk(VMMChunkInfo& chunk, size_t chunkIdx, void* chunkPtr, size_t chunkSize,
                            const hipMemAllocationProp& allocProp, int rank, int currentDev);
-  void ImportPeerChunk(VMMChunkInfo& chunk, size_t chunkIdx, void* peerChunkPtr, size_t chunkSize,
+  bool ImportPeerChunk(VMMChunkInfo& chunk, size_t chunkIdx, void* peerChunkPtr, size_t chunkSize,
                        int handleValue, int pe, int rank, int currentDev);
   bool RegisterP2PPeerMemory(const std::vector<int>& localShareableHandles, size_t startChunk,
                              size_t chunksNeeded, int rank, int worldSize, int currentDev);

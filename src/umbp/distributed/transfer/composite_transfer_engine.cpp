@@ -151,7 +151,7 @@ TransferRef CompositeTransferEngine::RegisterMemory(void* base, size_t size,
         // cannot release it later.
         MORI_UMBP_WARN(
             "[CompositeTransferEngine] '{}' also registered {} bytes but TransferRef holds only "
-            "one descriptor; that registration will leak",
+            "one descriptor. Releasing the extra registration",
             engine->Name(), size);
         engine->Deregister(part);
       }

@@ -62,18 +62,7 @@
 namespace mori::umbp {
 namespace {
 
-// ---------------------------------------------------------------------------
-//  Helpers
-// ---------------------------------------------------------------------------
-
-// Only for ports that must be chosen before the thing that binds them exists
-// (MasterServerConfig::metrics_port). Prefer letting the server bind :0 and
-// report back where an accessor exists — this reserve-and-release sequence has
-// a window in which the port can be taken.
-//
-// Failure throws rather than returning a fixed fallback: a hardcoded port is
-// what every caller then collides on, which is the failure this helper exists
-// to avoid.
+// Use only for ports that cannot bind to zero. A fixed fallback would risk a collision.
 static uint16_t AllocPort() {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) throw std::runtime_error("AllocPort socket() failed");
@@ -108,9 +97,6 @@ static bool WaitFor(std::function<bool()> pred, std::chrono::milliseconds timeou
 //  Suite 1: InMemoryMasterMetadataStore unit tests (no gRPC)
 // ---------------------------------------------------------------------------
 
-// Build a registration for `node_id` carrying `tags`.  The merged store creates
-// client records through RegisterClient(ClientRegistration, now, stale_after),
-// replacing the old ClientRegistry::RegisterClient(node, addr, caps, ...) form.
 ClientRegistration MakeReg(const std::string& node_id, const std::string& node_address,
                            std::vector<std::string> tags = {}) {
   ClientRegistration reg;
@@ -213,28 +199,6 @@ class CapturingMasterService final : public ::umbp::UMBPMaster::Service {
     return grpc::Status::OK;
   }
 
-  // Stubs for unused RPCs
-  grpc::Status RouteGet(grpc::ServerContext*, const ::umbp::RouteGetRequest*,
-                        ::umbp::RouteGetResponse*) override {
-    return grpc::Status::OK;
-  }
-  grpc::Status RoutePut(grpc::ServerContext*, const ::umbp::RoutePutRequest*,
-                        ::umbp::RoutePutResponse*) override {
-    return grpc::Status::OK;
-  }
-  grpc::Status BatchRouteGet(grpc::ServerContext*, const ::umbp::BatchRouteGetRequest*,
-                             ::umbp::BatchRouteGetResponse*) override {
-    return grpc::Status::OK;
-  }
-  grpc::Status BatchRoutePut(grpc::ServerContext*, const ::umbp::BatchRoutePutRequest*,
-                             ::umbp::BatchRoutePutResponse*) override {
-    return grpc::Status::OK;
-  }
-  grpc::Status MatchExternalKv(grpc::ServerContext*, const ::umbp::MatchExternalKvRequest*,
-                               ::umbp::MatchExternalKvResponse*) override {
-    return grpc::Status::OK;
-  }
-
   std::vector<std::string> LastRegTags() const {
     std::lock_guard<std::mutex> lock(mu_);
     return last_reg_tags_;
@@ -318,10 +282,7 @@ TEST_F(MasterClientTagsE2ETest, EmptyTagsSentWhenNoneConfigured) {
   EXPECT_TRUE(svc_->LastRegTags().empty());
 }
 
-// Verify that MasterClient::AddCounter forwards labels to the server and
-// that a capturing server would see the node label.  The real tag-injection
-// into ReportMetrics base labels is exercised in the real-MasterServer suite
-// below because CapturingMasterService doesn't run the master metadata store.
+// The mock sees the node ID. The real master tests cover label injection.
 TEST_F(MasterClientTagsE2ETest, ReportMetricsCarriesNodeId) {
   setenv("UMBP_METRICS_REPORT_INTERVAL_MS", "50", 1);
   client_ = std::make_unique<MasterClient>(MakeConfig({"sgl_role=decode"}));
@@ -330,7 +291,6 @@ TEST_F(MasterClientTagsE2ETest, ReportMetricsCarriesNodeId) {
 
   client_->AddCounter("test_counter", "help", {{"op", "put"}}, 1.0);
 
-  // Wait for the metrics flush thread to run
   const bool flushed =
       WaitFor([this] { return !svc_->ReportRequests().empty(); }, std::chrono::seconds(3));
   ASSERT_TRUE(flushed) << "No ReportMetrics RPC received";

@@ -24,6 +24,7 @@
 #include <cstring>
 
 #include "mori/application/utils/check.hpp"
+#include "mori/collective/collective_pub.hpp"
 #include "mori/collective/core/allreduce_config.hpp"
 #include "mori/collective/core/allreduce_executor.hpp"
 #include "mori/collective/core/topology_detector.hpp"
@@ -118,7 +119,7 @@ int Ring1DAllReduceExecutor<T>::ReduceScatter(T* input, T* output, size_t total_
   if (flags == nullptr) {
     return -1;
   }
-  std::memset(flags, 0, flagsSize);
+  ZeroDevice(flags, flagsSize);
   application::SymmMemObjPtr flagsObj = shmem::ShmemQueryMemObjPtr(flags);
   ReduceScatterRingKernel<T><<<1, 1, 0, stream>>>(myPe, npes, memObj, recvMemObj, flagsObj);
 
@@ -148,7 +149,7 @@ int Ring1DAllReduceExecutor<T>::AllGather(T* input, T* output, size_t total_coun
   if (flags == nullptr) {
     return -1;
   }
-  std::memset(flags, 0, flagsSize);
+  ZeroDevice(flags, flagsSize);
   application::SymmMemObjPtr flagsObj = shmem::ShmemQueryMemObjPtr(flags);
 
   AllGatherRingKernel<T><<<1, config.threadsPerBlock, 0, stream>>>(myPe, npes, memObj, flagsObj);

@@ -208,11 +208,6 @@ def test_master_client_construction_with_node_id():
     assert not client.is_registered()
 
 
-# ---------------------------------------------------------------------------
-# Registration tests
-# ---------------------------------------------------------------------------
-
-
 def test_register_self_and_is_registered(master_address):
     client = UMBPMasterClient(
         master_address, node_id="reg-test-node", node_address="reg-test-node:8080"
@@ -660,22 +655,7 @@ def test_multiple_nodes_report_same_hashes(master_address):
         assert node_b in matched_nodes
 
 
-def test_report_overwrites_tier_for_same_node(master_address):
-    node_id = "int-test-node-overwrite"
-    hashes = _make_hashes("overwrite", 3)
-
-    with _registered_client(master_address, node_id) as client:
-        _bind(client, hashes, UMBPTierType.DRAM)
-        _bind(client, hashes, UMBPTierType.HBM)
-
-        node_matches = [
-            m for m in client.match_external_kv(hashes) if m.node_id == node_id
-        ]
-        assert len(node_matches) >= 1
-
-
 def test_revoke_nonexistent_hashes_does_not_raise(master_address):
-    # Revoking hashes that were never reported is a no-op.
     hashes = _make_hashes("nonexistent", 3)
     with _registered_client(master_address, "nonexistent-revoke-node") as client:
         _unbind(client, hashes, UMBPTierType.DRAM)
@@ -732,26 +712,27 @@ def test_large_batch_report_and_match(master_address):
         assert set(hashes).issubset(all_matched)
 
 
-def test_register_is_additive_across_tiers(master_address):
-    # Re-reporting the same hash at a new tier must keep both buckets.
-    node_id = "int-test-node-additive"
+@pytest.mark.parametrize(
+    "tiers",
+    [(UMBPTierType.DRAM, UMBPTierType.HBM), (UMBPTierType.HBM, UMBPTierType.DRAM)],
+    ids=["dram-first", "hbm-first"],
+)
+def test_register_is_additive_across_tiers(master_address, tiers):
+    node_id = f"int-test-node-additive-{tiers[0].name}"
     hashes = _make_hashes("additive", 4)
 
     with _registered_client(master_address, node_id) as client:
-        _bind(client, hashes, UMBPTierType.HBM)
-        _bind(client, hashes, UMBPTierType.DRAM)
+        for tier in tiers:
+            _bind(client, hashes, tier)
 
         matches = [m for m in client.match_external_kv(hashes) if m.node_id == node_id]
         assert len(matches) == 1
-        m = matches[0]
-        assert UMBPTierType.HBM in m.hashes_by_tier
-        assert UMBPTierType.DRAM in m.hashes_by_tier
-        assert set(m.hashes_by_tier[UMBPTierType.HBM]) == set(hashes)
-        assert set(m.hashes_by_tier[UMBPTierType.DRAM]) == set(hashes)
+        assert set(matches[0].hashes_by_tier) == set(tiers)
+        for tier in tiers:
+            assert set(matches[0].hashes_by_tier[tier]) == set(hashes)
 
 
 def test_revoke_drops_only_one_tier(master_address):
-    # Revoking from one tier must leave other tier buckets intact.
     node_id = "int-test-node-tier-revoke"
     hashes = _make_hashes("tier-revoke", 3)
 
@@ -770,7 +751,6 @@ def test_revoke_drops_only_one_tier(master_address):
 
 
 def test_revoke_all_at_tier_bulk(master_address):
-    # Bulk-revoke every hash at a tier; other tiers untouched.
     node_id = "int-test-node-bulk-revoke"
     hashes = _make_hashes("bulk-revoke", 50)
 

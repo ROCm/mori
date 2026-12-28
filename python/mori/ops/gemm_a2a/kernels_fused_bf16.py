@@ -68,7 +68,7 @@ from flydsl.expr.typing import Int64
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
 from mori.cco.device.flydsl.buffer import create_buffer_resource_from_addr
-from mori.cco.device.fusion import MAX_PLAN_CHUNKS
+from mori.cco.device.fusion import MAX_PLAN_CHUNKS, PRODUCER_FENCES
 
 from ..gemm_ar._compat import wave_uniform_i64
 from ..gemm_ar._gemm_a8w8_8wave import (
@@ -129,6 +129,8 @@ def compile_bf16_gemm_a2a(
     ctr_order: str = "monotonic",
     sched_off: int = 0,
     wait_policy: str = "tuned",
+    fence: str = "none",
+    peer_uncached: bool = True,
 ):
     """The bf16 GEMM with its C staged per destination and pushed by the copy
     engines (``fuse=True``), the same staging GEMM without the puts
@@ -137,7 +139,9 @@ def compile_bf16_gemm_a2a(
 
     The arguments are ``compile_fused_gemm_a2a``'s, less ``quant``,
     ``b_preshuffled``, ``staging_store`` (``buffer`` only) and ``stamp_off``;
-    ``wait_policy`` is ``compile_bf16_gemm_ag``'s.
+    ``wait_policy`` is ``compile_bf16_gemm_ag``'s. ``peer_uncached`` and
+    ``fence`` are the fused path's publication, as there: by default the staged
+    C is stored write-through (``sc0|sc1``) and the tail fences nothing.
 
     Returns ``launch(A, B_T, C, c_m, c_n, dev_comm, win, stream=...)``: ``A`` and
     ``B_T`` flat **int16** views of bf16 ``[M, K]`` and ``[N, K]``, no scales.
@@ -148,6 +152,10 @@ def compile_bf16_gemm_a2a(
         raise ValueError("the fused path stages C: build the config with staged=True")
     if ctr_order not in ("monotonic", "acq_rel"):
         raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
+    if fence not in PRODUCER_FENCES:
+        raise ValueError(
+            f"fence must be one of {tuple(PRODUCER_FENCES)}, got {fence!r}"
+        )
     if wait_policy not in ("tuned", "safe", "conservative"):
         raise ValueError(
             f"wait_policy must be tuned, safe or conservative, got {wait_policy!r}"
@@ -233,6 +241,10 @@ def compile_bf16_gemm_a2a(
     )
 
     mode = "sdma" if fuse else ("local" if local else "stage")
+    # The fused path's publication in the name: write-through (U) or cached (C)
+    # staged C, then the fence's initial.
+    write_through = bool(fuse and peer_uncached)
+    publication = f"_{'U' if write_through else 'C'}{fence[0]}" if fuse else ""
     _kname = (
         f"mori_a2a_bf16_{mode}_8w_{BLOCK_M}x{BLOCK_N}x{BLOCK_K}_k{K}_"
         f"{'r' if rotated else 'l'}s{n_stripe}"
@@ -241,6 +253,7 @@ def compile_bf16_gemm_a2a(
         f"{'p' if emit_put else 'x'}"
         f"{'' if credit or not fuse else '_nc'}"
         f"{'_ar' if fuse and ctr_order == 'acq_rel' else ''}"
+        f"{publication}"
         f"{f'_sc{sched_off}' if sched_off else ''}"
         f"{f'_rg{shard_n}' if ragged else ''}{f'_pm{cfg.m}' if cfg.partial_m else ''}"
         f"_{waves_per_eu}x{xcd_swizzle}w{wait_policy[0]}_r{rank}"
@@ -406,6 +419,7 @@ def compile_bf16_gemm_a2a(
                     store_base, num_records_bytes=slab_bytes
                 ),
                 dest_col_base=dest_blk * fx.Int32(shard_n),
+                peer_uncached=write_through,
             )
 
         # ---- the bf16 8-wave GEMM, as compile_bf16_gemm_ag runs it ----
@@ -546,6 +560,7 @@ def compile_bf16_gemm_a2a(
                 credit=1 if credit else 0,
                 emit_put=1 if emit_put else 0,
                 ctr_acq_rel=1 if ctr_order == "acq_rel" else 0,
+                fence=PRODUCER_FENCES[fence],
             )
 
         if const_expr(partial):

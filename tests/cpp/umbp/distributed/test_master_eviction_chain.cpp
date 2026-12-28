@@ -40,6 +40,9 @@
 #include "umbp/distributed/master/evict_strategy.h"
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
+#include "umbp/distributed/master/master_client.h"
+#include "umbp/distributed/master/master_server.h"
+#include "umbp/distributed/peer/backend/mock_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
@@ -585,6 +588,81 @@ TEST(MasterPeerDrivenEviction, RanksANodesKeysAndSkipsItInRounds) {
   manager.SetPeerDriven(kNodeId, false);
   manager.RunOnceForTest();
   EXPECT_FALSE(dispatcher.Calls().empty());
+}
+
+// A fragmented offset_allocator SSD: 10 GiB free, but no free range over 8 KiB.
+class FragmentedSsdBackend final : public MockBackend {
+ public:
+  FragmentedSsdBackend() : MockBackend(TierType::SSD) {}
+  TierCapacity Capacity() const override {
+    return TierCapacity{20ULL << 30, 10ULL << 30, 8ULL << 10, 10ULL << 30};
+  }
+};
+
+// The hard limit goes from the peer through the registration, the heartbeat and
+// the master's store to the router.  A value that no free range holds now gets a
+// route, so the owner can evict for it.  But a value goes into one backend, so
+// 15 GiB gets none, although the two backends have 20 GiB free together.
+TEST(MasterEvictionChain, RoutesForReclaimOnlyUpToTheLimitOfOneBackend) {
+  MasterServerConfig server_config;
+  server_config.listen_address = "127.0.0.1:0";
+  MasterServer server(std::move(server_config));
+  std::thread server_thread([&server] { server.Run(); });
+  struct StopServer {
+    MasterServer& server;
+    std::thread& thread;
+    ~StopServer() {
+      server.Shutdown();
+      thread.join();
+    }
+  } stop_server{server, server_thread};
+  ASSERT_TRUE(WaitFor([&] { return server.GetBoundPort() != 0; }, std::chrono::seconds(5)));
+
+  for (const bool logical_tiers : {false, true}) {
+    SCOPED_TRACE(logical_tiers ? "logical tiers" : "one capacity per medium");
+    BackendRegistry registry;
+    ASSERT_TRUE(registry.Register("ssd_a", std::make_unique<FragmentedSsdBackend>()));
+    ASSERT_TRUE(registry.Register("ssd_b", std::make_unique<FragmentedSsdBackend>()));
+    auto compiled =
+        LogicalTierGraph::Compile({LogicalTierConfig{{{"ssd_a", 1}, {"ssd_b", 1}}}}, registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    LocalCopyEngine engine;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+
+    UMBPMasterClientConfig config;
+    config.master_address = "127.0.0.1:" + std::to_string(server.GetBoundPort());
+    config.node_id = kNodeId;
+    config.node_address = "127.0.0.1:1";
+    config.auto_heartbeat = false;
+    MasterClient client(config);
+    client.SetBackendRegistry(&registry);
+    if (logical_tiers) client.SetPeerPool(&pool);
+    ASSERT_TRUE(client
+                    .RegisterSelf({{TierType::SSD, registry.Get("ssd_a")->Capacity()}},
+                                  "127.0.0.1:1", {},
+                                  logical_tiers ? pool.LogicalTierCapacities()
+                                                : std::map<std::string, LogicalTierCapacity>{})
+                    .ok());
+
+    const auto routed = [&](const std::vector<uint64_t>& sizes) {
+      std::vector<std::string> keys;
+      for (size_t i = 0; i < sizes.size(); ++i) keys.push_back("new-" + std::to_string(i));
+      std::vector<std::optional<RoutePutResult>> out;
+      EXPECT_TRUE(client.BatchRoutePut(keys, sizes, {}, &out).ok());
+      std::vector<bool> has_route;
+      for (const auto& route : out) has_route.push_back(route.has_value());
+      return has_route;
+    };
+    EXPECT_EQ(routed({12ULL << 10, 15ULL << 30}), (std::vector<bool>{true, false}))
+        << "after the registration";
+
+    client.SetAggregateBackendCapacities(true);
+    ASSERT_TRUE(client.ClearFullSync());  // a full-sync heartbeat
+    // Only the two backends together have free bytes for both 8 GiB values.
+    EXPECT_EQ(routed({15ULL << 30, 8ULL << 30, 8ULL << 30}), (std::vector<bool>{false, true, true}))
+        << "after the heartbeat";
+    EXPECT_TRUE(client.UnregisterSelf().ok());
+  }
 }
 
 }  // namespace

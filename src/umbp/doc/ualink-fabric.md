@@ -30,6 +30,7 @@ allocator (`fabric_alloc`, or the fabric torch allocator) and registered.
 | `UMBP_FABRIC_KERNEL_PATH` | path | The compiled `src/io/kernels/fabric_copy.hip`. Required by `fabric_strict`; without it `auto` stays on RDMA. |
 | `UMBP_FABRIC_HOST_ENDPOINTS` | `1` (default), `0` | Let registered host memory be the local end of a fabric copy. |
 | `UMBP_FABRIC_HOST_DEVICE` | GPU ordinal, default `0` | The GPU whose copy kernel serves host memory. |
+| `UMBP_FABRIC_HOST_DEVICES` | GPU ordinals such as `0,1,2,3`, default empty | Several GPUs that serve host memory: a copy runs on the one the other end's device ordinal maps to. Empty uses `UMBP_FABRIC_HOST_DEVICE` alone. |
 
 Compile the kernel once per GPU architecture:
 
@@ -66,8 +67,11 @@ exportable HBM, the reader sends them in `BatchPushKeys` and the owner's GPU
 copies its tier straight into them.
 
 In both cases the caller's memory must stay untouched until the RPC replies;
-neither call has a deadline. On the owner, an abort or a repeated commit of
-a slot waits for the copy in flight before answering.
+neither call has a deadline. The owner copies for several callers side by
+side: a commit pulls all of its slots in one transfer, and the commits and
+pushes of other callers do not wait for it. An abort or a repeated commit of
+a slot still waits for the copy in flight before answering, and while an
+abort is waiting no new copy starts.
 
 **Ranged I/O.** In `fabric_strict` a ranged read or write routed to another
 node goes straight between the caller's registered ranges and the owner, with

@@ -22,6 +22,9 @@
 
 #pragma once
 
+#include <hip/hip_runtime.h>
+
+#include "mori/application/utils/check.hpp"
 #include "mori/shmem/shmem_api.hpp"
 
 namespace mori {
@@ -38,6 +41,12 @@ struct ShmemDeleter {
     }
   }
 };
+
+// Zeroes symmetric memory from the host; a VMM heap is not host-accessible.
+inline void ZeroDevice(void* ptr, size_t bytes) {
+  HIP_RUNTIME_CHECK(hipMemset(ptr, 0, bytes));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+}
 
 }  // namespace collective
 }  // namespace mori

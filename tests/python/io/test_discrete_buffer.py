@@ -37,6 +37,7 @@ Tests cover:
 import os
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from queue import Empty
 
 import pytest
@@ -156,6 +157,44 @@ def test_discrete_batch_read_strided(xgmi_engine):
     for i in range(num_segments):
         off = offsets[i]
         assert torch.equal(src_cpu[off : off + seg_size], dst_cpu[off : off + seg_size])
+
+
+@pytest.mark.parametrize("read", [False, True])
+def test_discrete_batch_stream_reuse(read):
+    """Wrap a single stream with different in-flight offset tables and sizes."""
+    engine = IOEngine(key=f"reuse_{read}", config=IOEngineConfig(host="", port=0))
+    engine.create_backend(
+        BackendType.XGMI, XgmiBackendConfig(num_streams=1, num_events=1)
+    )
+    # CI runs this file both at the default threshold and with scatter/gather enabled.
+    # Cross the cache limit in both directions. Keep batches disjoint, including gaps.
+    counts = [65, 8192, 8193, 257, 67, 511, 71, 127]
+    stride = 32
+    span = max(counts) * stride
+    src, dst, src_mem, dst_mem = _alloc_pair(
+        engine, SRC_GPU, DST_GPU, len(counts) * span
+    )
+    local, remote = (dst_mem, src_mem) if read else (src_mem, dst_mem)
+    sess = engine.create_session(local, remote)
+    submit = sess.batch_read if read else sess.batch_write
+    src_cpu = src.cpu().view(len(counts), -1, stride)
+    expected = torch.zeros_like(src_cpu)
+    batches = []
+    for i, count in enumerate(counts):
+        start = i * span
+        length = 1 + i
+        source = list(range(start, start + count * stride, stride))
+        target = [off + 7 for off in source]
+        expected[i, :count, 7 : 7 + length] = src_cpu[i, :count, :length]
+        offsets = (target, source) if read else (source, target)
+        batches.append((*offsets, [length] * count, sess.allocate_transfer_uid()))
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        statuses = list(workers.map(lambda args: submit(*args), batches))
+    for status in reversed(statuses):
+        status.Wait()
+        assert status.Succeeded(), status.Message()
+    assert torch.equal(dst.cpu(), expected.flatten())
 
 
 def test_discrete_batch_shuffled_offsets(xgmi_engine):

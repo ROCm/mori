@@ -105,6 +105,7 @@ std::map<std::string, LogicalTierCapacity> LogicalCapsFromProto(
     cap.capacity.total_bytes = value.total_capacity_bytes();
     cap.capacity.available_bytes = value.available_capacity_bytes();
     cap.capacity.max_allocatable_bytes = value.max_allocatable_bytes();
+    cap.capacity.object_limit_bytes = value.object_limit_bytes();
     cap.put_eligible = value.put_eligible();
     cap.peak_member_utilization = value.peak_member_utilization();
     cap.min_object_bytes = value.min_object_bytes();
@@ -238,6 +239,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       c.total_bytes = tc.total_capacity_bytes();
       c.available_bytes = tc.available_capacity_bytes();
       c.max_allocatable_bytes = tc.max_allocatable_bytes();
+      c.object_limit_bytes = tc.object_limit_bytes();
       caps[static_cast<TierType>(tc.tier())] = c;
     }
 
@@ -299,6 +301,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       c.total_bytes = tc.total_capacity_bytes();
       c.available_bytes = tc.available_capacity_bytes();
       c.max_allocatable_bytes = tc.max_allocatable_bytes();
+      c.object_limit_bytes = tc.object_limit_bytes();
       caps[static_cast<TierType>(tc.tier())] = c;
     }
     auto logical_caps = config_.advertise_logical_tiers

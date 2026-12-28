@@ -81,11 +81,13 @@ def test_validate_rejects_zero_chunks():
         layout.ArConfig(world_size=8, m=4096, n=7168, counter_chunks=0).validate()
 
 
-def test_pipe_groups_needs_the_puts_and_eight_gather_bands():
+def test_pipe_groups_needs_the_puts_and_its_band_counters():
     """The pipelined reduce waits on the signal each group's last put carries, and
-    keeps its tickets in the gather's band counters. Without the puts it would
-    wait for good; with fewer than 8 bands the tickets would run into the next
-    shape's counters. Both builders refuse before compiling anything."""
+    keeps its tickets and posted counts in the gather's band counters: 4 + world
+    size of them. Without the puts it would wait for good; with fewer bands the
+    counters would run into the next shape's. Both builders refuse before
+    compiling anything, at 4 ranks below the default 8 and at 8 ranks below 12,
+    which is more than the default."""
     from mori.ops.gemm_ar.kernels_fused import compile_fused_gemm_scatter
     from mori.ops.gemm_ar.kernels_sdma import build_sdma_phases
 
@@ -99,6 +101,25 @@ def test_pipe_groups_needs_the_puts_and_eight_gather_bands():
     )
     with pytest.raises(ValueError, match="gather_bands must be >= 8"):
         build_sdma_phases(narrow, 0, queues=1, pipe_groups=2)
+    assert layout.gather_bands_for(2, 4) == layout.GATHER_BANDS == 8
+    assert layout.gather_bands_for(0, 8) == 8
+    assert layout.gather_bands_for(2, 8) == layout.pipe_counter_slots(8) == 12
+    default8 = layout.ArConfig(
+        world_size=8, m=8192, n=7168, counter_chunks=8, recv_slots=8
+    )
+    with pytest.raises(ValueError, match="gather_bands must be >= 12 at world_size 8"):
+        build_sdma_phases(default8, 0, queues=1, pipe_groups=2)
+    with pytest.raises(ValueError, match="gather_bands must be >= 12 at world_size 8"):
+        compile_fused_gemm_scatter(
+            default8,
+            0,
+            K=2048,
+            BLOCK_M=128,
+            BLOCK_N=256,
+            quant="blockscale",
+            swap_ab=True,
+            pipe_groups=2,
+        )
 
 
 def test_bf16_wire_layout_is_unchanged_by_the_fp8_option():

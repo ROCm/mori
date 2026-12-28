@@ -38,7 +38,12 @@ _LIVE_NATIVE_L1_MEMORY: dict[int, NativeL1Memory] = {}
 
 
 def require_native_l1_support(module=None):
-    """Return the compatible native extension without initializing a GPU."""
+    """Return the native extension if it serves FABRIC, without initializing a GPU.
+
+    The test is what this helper calls, `export_fabric_memory`. The
+    extension's NATIVE_L1_FABRIC_VERSION is not read: it said no more than
+    that, and a caller that compared it had to follow every release.
+    """
     if module is None:
         try:
             import mori_umbp_l1 as module
@@ -47,12 +52,10 @@ def require_native_l1_support(module=None):
                 "Native L1 FABRIC needs mori_umbp_l1 on PYTHONPATH, built with "
                 "-DBUILD_UMBP_L1_PYTHON=ON"
             ) from exc
-    if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 3 or not callable(
-        getattr(module, "export_fabric_memory", None)
-    ):
+    if not callable(getattr(module, "export_fabric_memory", None)):
         raise RuntimeError(
-            "Native L1 FABRIC needs the matching mori_umbp_l1 extension "
-            "(NATIVE_L1_FABRIC_VERSION=3 with export_fabric_memory)"
+            "Native L1 FABRIC needs a mori_umbp_l1 extension with "
+            "export_fabric_memory (MORI built with native L1 FABRIC support)"
         )
     return module
 
@@ -175,7 +178,9 @@ class NativeL1Memory:
 
             if identities is not None:
                 identities = list(identities)
-                if getattr(self._module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0) != 1:
+                # A flag: present and nonzero says the extension forwards
+                # identities. Its value is not compared.
+                if not getattr(self._module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0):
                     raise RuntimeError("native L1 named layout support is required")
                 if (
                     len(identities) != len(layout)

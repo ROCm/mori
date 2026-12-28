@@ -44,6 +44,8 @@ import torch
 from mori.ops.a2a_gemm import BLOCK_K, MAX_CHUNKS, MAX_WORLD, A2aGemmConfig
 from mori.ops.a2a_gemm.layout import BF16_BYTES, BLOCK_K_BF16
 
+from . import isa_4w
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BENCH = REPO_ROOT / "benchmark" / "cco" / "flydsl" / "a2a_gemm" / "bench_a2a_gemm.py"
 _OUTHASH = re.compile(r"OUTHASH (\S+?) rank=(\d+) ([0-9a-f]{64})")
@@ -184,6 +186,28 @@ def test_the_bf16_defaults_import_from_the_package():
     assert [name for name in pkg.__all__ if not hasattr(pkg, name)] == []
     for name in ("BF16_CHUNKS", "BF16_WAIT", "bf16_bands"):
         assert name in pkg.__all__ and getattr(pkg, name) is getattr(op, name)
+
+
+def test_the_4_wave_bf16_gemm_refuses_what_it_cannot_run():
+    """256x256 tiles of bf16, per-tile waits and a B under 2^31 elements only,
+    refused before anything compiles. No GPU."""
+    pytest.importorskip("flydsl")
+    from mori.ops.a2a_gemm import compile_bf16_a2a_gemm_4w
+
+    shape = dict(world_size=8, m_local=512, k=8 * 256)
+    ok = A2aGemmConfig(**shape, elem_bytes=BF16_BYTES)
+    for cfg, kw in (
+        (A2aGemmConfig(**shape), {}),  # fp8
+        (A2aGemmConfig(**shape, block_m=128, elem_bytes=BF16_BYTES), {}),
+        (ok, dict(BLOCK_N=128)),
+        (ok, dict(N=1024 + 128)),
+        (ok, dict(N=(1 << 31) // ok.k)),  # B's offsets are 32-bit
+        (ok, dict(wait="segment")),
+        (ok, dict(acquire="wb")),
+        (ok, dict(self_from_send=False)),
+    ):
+        with pytest.raises(ValueError):
+            compile_bf16_a2a_gemm_4w(cfg, 0, **{"N": 1024, **kw})
 
 
 requires_gpus = pytest.mark.skipif(
@@ -359,6 +383,94 @@ def test_uneven_bands_land_the_same_bytes_as_gemm_only(dtype, block_m, m):
         assert len(want) == 2, by_tag
         for tag, got in by_tag.items():
             assert got == want * (len(got) // 2), (rank, tag, got, want)
+
+
+@requires_gpus
+@pytest.mark.parametrize("k_steps", [2, 3, pytest.param(14, marks=pytest.mark.ci_full)])
+def test_bf16_four_waves_land_the_eight_wave_bytes(k_steps):
+    """The 4-wave GEMM (kernels_bf16_4w.py) beside the 8-wave one, in every mode,
+    in the same rounds. Its loop runs K tiles in pairs and finds each tile's
+    source at run time: with 2 K tiles per source every pair crosses into the
+    next source, with 3 every other pair does, and 14 is MiniMax-H3's (K 7168
+    at P=8). 640 rows are 2.5 row tiles, in 1, 2 and 3 bands. Every C, back to
+    back too, is the 8-wave gemm-only's bytes."""
+    world, rows, out = _torchrun(
+        BENCH,
+        "--dtype", "bf16",
+        "--waves", "8", "4",
+        "-m", "640",
+        "-n", "1024",
+        "-k", str(min(8, torch.cuda.device_count()) * k_steps * BLOCK_K_BF16),
+        "--chunks", "1", "2", "3",
+        "--wait", "segment", "tile",
+        "--acquire", "none",
+        "--warmup", "2",
+        "--iters", "3",
+        "--min-seconds", "0",
+        "--back-to-back", "8",
+        "--print-hash",
+        with_output=True,
+    )  # fmt: skip
+    seen = {(r["mode"], r["chunks"], r["wait"], r["waves"]) for r in rows}
+    unfused = ("gemm-only", "split-rccl", "split-sdma")
+    assert seen == {
+        *{(mode, None, None, v) for mode in unfused for v in (8, 4)},
+        *{("fused-sdma", c, w, 8) for c in (1, 2, 3) for w in ("segment", "tile")},
+        # The 4-wave GEMM skips --wait segment.
+        *{("fused-sdma", c, "tile", 4) for c in (1, 2, 3)},
+    }, seen
+    for r in rows:
+        assert r["validated"] and r["rel_l2"] < 3e-3, r
+    hashes = _hashes_by_rank(out)
+    assert len(hashes) == world, sorted(hashes)
+    for rank, by_tag in hashes.items():
+        # gemm-only on 8 waves, then on 4: the same two outputs twice.
+        want = by_tag["gemm-only-m640-c1"]
+        assert len(want) == 4 and want[2:] == want[:2], (rank, want)
+        for tag, got in by_tag.items():
+            assert got == want[:2] * (len(got) // 2), (rank, tag, got, want)
+
+
+#: isa_4w.compile_isa's worker for a2a_gemm's 4-wave kernel at world 8 (argv:
+#: fused | plain, M, N, K, chunks, rank).
+_ISA_WORKER = r"""
+import sys
+
+import flydsl.expr as fx
+import torch
+
+from mori.ops.a2a_gemm import A2aGemmConfig
+from mori.ops.a2a_gemm.kernels_bf16_4w import compile_bf16_a2a_gemm_4w
+from mori.ops.a2a_gemm.layout import BF16_BYTES
+
+fuse = sys.argv[1] == "fused"
+m, n, k, chunks, rank = map(int, sys.argv[2:7])
+cfg = A2aGemmConfig(8, m, k, 256, chunks, elem_bytes=BF16_BYTES)
+launch = compile_bf16_a2a_gemm_4w(
+    cfg, rank, N=n, fuse=fuse, self_from_send=True, wait="tile", acquire="none"
+)
+a = torch.empty(cfg.operand_bytes // 2, dtype=torch.int16)
+b = torch.empty(n * k, dtype=torch.int16)
+c = torch.empty(m * n, dtype=torch.bfloat16)
+try:
+    launch(a, b, c, 0, 0, stream=fx.Stream(None))
+except Exception as e:
+    print(f"no launch: {type(e).__name__}")
+"""
+
+
+@pytest.mark.parametrize(
+    "mode, k, chunks, rank", [("fused", 1536, 3, 7), ("plain", 1024, 1, 0)]
+)
+def test_bf16_four_waves_read_their_accumulators_only_after_the_finish(
+    tmp_path, mode, k, chunks, rank
+):
+    """isa_4w's check on a2a_gemm's 4-wave kernel, whose loop also carries the
+    walk's tokens. Fused at K=1536 (3 K tiles per source: 24 tiles, ten pairs)
+    on rank 7, whose sources wrap; plain (gemm-only and split) at K=1024."""
+    pytest.importorskip("flydsl")
+    ins = isa_4w.compile_isa(tmp_path, _ISA_WORKER, mode, 640, 1024, k, chunks, rank)
+    isa_4w.check_accumulators(ins)
 
 
 @pytest.fixture(scope="module")

@@ -28,6 +28,8 @@
 #include <limits>
 #include <msgpack.hpp>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -103,21 +105,39 @@ bool DecodeFabricRanges(const WireRanges& wire, const FabricDirectPeer& peer,
   try {
     mori::io::EngineDesc engine;
     msgpack::unpack(peer.engine_desc.data(), peer.engine_desc.size()).get().convert(engine);
+    // A key's ranges name a handful of allocations between them (an L1 block is
+    // hundreds of ranges over a few pool parts): each distinct descriptor is
+    // unpacked and checked once, not once per range.
+    struct Known {
+      mori::io::MemoryDesc mem;
+      bool valid = false;
+    };
+    std::unordered_map<std::string_view, Known> known;
+    out->reserve(out->size() + static_cast<size_t>(wire.size()));
     for (const auto& entry : wire) {
+      const std::string_view packed(entry.desc());
+      auto found = known.find(packed);
+      if (found == known.end()) {
+        Known fresh;
+        msgpack::unpack(packed.data(), packed.size()).get().convert(fresh.mem);
+        fresh.valid = fresh.mem.engineKey == engine.key &&
+                      fresh.mem.loc == mori::io::MemoryLocationType::GPU &&
+                      !std::all_of(fresh.mem.fabricHandle.begin(), fresh.mem.fabricHandle.end(),
+                                   [](char byte) { return byte == 0; });
+        found = known.emplace(packed, std::move(fresh)).first;
+      }
+      if (!found->second.valid) return false;
       FabricDirectRange range;
       range.object_offset = entry.object_offset();
       range.size = entry.length();
       range.remote_offset = entry.offset();
       auto& ref = range.remote;
-      msgpack::unpack(entry.desc().data(), entry.desc().size()).get().convert(ref.mem);
+      ref.mem = found->second.mem;
       ref.loc = ref.mem.loc;
       ref.size = ref.mem.size;
       ref.device = ref.mem.deviceId;
-      if (ref.mem.engineKey != engine.key || ref.loc != mori::io::MemoryLocationType::GPU ||
-          range.size == 0 || range.remote_offset > ref.size ||
-          range.size > ref.size - range.remote_offset ||
-          std::all_of(ref.mem.fabricHandle.begin(), ref.mem.fabricHandle.end(),
-                      [](char byte) { return byte == 0; }))
+      if (range.size == 0 || range.remote_offset > ref.size ||
+          range.size > ref.size - range.remote_offset)
         return false;
       out->push_back(std::move(range));
     }
@@ -409,8 +429,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     return grpc::Status::OK;
   }
 
-  grpc::Status BatchPushKeys(grpc::ServerContext* /*ctx*/,
-                             const ::umbp::BatchPushKeysRequest* request,
+  grpc::Status BatchPushKeys(grpc::ServerContext* ctx, const ::umbp::BatchPushKeysRequest* request,
                              ::umbp::BatchPushKeysResponse* response) override {
     const int n = request->keys_size();
     for (int i = 0; i < n; ++i) response->add_success(false);
@@ -426,7 +445,9 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
     }
     uint64_t total_bytes = 0;
-    const auto pushed = pool_->PushToReader(keys, ranges, reader);
+    // A push that waits for staging pages stops once the reader has gone.
+    const auto pushed = pool_->PushToReader(keys, ranges, reader,
+                                            [ctx] { return ctx != nullptr && ctx->IsCancelled(); });
     for (int i = 0; i < n && static_cast<size_t>(i) < pushed.size(); ++i) {
       response->set_success(i, pushed[i]);
       if (!pushed[i]) continue;
