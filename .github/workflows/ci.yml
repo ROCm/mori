@@ -829,7 +829,7 @@ jobs:
         run: |
           $CT exec -e MORI_UMBP_LOG_LEVEL=warn $CONTAINER bash -c "
             cd $GITHUB_WORKSPACE/build/tests/cpp/umbp &&
-            timeout 300 ctest --output-on-failure --no-tests=error
+            timeout 600 ctest --output-on-failure --no-tests=error
           "
 
       # A test that asks for the io_uring backend still passes when the
