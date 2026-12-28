@@ -21,6 +21,7 @@
 // SOFTWARE.
 #include <errno.h>
 #include <linux/io_uring.h>
+#include <poll.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -30,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -49,8 +51,9 @@ constexpr uint8_t kMaxEagainRetries = 3;
 
 class IoUringStorageIoDriver final : public StorageIoDriver {
  public:
-  explicit IoUringStorageIoDriver(uint32_t queue_depth, uint32_t eagain_completions = 0)
-      : eagain_completions_(eagain_completions) {
+  explicit IoUringStorageIoDriver(uint32_t queue_depth, uint32_t eagain_completions = 0,
+                                  uint32_t readv_enter_failures = 0)
+      : eagain_completions_(eagain_completions), readv_enter_failures_(readv_enter_failures) {
     if (queue_depth == 0) queue_depth = 128;
     struct io_uring_params p{};
     ring_fd_ = static_cast<int>(syscall(__NR_io_uring_setup, entriesOrDefault(queue_depth), &p));
@@ -376,6 +379,107 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     return IoStatus::Ok();
   }
 
+  // One SQE per op, so an op keeps its own result: a read that fails or comes
+  // back short fails only that op.  Up to `max_inflight` ops ride the ring at
+  // once; a completion frees a slot for the next op straight away, so the queue
+  // stays that deep until the tail of the list.
+  void ReadvEach(const std::vector<IoReadvOp>& ops, size_t max_inflight,
+                 std::vector<bool>* ok) override {
+    ok->assign(ops.size(), false);
+    if (ops.empty()) return;
+    if (!ready_) {
+      StorageIoDriver::ReadvEach(ops, max_inflight, ok);
+      return;
+    }
+    const uint32_t ring_cap = *sq_ring_entries_ptr_;
+    size_t cap = ring_cap > 1 ? ring_cap - 1 : 1;
+    if (max_inflight != 0) cap = std::min(cap, max_inflight);
+
+    std::vector<size_t> expected(ops.size(), 0);
+    for (size_t i = 0; i < ops.size(); ++i) {
+      for (const auto& v : ops[i].iov) expected[i] += v.iov_len;
+    }
+    size_t next = 0;
+    size_t inflight = 0;
+    bool draining = false;
+    std::vector<uint8_t> eagain_retries(ops.size(), 0);
+    // Never allocate while the kernel holds caller-owned buffers.
+    std::vector<size_t> fallback, resubmit;
+    fallback.reserve(ops.size());
+    resubmit.reserve(ops.size());
+    while (inflight || (!draining && (next < ops.size() || !resubmit.empty()))) {
+      uint32_t tail = *sq_tail_;
+      const uint32_t head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+      const uint32_t free_sqes = ring_cap - (tail - head);
+      size_t room = draining ? 0 : std::min<size_t>(free_sqes, cap - inflight);
+      uint32_t queued = 0;
+      while (room > 0 && (!resubmit.empty() || next < ops.size())) {
+        const size_t op = NextRequest(&resubmit, &next);
+        if (ops[op].iov.size() > IOV_MAX || expected[op] == 0) {
+          fallback.push_back(op);
+          continue;
+        }
+        const uint32_t idx = tail & *sq_ring_mask_;
+        struct io_uring_sqe* sqe = &sqes_[idx];
+        std::memset(sqe, 0, sizeof(*sqe));
+        sqe->opcode = IORING_OP_READV;
+        sqe->fd = ops[op].fd;
+        sqe->off = ops[op].offset;
+        sqe->addr = reinterpret_cast<uint64_t>(ops[op].iov.data());
+        sqe->len = static_cast<uint32_t>(ops[op].iov.size());
+        sqe->user_data = static_cast<uint64_t>(op + 1);
+        sq_array_[idx] = idx;
+        ++tail;
+        ++queued;
+        --room;
+      }
+      if (queued > 0) {
+        __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
+        inflight += queued;
+      }
+      if (!inflight) break;
+      // A partial submit leaves SQEs pending, so include them in the next wait.
+      int ret = EnterReadv(tail - head);
+      if (ret < 0 && errno != EINTR) {
+        // This ring has one issuer and no SQPOLL. After enter returns, only
+        // SQEs before the kernel's head can still touch our buffers. Withdraw
+        // the rest and wait for every accepted read, even if enter fails again.
+        const uint32_t taken = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+        inflight -= tail - taken;
+        __atomic_store_n(sq_tail_, taken, __ATOMIC_RELEASE);
+        draining = true;
+        if (inflight) {
+          struct pollfd ring{ring_fd_, POLLIN, 0};
+          ::poll(&ring, 1, 10);
+        }
+      }
+      uint32_t cq_h = *cq_head_;
+      const uint32_t cq_t = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+      while (cq_h != cq_t) {
+        const struct io_uring_cqe* cqe = &cqes_[cq_h & *cq_ring_mask_];
+        ++cq_h;
+        --inflight;
+        if (cqe->user_data == 0 || cqe->user_data > ops.size()) continue;
+        const size_t op = static_cast<size_t>(cqe->user_data - 1);
+        const int res = CompletionResult(cqe);
+        if (res == -EAGAIN && eagain_retries[op] < kMaxEagainRetries) {
+          ++eagain_retries[op];
+          resubmit.push_back(op);
+          continue;
+        }
+        (*ok)[op] = res >= 0 && static_cast<size_t>(res) == expected[op];
+      }
+      __atomic_store_n(cq_head_, cq_h, __ATOMIC_RELEASE);
+    }
+    if (draining) {
+      fallback.clear();
+      for (size_t i = 0; i < ops.size(); ++i) {
+        if (!(*ok)[i]) fallback.push_back(i);
+      }
+    }
+    for (size_t op : fallback) (*ok)[op] = ReadvSync(ops[op]);
+  }
+
   IoCapabilities Capabilities() const override {
     IoCapabilities caps;
     caps.thread_safe = false;
@@ -386,6 +490,17 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
   }
 
  private:
+  int EnterReadv(uint32_t pending) {
+    if (readv_enter_failures_ > 0) {
+      --readv_enter_failures_;
+      if (pending) syscall(__NR_io_uring_enter, ring_fd_, 1, 0, 0, nullptr, sizeof(sigset_t));
+      errno = EIO;
+      return -1;
+    }
+    return static_cast<int>(syscall(__NR_io_uring_enter, ring_fd_, pending, 1,
+                                    IORING_ENTER_GETEVENTS, nullptr, sizeof(sigset_t)));
+  }
+
   // The request to submit next: one waiting to be submitted again, else the next new one.
   static size_t NextRequest(std::vector<size_t>* resubmit, size_t* submit_idx) {
     if (resubmit->empty()) return (*submit_idx)++;
@@ -566,6 +681,7 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
   int ring_fd_ = -1;
   bool ready_ = false;
   uint32_t eagain_completions_;
+  uint32_t readv_enter_failures_;
   bool single_mmap_ = false;
 
   size_t sq_ring_sz_ = 0;
@@ -591,9 +707,10 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
 
 }  // namespace
 
-std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriverForTest(uint32_t queue_depth,
-                                                                     uint32_t eagain_completions) {
-  return std::make_unique<IoUringStorageIoDriver>(queue_depth, eagain_completions);
+std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriverForTest(
+    uint32_t queue_depth, uint32_t eagain_completions, uint32_t readv_enter_failures) {
+  return std::make_unique<IoUringStorageIoDriver>(queue_depth, eagain_completions,
+                                                  readv_enter_failures);
 }
 
 std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriver(uint32_t queue_depth) {

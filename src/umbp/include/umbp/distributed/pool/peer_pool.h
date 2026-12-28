@@ -144,8 +144,9 @@ struct PoolEvictRequest {
 // compatible while creating the seam for weighted and tiered policies.
 class PeerPool {
  public:
+  // Zero reads UMBP_TRANSITION_WORKERS once for this pool (default one).
   PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy,
-           TransferEngine* transfer_engine = nullptr);
+           TransferEngine* transfer_engine = nullptr, uint32_t transition_workers = 0);
   ~PeerPool();
 
   BackendRegistry* Backends() const { return backends_; }
@@ -291,7 +292,7 @@ class PeerPool {
   // Test seam includes stale jobs waiting for the worker to discard them.
   bool TransitionsIdleForTest() {
     std::lock_guard<std::mutex> lock(transition_mutex_);
-    return queued_transition_keys_.empty() && transition_queue_.empty() && !transition_running_;
+    return queued_transition_keys_.empty() && transition_queue_.empty() && transition_running_ == 0;
   }
   // Test seam: the work counted as queued for each tier (queued_by_tier_).
   std::vector<size_t> QueuedByTierForTest() {
@@ -448,7 +449,10 @@ class PeerPool {
   void LocalEvictionLoop();
   void StopLocalEviction();
   size_t LocalEvictionPass();  // lowest tier first; returns keys evicted
-  size_t ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermarks& watermarks);
+  // clean_bytes > 0: lifecycle_mutex_ is held. Skip the master and reclaim only
+  // backed copies to satisfy a promotion, irrespective of the watermarks.
+  size_t ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermarks& watermarks,
+                        uint64_t clean_bytes = 0);
   std::optional<std::vector<EvictionOffer>> RankedCandidates(uint32_t backend_id, TierType tier,
                                                              uint64_t bytes,
                                                              std::chrono::milliseconds wait);
@@ -462,6 +466,12 @@ class PeerPool {
   // each promoted copy so the read is served from there.
   void PromoteForRead(const std::vector<std::string>& keys,
                       std::vector<std::optional<uint32_t>>* preferred);
+  // Evict with lifecycle_mutex_ already held (shared) by the caller.
+  // `clean_only`: free only copies the tier below also holds; leave the rest.
+  std::vector<PoolEvictResult> EvictHeld(const std::vector<PoolEvictRequest>& requests,
+                                         PoolEvictMode mode, bool clean_only = false);
+  // The backend below `tier_index` already holding `key`, or kMaxBackends.
+  uint32_t CopyBelowLocked(const std::string& key, LogicalTierGraph::TierIndex tier_index) const;
   // Backend that currently holds the key, or kMaxBackends. The placement index
   // is process-local and can be stale or empty (after a restart, or once
   // another path evicted the key), so the backends are the authority.
@@ -576,15 +586,16 @@ class PeerPool {
   };
   using TransitionBindings = std::unordered_map<std::string, TransitionBinding>;
   TransitionBindings queued_transition_keys_;
-  uint64_t transition_tokens_ = 0;   // the last token given out; guarded by transition_mutex_
-  bool transition_running_ = false;  // the worker has a job off the queue
+  uint64_t transition_tokens_ = 0;  // the last token given out; guarded by transition_mutex_
+  size_t transition_running_ = 0;   // jobs off the queue, including unbound stale jobs
+  bool watermark_running_ = false;
   // Count live bindings per source tier to avoid redundant scans. A stale job
   // can remain queued after its binding and count have been removed.
   std::vector<size_t> queued_by_tier_;
   // The binding at `bound` ends; transition_mutex_ is held.
   void EndBindingLocked(TransitionBindings::iterator bound);
   bool stop_transition_worker_ = false;
-  std::thread transition_worker_;
+  std::vector<std::thread> transition_workers_;
   std::chrono::milliseconds evict_demotion_retry_budget_{30000};  // transition worker only
 
   // Local watermark eviction.  local_evict_mutex_ guards local_evict_,

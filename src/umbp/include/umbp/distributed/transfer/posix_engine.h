@@ -22,9 +22,11 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "umbp/distributed/transfer/transfer_engine.h"
+#include "umbp/storage/io/storage_io_driver.h"
 
 namespace mori::umbp {
 
@@ -51,6 +53,11 @@ class PosixEngine final : public TransferEngine {
 
   // Synchronous; the handle comes back settled.
   std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override;
+
+ private:
+  // Each concurrent Submit needs its own ring until all reads have settled.
+  std::mutex rings_mutex_;
+  std::vector<std::unique_ptr<StorageIoDriver>> idle_rings_;
 };
 
 }  // namespace mori::umbp

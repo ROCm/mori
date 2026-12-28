@@ -27,6 +27,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -347,6 +348,98 @@ void test_io_uring_eagain_is_retried() {
   std::cout << "PASSED" << std::endl;
 }
 
+// ReadvEach scatters each op over its iovecs, keeps every op's result to
+// itself (a read past EOF fails only that op), and gives the same answers
+// through io_uring and the synchronous default.
+void test_readv_each() {
+  std::cout << "test_readv_each... ";
+  char path[] = "/tmp/umbp_test_readv_each_XXXXXX";
+  int fd = ::mkstemp(path);
+  assert(fd >= 0);
+  ::unlink(path);
+  const size_t kOps = 40, kPiece = 4096, kPieces = 4, kOp = kPiece * kPieces;
+  std::vector<char> data(kOps * kOp);
+  for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i * 131 + i / 4096 + 3);
+  assert(::pwrite(fd, data.data(), data.size(), 0) == static_cast<ssize_t>(data.size()));
+
+  for (const bool uring : {true, false}) {
+    auto driver = CreateStorageIoDriver(uring ? UMBPIoBackend::IoUring : UMBPIoBackend::Posix, 8);
+    if (uring && !driver->Capabilities().native_async) continue;
+    std::vector<char> out(data.size() + kOp, 0);
+    std::vector<IoReadvOp> ops(kOps + 1);
+    for (size_t k = 0; k < kOps; ++k) {
+      ops[k].fd = fd;
+      ops[k].offset = k * kOp;
+      // Pieces land in reverse order in memory, so a reader that ignored the
+      // iovec list would put them in the wrong place.
+      for (size_t p = 0; p < kPieces; ++p) {
+        ops[k].iov.push_back(iovec{out.data() + k * kOp + (kPieces - 1 - p) * kPiece, kPiece});
+      }
+    }
+    ops[kOps].fd = fd;
+    ops[kOps].offset = data.size();  // past EOF: comes back short
+    ops[kOps].iov.push_back(iovec{out.data() + kOps * kOp, kOp});
+    std::vector<bool> ok;
+    driver->ReadvEach(ops, 5, &ok);
+    assert(ok.size() == ops.size());
+    for (size_t k = 0; k < kOps; ++k) {
+      assert(ok[k]);
+      for (size_t p = 0; p < kPieces; ++p) {
+        assert(std::memcmp(out.data() + k * kOp + (kPieces - 1 - p) * kPiece,
+                           data.data() + k * kOp + p * kPiece, kPiece) == 0);
+      }
+    }
+    assert(!ok[kOps]);
+
+    // An op larger than one SQE is split by PreadvFull, including the
+    // final byte. The following op is still eligible for the ring.
+    IoReadvOp large{fd, 1, {}};
+    std::vector<char> bytes(IOV_MAX + 1, 0);
+    for (auto& byte : bytes) large.iov.push_back({&byte, 1});
+    char last = 0;
+    driver->ReadvEach({large, ops.back(), {fd, 7, {{&last, 1}}}}, 0, &ok);
+    assert(ok.size() == 3 && ok[0] && !ok[1] && ok[2]);
+    assert(std::equal(bytes.begin(), bytes.end(), data.begin() + 1));
+    assert(last == data[7]);
+  }
+  ::close(fd);
+  std::cout << "PASSED" << std::endl;
+}
+
+// Fail the initial enter after it takes the pipe read, then fail another
+// enter while draining. The second SQE has not been taken by the kernel.
+void test_readv_each_drains_before_reuse() {
+  std::cout << "test_readv_each_drains_before_reuse... ";
+  auto driver = CreateIoUringStorageIoDriverForTest(8, 0, 2);
+  if (!driver->Capabilities().native_async) {
+    std::cout << "SKIPPED (io_uring unavailable)" << std::endl;
+    return;
+  }
+  int pipe_fds[2];
+  char path[] = "/tmp/umbp_test_readv_drain_XXXXXX";
+  int fd = ::mkstemp(path);
+  assert(fd >= 0 && ::pipe(pipe_fds) == 0);
+  ::unlink(path);
+  assert(::write(fd, "abc", 3) == 3);
+  std::thread writer([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (::write(pipe_fds[1], "x", 1) != 1) std::abort();
+    ::close(pipe_fds[1]);
+  });
+  char first = 0, second = 0, next = 0;
+  std::vector<bool> ok;
+  driver->ReadvEach({{pipe_fds[0], 0, {{&first, 1}}}, {fd, 1, {{&second, 1}}}}, 2, &ok);
+  assert(ok.size() == 2 && ok[0] && ok[1]);
+  assert(first == 'x' && second == 'b');
+  second = 'z';
+  driver->ReadvEach({{fd, 2, {{&next, 1}}}}, 1, &ok);
+  assert(ok.size() == 1 && ok[0] && next == 'c' && second == 'z');
+  writer.join();
+  ::close(pipe_fds[0]);
+  ::close(fd);
+  std::cout << "PASSED" << std::endl;
+}
+
 // A reserved record is invisible until committed; an aborted one mid-log is
 // skipped on reopen without hiding the records after it.
 void test_reserved_records() {
@@ -466,6 +559,8 @@ int main() {
   test_io_uring_eagain_is_retried();
   test_read_batch_tail(UMBPIoBackend::Posix);
   test_read_batch_tail(UMBPIoBackend::IoUring);
+  test_readv_each();
+  test_readv_each_drains_before_reuse();
   std::cout << "All Segmented SSD Tier tests passed!" << std::endl;
   return 0;
 }

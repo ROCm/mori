@@ -1042,9 +1042,10 @@ TEST(PeerPool, TierScopedEvictFreesOnlyThatMediumsCopy) {
   EXPECT_TRUE(registry.Get("hot")->Contains("a"));
   EXPECT_EQ(pool.PlacementBackend("a"), std::optional<uint32_t>{hot});
 
-  // DRAM scope: cold already holds the key, so DRAM frees without a copy.
+  // DRAM scope: cold already holds the key, so DRAM drops its copy on the spot.
   evicted = pool.Evict({PoolEvictRequest{"b", TierType::DRAM}}, PoolEvictMode::kReclaim);
-  EXPECT_EQ(evicted.front().outcome, PoolEvictOutcome::kDemotionQueued);
+  EXPECT_EQ(evicted.front().outcome, PoolEvictOutcome::kFreed);
+  EXPECT_FALSE(registry.Get("hot")->Contains("b"));
   ASSERT_TRUE(WaitForKeyGone(&registry, "hot", "b"));
   EXPECT_EQ(pool.PlacementBackend("b"), std::optional<uint32_t>{cold});
   EXPECT_TRUE(pool.BatchResolve({"b"}, false).front().resolved.found);
@@ -3379,6 +3380,7 @@ struct TierPages {
   std::chrono::milliseconds hot_lease = kNoExpiry;
   PoolOffloadTrigger trigger = PoolOffloadTrigger::kOnEvict;
   uint64_t top = 0;  // an entry tier over hot: a read of a key on hot copies it up
+  uint32_t transition_workers = 0;
 };
 
 // Destroy the pool before the registry and copy engine it uses.
@@ -3434,7 +3436,8 @@ struct Tiers {
       EXPECT_TRUE(compiled.ok()) << compiled.error;
       policy = MakeTieredPlacementPolicy(compiled.graph);
     }
-    pool = std::make_unique<PeerPool>(&registry, std::move(policy), &engine);
+    pool =
+        std::make_unique<PeerPool>(&registry, std::move(policy), &engine, pages.transition_workers);
     hot = registry.Get(registry.Get("hot") != nullptr ? "hot" : "dram");
     cold = registry.Get("cold");
     if (hot != nullptr) hot_id = registry.BackendId(hot);
@@ -3458,6 +3461,92 @@ struct Tiers {
   // The pages of the hot tier's keys that are on their way out of it.
   uint64_t OnTheirWay() { return pool->Rules().LeavingBytes(hot_id) / kHostPage; }
 };
+
+TEST(PeerPool, ConcurrentDemotionsAndOrderedWatermarkDrains) {
+  Tiers<GatedEngine> evict({16, 32, kShortLease, PoolOffloadTrigger::kOnEvict, 0, 2});
+  CommitKey(evict.pool.get(), "a");
+  CommitKey(evict.pool.get(), "b");
+  evict.pool->Evict(std::vector<std::string>{"a", "b"}, PoolEvictMode::kReclaim);
+  EXPECT_TRUE(evict.engine.WaitForHeld(2));
+  EXPECT_FALSE(evict.pool->TransitionsIdleForTest());
+  evict.engine.Release();
+  ASSERT_TRUE(evict.Idle());
+  EXPECT_EQ(evict.cold->OwnedKeyCount(), 2u);
+
+  // With four workers, each drain must still stop just below 20% of
+  // 16 pages, and idle workers must wake for the next drain.
+  Tiers<GatedEngine> watermark({16, 32, kShortLease, PoolOffloadTrigger::kWatermark, 0, 4});
+  for (int round = 0; round < 3; ++round) {
+    watermark.engine.Hold();
+    for (int i = 0; i < (round == 0 ? 8 : 5); ++i) {
+      CommitKey(watermark.pool.get(), std::to_string(round) + "." + std::to_string(i));
+    }
+    EXPECT_TRUE(watermark.engine.WaitForHeld(5 * round + 1));
+    watermark.engine.Release();
+    ASSERT_TRUE(watermark.Idle());
+    EXPECT_EQ(watermark.hot->OwnedKeyCount(), 3u);
+    EXPECT_EQ(watermark.cold->OwnedKeyCount(), 5u * (round + 1));
+  }
+}
+
+TEST(PeerPoolRules, BatchPromotionReclaimsOnlyWeightedCleanCopies) {
+  // Exercise both a short fetch and a whole first window of dirty offers.
+  for (int dirty : {2, 65}) {
+    SCOPED_TRACE(dirty);
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, dirty + 3,
+                        kShortLease);
+    RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 8, kShortLease);
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(CopyPromotingHotCold(&registry)), &engine);
+    auto* hot = registry.Get("hot");
+    auto* cold = registry.Get("cold");
+    ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules":{"1":{"weight":0.001}}})"));
+    for (int i = 0; i < dirty; ++i) CommitKey(&pool, "dirty" + std::to_string(i));
+    CommitClassed(&pool, "slow", "state", 1, "cold");
+    ASSERT_TRUE(pool.BatchResolve({"slow"}, false).front().resolved.found);
+    PromoteByCopy(&pool, &registry, "clean1");
+    PromoteByCopy(&pool, &registry, "clean2");
+    ASSERT_EQ(hot->Capacity().available_bytes, 0u);
+
+    // Two small values need two whole pages. Dirty offers and the oldest
+    // clean copy (slow ageing) must all survive the allocation retry.
+    CommitKey(&pool, "new1", {}, "cold");
+    CommitKey(&pool, "new2", {}, "cold");
+    const auto reads = pool.BatchResolve({"new1", "new2"}, false);
+    ASSERT_EQ(reads.size(), 2u);
+    for (const auto& entry : reads) EXPECT_EQ(entry.backend_id, registry.BackendId(hot));
+    for (int i = 0; i < dirty; ++i) EXPECT_TRUE(hot->Contains("dirty" + std::to_string(i)));
+    EXPECT_TRUE(hot->Contains("slow"));
+    for (const auto* key : {"clean1", "clean2"}) {
+      EXPECT_FALSE(hot->Contains(key));
+      EXPECT_TRUE(cold->Contains(key));
+    }
+    EXPECT_EQ(pool.TransitionMetrics().failed, 0u);
+    EXPECT_EQ(pool.LocalEvictionStats().rounds, 0u);
+  }
+}
+
+TEST(PeerPool, BatchPromotionReusesAlreadyPresentTarget) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 2);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 2);
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(CopyPromotingHotCold(&registry)), &engine);
+  CommitKey(&pool, "there", {}, "cold");
+  CommitKey(&pool, "missing", {}, "cold");
+  auto* hot = registry.Get("hot");
+  // A concurrent store already published a copy before the pool recorded it.
+  const auto slot = hot->BatchAllocate({AllocateRequest{"there", 64}}).front();
+  ASSERT_EQ(slot.outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_TRUE(hot->BatchCommit({CommitRequest{slot.slot_id, "there"}}).front().success);
+  const auto reads = pool.BatchResolve({"there", "missing"}, false);
+  ASSERT_EQ(reads.size(), 2u);
+  for (const auto& entry : reads) EXPECT_EQ(entry.backend_id, registry.BackendId(hot));
+  const auto moves = pool.TransitionMetrics();
+  EXPECT_EQ(moves.succeeded, 2u);
+  EXPECT_EQ(moves.write_bytes.at("DRAM"), 64u);
+}
 
 // A lower tier that takes `per_copy` for each copy: the demotion worker is the slow part, as a
 // drive is, and the keys it has not copied yet stay in the upper tier.
@@ -4943,7 +5032,8 @@ struct StaleJobTiers : Tiers<Engine> {
   DropsTold told;
   template <typename... Args>
   StaleJobTiers(PoolOffloadTrigger trigger, uint64_t hot_pages, uint64_t cold_pages, Args&&... args)
-      : Tiers<Engine>(TierPages{hot_pages, cold_pages, kNoExpiry, trigger},
+      : Tiers<Engine>(TierPages{hot_pages, cold_pages, kNoExpiry, trigger, /*top=*/0,
+                                /*transition_workers=*/1},
                       std::forward<Args>(args)...) {
     EXPECT_TRUE(pool->Rules().SetTableJson("p", R"({"default":{"weight":2}})"));
     EXPECT_TRUE(pool->Rules().SetTableJson("new", R"({"rules":{"1":{"demote":false}}})"));
@@ -5232,7 +5322,8 @@ TEST(PeerPoolStaleJobs, ACommitLeavesTheObjectWhereAReadAndAReclaimHaveTakenIt) 
     tiers.insert(tiers.begin() + 1, middle);
     auto compiled = LogicalTierGraph::Compile(tiers, registry);
     ASSERT_TRUE(compiled.ok()) << compiled.error;
-    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine,
+                  /*transition_workers=*/1);
     const uint32_t hot_id = registry.BackendId(hot);
     const uint32_t warm_id = registry.BackendId(warm);
     const auto idle = [&] { return WaitUntil([&] { return pool.TransitionsIdleForTest(); }); };
@@ -5309,7 +5400,8 @@ TEST(PeerPoolStaleJobs, AKeySentOnBeforeItsCommitWentOnIsNotLeftCountedWhenItIsD
   auto* cold = RegisterParkingBackend(&registry, &engine, "cold", TierType::SSD);
   auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
   ASSERT_TRUE(compiled.ok()) << compiled.error;
-  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine,
+                /*transition_workers=*/1);
   const uint32_t hot_id = registry.BackendId(hot);
   const auto reclaim = [&](const std::string& key) {
     return pool.Evict({PoolEvictRequest{key, TierType::DRAM, hot_id}}, PoolEvictMode::kReclaim)

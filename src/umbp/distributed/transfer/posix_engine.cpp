@@ -33,6 +33,8 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/aligned_buffer.h"
+#include "umbp/common/env_time.h"
+#include "umbp/common/parallel_for.h"
 #include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/storage/io/vectored_io.h"
 
@@ -109,7 +111,7 @@ bool Bounce(int fd, const std::vector<Segment>& segs, size_t from, size_t to, ui
   return true;
 }
 
-bool RunPlan(const TransferPlan& plan) {
+std::vector<Segment> Segments(const TransferPlan& plan) {
   const bool write = plan.dst.IsFile();
   const TransferRef& file = write ? plan.dst : plan.src;
   char* mem = static_cast<char*>(write ? plan.src.host_ptr : plan.dst.host_ptr);
@@ -124,22 +126,41 @@ bool RunPlan(const TransferPlan& plan) {
   std::sort(segs.begin(), segs.end(),
             [](const Segment& a, const Segment& b) { return a.file_off < b.file_off; });
 
-  const int flags = ::fcntl(file.file_fd, F_GETFL);
-  const bool direct = flags >= 0 && (flags & O_DIRECT) != 0;
+  return segs;
+}
+
+std::vector<iovec> MakeIov(const std::vector<Segment>& segs, size_t begin, size_t end) {
+  std::vector<iovec> iov;
+  iov.reserve(end - begin);
+  for (size_t i = begin; i < end; ++i) iov.push_back(iovec{segs[i].mem, segs[i].size});
+  return iov;
+}
+
+size_t DirectPrefix(const std::vector<Segment>& segs, size_t start, size_t end) {
+  size_t split = start;
+  while (split < end && Direct(segs[split])) ++split;
+  return split;
+}
+
+size_t RunEnd(const std::vector<Segment>& segs, size_t start) {
+  size_t end = start + 1;
+  while (end < segs.size() && segs[end].file_off == segs[end - 1].file_off + segs[end - 1].size) {
+    ++end;
+  }
+  return end;
+}
+
+bool RunPlan(const TransferPlan& plan, const std::vector<Segment>& segs, bool direct) {
+  const bool write = plan.dst.IsFile();
+  const TransferRef& file = write ? plan.dst : plan.src;
   const uint64_t file_end = file.file_offset + file.size;
   for (size_t start = 0; start < segs.size();) {
-    size_t end = start + 1;
-    while (end < segs.size() && segs[end].file_off == segs[end - 1].file_off + segs[end - 1].size) {
-      ++end;
-    }
-    // One vectored call for the run's O_DIRECT-legal prefix, a bounce for the rest.
-    size_t split = start;
-    while (split < end && (!direct || Direct(segs[split]))) ++split;
-    if (split > start) {
-      std::vector<iovec> iov;
-      iov.reserve(split - start);
-      for (size_t i = start; i < split; ++i) iov.push_back(iovec{segs[i].mem, segs[i].size});
-      if (!FullIo(file.file_fd, std::move(iov), segs[start].file_off, write)) return false;
+    const size_t end = RunEnd(segs, start);
+    // One vectored call for the O_DIRECT-legal prefix, a bounce for the rest.
+    const size_t split = direct ? DirectPrefix(segs, start, end) : end;
+    if (split > start &&
+        !FullIo(file.file_fd, MakeIov(segs, start, split), segs[start].file_off, write)) {
+      return false;
     }
     if (split < end && !Bounce(file.file_fd, segs, split, end, file_end, write)) return false;
     // A buffered write still leaves whole blocks, as the direct bounce does.
@@ -166,10 +187,70 @@ std::unique_ptr<TransferPlanBuilder> PosixEngine::CreatePlanBuilder(size_t expec
 
 std::unique_ptr<TransferHandle> PosixEngine::Submit(std::vector<TransferPlan> plans) {
   if (plans.empty()) return nullptr;
+  static const uint32_t depth = GetEnvUint32("UMBP_PROMOTE_IO_DEPTH", 64);
+  // Preserve ordering for writes and mixed batches. Independent reads can land
+  // out of order, but failures still belong to the original plan's tags.
+  const bool batch = plans.size() > 1 && std::all_of(plans.begin(), plans.end(),
+                                                     [](const auto& p) { return p.src.IsFile(); });
+  std::vector<IoReadvOp> reads;
+  std::vector<size_t> owners;
+  struct Pending {
+    size_t index;
+    std::vector<Segment> segments;
+    bool direct;
+  };
+  std::vector<Pending> pending;
+  std::vector<int> errors(plans.size());
+  for (size_t i = 0; i < plans.size(); ++i) {
+    const auto& plan = plans[i];
+    const int fd = plan.dst.IsFile() ? plan.dst.file_fd : plan.src.file_fd;
+    const int flags = ::fcntl(fd, F_GETFL);
+    const bool direct = flags >= 0 && (flags & O_DIRECT) != 0;
+    auto segs = Segments(plan);
+    if (batch && depth && direct && !segs.empty() && RunEnd(segs, 0) == segs.size() &&
+        DirectPrefix(segs, 0, segs.size()) == segs.size()) {
+      reads.push_back({fd, segs.front().file_off, MakeIov(segs, 0, segs.size())});
+      owners.push_back(i);
+    } else {
+      pending.push_back({i, std::move(segs), direct});
+    }
+  }
+
+  if (!reads.empty()) {
+    std::unique_ptr<StorageIoDriver> ring;
+    {
+      std::lock_guard<std::mutex> lock(rings_mutex_);
+      if (!idle_rings_.empty()) {
+        ring = std::move(idle_rings_.back());
+        idle_rings_.pop_back();
+      }
+    }
+    if (!ring) ring = CreateStorageIoDriver(UMBPIoBackend::IoUring, depth);
+    if (ring->Capabilities().native_async) {
+      std::vector<bool> ok;
+      ring->ReadvEach(reads, depth, &ok);
+      for (size_t i = 0; i < reads.size(); ++i) {
+        if (!ok[i]) errors[owners[i]] = EIO;
+      }
+    } else {
+      ParallelFor(reads.size(), 8, [&](size_t i) {
+        auto& op = reads[i];
+        if (!FullIo(op.fd, std::move(op.iov), op.offset, false)) errors[owners[i]] = errno;
+      });
+    }
+    std::lock_guard<std::mutex> lock(rings_mutex_);
+    idle_rings_.push_back(std::move(ring));
+  }
+
+  ParallelFor(pending.size(), batch ? 8 : 1, [&](size_t i) {
+    const auto& p = pending[i];
+    if (!RunPlan(plans[p.index], p.segments, p.direct)) errors[p.index] = errno;
+  });
   std::vector<TransferFailure> failures;
-  for (const auto& plan : plans) {
-    if (RunPlan(plan)) continue;
-    const int err = errno;
+  for (size_t i = 0; i < plans.size(); ++i) {
+    const int err = errors[i];
+    if (!err) continue;
+    const auto& plan = plans[i];
     MORI_UMBP_ERROR("[PosixEngine] {} fd={} failed: errno={}", plan.dst.IsFile() ? "write" : "read",
                     plan.dst.IsFile() ? plan.dst.file_fd : plan.src.file_fd, err);
     failures.push_back(TransferFailure{plan.tags, static_cast<uint32_t>(err),

@@ -53,6 +53,7 @@ void RoundTrip(const UMBPConfig& parent, const char* durability) {
   Check(actual.shard_io_threads == expected.shard_io_threads, "shard_io_threads");
   Check(actual.tier_io_threads == expected.tier_io_threads, "tier_io_threads");
   Check(actual.io.read_rings == expected.io.read_rings, "read_rings");
+  Check(actual.io.write_rings == expected.io.write_rings, "write_rings");
   Check(actual.direct_io == expected.direct_io, "direct_io");
   Check(actual.single_flight_reads == expected.single_flight_reads, "single_flight_reads");
   Check(actual.verify_crc == expected.verify_crc, "verify_crc");
@@ -79,6 +80,7 @@ int main() {
   ssd.shard_io_threads = 3;
   ssd.tier_io_threads = 7;
   ssd.io.read_rings = 2;
+  ssd.io.write_rings = 3;
   ssd.direct_io = false;
   ssd.single_flight_reads = false;
   ssd.verify_crc = false;

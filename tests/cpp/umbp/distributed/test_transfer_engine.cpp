@@ -1713,6 +1713,41 @@ TEST(PosixEngine, RoundTripsScatteredPagesThroughAFile) {
   ::unlink(path.c_str());
 }
 
+TEST(PosixEngine, BatchedReadsKeepFailuresLocalToTheFailedPlan) {
+  constexpr size_t kPage = 4096;
+  const std::string path = ::testing::TempDir() + "/umbp_posix_batch.bin";
+  for (int flags : {0, O_DIRECT}) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | flags, 0644);
+    if (fd < 0 && flags == O_DIRECT) continue;
+    ASSERT_GE(fd, 0);
+    ::unlink(path.c_str());
+    AlignedBuffer data(3 * kPage);
+    for (size_t i = 0; i < 3; ++i) std::memset(data.data() + i * kPage, 'a' + i, kPage);
+    ASSERT_EQ(static_cast<ssize_t>(data.size()), ::pwrite(fd, data.data(), data.size(), 0));
+    AlignedBuffer out(5 * kPage);
+    const auto dst = TransferRef::HostBytes(out.data(), out.size());
+    // One failed read (past EOF) between a scatter and a single-page read.
+    // The final short value shares this submission but needs a direct-IO bounce.
+    const auto first = TransferRef::File(fd, 0, 2 * kPage);
+    const auto last = TransferRef::File(fd, 2 * kPage, kPage);
+    const auto eof = TransferRef::File(fd, 3 * kPage, kPage);
+    const auto tail = TransferRef::File(fd, kPage, kPage);
+    PosixEngine engine;
+    std::vector<size_t> failed;
+    EXPECT_FALSE(engine.Transfer(
+        {MakeItem(first, 0, dst, 2 * kPage, kPage, 7), MakeItem(first, kPage, dst, 0, kPage, 7),
+         MakeItem(eof, 0, dst, kPage, kPage, 3), MakeItem(last, 0, dst, 3 * kPage, kPage, 9),
+         MakeItem(tail, 0, dst, 4 * kPage, 17, 11)},
+        &failed));
+    EXPECT_EQ(failed, std::vector<size_t>{3});
+    EXPECT_EQ(std::string(out.data(), kPage), std::string(kPage, 'b'));
+    EXPECT_EQ(std::string(out.data() + 2 * kPage, kPage), std::string(kPage, 'a'));
+    EXPECT_EQ(std::string(out.data() + 3 * kPage, kPage), std::string(kPage, 'c'));
+    EXPECT_EQ(std::string(out.data() + 4 * kPage, 17), std::string(17, 'b'));
+    ::close(fd);
+  }
+}
+
 // A read that runs past the end of the file fails with EIO, not with whatever
 // errno was left from before.
 TEST(PosixEngine, AReadPastTheEndOfTheFileFailsWithEio) {

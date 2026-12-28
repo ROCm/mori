@@ -78,6 +78,7 @@ inline void ExportServerEnv(const UMBPConfig& config, const std::string& address
   SetEnv("UMBP_SSD_SHARD_IO_THREADS", config.ssd.shard_io_threads);
   SetEnv("UMBP_SSD_TIER_IO_THREADS", config.ssd.tier_io_threads);
   SetEnv("UMBP_SSD_READ_RINGS", config.ssd.io.read_rings);
+  SetEnv("UMBP_SSD_WRITE_RINGS", config.ssd.io.write_rings);
   SetEnv("UMBP_SSD_DIRECT_IO", config.ssd.direct_io);
   SetEnv("UMBP_SSD_SINGLE_FLIGHT", config.ssd.single_flight_reads);
   SetEnv("UMBP_SSD_VERIFY_CRC", config.ssd.verify_crc);
