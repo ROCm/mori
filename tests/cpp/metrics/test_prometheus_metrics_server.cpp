@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -333,6 +334,46 @@ TEST_F(PrometheusMetricsServerTest, MultipleScrapes) {
     auto body = scrape();
     EXPECT_NE(body.find("stable_gauge 7"), std::string::npos);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Removing a label value's series
+// ---------------------------------------------------------------------------
+
+// A node that is gone must stop being exported: every gauge, counter and
+// histogram series carrying node="a" goes, wherever the label sits, and nothing
+// else does (not node="ab", not a value that merely contains a).
+TEST_F(PrometheusMetricsServerTest, RemoveSeriesDropsEveryKindForThatLabelValue) {
+  const std::vector<double> bounds{1.0};
+  server_->setGauge("cap", "Capacity", {{"node", "a"}, {"tier", "DRAM"}}, 1);
+  server_->setGauge("cap", "Capacity", {{"node", "ab"}, {"tier", "DRAM"}}, 2);
+  server_->setGauge("cap", "Capacity", {{"tier", "a"}, {"node", "b"}}, 3);
+  server_->setGauge("cap_last", "Capacity", {{"tier", "SSD"}, {"node", "a"}}, 4);
+  server_->addCounter("ops", "Ops", {{"node", "a"}}, 5);
+  server_->addCounter("ops", "Ops", {{"node", "b"}}, 6);
+  server_->observe("lat", "Latency", {{"node", "a"}}, bounds, 0.5);
+  server_->observe("lat", "Latency", {{"node", "b"}}, bounds, 0.5);
+  server_->setGauge("clients", "Clients", 7);
+
+  server_->removeSeries("node", "a");
+  const auto body = scrape();
+  EXPECT_EQ(body.find("node=\"a\""), std::string::npos) << body;
+  EXPECT_NE(body.find("cap{node=\"ab\",tier=\"DRAM\"} 2"), std::string::npos) << body;
+  EXPECT_NE(body.find("cap{tier=\"a\",node=\"b\"} 3"), std::string::npos) << body;
+  EXPECT_NE(body.find("ops{node=\"b\"} 6"), std::string::npos) << body;
+  EXPECT_NE(body.find("lat_count{node=\"b\"} 1"), std::string::npos) << body;
+  EXPECT_NE(body.find("clients 7"), std::string::npos) << body;
+  // A family left with no series is not exported as a bare HELP/TYPE.
+  EXPECT_EQ(body.find("cap_last"), std::string::npos) << body;
+
+  // labelValues lists each value a label takes, wherever it sits.
+  EXPECT_EQ(server_->labelValues("node"), (std::set<std::string>{"ab", "b"}));
+  EXPECT_EQ(server_->labelValues("tier"), (std::set<std::string>{"DRAM", "a"}));
+  EXPECT_TRUE(server_->labelValues("absent").empty());
+
+  // Setting it again brings the series back, starting over.
+  server_->addCounter("ops", "Ops", {{"node", "a"}}, 1);
+  EXPECT_NE(scrape().find("ops{node=\"a\"} 1"), std::string::npos);
 }
 
 }  // namespace mori::metrics

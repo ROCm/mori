@@ -1,0 +1,36 @@
+# Settings shared by every server. Each key is a UMBP_* / MORI_*
+# environment variable (src/umbp/doc/runtime-env-vars.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: umbp-server-config
+  labels:
+    app.kubernetes.io/name: umbp
+data:
+  # The master's Service. Servers run on the host network, so they resolve it
+  # through ClusterFirstWithHostNet (see server.yaml). The name embeds the
+  # namespace (`umbp`) and the cluster domain: change it with either.
+  UMBP_MASTER_ADDRESS: umbp-master.umbp.svc.cluster.local:50051
+  # Where engines on the node reach their server: a fixed name, so an engine
+  # pod needs nothing node-specific. Engines mount
+  # the host's /run/umbp and must run as root (uid 0): the server creates the
+  # socket directory 0700 and the socket 0600.
+  UMBP_STANDALONE_ADDRESS: unix:///run/umbp/standalone/umbp.grpc.sock
+  # The medium each server serves, and how much of it.
+  UMBP_DISTRIBUTED_MEDIUM: DRAM
+  UMBP_DRAM_CAPACITY: "68719476736"        # 64 GiB per server
+  UMBP_DRAM_USE_HUGEPAGES: "0"             # 1 once the nodes reserve hugepages
+  # Register the pool with the NIC in regions of at most 1 GiB. AMD Pollara
+  # (AINIC) firmware before 1.117.5-a-190 translates only the first 2^18 pages
+  # of a region and silently aliases the rest: 1 GiB of 4 KiB pages. The
+  # default (512 GiB) is sized for 2 MiB hugepages.
+  UMBP_DRAM_MAX_MR_BYTES: "1073741824"
+  UMBP_SSD_ENABLED: "0"
+  # Every member of one cluster must use the same page size.
+  UMBP_DISTRIBUTED_DRAM_PAGE_SIZE: "65536"
+  # Ports on the host network: one server per node (server.yaml enforces it).
+  UMBP_IO_ENGINE_PORT: "16000"
+  UMBP_PEER_SERVICE_PORT: "16001"
+  # RDMA devices for the data path, comma-separated `ibv_devices` names. Left
+  # out, mori picks from every active device the pod can see.
+  # MORI_RDMA_DEVICES: mlx5_0,mlx5_1

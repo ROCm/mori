@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: umbp
+  labels:
+    # The servers use hostNetwork and hostPath, which the baseline and
+    # restricted Pod Security levels refuse.
+    pod-security.kubernetes.io/enforce: privileged

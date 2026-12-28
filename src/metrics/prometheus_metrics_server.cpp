@@ -52,6 +52,7 @@
 #include <cmath>
 #include <cstring>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -287,6 +288,71 @@ void MetricsServer::addCounter(std::string_view name, std::string_view help, con
   auto& family = labeled_counters_[std::string(name)];
   family.help = help;
   family.series[label_str] += delta;
+}
+
+namespace {
+
+// Whether a FormatLabels() string ({a="x",b="y"}) holds the pair `pair`
+// (label="value") as a whole entry, not as part of another one.
+bool HasLabelPair(const std::string& label_str, const std::string& pair) {
+  for (size_t pos = label_str.find(pair); pos != std::string::npos;
+       pos = label_str.find(pair, pos + 1)) {
+    const size_t end = pos + pair.size();
+    const bool starts = pos > 0 && (label_str[pos - 1] == '{' || label_str[pos - 1] == ',');
+    const bool ends = end < label_str.size() && (label_str[end] == ',' || label_str[end] == '}');
+    if (starts && ends) return true;
+  }
+  return false;
+}
+
+// Collect the value of `label` (its name plus `="`) from each series in `families`.
+template <typename FamilyMap>
+void CollectLabelValues(const FamilyMap& families, const std::string& label_eq,
+                        std::set<std::string>* values) {
+  for (const auto& [name, family] : families) {
+    for (const auto& [label_str, series] : family.series) {
+      for (size_t pos = label_str.find(label_eq); pos != std::string::npos;
+           pos = label_str.find(label_eq, pos + 1)) {
+        if (pos == 0 || (label_str[pos - 1] != '{' && label_str[pos - 1] != ',')) continue;
+        const size_t begin = pos + label_eq.size();
+        const size_t end = label_str.find('"', begin);
+        if (end != std::string::npos) values->insert(label_str.substr(begin, end - begin));
+        break;
+      }
+    }
+  }
+}
+
+// Erase each series whose label string holds `pair`, then each family left empty.
+template <typename FamilyMap>
+void EraseSeriesWithPair(FamilyMap& families, const std::string& pair) {
+  for (auto family = families.begin(); family != families.end();) {
+    auto& series = family->second.series;
+    for (auto it = series.begin(); it != series.end();) {
+      it = HasLabelPair(it->first, pair) ? series.erase(it) : std::next(it);
+    }
+    family = series.empty() ? families.erase(family) : std::next(family);
+  }
+}
+
+}  // namespace
+
+std::set<std::string> MetricsServer::labelValues(std::string_view label) const {
+  const std::string label_eq = std::string(label) + "=\"";
+  std::set<std::string> values;
+  std::lock_guard<std::mutex> lk(mutex_);
+  CollectLabelValues(labeled_gauges_, label_eq, &values);
+  CollectLabelValues(labeled_counters_, label_eq, &values);
+  CollectLabelValues(labeled_histograms_, label_eq, &values);
+  return values;
+}
+
+void MetricsServer::removeSeries(std::string_view label, std::string_view value) {
+  const std::string pair = std::string(label) + "=\"" + std::string(value) + "\"";
+  std::lock_guard<std::mutex> lk(mutex_);
+  EraseSeriesWithPair(labeled_gauges_, pair);
+  EraseSeriesWithPair(labeled_counters_, pair);
+  EraseSeriesWithPair(labeled_histograms_, pair);
 }
 
 void MetricsServer::setGauge(std::string_view name, std::string_view help, const Labels& labels,

@@ -29,6 +29,10 @@ set -euo pipefail
 #                          has no filter to lift.
 #   MORI_CI_CACHE_VOLUME — Named volume for the build caches that outlive the
 #                          container (default mori_ci_cache); empty disables it.
+#   MORI_CI_NO_GPU       — Set to 1 to start the container without GPU access:
+#                          no /dev/kfd, /dev/dri or video group. --privileged
+#                          would expose every device, so this also implies
+#                          MORI_CI_NO_PRIVILEGED=1.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -204,6 +208,13 @@ else
     EXTRA_ARGS+=(--ulimit nproc=100000:100000 --pids-limit=-1 --init)
 fi
 
+GPU_ARGS=(--group-add video --device=/dev/kfd --device=/dev/dri)
+if [[ "${MORI_CI_NO_GPU:-0}" == "1" ]]; then
+    GPU_ARGS=()
+    MORI_CI_NO_PRIVILEGED=1
+    echo "[ci_run] MORI_CI_NO_GPU=1 | no GPU devices"
+fi
+
 PRIV_ARGS=(--privileged)
 if [[ "${MORI_CI_NO_PRIVILEGED:-0}" == "1" ]]; then
     PRIV_ARGS=(--cap-add=IPC_LOCK --cap-add=NET_ADMIN)
@@ -226,10 +237,8 @@ if [[ -n "$CACHE_VOLUME" ]]; then
 fi
 
 exec "$RUNTIME" run \
-    --group-add video \
+    "${GPU_ARGS[@]}" \
     --network=host \
-    --device=/dev/kfd \
-    --device=/dev/dri \
     --device=/dev/infiniband \
     -d --ipc=host "${PRIV_ARGS[@]}" \
     "${EXTRA_ARGS[@]}" \

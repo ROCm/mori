@@ -64,11 +64,13 @@
 //      takes a `stale_after` duration so the check and the insert are
 //      one atomic step.
 //
-//   3. EXPIRED rows are KEPT, not erased.
+//   3. EXPIRED rows are KEPT, not erased, until their retention ends.
 //      ExpireStaleClients flips status ALIVE -> EXPIRED and keeps the
 //      row so a re-registration can replace an EXPIRED record cleanly.
 //      Consumers must filter on status when counting (use
-//      AliveClientCount).
+//      AliveClientCount). EraseExpiredClients drops the row once the
+//      node has been gone longer than the retention window, so departed
+//      nodes do not pile up.
 //
 //   4. RouteGet must update the lease and recency while looking up the
 //      locations. A separate lease request would leave an eviction window.
@@ -189,6 +191,15 @@ class IMasterMetadataStore {
   virtual std::vector<std::string> ExpireStaleClients(
       std::chrono::system_clock::time_point cutoff) = 0;
 
+  // Retention pass. Atomically erases every EXPIRED record with
+  // last_heartbeat < cutoff; ALIVE records are untouched however old.
+  // Their block locations and external-kv entries already went at
+  // expiry. A node that comes back after this is unknown: its
+  // heartbeats get UNKNOWN and it registers afresh. Returns the erased
+  // node_ids so the caller can drop what it keeps per node.
+  virtual std::vector<std::string> EraseExpiredClients(
+      std::chrono::system_clock::time_point cutoff) = 0;
+
   // ===================================================================
   // External-KV writes — alive-check + mutation atomic together.
   // ===================================================================
@@ -302,7 +313,11 @@ class IMasterMetadataStore {
 
   virtual std::size_t AliveClientCount() const = 0;
 
-  virtual std::vector<std::string> GetClientTags(const std::string& node_id) const = 0;
+  // The tags a node registered with, for any record the store holds (ALIVE
+  // or EXPIRED); nullopt when it has none. Cheaper than GetClient for the
+  // master's per-RPC "is this node known, and how is it labelled" check.
+  virtual std::optional<std::vector<std::string>> GetClientTags(
+      const std::string& node_id) const = 0;
 
   // --- External KV ---
 

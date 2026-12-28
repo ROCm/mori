@@ -99,6 +99,9 @@ class MasterServer {
   std::condition_variable hit_index_gc_cv_;
 
   // Use system_clock for the reaper cutoff to match client heartbeat timestamps.
+  // Each tick expires silent ALIVE records, erases EXPIRED ones silent past
+  // UMBP_EXPIRED_CLIENT_RETENTION_SEC (forgetting their metric series and
+  // eviction mode), then forgets the series of node ids the store does not know.
   void StartReaper();
   void StopReaper();
   void ReaperLoop();

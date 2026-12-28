@@ -1,0 +1,69 @@
+# The UMBP master: control plane only (registration, routing, eviction). It
+# holds no data and needs no GPU or RDMA device. One replica: the
+# metadata store lives in the master process.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: umbp-master
+  labels:
+    app.kubernetes.io/name: umbp
+    app.kubernetes.io/component: master
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: umbp
+      app.kubernetes.io/component: master
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: umbp
+        app.kubernetes.io/component: master
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9091"
+    spec:
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: master
+          image: umbp-master
+          args: ["0.0.0.0:50051", "9091"]
+          env:
+            # Liveness tuning; defaults shown (runtime-env-vars.md).
+            - name: UMBP_HEARTBEAT_TTL_SEC
+              value: "10"
+            - name: UMBP_MAX_MISSED_HEARTBEATS
+              value: "3"
+            # How long an expired server's record and series are kept.
+            - name: UMBP_EXPIRED_CLIENT_RETENTION_SEC
+              value: "600"
+          ports:
+            - {name: grpc, containerPort: 50051}
+            - {name: metrics, containerPort: 9091}
+          readinessProbe:
+            httpGet: {path: /metrics, port: metrics}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: grpc}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: "2", memory: 4Gi}
+            limits: {memory: 16Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: umbp-master
+  labels:
+    app.kubernetes.io/name: umbp
+    app.kubernetes.io/component: master
+spec:
+  selector:
+    app.kubernetes.io/name: umbp
+    app.kubernetes.io/component: master
+  ports:
+    - {name: grpc, port: 50051, targetPort: grpc}
+    - {name: metrics, port: 9091, targetPort: metrics}
