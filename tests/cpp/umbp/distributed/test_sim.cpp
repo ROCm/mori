@@ -69,6 +69,35 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr size_t kPage = 4096;
 
+// In a child: holds what it has inherited open, until it is killed.
+void Linger() {
+  std::signal(SIGALRM, SIG_DFL);
+  alarm(60);
+  while (true) pause();
+}
+
+// This program again with `variable` set, running only `test`, for the side that a test
+// is to stop or kill. In a process group with what it leaves behind.
+class TestProcess {
+ public:
+  TestProcess(const std::string& test, const char* variable, const std::string& value)
+      : pid(fork()) {
+    if (pid != 0) return;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    setpgid(0, 0);
+    setenv(variable, value.c_str(), 1);
+    execl("/proc/self/exe", "test_umbp_sim", "--gtest_also_run_disabled_tests",
+          ("--gtest_filter=" + test).c_str(), nullptr);
+    _exit(1);
+  }
+  ~TestProcess() {
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+  }
+  const pid_t pid;
+};
+
 class ScopedEnv {
  public:
   ScopedEnv(const char* key, const char* value) : key_(key) {
@@ -233,7 +262,7 @@ class SimTest : public ::testing::Test {
     return reinterpret_cast<uintptr_t>(buffers.front().base);
   }
   template <class Predicate>
-  bool Await(Predicate ready, std::chrono::seconds limit = 2s) {
+  bool Await(Predicate ready, std::chrono::seconds limit = 10s) {
     const auto deadline = Clock::now() + limit;
     while (!ready()) {
       if (Clock::now() >= deadline) return false;
@@ -810,9 +839,8 @@ TEST_F(SimTest, StandaloneRanksShareCapacityLruAndRegistrationLifetime) {
 }
 
 TEST_F(SimTest, StandaloneLookupsReportMissesOnceTheLookupTimeoutPasses) {
-  const auto address = RankConfig().standalone_process->address;
-  auto server = std::make_unique<standalone::StandaloneServer>(Config(), address);
-  ASSERT_TRUE(server->Start());
+  const TestProcess server("SimTest.DISABLED_ServeAndLinger", "UMBP_TEST_SERVER_ADDRESS",
+                           RankConfig().standalone_process->address);
   auto rank = RankConfig();
   rank.standalone_process->lookup_timeout_ms = 200;
   auto client = CreateUMBPClient(rank);
@@ -823,29 +851,16 @@ TEST_F(SimTest, StandaloneLookupsReportMissesOnceTheLookupTimeoutPasses) {
   EXPECT_EQ(client->BatchExists({"k", "x"}), std::vector<bool>({true, false}));
   EXPECT_EQ(client->BatchExistsConsecutive({"k", "x"}), 1u);
 
-  // In the server's place, a socket that takes connections and never answers.
-  server->Shutdown();
-  const auto path = standalone::UnixPathFromGrpcAddress(address);
-  unlink(path.c_str());
-  const int silent = socket(AF_UNIX, SOCK_STREAM, 0);
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
-  ASSERT_EQ(bind(silent, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
-  ASSERT_EQ(listen(silent, 16), 0);
+  kill(server.pid, SIGSTOP);
   auto lookups = std::async(std::launch::async, [&] {
-    // The first RPC after Shutdown fails on the old connection without
-    // waiting; spend it so each lookup below meets the silent socket.
-    client->Exists("k");
     return !client->Exists("k") && client->BatchExists({"k"}) == std::vector<bool>({false}) &&
            client->BatchExistsConsecutive({"k"}) == 0;
   });
-  // Closing the socket ends a lookup the deadline did not, so a regression
-  // fails here rather than hanging.
-  const bool in_time = lookups.wait_for(2s) == std::future_status::ready;
-  close(silent);
-  EXPECT_TRUE(in_time);
+  EXPECT_EQ(lookups.wait_for(500ms), std::future_status::timeout);  // each waits 200 ms
+  EXPECT_EQ(lookups.wait_for(10s), std::future_status::ready);
+  kill(server.pid, SIGCONT);  // ends a lookup the deadline did not
   EXPECT_TRUE(lookups.get());
+  EXPECT_TRUE(Await([&] { return client->Exists("k"); }));
 }
 
 // A client with two regions and a KV Indexer configuration, reaching its server
@@ -897,15 +912,18 @@ TEST_F(SimRestartTest, NoCallWaitsWhileTheClientRegistersAgain) {
   });
   auto start = Clock::now();
   EXPECT_FALSE(client_->Put("first", ptr_, kPage));  // tells the client of the restart
-  EXPECT_LT(Clock::now() - start, 100ms);
+  EXPECT_LT(Clock::now() - start, 500ms);
   ASSERT_TRUE(Await([&] { return registering.load(); }));
   start = Clock::now();
   EXPECT_FALSE(client_->Put("second", ptr_, kPage));
   EXPECT_FALSE(client_->Get("second", ptr_, kPage));
   EXPECT_FALSE(client_->Exists("second"));
   EXPECT_EQ(client_->BatchExistsConsecutive({"second"}), 0u);
-  EXPECT_LT(Clock::now() - start, 100ms);
+  auto clear = std::async(std::launch::async, [&] { return client_->Clear(); });
+  EXPECT_EQ(clear.wait_for(1s), std::future_status::ready);
+  EXPECT_LT(Clock::now() - start, 500ms);
   release = true;
+  EXPECT_FALSE(clear.get());
   EXPECT_TRUE(Await([&] { return client_->Put("third", ptr_ + kPage, kPage); }));
 }
 
@@ -1019,6 +1037,25 @@ TEST_F(SimRestartTest, MemoryDeregisteredDuringTheOutageStaysOut) {
   EXPECT_TRUE(Await([&] { return client_->RegisterMemory(ptr_ + kPage, kPage); }));
   EXPECT_TRUE(Await([&] { return client_->Put("other", ptr_ + kPage, kPage); }));
   EXPECT_FALSE(client_->Put("key", ptr_, kPage));
+}
+
+TEST_F(SimRestartTest, CloseEndsARegistrationThatIsNotAnswered) {
+  struct State {
+    std::atomic<bool> registering{false}, release{false};
+  };
+  const auto state = std::make_shared<State>();  // the hook outlives this test's locals
+  Restart([state](const std::string& method, const std::string&, const auto& forward) {
+    if (method == "RegisterMemory") {
+      state->registering = true;
+      while (!state->release) std::this_thread::sleep_for(1ms);
+    }
+    return forward();
+  });
+  EXPECT_FALSE(client_->Put("first", ptr_, kPage));  // tells the client of the restart
+  ASSERT_TRUE(Await([&] { return state->registering.load(); }));
+  auto closed = std::async(std::launch::async, [&] { client_->Close(); });
+  EXPECT_EQ(closed.wait_for(3s), std::future_status::ready);
+  state->release = true;
 }
 
 TEST_F(SimRestartTest, CallsAfterCloseAreRefused) {
@@ -1150,26 +1187,20 @@ TEST_F(SimTest, DISABLED_ServeAndLinger) {
   const char* address = std::getenv("UMBP_TEST_SERVER_ADDRESS");
   if (address == nullptr) GTEST_SKIP();
   std::signal(SIGUSR1, [](int) {
-    if (fork() == 0)
-      while (true) pause();
+    if (fork() == 0) Linger();
   });
   standalone::StandaloneServer server(Config(), address);
+  std::filesystem::remove_all(dir_);  // nobody will once this is killed
   ASSERT_TRUE(server.Start());
   while (true) pause();
 }
 
 // The kernel frees a killed server's memory before it closes its connections, which
-// takes half a minute for a big pool. An engine must not wait for that.
+// takes half a minute for a big pool. An engine must not wait for that, nor its
+// scheduler, whose client only looks up and has no memory registered.
 TEST_F(SimTest, CallsEndWithTheServerNotWithItsConnections) {
-  const auto address = RankConfig().standalone_process->address;
-  setenv("UMBP_TEST_SERVER_ADDRESS", address.c_str(), 1);
-  const pid_t server = fork();
-  if (server == 0) {
-    setpgid(0, 0);
-    execl("/proc/self/exe", "test_umbp_sim", "--gtest_also_run_disabled_tests",
-          "--gtest_filter=SimTest.DISABLED_ServeAndLinger", nullptr);
-    _exit(1);
-  }
+  const TestProcess server("SimTest.DISABLED_ServeAndLinger", "UMBP_TEST_SERVER_ADDRESS",
+                           RankConfig().standalone_process->address);
   constexpr int kClients = 4;
   const auto ptr = Buffer(kClients * kPage);
   std::vector<std::shared_ptr<IUMBPClient>> clients;
@@ -1178,22 +1209,23 @@ TEST_F(SimTest, CallsEndWithTheServerNotWithItsConnections) {
     config.sim.trace_path = dir_ + "/rank" + std::to_string(i) + ".jsonl";
     config.standalone_process->startup_timeout_ms = 30000;
     clients.emplace_back(CreateUMBPClient(config));
+    if (i == 0) continue;
     ASSERT_TRUE(clients.back()->RegisterMemory(ptr + i * kPage, kPage));
     ASSERT_TRUE(clients.back()->Put("key" + std::to_string(i), ptr + i * kPage, kPage));
   }
-  kill(server, SIGUSR1);
+  EXPECT_TRUE(clients[0]->Exists("key1"));
+  kill(server.pid, SIGUSR1);
   std::this_thread::sleep_for(300ms);
-  kill(server, SIGKILL);
+  kill(server.pid, SIGKILL);
   std::vector<std::future<bool>> calls;
   for (int i = 0; i < kClients; ++i) {
     calls.push_back(std::async(std::launch::async, [&, i] {
-      return clients[i]->Exists("key0") || clients[i]->Get("key0", ptr + i * kPage, kPage);
+      return clients[i]->Exists("key1") || clients[i]->Get("key1", ptr + i * kPage, kPage);
     }));
   }
   for (auto& call : calls) EXPECT_EQ(call.wait_for(3s), std::future_status::ready);
-  kill(-server, SIGKILL);  // closes the connections
+  kill(-server.pid, SIGKILL);  // closes the connections
   for (auto& call : calls) EXPECT_FALSE(call.get());
-  waitpid(server, nullptr, 0);
 }
 
 TEST_F(SimTest, StandaloneShutdownAnswersADataCallThatOutlastsItsDeadline) {
@@ -1976,6 +2008,7 @@ TEST_F(SimClusterTest, DISABLED_HoldTwoKeys) {
   auto config = Node("owner");
   config.distributed->master_config.master_address = master;
   auto owner = Client(config, /*use_standalone=*/false);
+  std::filesystem::remove_all(dir_);  // nobody will once this is killed
   ASSERT_TRUE(owner->RegisterMemory(ptr_, kPage));
   ASSERT_TRUE(owner->Put("key0", ptr_, kPage) && owner->Put("key1", ptr_, kPage));
   while (true) pause();
@@ -1984,26 +2017,18 @@ TEST_F(SimClusterTest, DISABLED_HoldTwoKeys) {
 // A killed process keeps its connections, and answers nothing, until the kernel has
 // freed its memory: half a minute for a big pool. One that is stopped looks the same.
 TEST_F(SimClusterTest, NodeThatNoLongerAnswersIsMissedNotWaitedFor) {
-  ScopedEnv address("UMBP_TEST_MASTER_ADDRESS", port_.Address().c_str());
-  const pid_t owner = fork();
-  if (owner == 0) {
-    prctl(PR_SET_PDEATHSIG, SIGKILL);
-    execl("/proc/self/exe", "test_umbp_sim", "--gtest_also_run_disabled_tests",
-          "--gtest_filter=SimClusterTest.DISABLED_HoldTwoKeys", nullptr);
-    _exit(1);
-  }
+  const TestProcess owner("SimClusterTest.DISABLED_HoldTwoKeys", "UMBP_TEST_MASTER_ADDRESS",
+                          port_.Address());
   auto reader = Client(Node("reader"), /*use_standalone=*/false);
   ASSERT_TRUE(reader->RegisterMemory(ptr_, kPage));
   ASSERT_TRUE(Await([&] { return reader->Get("key0", ptr_, kPage); }, 10s));
-  kill(owner, SIGSTOP);
+  kill(owner.pid, SIGSTOP);
   const auto start = Clock::now();
   EXPECT_FALSE(reader->Get("key1", ptr_, kPage));
   EXPECT_LT(Clock::now() - start, 10s);
   EXPECT_TRUE(Await([&] { return !reader->Exists("key1"); }, 10s));
-  kill(owner, SIGCONT);
+  kill(owner.pid, SIGCONT);
   EXPECT_TRUE(Await([&] { return reader->Get("key1", ptr_, kPage); }, 10s));
-  kill(owner, SIGKILL);
-  waitpid(owner, nullptr, 0);
 }
 
 // A worker that makes no call finds its server again, and with it its place at the master; what

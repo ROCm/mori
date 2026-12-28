@@ -1856,7 +1856,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     chmod(fd_socket_path_.c_str(), 0600);
 
-    if (listen(listen_fd_, 16) != 0) {
+    if (listen(listen_fd_, SOMAXCONN) != 0) {
       MORI_UMBP_ERROR("[StandaloneServer] listen('{}') failed: {}", fd_socket_path_,
                       std::strerror(errno));
       close(listen_fd_);
