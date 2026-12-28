@@ -140,6 +140,10 @@ class MetricsServer {
                          const std::vector<double>& bounds,
                          const std::vector<uint64_t>& bucket_counts, uint64_t count, double sum);
 
+  // Forget every series, or every gauge, whose first label is `label`="`value`", such as
+  // those of a node that is gone.
+  void dropSeries(const std::string& label, const std::string& value, bool gauges_only = false);
+
   // ------------------------------------------------------------------
   // Accessors
   // ------------------------------------------------------------------

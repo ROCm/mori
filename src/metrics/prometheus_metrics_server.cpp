@@ -298,6 +298,23 @@ void MetricsServer::setGauge(std::string_view name, std::string_view help, const
   family.series[label_str] = value;
 }
 
+void MetricsServer::dropSeries(const std::string& label, const std::string& value,
+                               bool gauges_only) {
+  const std::string first = "{" + label + "=\"" + value + "\"";
+  const auto drop = [&](auto& families) {
+    for (auto& [name, family] : families) {
+      auto it = family.series.lower_bound(first);
+      while (it != family.series.end() && it->first.compare(0, first.size(), first) == 0)
+        it = family.series.erase(it);
+    }
+  };
+  std::lock_guard<std::mutex> lk(mutex_);
+  drop(labeled_gauges_);
+  if (gauges_only) return;
+  drop(labeled_counters_);
+  drop(labeled_histograms_);
+}
+
 // ---------------------------------------------------------------------------
 // Serialisation (Prometheus text format 0.0.4)
 // ---------------------------------------------------------------------------

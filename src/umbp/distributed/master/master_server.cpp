@@ -267,9 +267,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                           "node is already alive and cannot be re-registered");
     }
 
-    // A worker's identity stores nothing and names its server's peer service.
-    if (!caps.empty() && !request->peer_address().empty())
-      peer_watch_->Add(request->node_id(), request->peer_address());
+    Watch(request->node_id());
     NotePeerDriven(request->node_id(), request->peer_driven_eviction());
     UpdateClientCountMetric();
     UpdateClientCapacityMetrics(request->node_id(), caps);
@@ -288,34 +286,49 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   grpc::Status UnregisterClient(grpc::ServerContext* /*ctx*/,
                                 const ::umbp::UnregisterClientRequest* request,
                                 ::umbp::UnregisterClientResponse* /*response*/) override {
-    const auto record = store_.GetClient(request->node_id());
     store_.UnregisterClient(request->node_id());
-    if (record.has_value()) NodeLeft(*record);
+    NodeLeft(request->node_id());
     return grpc::Status::OK;
   }
 
   // After a node unregistered or was expired.
-  void NodeLeft(const ClientRecord& record) {
-    peer_watch_->Remove(record.node_id);
-    NotePeerDriven(record.node_id, false);
+  void NodeLeft(const std::string& node_id) {
+    peer_watch_->Remove(node_id);
+    NotePeerDriven(node_id, false);
     UpdateClientCountMetric();
-    // Its gauges would go on showing what it last had, and a node that restarts
-    // comes back under another id.
-    auto caps = record.tier_capacities;
-    std::map<TierType, uint64_t> counts;
-    for (auto& [tier, cap] : caps) {
-      cap = TierCapacity{};
-      counts[tier] = 0;
+    // They would go on showing what it last had. A node that restarts comes back
+    // under another name.
+    if (metrics_) metrics_->dropSeries("node", node_id, /*gauges_only=*/true);
+    DropCountersLater(node_id);
+  }
+
+  // Looks after the process of a node, if it is one: a worker's identity stores nothing
+  // and names its server's peer service.
+  void Watch(const std::string& node_id) {
+    const auto client = store_.GetClient(node_id);
+    if (client && client->status == ClientStatus::ALIVE && !client->tier_capacities.empty() &&
+        !client->peer_address.empty())
+      peer_watch_->Add(node_id, client->peer_address);
+  }
+
+  // What a node counted last is for one more scrape.
+  void DropCountersLater(const std::string& node_id) {
+    std::lock_guard<std::mutex> lock(departed_mutex_);
+    departed_[node_id] = std::chrono::steady_clock::now();
+  }
+
+  void DropCountersOfDeparted() {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(departed_mutex_);
+    for (auto it = departed_.begin(); it != departed_.end();) {
+      const bool back = store_.IsClientAlive(it->first);
+      if (!back && now - it->second < config_.keep_departed_counters) {
+        ++it;
+        continue;
+      }
+      if (!back && metrics_) metrics_->dropSeries("node", it->first);
+      it = departed_.erase(it);
     }
-    UpdateClientCapacityMetrics(record.node_id, caps);
-    if (!counts.empty()) UpdateClientKvCountMetrics(record.node_id, record.tags, counts);
-    auto logical_caps = record.logical_tier_capacities;
-    for (auto& [name, logical] : logical_caps) {
-      logical.capacity = TierCapacity{};
-      logical.put_eligible = false;
-      logical.peak_member_utilization = 0;
-    }
-    UpdateClientLogicalTierMetrics(record.node_id, logical_caps);
   }
 
   // -------- Heartbeat (event-driven) --------
@@ -367,12 +380,14 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       for (const auto& bundle : bundles) {
         for (const auto& ev : bundle.events) events.push_back(ev);
       }
+      const bool expired = !store_.IsClientAlive(request->node_id());
       auto result = store_.ApplyHeartbeat(request->node_id(), request->delta_seq_baseline(), now,
                                           caps, events, /*is_full_sync=*/true, logical_caps);
       if (result.status == HeartbeatResult::UNKNOWN) {
         client_status = ClientStatus::UNKNOWN;
       } else {
         acked_seq = result.acked_seq;
+        if (expired) Watch(request->node_id());  // this brings it back
       }
     } else if (bundles.empty()) {
       // Keepalive heartbeat: no events, but liveness must still refresh so the
@@ -417,16 +432,31 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     response->set_status(static_cast<::umbp::ClientStatus>(client_status));
     response->set_acked_seq(acked_seq);
     response->set_request_full_sync(request_full_sync);
+    if (client_status == ClientStatus::UNKNOWN) return grpc::Status::OK;  // and so no series
 
     UpdateClientCapacityMetrics(request->node_id(), caps);
     UpdateClientLogicalTierMetrics(request->node_id(), logical_caps);
 
     if (metrics_ != nullptr && request->tier_kv_counts_size() > 0) {
-      std::map<TierType, uint64_t> counts;
-      for (const auto& tkc : request->tier_kv_counts())
-        counts[static_cast<TierType>(tkc.tier())] = tkc.count();
-      UpdateClientKvCountMetrics(request->node_id(), store_.GetClientTags(request->node_id()),
-                                 counts);
+      mori::metrics::MetricsServer::Labels base = {{"node", request->node_id()}};
+      for (const auto& tag : store_.GetClientTags(request->node_id())) {
+        const auto sep = tag.find('=');
+        if (sep != std::string::npos) {
+          base.push_back({tag.substr(0, sep), tag.substr(sep + 1)});
+        }
+      }
+      uint64_t total = 0;
+      for (const auto& tkc : request->tier_kv_counts()) {
+        total += tkc.count();
+        auto labels = base;
+        labels.push_back({"tier", TierTypeName(static_cast<TierType>(tkc.tier()))});
+        metrics_->setGauge(MORI_UMBP_METRIC_CLIENT_KV_LIVE_COUNT,
+                           MORI_UMBP_METRIC_CLIENT_KV_LIVE_COUNT_HELP, labels,
+                           static_cast<double>(tkc.count()));
+      }
+      metrics_->setGauge(MORI_UMBP_METRIC_CLIENT_KV_LIVE_COUNT_TOTAL,
+                         MORI_UMBP_METRIC_CLIENT_KV_LIVE_COUNT_TOTAL_HELP, base,
+                         static_cast<double>(total));
     }
 
     if (request_full_sync && metrics_ != nullptr) {
@@ -815,6 +845,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
           break;
       }
     }
+    if (!store_.IsClientAlive(request->node_id())) DropCountersLater(request->node_id());
     return grpc::Status::OK;
   }
 
@@ -913,28 +944,6 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                        static_cast<double>(store_.AliveClientCount()));
   }
 
-  void UpdateClientKvCountMetrics(const std::string& node_id, const std::vector<std::string>& tags,
-                                  const std::map<TierType, uint64_t>& counts) {
-    if (!metrics_) return;
-    mori::metrics::MetricsServer::Labels base = {{"node", node_id}};
-    for (const auto& tag : tags) {
-      const auto sep = tag.find('=');
-      if (sep != std::string::npos) base.push_back({tag.substr(0, sep), tag.substr(sep + 1)});
-    }
-    uint64_t total = 0;
-    for (const auto& [tier, count] : counts) {
-      total += count;
-      auto labels = base;
-      labels.push_back({"tier", TierTypeName(tier)});
-      metrics_->setGauge(MORI_UMBP_METRIC_CLIENT_KV_LIVE_COUNT,
-                         MORI_UMBP_METRIC_CLIENT_KV_LIVE_COUNT_HELP, labels,
-                         static_cast<double>(count));
-    }
-    metrics_->setGauge(MORI_UMBP_METRIC_CLIENT_KV_LIVE_COUNT_TOTAL,
-                       MORI_UMBP_METRIC_CLIENT_KV_LIVE_COUNT_TOTAL_HELP, base,
-                       static_cast<double>(total));
-  }
-
   void UpdateClientCapacityMetrics(const std::string& node_id,
                                    const std::map<TierType, TierCapacity>& caps) {
     if (!metrics_) return;
@@ -1002,6 +1011,8 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   mori::metrics::MetricsServer* metrics_ = nullptr;
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
   PeerWatch* peer_watch_ = nullptr;              // likewise
+  std::mutex departed_mutex_;
+  std::map<std::string, std::chrono::steady_clock::time_point> departed_;  // when a node left
 };
 
 namespace {
@@ -1183,7 +1194,10 @@ void MasterServer::StopReaper() {
 void MasterServer::Expire(std::chrono::system_clock::time_point cutoff,
                           const std::vector<std::string>& gone) {
   for (const auto& node_id : store_->ExpireStaleClients(cutoff, gone)) {
-    if (const auto record = store_->GetClient(node_id)) service_->NodeLeft(*record);
+    // One that was given up on by mistake can have registered again since, or do so now.
+    if (store_->IsClientAlive(node_id)) continue;
+    service_->NodeLeft(node_id);
+    service_->Watch(node_id);
   }
 }
 
@@ -1198,6 +1212,7 @@ void MasterServer::ReaperLoop() {
     }
     if (!reaper_running_) break;
     Expire(std::chrono::system_clock::now() - expiry, {});
+    service_->DropCountersOfDeparted();
     // An L1 server that went silent is noticed on another one's call; this
     // is for when none calls any more.
     l1_directory_.ExpireStale();

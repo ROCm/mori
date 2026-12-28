@@ -28,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -188,6 +189,37 @@ TEST(RouterDedup, BatchRoutePutDoesNotWriteBackProjectedCapacity) {
   auto rec = store.GetClient("node-a");
   ASSERT_TRUE(rec.has_value());
   EXPECT_EQ(rec->tier_capacities.at(TierType::DRAM).available_bytes, 10 * kGB);
+}
+
+// Between the moment a node is given up on and the end of the wipe of its keys.
+class NodeGoneStore : public InMemoryMasterMetadataStore {
+ public:
+  std::unordered_map<std::string, std::string> GetAlivePeerView() const override {
+    auto view = InMemoryMasterMetadataStore::GetAlivePeerView();
+    view.erase("gone");
+    return view;
+  }
+};
+
+TEST(RouterRouteGet, NodeThatIsGoneIsNotRoutedTo) {
+  const auto now = std::chrono::system_clock::now();
+  NodeGoneStore store;
+  Router router(store);
+  RegisterWithKey(store, "gone", "both", now);
+  RegisterWithKey(store, "alive", "both", now);
+  ASSERT_EQ(store
+                .ApplyHeartbeat("gone", /*seq=*/2, now, MakeDramCaps(),
+                                {KvEvent{KvEvent::Kind::ADD, "lost", TierType::DRAM, 4096}},
+                                /*is_full_sync=*/false)
+                .status,
+            HeartbeatResult::APPLIED);
+  for (int i = 0; i < 20; ++i) {  // the choice between two is random
+    const auto routes = router.BatchRouteGet({"both", "lost"}, "requester", {});
+    ASSERT_TRUE(routes[0].has_value());
+    EXPECT_EQ(routes[0]->location.node_id, "alive");
+    EXPECT_EQ(routes[0]->peer_address, "alive:peer");
+    EXPECT_FALSE(routes[1].has_value());
+  }
 }
 
 }  // namespace mori::umbp
