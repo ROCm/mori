@@ -453,6 +453,98 @@ void test_read_batch_tail(UMBPIoBackend backend) {
   std::cout << "PASSED" << std::endl;
 }
 
+// A write op with a head and a tail writes three buffers to consecutive file
+// bytes, wherever the 1 MiB request boundaries fall, and nothing around them.
+void test_write_batch_parts(UMBPIoBackend backend) {
+  const bool uring = backend == UMBPIoBackend::IoUring;
+  std::cout << "test_write_batch_parts(" << (uring ? "io_uring" : "posix") << ")... ";
+  auto driver = CreateStorageIoDriver(backend, 8);
+  if (uring && !driver->Capabilities().native_async) {
+    std::cout << "SKIPPED (io_uring unavailable)" << std::endl;
+    return;
+  }
+  const std::string path = "/tmp/umbp_test_write_batch_parts";
+  const size_t kib = 1 << 10, mib = 1 << 20;
+  // {head, data, tail} sizes: all in one request; the tail ends a request; the
+  // tail is a request of its own; data spans four requests; every part spans
+  // requests; no head; no tail; neither; no data.
+  struct Shape {
+    size_t head, data, tail;
+  };
+  const std::vector<Shape> shapes = {{4 * kib, 648 * kib, 4 * kib},
+                                     {4 * kib, mib - 8 * kib, 4 * kib},
+                                     {4 * kib, mib - 4 * kib, 4 * kib},
+                                     {4 * kib, 3 * mib + 100, 4 * kib},
+                                     {mib + 4 * kib, mib, 2 * mib},
+                                     {0, 8 * kib, 4 * kib},
+                                     {4 * kib, 8 * kib, 0},
+                                     {0, 8 * kib, 0},
+                                     {4 * kib, 0, 4 * kib}};
+  const size_t slot = 6 * mib;  // each op has its own stretch of the file
+  const uint64_t lead = 4 * kib;
+  std::vector<std::vector<char>> bufs;  // three per shape
+  std::vector<IoWriteOp> ops;
+  for (size_t i = 0; i < shapes.size(); ++i) {
+    size_t at = 0;
+    for (size_t len : {shapes[i].head, shapes[i].data, shapes[i].tail}) {
+      std::vector<char> buf(len);
+      for (size_t b = 0; b < len; ++b, ++at)
+        buf[b] = static_cast<char>((at * 131) ^ (at >> 12) ^ ((at >> 20) * 37) ^ (i * 29 + 1));
+      bufs.push_back(std::move(buf));
+    }
+  }
+  for (size_t i = 0; i < shapes.size(); ++i) {
+    IoWriteOp op{-1, bufs[3 * i + 1].data(), shapes[i].data, i * slot + lead};
+    if (shapes[i].head > 0) op.head = bufs[3 * i].data();
+    op.head_size = shapes[i].head;
+    if (shapes[i].tail > 0) op.tail = bufs[3 * i + 2].data();
+    op.tail_size = shapes[i].tail;
+    ops.push_back(op);
+  }
+
+  auto run = [&](StorageIoDriver& io) {
+    int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    std::vector<char> file(shapes.size() * slot, 'G');
+    assert(::pwrite(fd, file.data(), file.size(), 0) == static_cast<ssize_t>(file.size()));
+    for (auto& op : ops) op.fd = fd;
+    assert(io.WriteBatch(ops).ok());
+    assert(::pread(fd, file.data(), file.size(), 0) == static_cast<ssize_t>(file.size()));
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      const char* p = file.data() + i * slot;
+      assert(std::all_of(p, p + lead, [](char c) { return c == 'G'; }));
+      p += lead;
+      for (size_t k = 0; k < 3; ++k) {
+        const auto& buf = bufs[3 * i + k];
+        assert(buf.empty() || std::memcmp(p, buf.data(), buf.size()) == 0);
+        p += buf.size();
+      }
+      const char* end = file.data() + (i + 1) * slot;
+      assert(std::all_of(p, end, [](char c) { return c == 'G'; }));
+    }
+    ::close(fd);
+  };
+  run(*driver);
+  if (uring) {  // requests answered with EAGAIN are written again from every buffer
+    auto retried = CreateIoUringStorageIoDriverForTest(8, 3);
+    run(*retried);
+  }
+
+  // A write that fails ends its call, and the next call on the driver works.
+  int fd = ::open(path.c_str(), O_RDWR);
+  int read_only = ::open(path.c_str(), O_RDONLY);
+  assert(fd >= 0 && read_only >= 0);
+  IoWriteOp bad = ops[0], good = ops[0];
+  bad.fd = read_only;
+  good.fd = fd;
+  assert(!driver->WriteBatch({bad, good}).ok());
+  assert(driver->WriteBatch({good}).ok());
+  ::close(read_only);
+  ::close(fd);
+  ::unlink(path.c_str());
+  std::cout << "PASSED" << std::endl;
+}
+
 int main() {
   std::cout << "=== Segmented SSD Tier Tests ===" << std::endl;
   test_reserved_records();
@@ -466,6 +558,8 @@ int main() {
   test_io_uring_eagain_is_retried();
   test_read_batch_tail(UMBPIoBackend::Posix);
   test_read_batch_tail(UMBPIoBackend::IoUring);
+  test_write_batch_parts(UMBPIoBackend::Posix);
+  test_write_batch_parts(UMBPIoBackend::IoUring);
   std::cout << "All Segmented SSD Tier tests passed!" << std::endl;
   return 0;
 }

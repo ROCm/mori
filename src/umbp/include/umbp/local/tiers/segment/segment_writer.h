@@ -36,9 +36,18 @@ namespace mori::umbp::segment {
 struct PreparedRecord {
   // Aligned rather than std::vector<char>: with O_DIRECT the source buffer of a
   // write must sit on a kRecordAlign boundary, which the default allocator does
-  // not guarantee.  Build() sizes it to RecordBytes(), already an alignment
-  // multiple, so the whole buffer can go to the device in one op.
+  // not guarantee.  Holds the record's prefix, then (from Build) the value
+  // bytes after `direct_size` with their padding: the whole value when
+  // direct_size is 0.  Its size is an alignment multiple, so it can go to the
+  // device as it is.
   AlignedBuffer record;
+  // The value's leading bytes, written straight from the caller's buffer
+  // between the prefix and the rest of `record`.  Build() sets them for a value
+  // in an aligned buffer: its whole blocks, so only the last, partial block is
+  // copied.  The caller's buffer must stay as it is until the write returns.
+  const void* direct = nullptr;
+  size_t direct_size = 0;
+  size_t prefix_size = 0;  // of `record`, an alignment multiple
   WriteReservation reservation;
   uint32_t crc32 = 0;     // set by Build, consumed by Reserve
   bool crc_valid = true;  // false when checksumming was skipped
@@ -53,10 +62,10 @@ class Writer {
 
   // Phase 1a (NO lock held): checksum the record and assemble its on-disk bytes.
   // Pure CPU over caller-owned memory — it touches no Index or Meta state, so it
-  // must run outside the tier mutex.  This is the expensive half (a CRC and a
-  // full copy of the value); keeping it under the lock would block every
-  // concurrent reader on the same drive for the duration of the batch.
-  // `generation` is left zero and stamped by Reserve.
+  // must run outside the tier mutex.  This is the expensive half (a CRC and,
+  // for a value in a misaligned buffer, a full copy of it); keeping it under
+  // the lock would block every concurrent reader on the same drive for the
+  // duration of the batch.  `generation` is left zero and stamped by Reserve.
   void Build(const std::string& key, const void* data, size_t size, PreparedRecord* out) const;
 
   // The prefix alone (header + key), uncommitted and without a CRC, for a value

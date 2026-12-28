@@ -72,6 +72,10 @@ class SSDTier : public TierBackend {
   SSDTier(const SSDTier&) = delete;
   SSDTier& operator=(const SSDTier&) = delete;
 
+  // Writes (BatchWrite below does the work of WriteBatch).  A source must be
+  // host memory that stays as it is until the call returns.  The whole 4 KiB
+  // blocks of a value in an aligned buffer are written straight from that
+  // buffer, so with direct I/O it must be memory O_DIRECT can write from.
   bool Write(const std::string& key, const void* data, size_t size) override;
   bool WriteBatch(const std::vector<std::string>& keys, const std::vector<const void*>& data_ptrs,
                   const std::vector<size_t>& sizes) override;

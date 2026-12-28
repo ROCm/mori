@@ -54,6 +54,7 @@ using mori::umbp::IoCapabilities;
 using mori::umbp::IoReadOp;
 using mori::umbp::IoStatus;
 using mori::umbp::IoStatusCode;
+using mori::umbp::IoWriteOp;
 using mori::umbp::IsDirectIoCompatible;
 using mori::umbp::PreadvFull;
 using mori::umbp::PwritevFull;
@@ -61,6 +62,7 @@ using mori::umbp::SSDTier;
 using mori::umbp::StorageIoDriver;
 using mori::umbp::UMBPIoBackend;
 using mori::umbp::UMBPSsdConfig;
+using mori::umbp::UMBPSsdLayoutMode;
 using namespace mori::umbp::segment;
 
 #define CHECK(cond)                                                                     \
@@ -91,6 +93,30 @@ extern "C" ssize_t preadv(int fd, const struct iovec* iov, int count, off_t offs
     room -= v.iov_len;
   }
   return syscall(SYS_preadv, fd, capped.data(), count, offset, 0);
+}
+
+// The posix driver's pwritev goes through here, so a test can see what a write
+// is made of, count the writes, make them come back short, or make them fail
+// with EINTR first.
+static int g_pwritev_calls = 0;
+static size_t g_pwritev_cap = SIZE_MAX;     // most bytes one call writes
+static int g_pwritev_eintr = 0;             // the next this many calls fail with EINTR
+static std::vector<iovec> g_pwritev_first;  // the buffers of the first counted call
+
+extern "C" ssize_t pwritev(int fd, const struct iovec* iov, int count, off_t offset) {
+  if (g_pwritev_calls++ == 0) g_pwritev_first.assign(iov, iov + count);
+  if (g_pwritev_eintr > 0) {
+    --g_pwritev_eintr;
+    errno = EINTR;
+    return -1;
+  }
+  std::vector<iovec> capped(iov, iov + count);
+  size_t room = g_pwritev_cap;
+  for (auto& v : capped) {
+    v.iov_len = std::min(v.iov_len, room);
+    room -= v.iov_len;
+  }
+  return syscall(SYS_pwritev, fd, capped.data(), count, offset, 0);
 }
 
 namespace {
@@ -382,6 +408,236 @@ void test_unaligned_length_reads(bool direct_io, UMBPIoBackend backend) {
   std::cout << "OK\n";
 }
 
+// Values written from an aligned buffer: the whole blocks go to the device
+// straight from the buffer, and only the prefix and the last, partial block are
+// assembled in a buffer of the record's own.  What reaches the disk must be what
+// a full copy writes: the header and key, every value byte, zeroed padding, and
+// a CRC that verifies.  A misaligned buffer (the full copy) is checked
+// alongside, one key at a time and batched.
+void test_writes_from_caller_buffer(bool direct_io, UMBPIoBackend backend,
+                                    UMBPSsdLayoutMode layout = UMBPSsdLayoutMode::SegmentedLog) {
+  const bool uring = backend == UMBPIoBackend::IoUring;
+  const bool per_key = layout == UMBPSsdLayoutMode::OffsetAllocator;
+  std::cout << "test_writes_from_caller_buffer(direct_io=" << direct_io
+            << ", backend=" << (uring ? "io_uring" : "posix")
+            << (per_key ? ", offset_allocator" : "") << ")... ";
+  const std::string dir = MakeDir(std::string(direct_io ? "wr_direct" : "wr_buffered") +
+                                  (uring ? "_uring" : "_posix") + (per_key ? "_offset" : ""));
+  auto cfg = BaseConfig(dir, direct_io, /*verify_crc=*/true);
+  cfg.capacity_bytes = 256ULL * 1024 * 1024;
+  cfg.io.backend = backend;
+  cfg.layout_mode = layout;
+
+  const size_t B = static_cast<size_t>(kRecordAlign);
+  // 1 and B-1: under one block, copied whole.  B and 64B: exact block multiples,
+  // nothing copied.  667392: a GLM-5.2 indexer page.  With the one-block prefix,
+  // 254B+100 puts the copied block at the end of the io_uring driver's first
+  // 1 MiB request and 255B+100 makes it a request of its own; 3 MiB + 48 spans
+  // four requests.
+  const std::vector<size_t> lengths = {
+      1,           B - 1,          B,      B + 1,         2 * B + 16,
+      4 * B - 1,   64 * B,         667392, 254 * B + 100, 255 * B + 100,
+      64 * B + 16, (3u << 20) + 48};
+  auto pattern = [&](size_t i, size_t b) {
+    // The block and the MiB are mixed in, so bytes written from the wrong block
+    // or the wrong 1 MiB request differ.
+    return static_cast<char>((b * 131 + (b / B) * 89 + (b >> 20) * 53 + i * 7 + 1) & 0xff);
+  };
+  // An aligned source; `shift` 1 makes it misaligned.
+  struct Src {
+    AlignedBuffer buf;
+    size_t shift;
+    const char* data() const { return buf.data() + shift; }
+  };
+  auto make_src = [&](size_t i, size_t shift) {
+    Src s{AlignedBuffer(lengths[i] + shift), shift};
+    for (size_t b = 0; b < lengths[i]; ++b) s.buf.data()[shift + b] = pattern(i, b);
+    return s;
+  };
+  auto src_intact = [&](const Src& s, size_t i) {
+    for (size_t b = 0; b < lengths[i]; ++b)
+      if (s.data()[b] != pattern(i, b)) return false;
+    return true;
+  };
+
+  // Heap blocks of the sizes a record buffer takes, left dirty: padding that is
+  // not zeroed would carry these bytes to the disk.
+  {
+    std::vector<AlignedBuffer> dirty;
+    for (int round = 0; round < 4; ++round)
+      for (size_t len : {B, 2 * B, 3 * B, 4 * B, 5 * B}) dirty.emplace_back(len);
+    for (auto& d : dirty) std::memset(d.data(), 0xEE, d.padded_size());
+  }
+
+  std::vector<std::string> all_keys;
+  std::vector<size_t> all_index;  // into lengths
+  {
+    SSDTier tier(dir, cfg.capacity_bytes, cfg);
+    if (direct_io && !tier.direct_io_active()) {
+      std::cout << "SKIPPED (filesystem rejects O_DIRECT)\n";
+      return;
+    }
+    if (uring && !tier.native_async_io()) {
+      std::cout << "SKIPPED (io_uring unavailable)\n";
+      return;
+    }
+
+    // The record of `key` as it is on disk, read through a second, buffered
+    // descriptor of the same segment file.
+    auto on_disk_exact = [&](const std::string& key, size_t i) {
+      auto loc = tier.LocateRecord(key);
+      if (!loc.has_value() || loc->value_size != lengths[i]) return false;
+      const size_t prefix = static_cast<size_t>(PrefixBytes(key.size()));
+      std::vector<char> raw(prefix + static_cast<size_t>(loc->readable_size));
+      const std::string path = "/proc/self/fd/" + std::to_string(loc->fd);
+      const int fd = ::open(path.c_str(), O_RDONLY);
+      if (fd < 0) return false;
+      const ssize_t n =
+          ::pread(fd, raw.data(), raw.size(), static_cast<off_t>(loc->value_offset - prefix));
+      ::close(fd);
+      if (n != static_cast<ssize_t>(raw.size())) return false;
+      RecordHeader hdr;
+      std::memcpy(&hdr, raw.data(), sizeof(hdr));
+      if (hdr.magic != kRecordMagic || hdr.key_len != key.size() || hdr.value_size != lengths[i])
+        return false;
+      if (std::memcmp(raw.data() + sizeof(hdr), key.data(), key.size()) != 0) return false;
+      for (size_t b = sizeof(hdr) + key.size(); b < prefix; ++b)
+        if (raw[b] != 0) return false;
+      for (size_t b = 0; b < lengths[i]; ++b)
+        if (raw[prefix + b] != pattern(i, b)) return false;
+      for (size_t b = prefix + lengths[i]; b < raw.size(); ++b)
+        if (raw[b] != 0) return false;
+      return true;
+    };
+    auto reads_back = [&](const std::string& key, size_t i) {
+      AlignedBuffer dst(lengths[i]);
+      std::memset(dst.data(), 0, dst.padded_size());
+      if (!tier.ReadIntoPtr(key, reinterpret_cast<uintptr_t>(dst.data()), lengths[i])) return false;
+      for (size_t b = 0; b < lengths[i]; ++b)
+        if (dst.data()[b] != pattern(i, b)) return false;
+      return true;
+    };
+
+    for (size_t shift : {size_t{0}, size_t{1}}) {
+      for (bool batch : {false, true}) {
+        std::vector<std::string> keys;
+        std::vector<Src> srcs;
+        std::vector<const void*> ptrs;
+        for (size_t i = 0; i < lengths.size(); ++i) {
+          keys.push_back("k/w/" + std::to_string(shift) + (batch ? "/b/" : "/s/") +
+                         std::to_string(i));
+          srcs.push_back(make_src(i, shift));
+        }
+        for (auto& s : srcs) ptrs.push_back(s.data());
+        if (batch) {
+          CHECK(tier.WriteBatch(keys, ptrs, lengths));
+        } else {
+          for (size_t i = 0; i < keys.size(); ++i) CHECK(tier.Write(keys[i], ptrs[i], lengths[i]));
+        }
+        for (size_t i = 0; i < keys.size(); ++i) {
+          CHECK(src_intact(srcs[i], i));
+          CHECK(on_disk_exact(keys[i], i));
+          CHECK(reads_back(keys[i], i));
+          all_keys.push_back(keys[i]);
+          all_index.push_back(i);
+        }
+      }
+    }
+
+    // A key longer than one block makes the prefix two blocks; the value must
+    // still start right after it.
+    {
+      const size_t i = 10;
+      const std::string key = "k/long/" + std::string(5000, 'x');
+      CHECK(PrefixBytes(key.size()) == 2 * B);
+      Src s = make_src(i, 0);
+      g_pwritev_calls = 0;
+      g_pwritev_cap = B;  // posix: the first write ends inside the prefix
+      const bool ok = tier.Write(key, s.data(), lengths[i]);
+      g_pwritev_cap = SIZE_MAX;
+      CHECK(ok);
+      if (!uring) {
+        CHECK(g_pwritev_calls > 2);
+        CHECK(g_pwritev_first[0].iov_len == 2 * B);
+        CHECK(g_pwritev_first[1].iov_base == s.data());
+      }
+      CHECK(on_disk_exact(key, i));
+      CHECK(reads_back(key, i));
+      all_keys.push_back(key);
+      all_index.push_back(i);
+    }
+
+    // On posix a record is one write, and the whole blocks in it are the
+    // caller's own memory.  The rest of a write that comes back short (inside
+    // the caller's blocks, or right before the copied block) still lands where
+    // it belongs.
+    if (!uring) {
+      const size_t i = 7;
+      const size_t blocks = lengths[i] / B;
+      int n = 0;
+      for (size_t cap : {SIZE_MAX, 100 * B, (1 + blocks) * B}) {
+        const std::string key = "k/one/" + std::to_string(n++);
+        const size_t prefix = static_cast<size_t>(PrefixBytes(key.size()));
+        CHECK(prefix == B);
+        Src s = make_src(i, 0);
+        g_pwritev_calls = 0;
+        g_pwritev_cap = cap;
+        const bool ok = tier.Write(key, s.data(), lengths[i]);
+        g_pwritev_cap = SIZE_MAX;
+        CHECK(ok);
+        CHECK(g_pwritev_calls == (cap == SIZE_MAX ? 1 : 2));
+        CHECK(g_pwritev_first.size() == 3);
+        CHECK(g_pwritev_first[0].iov_len == prefix);
+        CHECK(g_pwritev_first[1].iov_base == s.data());
+        CHECK(g_pwritev_first[1].iov_len == blocks * B);
+        CHECK(g_pwritev_first[2].iov_len == B);
+        CHECK(on_disk_exact(key, i));
+        CHECK(reads_back(key, i));
+        all_keys.push_back(key);
+        all_index.push_back(i);
+      }
+      // A block multiple has no copied block.  A value under one block, and a
+      // value in a buffer that is off a block boundary by one byte or by 512,
+      // are one plain write of the record's buffer.
+      struct Shape {
+        size_t index, shift;
+        int writes;
+      };
+      for (const Shape& shape :
+           {Shape{6, 0, 1}, Shape{2, 0, 1}, Shape{1, 0, 0}, Shape{7, 1, 0}, Shape{7, 512, 0}}) {
+        const std::string key = "k/one/" + std::to_string(n++);
+        Src s = make_src(shape.index, shape.shift);
+        g_pwritev_calls = 0;
+        CHECK(tier.Write(key, s.data(), lengths[shape.index]));
+        CHECK(g_pwritev_calls == shape.writes);
+        if (shape.writes == 1) {
+          CHECK(g_pwritev_first[1].iov_base == s.data());
+          CHECK(g_pwritev_first[1].iov_len == lengths[shape.index]);
+          CHECK(g_pwritev_first[2].iov_len == 0);
+        }
+        CHECK(on_disk_exact(key, shape.index));
+        all_keys.push_back(key);
+        all_index.push_back(shape.index);
+      }
+    }
+  }
+
+  // A reopen parses every record from the disk and must find them all.  (The
+  // offset_allocator layout starts empty instead.)
+  if (!per_key) {
+    SSDTier tier(dir, cfg.capacity_bytes, cfg);
+    for (size_t k = 0; k < all_keys.size(); ++k) {
+      const size_t i = all_index[k];
+      AlignedBuffer dst(lengths[i]);
+      CHECK(tier.ReadIntoPtr(all_keys[k], reinterpret_cast<uintptr_t>(dst.data()), lengths[i]));
+      for (size_t b = 0; b < lengths[i]; ++b) CHECK(dst.data()[b] == pattern(i, b));
+    }
+  }
+
+  fs::remove_all(dir);
+  std::cout << "OK\n";
+}
+
 // A read that loses only its bounced last block must fail, even with checksums
 // off, and must not fail its neighbours in a batch.  The segment file is cut
 // right after the bad value's whole blocks, so the read comes back short by
@@ -442,6 +698,67 @@ void test_unaligned_read_fails_on_short_tail(UMBPIoBackend backend) {
   CHECK(two.size() == 2 && two[0] && !two[1]);
   CHECK(std::memcmp(d1.data(), good.data(), good.size()) == 0);
 
+  fs::remove_all(dir);
+  std::cout << "OK\n";
+}
+
+// A driver that brings only WriteAt gets WriteBatch from the base class.  That
+// must write a head and a tail through WriteAt too (no syscall of its own), in
+// file order, and stop at the first write that fails.
+void test_default_write_batch_writes_parts() {
+  std::cout << "test_default_write_batch_writes_parts... ";
+  struct WriteAtOnly final : StorageIoDriver {
+    int calls = 0;
+    int fail_call = -1;  // this WriteAt call (from 0) fails
+    IoStatus WriteAt(int fd, const void* data, size_t size, uint64_t offset) override {
+      if (calls++ == fail_call) return IoStatus::IoError("injected", EIO);
+      const ssize_t n = ::pwrite(fd, data, size, static_cast<off_t>(offset));
+      return n == static_cast<ssize_t>(size) ? IoStatus::Ok() : IoStatus::IoError("pwrite", EIO);
+    }
+    IoStatus ReadAt(int, void*, size_t, uint64_t) override { return IoStatus::Ok(); }
+    IoStatus Sync(int) override { return IoStatus::Ok(); }
+    IoCapabilities Capabilities() const override { return {}; }
+  };
+
+  const std::string dir = MakeDir("default_write_batch");
+  const std::string path = dir + "/file";
+  const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0);
+
+  std::vector<char> head(4096, 'h'), data(8192, 'd'), tail(4096, 't'), plain(100, 'p');
+  IoWriteOp parts{fd, data.data(), data.size(), 4096};
+  parts.head = head.data();
+  parts.head_size = head.size();
+  parts.tail = tail.data();
+  parts.tail_size = tail.size();
+  IoWriteOp no_tail{fd, data.data(), data.size(), 32768};
+  no_tail.head = head.data();
+  no_tail.head_size = head.size();
+  const std::vector<IoWriteOp> ops = {parts, {fd, plain.data(), plain.size(), 50}, no_tail};
+
+  WriteAtOnly driver;
+  g_pwritev_calls = 0;
+  CHECK(driver.WriteBatch(ops).ok());
+  CHECK(driver.calls == 6);
+  CHECK(g_pwritev_calls == 0);
+  std::vector<char> file(32768 + 4096 + 8192);
+  CHECK(::pread(fd, file.data(), file.size(), 0) == static_cast<ssize_t>(file.size()));
+  auto all = [&](size_t from, size_t count, char c) {
+    return std::all_of(file.begin() + from, file.begin() + from + count,
+                       [c](char got) { return got == c; });
+  };
+  CHECK(all(50, 100, 'p'));
+  CHECK(all(4096, 4096, 'h') && all(8192, 8192, 'd') && all(16384, 4096, 't'));
+  CHECK(all(20480, 12288, 0));  // nothing written between the ops
+  CHECK(all(32768, 4096, 'h') && all(36864, 8192, 'd'));
+
+  for (int fail : {0, 1, 2}) {
+    WriteAtOnly failing;
+    failing.fail_call = fail;
+    CHECK(!failing.WriteBatch(ops).ok());
+    CHECK(failing.calls == fail + 1);
+  }
+  ::close(fd);
   fs::remove_all(dir);
   std::cout << "OK\n";
 }
@@ -651,7 +968,14 @@ void test_vectored_full() {
     w.push_back({out[k].data(), out[k].size()});
     r.push_back({in[k].data(), in[k].size()});
   }
-  CHECK(PwritevFull(fd, w.data(), w.size(), 100).ok());
+  g_pwritev_calls = 0;
+  g_pwritev_cap = 1000;
+  g_pwritev_eintr = 2;
+  const IoStatus written = PwritevFull(fd, w.data(), w.size(), 100);
+  g_pwritev_cap = SIZE_MAX;
+  CHECK(written.ok());
+  CHECK(g_pwritev_eintr == 0);
+  CHECK(g_pwritev_calls == 2 + static_cast<int>((total + 999) / 1000));
 
   g_preadv_calls = 0;
   g_preadv_cap = 1000;
@@ -707,6 +1031,15 @@ int main() {
   test_unaligned_read_fails_on_short_tail(UMBPIoBackend::IoUring);
   test_default_read_batch_reads_tail();
   test_vectored_full();
+  test_writes_from_caller_buffer(/*direct_io=*/false, UMBPIoBackend::Posix);
+  test_writes_from_caller_buffer(/*direct_io=*/true, UMBPIoBackend::Posix);
+  test_writes_from_caller_buffer(/*direct_io=*/false, UMBPIoBackend::IoUring);
+  test_writes_from_caller_buffer(/*direct_io=*/true, UMBPIoBackend::IoUring);
+  test_writes_from_caller_buffer(/*direct_io=*/true, UMBPIoBackend::Posix,
+                                 UMBPSsdLayoutMode::OffsetAllocator);
+  test_writes_from_caller_buffer(/*direct_io=*/true, UMBPIoBackend::IoUring,
+                                 UMBPSsdLayoutMode::OffsetAllocator);
+  test_default_write_batch_writes_parts();
   test_locate_record();
   test_crc_disabled_round_trip();
   test_tier_threads_are_result_invariant();

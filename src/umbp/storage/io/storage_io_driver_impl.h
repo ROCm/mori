@@ -21,12 +21,22 @@
 // SOFTWARE.
 #pragma once
 
+#include <sys/uio.h>
+
+#include <array>
 #include <cstdint>
 #include <memory>
 
 #include "umbp/storage/io/storage_io_driver.h"
 
 namespace mori::umbp {
+
+// A write's buffers in file order: head, data, tail.  An absent one has length 0.
+inline std::array<struct iovec, 3> WriteParts(const IoWriteOp& op) {
+  return {{{const_cast<void*>(op.head), op.head_size},
+           {const_cast<void*>(op.data), op.size},
+           {const_cast<void*>(op.tail), op.tail_size}}};
+}
 
 std::unique_ptr<StorageIoDriver> CreatePosixStorageIoDriver();
 std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriver(uint32_t queue_depth);

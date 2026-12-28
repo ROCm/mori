@@ -30,8 +30,13 @@ namespace mori::umbp {
 
 IoStatus StorageIoDriver::WriteBatch(const std::vector<IoWriteOp>& ops) {
   for (const auto& op : ops) {
-    IoStatus status = WriteAt(op.fd, op.data, op.size, op.offset);
-    if (!status.ok()) return status;
+    uint64_t offset = op.offset;
+    for (const auto& part : WriteParts(op)) {
+      if (part.iov_len == 0) continue;
+      IoStatus status = WriteAt(op.fd, part.iov_base, part.iov_len, offset);
+      if (!status.ok()) return status;
+      offset += part.iov_len;
+    }
   }
   return IoStatus::Ok();
 }
