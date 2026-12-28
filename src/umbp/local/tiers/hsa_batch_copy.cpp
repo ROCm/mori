@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -71,6 +72,14 @@ bool HostGpusAreGfx125() {
   return result;
 }
 
+void MarkNotTaken(HsaCopyBatch* batches, size_t count, const char* why) {
+  for (size_t b = 0; b < count; ++b) {
+    batches[b].status = HsaCopyStatus::kNotTaken;
+    batches[b].error = why;
+    batches[b].seconds = 0;
+  }
+}
+
 }  // namespace
 
 const char* HsaSdmaLinearB2bValue() { return HostGpusAreGfx125() ? "0" : "1"; }
@@ -87,6 +96,8 @@ size_t HsaBatchCopyEntriesPerOp() { return 4096; }
 
 // The installed ROCr headers predate hsa_amd_memory_async_batch_copy.
 bool HsaBatchCopyEnabled() { return false; }
+bool HsaBatchCopyAvailable() { return false; }
+bool L1HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyAnyShape() { return false; }
 HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string* error) {
@@ -94,11 +105,7 @@ HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string
   return HsaCopyStatus::kNotTaken;
 }
 void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
-  for (size_t b = 0; b < count; ++b) {
-    batches[b].status = HsaCopyStatus::kNotTaken;
-    batches[b].error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
-    batches[b].seconds = 0;
-  }
+  MarkNotTaken(batches, count, "ROCr headers have no hsa_amd_memory_async_batch_copy");
 }
 uint64_t HsaBatchCopyCount() { return 0; }
 
@@ -111,6 +118,8 @@ using mori::io::fabric::EnvAsks;
 using mori::io::fabric::GetHsaAgents;
 using mori::io::fabric::HsaAgents;
 using mori::io::fabric::HsaSignals;
+using mori::io::fabric::RocrBatchCopy;
+using mori::io::fabric::RocrHasBatchCopy;
 
 namespace {
 
@@ -165,12 +174,27 @@ int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz) {
 }  // namespace
 
 bool HsaBatchCopyRequested() { return EnvAsks("UMBP_HBM_COPY_HSA"); }
+bool L1HsaBatchCopyRequested() { return EnvAsks("UMBP_L1_HSA_BATCH"); }
 
 bool HsaBatchCopyAnyShape() { return EnvAsks("UMBP_HBM_COPY_HSA_FORCE"); }
 
-bool HsaBatchCopyEnabled() {
+bool HsaBatchCopyEnabled() { return HsaBatchCopyRequested() && HsaBatchCopyAvailable(); }
+
+bool HsaBatchCopyAvailable() {
   static const bool enabled = [] {
-    if (!HsaBatchCopyRequested()) return false;
+    if (!RocrHasBatchCopy()) {
+      MORI_UMBP_WARN(
+          "[HsaBatchCopy] a caller requested HSA copies but this ROCr has no "
+          "hsa_amd_memory_async_batch_copy, keeping HIP copies");
+      return false;
+    }
+    // With SDMA disabled there is no engine for the batch copy to run on.
+    // Keep ordinary HIP D2D rather than claiming an SDMA copy landed.
+    if (const char* sdma = std::getenv("HSA_ENABLE_SDMA");
+        sdma != nullptr && std::strcmp(sdma, "0") == 0) {
+      MORI_UMBP_WARN("[HsaBatchCopy] HSA_ENABLE_SDMA=0; keeping HIP copies");
+      return false;
+    }
     // gfx9 needs ROCr's back-to-back mode (HSA_SDMA_LINEAR_B2B=1).  On gfx1250 the mode that
     // fans the fragments out over the engines, HSA_SDMA_LINEAR_B2B=0, is about twice as fast
     // for fragments of 2 to 8 KiB, and back-to-back still works, only slower.
@@ -181,10 +205,10 @@ bool HsaBatchCopyEnabled() {
                                                (fan_out_host && std::strcmp(b2b, "1") == 0));
     if (!acceptable) {
       MORI_UMBP_WARN(
-          "[HsaBatchCopy] UMBP_HBM_COPY_HSA is set but HSA_SDMA_LINEAR_B2B={} is not in the "
-          "environment: ROCr's other modes are slower than hipMemcpy or hang on this GPU, "
+          "[HsaBatchCopy] a caller requested HSA copies but HSA_SDMA_LINEAR_B2B={} (expected {}): "
+          "ROCr's other modes are slower than hipMemcpy or hang on this GPU, "
           "keeping hipMemcpy",
-          want);
+          b2b == nullptr ? "(unset)" : b2b, want);
       return false;
     }
     if (fan_out_host && std::strcmp(b2b, want) != 0) {
@@ -217,6 +241,10 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
 }
 
 void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
+  if (!RocrHasBatchCopy()) {
+    MarkNotTaken(batches, count, "this ROCr has no hsa_amd_memory_async_batch_copy");
+    return;
+  }
   const auto started = std::chrono::steady_clock::now();
   const HsaAgents& agents = GetHsaAgents();
   auto agent_of = [&agents](int device, hsa_agent_t* agent) {
@@ -234,7 +262,21 @@ void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
   // batch b has ops [op_first[b], op_first[b + 1]).  An op never mixes batches: its agents
   // are the batch's.
   const size_t per_op = HsaBatchCopyEntriesPerOp();
-  thread_local std::vector<Op> op_buffers;
+  // Keep descriptors alive when completion is unknown, including at thread exit.
+  struct PendingOps {
+    std::unique_ptr<std::vector<Op> > storage = std::make_unique<std::vector<Op> >();
+    bool may_be_in_flight = false;
+    ~PendingOps() {
+      if (may_be_in_flight) (void)storage.release();
+    }
+  };
+  thread_local PendingOps pending;
+  if (pending.may_be_in_flight) {
+    (void)pending.storage.release();
+    pending.storage = std::make_unique<std::vector<Op> >();
+    pending.may_be_in_flight = false;
+  }
+  auto& op_buffers = *pending.storage;
   thread_local std::vector<size_t> op_first;
   op_first.assign(count + 1, 0);
   size_t op_count = 0;
@@ -299,13 +341,14 @@ void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
       copy.dst_list = op.dst.data();
       copy.dst_agent_list = op.dst_agent.data();
       copy.size_list = op.bytes.data();
-      const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
+      const hsa_status_t status = RocrBatchCopy(&copy);
       if (status != HSA_STATUS_SUCCESS) {
         HsaSignals().Release(op.signal);
         batch.error = "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
         break;
       }
       op.submitted = true;
+      pending.may_be_in_flight = true;
     }
   }
   op_first[count] = op_count;
@@ -342,6 +385,7 @@ void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
     }
   }
 
+  pending.may_be_in_flight = any_timed_out;
   if (any_timed_out) {
     Latched().store(true, std::memory_order_relaxed);
     MORI_UMBP_ERROR("[HsaBatchCopy] gave up waiting {} s for a copy, disabling the HSA copy path",

@@ -21,12 +21,15 @@
 // SOFTWARE.
 #include <errno.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "storage_io_driver_impl.h"
+#include "umbp/storage/io/vectored_io.h"
 
 namespace mori::umbp {
 
@@ -58,6 +61,21 @@ class PosixStorageIoDriver final : public StorageIoDriver {
       if (n < 0) return ErrnoIoStatus("pread failed");
       if (n == 0) return IoStatus::ShortRead("pread returned EOF");
       total += static_cast<size_t>(n);
+    }
+    return IoStatus::Ok();
+  }
+
+  // A value with a tail is one preadv, so it costs one system call like any other.
+  IoStatus ReadBatch(const std::vector<IoReadOp>& ops) override {
+    for (const auto& op : ops) {
+      IoStatus status;
+      if (op.tail_size > 0) {
+        iovec iov[2] = {{op.data, op.size}, {op.tail, op.tail_size}};
+        status = PreadvFull(op.fd, iov, 2, op.offset);
+      } else {
+        status = ReadAt(op.fd, op.data, op.size, op.offset);
+      }
+      if (!status.ok()) return status;
     }
     return IoStatus::Ok();
   }

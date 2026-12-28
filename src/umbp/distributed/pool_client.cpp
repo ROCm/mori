@@ -588,16 +588,6 @@ class ScopedBatchBandwidth {
 //  Page / size math
 // ---------------------------------------------------------------------------
 
-inline std::chrono::milliseconds ResolveBusyRetryTimeout() {
-  uint64_t ms = 30000;
-  if (const char* value = std::getenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS")) {
-    char* end = nullptr;
-    const unsigned long long parsed = std::strtoull(value, &end, 10);
-    if (end != value && *end == '\0' && parsed > 0) ms = parsed;
-  }
-  return std::chrono::milliseconds(std::min<uint64_t>(ms, 300000));
-}
-
 // Check-after-read for remote readers (#749).  On by default;
 // UMBP_REMOTE_READ_VALIDATE=0 turns it off for an A/B of its cost, which also
 // reopens the window where a read returns another key's bytes as a hit.
