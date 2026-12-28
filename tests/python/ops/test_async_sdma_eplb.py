@@ -1105,8 +1105,11 @@ def run_test_5_fused_single_launch_and_cudagraph(
             torch.cuda.synchronize()
             comm.barrier()
 
+            assert (
+                mig.direct_ipc and mig.window_bytes == 0
+            ), "expected zero-staging direct IPC mode"
             # ---- 5A: Multi-layer eager loop with ZERO host scheduling calls ----
-            for _step in range(10):
+            for _step in range(14):
                 for lid in range(2):
                     mig.launch_fused_step(
                         rs_list[lid],
@@ -1187,8 +1190,8 @@ def run_test_5_fused_single_launch_and_cudagraph(
                     stream=capture_stream,
                 )
 
-            # Replay 10 steps purely via CUDA Graph — ZERO host logic!
-            for _ in range(10):
+            # Replay 12 steps purely via CUDA Graph — ZERO host logic!
+            for _ in range(12):
                 g.replay()
             torch.cuda.synchronize()
             comm.barrier()
