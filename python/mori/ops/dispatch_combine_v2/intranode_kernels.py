@@ -353,6 +353,8 @@ def make_dispatch(
             P.waitcnt_all()
             fx.barrier()
             if tid == 0:
+                # Write back this XCD's L2; the signal's release covers only block 0's.
+                P.fence_system_release()
                 P.atomic_add_global(fx.Int64(addr_disp_bar), arith.constant(1))
 
             local_recv_num = fx.Int64(window.lsa_ptr(my_lsa_rank, off_recv_num))
