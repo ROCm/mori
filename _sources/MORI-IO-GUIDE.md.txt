@@ -376,8 +376,24 @@ move, and each transfer completes after a modelled delay. This lets a GPU-free s
 real inference processes, for example sglang PD disaggregation, through their MORI-IO code.
 
 A transfer of `n` segments and `b` bytes holds its link for
-`b / bandwidth + n * per_segment + per_op` and completes `latency` after that. Each engine has
-one link per direction, and transfers queue on it in order.
+`b / bandwidth + n * per_segment + per_op` and completes `latency` after that. Transfers of one
+engine queue on a link in order. The link is
+
+- over RDMA the NIC of the local memory, writes and reads on their own: one per GPU, and one per
+  NUMA node for host memory;
+- over XGMI the one from the source GPU to the destination GPU, for writes and reads alike;
+- over TCP the NIC of the host, writes and reads on their own.
+
+GPUs are told apart by their number on the node: a simulated engine maps its ordinals through
+`HIP_VISIBLE_DEVICES` (or `CUDA_VISIBLE_DEVICES`) and `ROCR_VISIBLE_DEVICES`.
+
+On hardware the per-segment and per-op costs are mostly CPU time: the calling thread builds and
+posts the work requests inside `batch_write`, while the NIC moves the bytes of earlier requests.
+An entry with `post_on_host: 1` models that. The calling thread pays `n * per_segment + per_op`
+(it sleeps once its unpaid post time passes 200 us, so short calls return at once and the time is
+exact in aggregate), the link carries only `b / bandwidth`, and the transfer completes at
+`max(post, wire) + latency`. Use it when the time between a caller's `batch_write` calls matters,
+for example a prefill engine that posts KV chunks between forward passes.
 
 | Setting | Description |
 |---------|-------------|
@@ -386,9 +402,10 @@ one link per direction, and transfers queue on it in order.
 | `MORI_IO_SIM_GPU` | The GPU whose catalog entry times XGMI, for example `mi355x`. |
 | `MORI_IO_SIM_NIC` | The NIC whose catalog entries time RDMA and TCP, for example `pollara400`. |
 | `MORI_IO_SIM_CATALOG` | Catalog file(s) to read, comma-separated. An entry replaces an earlier one for the same backend and GPU or NIC. |
-| `MORI_IO_SIM_<RDMA\|TCP\|XGMI>_{BW_GBPS,LATENCY_US,SEGMENT_NS,OP_US}` | Override one value. |
+| `MORI_IO_SIM_<RDMA\|TCP\|XGMI>_{BW_GBPS,LATENCY_US,SEGMENT_NS,OP_US,POST_ON_HOST}` | Override one value. |
 | `MORI_IO_SIM_TIME_SCALE` | Divide every delay by this factor. |
 | `MORI_NODE_ID` | Node identity for XGMI's same-node check, to simulate several nodes on one host. |
+| `MORI_SIM_LINK_LIB` | A library with the links of the simulated hardware, see [Link model](#link-model). |
 
 The timing of each backend comes from a catalog of measured hardware, a flat YAML file read
 when a simulated backend is created. The wheel ships one as `mori/io/sim_catalog.yaml`
@@ -431,6 +448,45 @@ RDMA timing depends on the config, so an engine whose `qp_per_transfer` or
 config, add an entry with its measured numbers to a catalog file of your own. The
 model does not cap a single transfer's bandwidth: without `enable_transfer_chunking`, one RDMA
 transfer alone reaches only about half the link, which the simulator does not reproduce.
+
+### Link model
+
+The catalog gives one bandwidth per backend. To make it depend on which GPU sends to which, set
+`MORI_SIM_LINK_LIB` to a shared library that exports `mori_sim_link_model()`
+([header](https://github.com/ROCm/mori/blob/main/include/mori/utils/sim_link_model.h)). It has two
+functions:
+
+- `place`: where memory of this process is, as a number of the library's choice. MORI-IO asks when
+  the memory is registered, and the answer travels with its `MemoryDesc`, so each end is placed by
+  the process that owns it.
+- `rate`: the bytes per second that one transfer between two places gets over RDMA, XGMI, TCP or
+  PCIe.
+
+```c
+#include <mori/utils/sim_link_model.h>
+#include <stdlib.h>
+
+/* Two racks with 400 Gb/s inside and 100 Gb/s between them; RACK is set per process. */
+static uint64_t place(int memory, int index, const void* addr) {
+  const char* rack = getenv("RACK");
+  return rack ? 1 + atoi(rack) : 0;
+}
+static double rate(uint64_t src, uint64_t dst, int transport) {
+  return src == dst ? 50e9 : 12.5e9;
+}
+const mori_sim_link_model_t* mori_sim_link_model(void) {
+  static const mori_sim_link_model_t model = {MORI_SIM_LINK_MODEL_VERSION, sizeof(model), place, rate};
+  return &model;
+}
+```
+
+A transfer then runs at the lower of this rate and the bandwidth from the catalog or
+`MORI_IO_SIM_<BACKEND>_BW_GBPS`, or at this rate when neither gives one. The other costs stay those
+of the profile, and so does the backend: an RDMA transfer inside a node asks for the RDMA rate. Set
+the variable on both sides; without a place for one end, or without a path between them, the
+profile's bandwidth is used and a warning names the reason. The rate is that of a transfer alone: the queues above are the only contention.
+UMBP reads the same variable for its copies between host and GPU, see
+[UMBP simulation](umbp-simulation.md).
 
 ## Profiling MORI-IO with ROCTX Markers
 

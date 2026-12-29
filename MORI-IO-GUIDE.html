@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-IO Introduction &mdash; MORI development (7ac1b6c01) documentation</title>
+  <title>MORI-IO Introduction &mdash; MORI development (9e396211b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=f1c17d3a"></script>
+      <script src="_static/documentation_options.js?v=16830049"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -100,7 +100,10 @@
 <li class="toctree-l3"><a class="reference internal" href="#ainic-firmware-retransmitted-rdma-reads-lose-data-or-fail-the-qp">AINIC firmware: retransmitted RDMA READs lose data or fail the QP</a></li>
 </ul>
 </li>
-<li class="toctree-l2"><a class="reference internal" href="#simulation-mode">Simulation Mode</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#simulation-mode">Simulation Mode</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#link-model">Link model</a></li>
+</ul>
+</li>
 <li class="toctree-l2"><a class="reference internal" href="#profiling-mori-io-with-roctx-markers">Profiling MORI-IO with ROCTX Markers</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#source-files">Source Files</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#nic-fault-injection-test-builds">NIC fault injection (test builds)</a></li>
@@ -799,8 +802,23 @@ control plane (remote memory check, notifications, peer failure) all run for rea
 move, and each transfer completes after a modelled delay. This lets a GPU-free simulator run
 real inference processes, for example sglang PD disaggregation, through their MORI-IO code.</p>
 <p>A transfer of <code class="docutils literal notranslate"><span class="pre">n</span></code> segments and <code class="docutils literal notranslate"><span class="pre">b</span></code> bytes holds its link for
-<code class="docutils literal notranslate"><span class="pre">b</span> <span class="pre">/</span> <span class="pre">bandwidth</span> <span class="pre">+</span> <span class="pre">n</span> <span class="pre">*</span> <span class="pre">per_segment</span> <span class="pre">+</span> <span class="pre">per_op</span></code> and completes <code class="docutils literal notranslate"><span class="pre">latency</span></code> after that. Each engine has
-one link per direction, and transfers queue on it in order.</p>
+<code class="docutils literal notranslate"><span class="pre">b</span> <span class="pre">/</span> <span class="pre">bandwidth</span> <span class="pre">+</span> <span class="pre">n</span> <span class="pre">*</span> <span class="pre">per_segment</span> <span class="pre">+</span> <span class="pre">per_op</span></code> and completes <code class="docutils literal notranslate"><span class="pre">latency</span></code> after that. Transfers of one
+engine queue on a link in order. The link is</p>
+<ul class="simple">
+<li><p>over RDMA the NIC of the local memory, writes and reads on their own: one per GPU, and one per
+NUMA node for host memory;</p></li>
+<li><p>over XGMI the one from the source GPU to the destination GPU, for writes and reads alike;</p></li>
+<li><p>over TCP the NIC of the host, writes and reads on their own.</p></li>
+</ul>
+<p>GPUs are told apart by their number on the node: a simulated engine maps its ordinals through
+<code class="docutils literal notranslate"><span class="pre">HIP_VISIBLE_DEVICES</span></code> (or <code class="docutils literal notranslate"><span class="pre">CUDA_VISIBLE_DEVICES</span></code>) and <code class="docutils literal notranslate"><span class="pre">ROCR_VISIBLE_DEVICES</span></code>.</p>
+<p>On hardware the per-segment and per-op costs are mostly CPU time: the calling thread builds and
+posts the work requests inside <code class="docutils literal notranslate"><span class="pre">batch_write</span></code>, while the NIC moves the bytes of earlier requests.
+An entry with <code class="docutils literal notranslate"><span class="pre">post_on_host:</span> <span class="pre">1</span></code> models that. The calling thread pays <code class="docutils literal notranslate"><span class="pre">n</span> <span class="pre">*</span> <span class="pre">per_segment</span> <span class="pre">+</span> <span class="pre">per_op</span></code>
+(it sleeps once its unpaid post time passes 200 us, so short calls return at once and the time is
+exact in aggregate), the link carries only <code class="docutils literal notranslate"><span class="pre">b</span> <span class="pre">/</span> <span class="pre">bandwidth</span></code>, and the transfer completes at
+<code class="docutils literal notranslate"><span class="pre">max(post,</span> <span class="pre">wire)</span> <span class="pre">+</span> <span class="pre">latency</span></code>. Use it when the time between a caller’s <code class="docutils literal notranslate"><span class="pre">batch_write</span></code> calls matters,
+for example a prefill engine that posts KV chunks between forward passes.</p>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd"><th class="head"><p>Setting</p></th>
@@ -823,7 +841,7 @@ one link per direction, and transfers queue on it in order.</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_SIM_CATALOG</span></code></p></td>
 <td><p>Catalog file(s) to read, comma-separated. An entry replaces an earlier one for the same backend and GPU or NIC.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_SIM_&lt;RDMA|TCP|XGMI&gt;_{BW_GBPS,LATENCY_US,SEGMENT_NS,OP_US}</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_SIM_&lt;RDMA|TCP|XGMI&gt;_{BW_GBPS,LATENCY_US,SEGMENT_NS,OP_US,POST_ON_HOST}</span></code></p></td>
 <td><p>Override one value.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_SIM_TIME_SCALE</span></code></p></td>
@@ -831,6 +849,9 @@ one link per direction, and transfers queue on it in order.</p>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_NODE_ID</span></code></p></td>
 <td><p>Node identity for XGMI’s same-node check, to simulate several nodes on one host.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SIM_LINK_LIB</span></code></p></td>
+<td><p>A library with the links of the simulated hardware, see <a class="reference internal" href="#link-model">Link model</a>.</p></td>
 </tr>
 </tbody>
 </table>
@@ -871,6 +892,44 @@ logged.</p>
 config, add an entry with its measured numbers to a catalog file of your own. The
 model does not cap a single transfer’s bandwidth: without <code class="docutils literal notranslate"><span class="pre">enable_transfer_chunking</span></code>, one RDMA
 transfer alone reaches only about half the link, which the simulator does not reproduce.</p>
+<section id="link-model">
+<h3>Link model<a class="headerlink" href="#link-model" title="Link to this heading"></a></h3>
+<p>The catalog gives one bandwidth per backend. To make it depend on which GPU sends to which, set
+<code class="docutils literal notranslate"><span class="pre">MORI_SIM_LINK_LIB</span></code> to a shared library that exports <code class="docutils literal notranslate"><span class="pre">mori_sim_link_model()</span></code>
+(<a class="reference external" href="https://github.com/ROCm/mori/blob/main/include/mori/utils/sim_link_model.h">header</a>). It has two
+functions:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">place</span></code>: where memory of this process is, as a number of the library’s choice. MORI-IO asks when
+the memory is registered, and the answer travels with its <code class="docutils literal notranslate"><span class="pre">MemoryDesc</span></code>, so each end is placed by
+the process that owns it.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">rate</span></code>: the bytes per second that one transfer between two places gets over RDMA, XGMI, TCP or
+PCIe.</p></li>
+</ul>
+<div class="highlight-c notranslate"><div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;mori/utils/sim_link_model.h&gt;</span>
+<span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;stdlib.h&gt;</span>
+
+<span class="cm">/* Two racks with 400 Gb/s inside and 100 Gb/s between them; RACK is set per process. */</span>
+<span class="k">static</span><span class="w"> </span><span class="kt">uint64_t</span><span class="w"> </span><span class="nf">place</span><span class="p">(</span><span class="kt">int</span><span class="w"> </span><span class="n">memory</span><span class="p">,</span><span class="w"> </span><span class="kt">int</span><span class="w"> </span><span class="n">index</span><span class="p">,</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="kt">void</span><span class="o">*</span><span class="w"> </span><span class="n">addr</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">const</span><span class="w"> </span><span class="kt">char</span><span class="o">*</span><span class="w"> </span><span class="n">rack</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">getenv</span><span class="p">(</span><span class="s">"RACK"</span><span class="p">);</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="n">rack</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">atoi</span><span class="p">(</span><span class="n">rack</span><span class="p">)</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span>
+<span class="p">}</span>
+<span class="k">static</span><span class="w"> </span><span class="kt">double</span><span class="w"> </span><span class="nf">rate</span><span class="p">(</span><span class="kt">uint64_t</span><span class="w"> </span><span class="n">src</span><span class="p">,</span><span class="w"> </span><span class="kt">uint64_t</span><span class="w"> </span><span class="n">dst</span><span class="p">,</span><span class="w"> </span><span class="kt">int</span><span class="w"> </span><span class="n">transport</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="n">src</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">dst</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="mf">50e9</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="mf">12.5e9</span><span class="p">;</span>
+<span class="p">}</span>
+<span class="k">const</span><span class="w"> </span><span class="n">mori_sim_link_model_t</span><span class="o">*</span><span class="w"> </span><span class="nf">mori_sim_link_model</span><span class="p">(</span><span class="kt">void</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">static</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="n">mori_sim_link_model_t</span><span class="w"> </span><span class="n">model</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="n">MORI_SIM_LINK_MODEL_VERSION</span><span class="p">,</span><span class="w"> </span><span class="k">sizeof</span><span class="p">(</span><span class="n">model</span><span class="p">),</span><span class="w"> </span><span class="n">place</span><span class="p">,</span><span class="w"> </span><span class="n">rate</span><span class="p">};</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="o">&amp;</span><span class="n">model</span><span class="p">;</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>A transfer then runs at the lower of this rate and the bandwidth from the catalog or
+<code class="docutils literal notranslate"><span class="pre">MORI_IO_SIM_&lt;BACKEND&gt;_BW_GBPS</span></code>, or at this rate when neither gives one. The other costs stay those
+of the profile, and so does the backend: an RDMA transfer inside a node asks for the RDMA rate. Set
+the variable on both sides; without a place for one end, or without a path between them, the
+profile’s bandwidth is used and a warning names the reason. The rate is that of a transfer alone: the queues above are the only contention.
+UMBP reads the same variable for its copies between host and GPU, see
+<a class="reference internal" href="umbp-simulation.html"><span class="std std-doc">UMBP simulation</span></a>.</p>
+</section>
 </section>
 <section id="profiling-mori-io-with-roctx-markers">
 <h2>Profiling MORI-IO with ROCTX Markers<a class="headerlink" href="#profiling-mori-io-with-roctx-markers" title="Link to this heading"></a></h2>

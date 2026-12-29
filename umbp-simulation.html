@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP storage and transfer simulation &mdash; MORI development (7ac1b6c01) documentation</title>
+  <title>UMBP storage and transfer simulation &mdash; MORI development (9e396211b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=f1c17d3a"></script>
+      <script src="_static/documentation_options.js?v=16830049"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -239,7 +239,7 @@ The example SSD values are estimates, not calibration results.</p>
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">channel</span></code></p></td>
-<td><p>Same names share a service queue within one backend client/server.</p></td>
+<td><p>Same names share a service queue within one backend client/server. A channel that only <code class="docutils literal notranslate"><span class="pre">cpu_gpu</span></code>, <code class="docutils literal notranslate"><span class="pre">gpu_cpu</span></code> and their gather variants use is one queue per GPU.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">latency_ns</span></code></p></td>
 <td><p>Nonnegative fixed cost per submitted batch/path.</p></td>
@@ -284,6 +284,11 @@ finish = max(submitted + private_ns, channel_available)
 </pre></div>
 </div>
 <p>Shared paths sum service costs; zero bytes add no delay and missing paths abort normally.
+The copies between host and each GPU count as one path <code class="docutils literal notranslate"><span class="pre">p</span></code> per GPU: give the bandwidth that one
+GPU gets, whatever the number of GPUs behind a server. GPUs are told apart by their number on the
+node: a rank maps the ordinal it registers through its <code class="docutils literal notranslate"><span class="pre">HIP_VISIBLE_DEVICES</span></code> (or
+<code class="docutils literal notranslate"><span class="pre">CUDA_VISIBLE_DEVICES</span></code>) and <code class="docutils literal notranslate"><span class="pre">ROCR_VISIBLE_DEVICES</span></code>. Ranks in containers that each see only their own
+GPU, as number 0 and without these variables, share one queue.
 For independent SSD reads, <code class="docutils literal notranslate"><span class="pre">service_ns</span></code> includes only the byte cost so request
 latency can overlap, unless <code class="docutils literal notranslate"><span class="pre">serialize_latency</span></code> is true. Writes and mixed read/write
 submits retain the full service cost.</p>
@@ -299,6 +304,10 @@ outside that queue. Missing or incompatible curves retain full serialization.</p
 durability and record-buffer cleanup are included in its measured total cost.
 The basic model reserves that combined cost on the SSD channel; it does not model
 preparation or cleanup overlap between callers separately.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">MORI_SIM_LINK_LIB</span></code> set, the bandwidth of a copy between host and GPU is at most what that
+<a class="reference internal" href="MORI-IO-GUIDE.html#link-model"><span class="std std-ref">link model</span></a> gives for the PCIe path of the GPU. With a standalone
+server, both sides need the variable: each rank places the GPU memory that it registers, and the
+server places its host memory and asks for the rate.</p>
 </section>
 <section id="cross-peer-sharing">
 <h2>Cross-peer sharing<a class="headerlink" href="#cross-peer-sharing" title="Link to this heading"></a></h2>
@@ -329,7 +338,7 @@ logging, and disabling INFO skips formatting.</p>
 ending before trace serialization; whole-API timing also includes trace output.
 Workers/timers use wall time; background work counts when it delays an API/channel.</p>
 <ul class="simple">
-<li><p>Queues belong to one backend client/server, shared by its ranks. Remote-NIC aggregation, switch congestion and dynamic fair sharing are not modeled.</p></li>
+<li><p>Queues belong to one backend client/server, shared by its ranks. The host memory bandwidth that the copies of several GPUs share, remote-NIC aggregation, switch congestion and dynamic fair sharing are not modeled.</p></li>
 <li><p>Mixed transfer paths on different channels may overlap in the model; real inline engines can serialize them. Validate mixed-tier batches separately.</p></li>
 <li><p>Real control RPC failures remain possible; modeled payload-transfer failures are not synthesized. Same-host peers measure that host’s RPC cost.</p></li>
 <li><p>Scheduling/control overhead limits short-operation accuracy. Profiles depend on platform, concurrency and workload.</p></li>
