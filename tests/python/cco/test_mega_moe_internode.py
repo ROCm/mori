@@ -34,7 +34,8 @@ Then a ``CASE`` line for each of :data:`CASES`. Under pytest (one process) only 
 ``--bench``: times only. ``us``: the slowest rank's median replay; ``p50_us`` / ``p95_us``: of each replay's slowest rank;
 ``chain_us``: a call in a graph of 8 with 4 layers' weights in turn. ``--ranks uneven``: rank r passes T - T r / 30 rows
 under ``max_tokens = T``; ``default``: without ``max_tokens``. ``--stress N``: N graph replays, each with another row
-count and new inputs, every output compared.
+count and new inputs, every output compared. ``--draw N --seed S``: N more row counts, log-uniform in [1, ``--m-max``], for
+``--t``, ``--stress`` and the uneven calls.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ import contextlib
 import functools
 import json
 import os
+import statistics
 import sys
 
 import torch
@@ -78,6 +80,11 @@ def uneven(n: int) -> tuple:
     return tuple(min(t, n) for t in (n, 1, 0, 17, n // 2, 3, n - 1, 128, 0, n, 5, n // 3, 2, max(n - 7, 0), 64, 1))
 
 
+def draw(n: int, seed: int, m_max: int) -> list:
+    """``n`` row counts, log-uniform in [1, ``m_max``], the same on every rank."""
+    return [round(m_max**v) for v in torch.rand(n, dtype=torch.float64, generator=torch.Generator().manual_seed(seed)).tolist()]
+
+
 def gather(values) -> list:
     """Every rank's list of floats."""
     t = torch.tensor([float(v) for v in values], dtype=torch.float64)
@@ -89,11 +96,11 @@ def gather(values) -> list:
 class Run:
     """One launch: a network's op, layers and inputs on this rank."""
 
-    def __init__(self, net: str, shared: str, m_max: int, layers: int = 1):
+    def __init__(self, net: str, shared: str, m_max: int, layers: int = 1, drawn=()):
         from mori.ops.mega_moe import MegaMoeInternodeOp
         from mori.ops.mega_moe.internode import op as I
 
-        self.I, self.net, self.shared, self.m_max, self.rank = I, net, shared, m_max, dist.get_rank()
+        self.I, self.net, self.shared, self.m_max, self.rank, self.drawn = I, net, shared, m_max, dist.get_rank(), drawn
         cfg = W.use(net)
         self.kw = dict(W.op_args(cfg), m_max=m_max)
         shape = {k: self.kw[k] for k in ("experts", "topk", "hidden", "inter", "m_max")}
@@ -310,7 +317,7 @@ def case_warmup(R, op) -> dict:
 def case_uneven(R, op) -> dict:
     """Uneven rows (zeros included) under one ``max_tokens``, into a caller's buffers; every layer in turn."""
     res = {}
-    for n in rows_of(R, op, 100, 1024, 1536, 4096):
+    for n in rows_of(R, op, 100, 1024, 1536, 4096, *R.drawn):
         ts = uneven(n)
         ins = R.inputs(ts[R.rank], n)
         out = [v.fill_(float("nan")) for v in R.buffers(ins)]
@@ -596,16 +603,16 @@ CASES = (
 )
 
 
-def stress(R: Run, op, calls: int) -> dict:
+def stress(R: Run, op, calls: int, seed: int) -> dict:
     """``calls`` graph replays, each of a random row count with one of 4 inputs, every output compared with its eager
     call's."""
-    ns = rows_of(R, op, 1, 5, 33, 60, 100, 150, 200, 256, 400, 700, 900, 1100, 1500, 2100, 3000, 6000, 8192)
+    ns = sorted({*rows_of(R, op, 1, 5, 33, 60, 100, 150, 200, 256, 400, 700, 900, 1100, 1500, 2100, 3000, 6000, 8192), *R.drawn})
     ins = {(n, i): [t.clone() for t in R.inputs(n, i)] for n in ns for i in range(4)}
     ref = {k: clone(R.call(op, v, k[0])) for k, v in ins.items()}
     buf = {n: [t.clone() for t in ins[n, 0]] for n in ns}
     graphs = {n: R.capture(op, buf[n], n, out=R.buffers(buf[n])) for n in ns}
     wrong, keys = torch.zeros(len(ins), dtype=torch.int64, device="cuda"), sorted(ins)
-    order = torch.randint(0, len(keys), (calls,), generator=torch.Generator().manual_seed(7)).tolist()
+    order = torch.randint(0, len(keys), (calls,), generator=torch.Generator().manual_seed(7 + seed)).tolist()
     for c, k in enumerate(order):
         n = keys[k][0]
         [b.copy_(t) for b, t in zip(buf[n], ins[keys[k]])]
@@ -683,6 +690,8 @@ def main(argv=None) -> int:
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--iters", type=int, default=0, help="timed replays (0: 30, --bench: 200)")
     ap.add_argument("--stress", type=int, default=0)
+    ap.add_argument("--draw", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cases", default="all", help="names, or all; none with --bench or --stress")
     a = ap.parse_args(argv)
     a.iters = a.iters or (200 if a.bench else 30)
@@ -690,8 +699,8 @@ def main(argv=None) -> int:
     dist.init_process_group("gloo")
     if dist.get_world_size() != WORLD:
         raise SystemExit("needs 2 nodes x 8 ranks")
-    R = Run(a.net, a.shared, a.m_max, layers=4 if a.bench else 1)
-    ts, bad = [t for t in map(int, a.t.split(",")) if t <= a.m_max], []
+    R = Run(a.net, a.shared, a.m_max, layers=4 if a.bench else 1, drawn=draw(a.draw, a.seed, a.m_max))
+    ts, bad, chain = sorted({*(t for t in map(int, a.t.split(",")) if t <= a.m_max), *R.drawn}), [], {}
 
     def emit(kind, rec):
         bad.extend([] if rec.get("ok", True) else [f"{kind} {rec.get('case') or rec.get('T')}"])
@@ -726,8 +735,12 @@ def main(argv=None) -> int:
             for T in () if a.stress else ts:
                 rec, _ = point(R, op, T, a)
                 emit("RESULT", dict(rec, ok=rec["bits"] == [WORLD] * len(rec["bits"])))
+                chain.setdefault(T, []).append(rec.get("chain_us"))
         if a.stress:
-            emit("CASE", dict(net=a.net, shared=a.shared, case="stress", **stress(R, op, a.stress)))
+            emit("CASE", dict(net=a.net, shared=a.shared, case="stress", **stress(R, op, a.stress, a.seed)))
+        if a.bench and a.ranks == "full" and R.rank == 0:
+            for T, v in chain.items():
+                W.record_layer(a.net, a.shared, "2 x 8", T, statistics.median(v))
     if op is not None:
         op.close()
     for c in reversed(R.comms):

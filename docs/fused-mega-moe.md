@@ -93,6 +93,9 @@ bf16.
 
 ## 2. Requirements
 
+- MORI with its FlyDSL extra. `MegaMoeOp` and `MegaMoeInternodeOp` are in the
+  wheels after 1.2.5: `pip install --pre 'amd-mori-nightly[flydsl]'`, or
+  `pip install 'amd_mori[flydsl]'` for a release.
 - gfx950 (MI355X), FlyDSL 0.5 or later (tested with 0.5.5 and 0.6.0), and SDMA,
   as for every
   [fused operator](MORI-CCO-FUSED-OPS-GUIDE.md#what-every-operator-has-in-common).

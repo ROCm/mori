@@ -27,6 +27,9 @@ transfer itself, on symmetric memory, and overlap it with its own math. The
 fused GEMM + collective operators (`mori.ops.gemm_ar`, `gemm_a2a`, `gemm_ag`,
 `ag_gemm`, `a2a_gemm`) are described in the
 [Fused GEMM + Collective Guide](MORI-CCO-FUSED-OPS-GUIDE.md).
+[`mori.ops.ulysses_a2a`](https://github.com/ROCm/mori/blob/main/python/mori/ops/ulysses_a2a/op.py)
+overlaps the two all-to-alls of Ulysses sequence parallelism with the attention
+between them.
 
 ## Table of Contents
 

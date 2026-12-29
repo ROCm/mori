@@ -429,8 +429,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     return grpc::Status::OK;
   }
 
-  grpc::Status BatchPushKeys(grpc::ServerContext* /*ctx*/,
-                             const ::umbp::BatchPushKeysRequest* request,
+  grpc::Status BatchPushKeys(grpc::ServerContext* ctx, const ::umbp::BatchPushKeysRequest* request,
                              ::umbp::BatchPushKeysResponse* response) override {
     const int n = request->keys_size();
     for (int i = 0; i < n; ++i) response->add_success(false);
@@ -446,7 +445,9 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
     }
     uint64_t total_bytes = 0;
-    const auto pushed = pool_->PushToReader(keys, ranges, reader);
+    // A push that waits for staging pages stops once the reader has gone.
+    const auto pushed = pool_->PushToReader(keys, ranges, reader,
+                                            [ctx] { return ctx != nullptr && ctx->IsCancelled(); });
     for (int i = 0; i < n && static_cast<size_t>(i) < pushed.size(); ++i) {
       response->set_success(i, pushed[i]);
       if (!pushed[i]) continue;

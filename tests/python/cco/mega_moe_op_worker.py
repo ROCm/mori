@@ -211,6 +211,17 @@ def setup():
 # --- MX formats and the activation ------------------------------------------------------
 
 
+def record_layer(net, shared, ranks, tokens, us):
+    """One layer's time for the nightly's perf report (nothing unless ``$MORI_PERF_OUT`` is set)."""
+    tests = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if tests not in sys.path:
+        sys.path.append(tests)
+    from perf_report import record_perf
+
+    params = dict(net=net, shared=shared or "", ranks=ranks, tokens=str(tokens))
+    record_perf("mega_moe", params, dict(layer_us=us))
+
+
 def mx_fp4(w: torch.Tensor):
     """``[R, K]`` -> (packed e2m1 ``[R, K // 2]``, e8m0 ``[R, K // 32]``, dequantised fp32)."""
     R, K = w.shape

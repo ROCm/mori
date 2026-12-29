@@ -8,6 +8,11 @@ FetchContent_Declare(
   GIT_TAG v1.14.0
   GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(googletest)
+if(MORI_RAS_SANITIZE STREQUAL "memory")
+  get_target_property(_ras_msan_options mori_ras_sanitizer INTERFACE_COMPILE_OPTIONS)
+  target_compile_options(gtest PRIVATE ${_ras_msan_options})
+  target_compile_options(gtest_main PRIVATE ${_ras_msan_options})
+endif()
 
 add_library(test_sdma_allreduce_public_header_compile OBJECT
             collective/test_sdma_allreduce_public_header.hip)
@@ -251,6 +256,16 @@ if(BUILD_IO)
     target_link_libraries(ofi_slingshot_test mori_application mori_io
                           ${MPI_CXX_LIBRARIES})
   endif()
+endif()
+
+# The host side of the GPU-free EP ops, on a runtime made of the test itself.
+if(BUILD_OPS)
+  add_executable(test_ep_sim ops/test_ep_sim.cpp)
+  target_include_directories(test_ep_sim PRIVATE ${CMAKE_SOURCE_DIR}/include
+                                                 ${CMAKE_SOURCE_DIR})
+  target_link_libraries(test_ep_sim PRIVATE mori_ops gtest_main)
+  set_target_properties(test_ep_sim PROPERTIES ENABLE_EXPORTS ON)
+  add_test(NAME ep_sim COMMAND test_ep_sim)
 endif()
 
 if(BUILD_OPS_DEVICE AND WITH_MPI)

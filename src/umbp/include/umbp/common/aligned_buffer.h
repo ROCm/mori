@@ -99,4 +99,13 @@ inline bool IsDirectIoCompatible(const void* ptr, size_t size) {
          (size % segment::kRecordAlign) == 0;
 }
 
+// How many leading bytes of a `size`-byte read into `ptr` can land straight in
+// the caller's buffer under direct I/O: every whole alignment block when `ptr`
+// is aligned, none when it is not.  Only the rest (under one block when `ptr`
+// is aligned) needs a bounce buffer.
+inline size_t DirectIoAlignedPrefix(const void* ptr, size_t size) {
+  if ((reinterpret_cast<uintptr_t>(ptr) % segment::kRecordAlign) != 0) return 0;
+  return size - size % static_cast<size_t>(segment::kRecordAlign);
+}
+
 }  // namespace mori::umbp

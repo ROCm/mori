@@ -36,6 +36,7 @@
 
 namespace {
 
+using mori::umbp::GetEnvBool;
 using mori::umbp::GetEnvMicroseconds;
 using mori::umbp::GetEnvMilliseconds;
 using mori::umbp::GetEnvSeconds;
@@ -128,6 +129,24 @@ TEST_F(EnvTimeTest, AcceptsLargeUint32WithoutSignFlip) {
   // silently flipped large values negative on the consumer side).
   ::setenv(kName, "4294967295", 1);
   EXPECT_EQ(GetEnvUint32(kName, 1), 4294967295u);
+}
+
+TEST_F(EnvTimeTest, BoolAcceptsCommonSpellingsAndFallsBackOnGarbage) {
+  EXPECT_TRUE(GetEnvBool(kName, true));  // unset
+  EXPECT_FALSE(GetEnvBool(kName, false));
+  for (const char* yes : {"1", "true", "TRUE", "Yes", "on", " ON "}) {
+    ::setenv(kName, yes, 1);
+    EXPECT_TRUE(GetEnvBool(kName, false)) << yes;
+  }
+  for (const char* no : {"0", "false", "False", "no", "OFF"}) {
+    ::setenv(kName, no, 1);
+    EXPECT_FALSE(GetEnvBool(kName, true)) << no;
+  }
+  ::setenv(kName, "2", 1);
+  EXPECT_TRUE(GetEnvBool(kName, true));
+  EXPECT_FALSE(GetEnvBool(kName, false));
+  ::setenv(kName, "", 1);
+  EXPECT_TRUE(GetEnvBool(kName, true));
 }
 
 TEST_F(EnvTimeTest, DifferentEnvNamesAreIndependent) {

@@ -333,15 +333,24 @@ TEST(BackendPolicyConfig, LowersSsdStagingSlotsAndDefaultsWhenAbsent) {
   std::string error;
   ASSERT_TRUE(ApplyBackendPolicy(*loaded.config, &output, &error)) << error;
 
-  const auto slots_of = [&](const std::string& name) {
-    for (const auto& backend : output.backends) {
+  const auto slots_of = [](const PoolClientConfig& config, const std::string& name) {
+    for (const auto& backend : config.backends) {
       if (backend.name == name) return backend.ssd_staging_buffer_slots;
     }
     ADD_FAILURE() << "backend '" << name << "' missing";
     return -1;
   };
-  EXPECT_EQ(slots_of("with_slots"), 512);
-  EXPECT_EQ(slots_of("without"), 0);
+  EXPECT_EQ(slots_of(output, "with_slots"), 512);
+  EXPECT_EQ(slots_of(output, "without"), 0);
+
+  // The node's own setting (UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS) sizes a
+  // backend whose policy entry names no staging_slots; the policy's wins.
+  PoolClientConfig node_sized;
+  node_sized.dram_page_size = 64ULL << 10;
+  node_sized.ssd_staging_buffer_slots = 2048;
+  ASSERT_TRUE(ApplyBackendPolicy(*loaded.config, &node_sized, &error)) << error;
+  EXPECT_EQ(slots_of(node_sized, "with_slots"), 512);
+  EXPECT_EQ(slots_of(node_sized, "without"), 2048);
 
   constexpr uint64_t kPage = 64ULL << 10;
   EXPECT_EQ(SsdStagingPages(512, 1ULL << 30, kPage), 512u);

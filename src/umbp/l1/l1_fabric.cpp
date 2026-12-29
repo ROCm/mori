@@ -38,6 +38,7 @@
 #include "mori/utils/hip_compat.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "src/io/fabric/copy_plan.hpp"
+#include "src/io/fabric/hsa_agents.hpp"
 #include "src/io/fabric/sdma_copy.hpp"
 #include "src/io/fabric/vpod_topology.hpp"
 
@@ -226,6 +227,10 @@ class FabricMemoryApi final : public MemoryApi {
       MORI_UMBP_INFO(
           "[L1Fabric] UMBP_L1_FABRIC_COPY_SDMA: copies go to the destination GPU's SDMA "
           "engines, and to the copy kernel when those do not take one");
+    } else if (fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA")) {
+      MORI_UMBP_WARN(
+          "[L1Fabric] UMBP_L1_FABRIC_COPY_SDMA is set but this ROCr has no "
+          "hsa_amd_memory_async_batch_copy, keeping the copy kernel");
     }
   }
   ~FabricMemoryApi() override {
@@ -482,7 +487,7 @@ class FabricMemoryApi final : public MemoryApi {
   }
 
   const std::string kernel_path_;
-  const bool sdma_ = fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA");
+  const bool sdma_ = fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA") && fabric::RocrHasBatchCopy();
   bool mode_advised_ = false;
   std::mutex mutex_;
   bool unknown_ = false;

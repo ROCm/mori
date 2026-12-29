@@ -38,6 +38,19 @@ logger = logging.getLogger(__name__)
 TOPK_IDX_DTYPE = torch.int32
 
 
+def ep_sim_active():
+    """MORI_EP_SIM_ENABLE=1: the EP ops run on a simulated HIP runtime, which calls
+    mori's host handlers for the EP kernels (sim.hpp)."""
+    if not mori_cpp.ep_sim_enabled():
+        return False
+    if not mori_cpp.ep_sim_runtime_available():
+        raise RuntimeError(
+            "MORI_EP_SIM_ENABLE=1 needs a simulated HIP runtime loaded "
+            "(include/mori/ops/dispatch_combine/sim_runtime.h)"
+        )
+    return True
+
+
 class EpDispatchCombineKernelType(mori_cpp.EpDispatchCombineKernelType):
     def __str__(self):
         return self.name
@@ -291,6 +304,7 @@ class EpDispatchCombineOp:
         if os.environ.get("MORI_EP_COMM"):
             logger.warning("MORI_EP_COMM is ignored: EP v1 always uses shmem")
         self.config = config
+        sim = ep_sim_active()
         self._warp_size = 64
         _ensure_jit_kernels(config.kernel_type)
 
@@ -484,6 +498,9 @@ class EpDispatchCombineOp:
             raise ValueError(
                 f"invalid MORI_EP_LAUNCH_CONFIG_MODE, must be ['MANUAL', 'AUTO'], got '{self.launch_config_mode}'"
             )
+
+        if sim:
+            mori_cpp.ep_sim_register_v1(self._handle)
 
         # Buffers are zeroed as they are allocated, and peers do not wait for that: once
         # a peer reaches dispatch, its kernel writes straight into our buffers. A rank a

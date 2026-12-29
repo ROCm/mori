@@ -57,6 +57,7 @@
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
+#include "umbp/common/env_time.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/metrics/prometheus_metric_sink.h"
@@ -68,6 +69,7 @@
 #include "umbp/standalone/external_kv_identity_client.h"
 #include "umbp/standalone/ipc.h"
 #include "umbp/standalone/l1_backing_store.h"
+#include "umbp/standalone/l1_master_client.h"
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
@@ -500,8 +502,9 @@ std::shared_ptr<l1::MemoryApi> MakeL1MemoryApi(const std::string& fabric_kernel_
   return std::make_shared<EngineL1MemoryApi>(std::move(api));
 }
 
-std::vector<std::shared_ptr<l1::PeerApi>> L1PeersFromEnv() {
-  std::vector<std::shared_ptr<l1::PeerApi>> peers;
+// UMBP_L1_PEERS: the other servers' L1 addresses, in the order they are listed.
+std::vector<std::string> L1PeerAddressesFromEnv() {
+  std::vector<std::string> peers;
   const char* raw = std::getenv("UMBP_L1_PEERS");
   const std::string addresses = raw != nullptr ? raw : "";
   size_t start = 0;
@@ -510,8 +513,7 @@ std::vector<std::shared_ptr<l1::PeerApi>> L1PeersFromEnv() {
     const std::string entry = addresses.substr(start, end - start);
     const size_t first = entry.find_first_not_of(" \t\r\n");
     if (first != std::string::npos) {
-      peers.push_back(
-          l1::MakeL1Peer(entry.substr(first, entry.find_last_not_of(" \t\r\n") - first + 1)));
+      peers.push_back(entry.substr(first, entry.find_last_not_of(" \t\r\n") - first + 1));
     }
     if (end == std::string::npos) break;
     start = end + 1;
@@ -597,7 +599,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     l1_peer_server_.reset();
     l1_service_.reset();
     l1_peer_service_.reset();
+    if (l1_master_) l1_master_->Stop();
     l1_manager_.reset();
+    l1_master_.reset();
   }
 
   bool Start() {
@@ -623,8 +627,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                                      : UMBPIoEngineConfig{}.fabric_kernel_path);
       l1_fabric_ = api->SupportsFabric();
       l1_manager_ = std::make_shared<l1::PoolManager>(std::move(api));
-      l1_manager_->ConfigurePeers(L1PeersFromEnv());
+      const std::vector<std::string> peer_addresses = L1PeerAddressesFromEnv();
+      std::vector<std::shared_ptr<l1::PeerApi>> peers;
+      for (const std::string& peer : peer_addresses) peers.push_back(l1::MakeL1Peer(peer));
+      l1_manager_->ConfigurePeers(std::move(peers));
       PutStoreUnderL1Pools();
+      ConnectL1Master(peer_addresses);
     } catch (const std::exception& exc) {
       MORI_UMBP_ERROR("[StandaloneServer] cannot configure L1 pools: {}", exc.what());
       return false;
@@ -701,6 +709,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (l1_peer_server_) l1_peer_server_->Shutdown(deadline);
     if (server_) server_->Shutdown(deadline);
     UnregisterAllExternalIdentities();
+    // The master hears that this server's pools hold nothing any more, while
+    // they still do: what it left to other servers on their account is theirs
+    // to write from here on.
+    if (l1_master_) l1_master_->Stop();
     // The pools stop writing evicted content to the store before it closes.
     if (l1_manager_) l1_manager_->StopBackingStore();
     if (l1_manager_ && l1_manager_->HasPendingCopies()) {
@@ -1214,7 +1226,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Flush(grpc::ServerContext*, const ::umbp::Empty*,
                      ::umbp::BoolResponse* response) override {
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    // Flush copies no data, so it doesn't need to wait for the reads and writes in flight.
+    DataPathLock lock(client_mu_, DataLocking());
     if (shutdown_.load()) {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
@@ -1526,6 +1539,61 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         "[StandaloneServer] L1 pools write their evicted last copies to this server's store "
         "({})",
         has_master ? "placed by the master" : "this node's DRAM");
+  }
+
+  // UMBP_L1_MASTER=1: the master keeps a directory of what the L1 pools of
+  // every server hold (doc/design-l1-master.md). This server tells it what
+  // its pools gain and lose, leaves a last copy unwritten when the master
+  // says a peer holds the key and writes it, hears from it of a store drop on
+  // another node, and asks it where to read a block from. Off by default.
+  void ConnectL1Master(const std::vector<std::string>& peer_addresses) {
+    if (!EnvSwitchOn("UMBP_L1_MASTER")) return;
+    const bool has_master = backend_config_.distributed.has_value() &&
+                            !backend_config_.distributed->master_config.master_address.empty();
+    if (!has_master) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] UMBP_L1_MASTER needs a master (UMBP_MASTER_ADDRESS); the L1 pools "
+          "run without one");
+      return;
+    }
+    const auto& master = backend_config_.distributed->master_config;
+    L1MasterClient::Config config;
+    config.master_address = master.master_address;
+    config.node_id = master.node_id;
+    // Where the other servers read this one's pools from: what they list in
+    // their UMBP_L1_PEERS.
+    const char* peer_address = std::getenv("UMBP_L1_PEER_ADDRESS");
+    if (peer_address != nullptr && peer_address[0] != '\0') {
+      config.l1_address = peer_address;
+    } else if (address_.compare(0, 5, "unix:") != 0) {
+      config.l1_address = address_;
+    }
+    // The master finds a server by this address, letter for letter as the
+    // others list it in UMBP_L1_PEERS: an address every server would announce
+    // alike names none of them.
+    const std::string host = config.l1_address.substr(0, config.l1_address.rfind(':'));
+    if (config.l1_address.empty() || host.empty() || host == "0.0.0.0" || host == "[::]" ||
+        host == "::" || host == "*") {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] L1 master: this server announces '{}' as its L1 address, which the "
+          "other servers cannot list as a peer: nothing will be left to them on this server's "
+          "account. Set UMBP_L1_PEER_ADDRESS to the address they list in UMBP_L1_PEERS",
+          config.l1_address);
+    }
+    config.peer_addresses = peer_addresses;
+    // The leases of this node's store: what a pool's probe found (as
+    // `PeerPool` reads it) and what another node reads, half a second.
+    config.duplicate_age =
+        std::clamp(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", config.duplicate_age),
+                   std::chrono::milliseconds(500), std::chrono::milliseconds(600000));
+    l1_master_ = std::make_shared<L1MasterClient>(config, l1_manager_.get());
+    l1_manager_->SetMaster(l1_master_);
+    l1_master_->Start();
+    MORI_UMBP_INFO(
+        "[StandaloneServer] L1 master: the pools report to the master at {} as {} (l1 address "
+        "{}, {} peers)",
+        config.master_address, config.node_id,
+        config.l1_address.empty() ? "none" : config.l1_address, peer_addresses.size());
   }
 
   DataPathLocking DataLocking() const {
@@ -1840,7 +1908,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (!RegisterBackendMemory(
             buffer.ptr, buffer.mapped_size,
             gpu ? mori::io::MemoryLocationType::GPU : mori::io::MemoryLocationType::CPU,
-            request.device_id(),
+            gpu ? SimClientGpus::Add(request.sim_gpu().empty() ? std::to_string(request.device_id())
+                                                               : request.sim_gpu(),
+                                     request.sim_place())
+                : -1,
             gpu ? MemoryRegistration::kLocalCopyOnly : MemoryRegistration::kPinned)) {
       munmap(buffer.ptr, buffer.mapped_size);
       SetBool(response, false, "simulated backend registration failed");
@@ -2224,6 +2295,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // Declared before server_ so they outlive it: handlers may still be running
   // until the server is destroyed.
   std::shared_ptr<l1::PoolManager> l1_manager_;
+  // The pools' client of the master's L1 directory; null without it. It
+  // calls into l1_manager_ from its own thread until it is stopped.
+  std::shared_ptr<L1MasterClient> l1_master_;
   std::unique_ptr<grpc::Service> l1_service_;
   std::unique_ptr<grpc::Service> l1_peer_service_;
   std::unique_ptr<grpc::Server> server_;
