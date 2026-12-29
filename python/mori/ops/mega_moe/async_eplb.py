@@ -352,7 +352,7 @@ def _build_fused_lplb_eplb_direct_kernel(
     @flyc.kernel(
         name=(
             f"mega_moe_fused_direct_lplb_eplb_r{rank}_w{ws}_e{int(epr)}_q{queue_id}_o1"
-            f"_nr{n_reg}_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v8"
+            f"_nr{n_reg}_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v9"
         ),
         known_block_size=[wg_size, 1, 1],
     )
@@ -415,16 +415,26 @@ def _build_fused_lplb_eplb_direct_kernel(
             )
             umask_pre = st[fx.Int32(9)]
             step_before = st[fx.Int32(7)]
+            is_post_step = arg_num_passes <= fx.Int32(0)
+            post_allow_elect = arg_num_passes == fx.Int32(0)
             is_active = algo_pre != fx.Int32(LPLB_ALGO_OFF)
-            did_lplb_update = is_active & ((step_before & umask_pre) == fx.Int32(0))
+            did_lplb_update = (
+                (not is_post_step)
+                & is_active
+                & ((step_before & umask_pre) == fx.Int32(0))
+            )
             l_state_pre = lms[lms_off + fx.Int32(MIG_F_STATE)]
             # Synchronize all 4 waves after reading st[7] before tid==0 writes st[7] + 1.
             fx.barrier()
 
-            # Fast-path early exit: non-update step (or algo=OFF) with no in-flight migration
+            # Fast-path early exit: non-update step (or advance-only post-step) with no in-flight migration
             # on this layer skips LPLB device entry, commit/elect/submit checks, and telemetry RMW.
-            if (not did_lplb_update) & (l_state_pre == fx.Int32(MIG_IDLE)):
-                if is_active & (tid == fx.Int32(0)):
+            if (
+                (not did_lplb_update)
+                & (not post_allow_elect)
+                & (l_state_pre == fx.Int32(MIG_IDLE))
+            ):
+                if (not is_post_step) & is_active & (tid == fx.Int32(0)):
                     st[fx.Int32(7)] = step_before + fx.Int32(1)
             else:
 
@@ -447,7 +457,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                         arg_num_passes=arg_num_passes,
                     )
                 else:
-                    if is_active & (tid == fx.Int32(0)):
+                    if (not is_post_step) & is_active & (tid == fx.Int32(0)):
                         st[fx.Int32(7)] = step_before + fx.Int32(1)
                 fx.barrier()
 
@@ -639,11 +649,14 @@ def _build_fused_lplb_eplb_direct_kernel(
                     cur_inflight = infl[fx.Int32(0)]
 
                     if (
-                        did_lplb_update
+                        (did_lplb_update | post_allow_elect)
                         & (l_state == fx.Int32(MIG_IDLE))
                         & (cur_inflight < max_inflight)
                         & (elect_interval >= fx.Int32(1))
-                        & ((step_before % elect_interval) == fx.Int32(0))
+                        & (
+                            post_allow_elect
+                            | ((step_before % elect_interval) == fx.Int32(0))
+                        )
                     ):
                         lg = ptr_buf_tensor(arg_layer_gate, fx.Int32)
                         lg_base = layer_id * fx.Int32(2)
@@ -2722,6 +2735,51 @@ class AsyncExpertMigrator:
             fx.Int32(1),
             fx.Int32(1),
             fx.Stream(st.cuda_stream),
+        )
+
+    def warmup_post_step(self, stream: torch.cuda.Stream | None = None) -> None:
+        """Pre-compile the post-step EPLB-only kernel (zero LPLB, outside CUDA Graphs)."""
+        self.warmup_fused(
+            phys_cnt_stride=0,
+            slot_direct=False,
+            p2p_phys_cnt_ptr=0,
+            expected_ptr=0,
+            stream=stream,
+        )
+
+    def step_layer(
+        self,
+        route_state: torch.Tensor,
+        *,
+        layer_id: int,
+        allow_elect: bool = True,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Run one post-step Async SDMA EPLB tick outside CUDA Graphs (zero CG overhead).
+
+        Intended for Decode workloads where the CUDA Graph runs only lightweight
+        ``fast_eplb_route`` + ``route_state_update`` (no migrator kernel inside CG) and a
+        3-stage post-step loop advances ``k`` layers per step (commit -> submit -> elect).
+        """
+        self._check_open()
+        lid = self.validate_layer_id(layer_id)
+        self._launch_fused_raw(
+            route_state,
+            layer_id=lid,
+            p2p_phys_cnt_ptr=0,
+            expected_ptr=0,
+            phys_cnt_stride=0,
+            slot_direct=False,
+            algo_override=-1,
+            sbm_q4_override=0,
+            num_passes=0 if allow_elect else -1,
+            route_in_ptr=0,
+            route_out_ptr=0,
+            route_state_cur_ptr=0,
+            route_n_total=0,
+            route_topk=1,
+            grid_x=1,
+            stream=stream,
         )
 
     def launch_fused_step(
