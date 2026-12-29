@@ -126,7 +126,9 @@ class LoopPeer final : public PeerApi {
                         const std::string& layout = "") override {
     ++probes;
     if (on_probe) on_probe();
-    if (before_max_keys && keys.size() > 128) return {Status::Error("oversized request"), {}};
+    if (before_max_keys && keys.size() > 128) {
+      return {Status::Error("oversized request"), owner->Incarnation()};
+    }
     auto result = owner->Probe(group, keys, units, layout);
     if (before_max_keys) result.max_keys = 0;
     if (on_probe_result) on_probe_result(result);
@@ -1084,12 +1086,19 @@ TEST_F(L1PeerLongReadTest, AnOlderServerInThePeersPlaceIsAskedForLess) {
   ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
   Forget();
   peer->before_max_keys = true;
-  // It does not take the first question; the second is one it takes.
-  EXPECT_TRUE(dest->Fetch("dst", keys, options).slots.empty());
-  EXPECT_TRUE(asked.empty());
+  int probes = peer->probes;
+  // It refuses the first question, and is asked again at once.
   ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
   EXPECT_EQ(asked.size(), (keys.size() + 127) / 128);
   EXPECT_EQ(*std::max_element(asked.begin(), asked.end()), 128u);
+  EXPECT_EQ(peer->probes - probes, static_cast<int>(asked.size()) + 1);
+  // One that does not answer at all is asked once.
+  peer->before_max_keys = false;
+  ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
+  peer->on_probe_result = [](PeerProbeResult& probe) { probe = {Status::Error("unreachable")}; };
+  probes = peer->probes;
+  EXPECT_TRUE(dest->Fetch("dst", keys, options).slots.empty());
+  EXPECT_EQ(peer->probes - probes, 1);
 }
 
 TEST_F(L1PeerLongReadTest, OneReadStopsAtTheFirstMissingKeyAndPinsNothingAfterIt) {
@@ -1121,6 +1130,27 @@ TEST_F(L1PeerLongReadTest, BatchesComeInTheOrderOfTheirDestinations) {
   EXPECT_TRUE(dest_api->unsorted.empty());
   for (size_t k = 0; k < keys.size(); ++k)
     ASSERT_TRUE(Equals("dst", options.dst_slots[k], static_cast<unsigned char>(11 + k))) << k;
+}
+
+// What a read comes to is bounded as well as how many keys it names: 1,024
+// regions of 512 keys, and 8 keys for a peer that does not say what it takes.
+TEST_F(L1PeerTest, AReadOfManyRegionsNamesFewerKeys) {
+  layout = {700, {}};
+  for (uint64_t r = 0; r < 1024; ++r) layout.regions.push_back({r * layout.num_slots, 1});
+  arena_bytes = layout.regions.size() * layout.num_slots;
+  Attach(*source, "many", 3, "m");
+  Attach(*dest, "into", 4, "m");
+  std::vector<std::string> keys;
+  for (uint32_t i = 0; i < layout.num_slots; ++i) keys.push_back(std::to_string(i));
+  Publish(*source, "many", keys);
+  FetchOptions options;
+  options.dst_slots = dest->Allocate("into", keys.size()).slots;
+  std::vector<size_t> asked;
+  peer->on_acquire = [&](PeerReadResult&) { asked.push_back(peer->last.keys.size()); };
+  EXPECT_EQ(dest->Fetch("into", keys, options).slots, options.dst_slots);
+  EXPECT_EQ(asked, (std::vector<size_t>{8, 512, 180}));
+  for (size_t k = 0; k < keys.size(); ++k)
+    ASSERT_TRUE(Equals("into", options.dst_slots[k], static_cast<unsigned char>(11 + k))) << k;
 }
 
 TEST_F(L1PeerFetchTest, LostReleaseRetriesAfterReturningCompletedPrefix) {

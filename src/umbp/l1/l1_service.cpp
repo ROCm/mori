@@ -45,9 +45,6 @@ constexpr std::chrono::seconds kReservationDeadline{90};
 // Bound each control call so one unavailable peer does not consume the caller's
 // whole 120-second deadline. Total control time grows with the window count.
 constexpr std::chrono::seconds kPeerCallDeadline{2};
-// Regions of a read that does not ask for its answer `by_slot`: what a reader
-// from before that names at most, and what its reply then has to spell out.
-constexpr uint64_t kReadRegions = 8192;
 
 template <typename Response>
 void SetStatus(const Status& status, Response* response) {
@@ -209,7 +206,7 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
   grpc::Status AcquireRead(grpc::ServerContext*, const pb::AcquireReadRequest* request,
                            pb::AcquireReadResponse* response) override {
     if (!request->by_slot() &&
-        uint64_t(request->keys_size()) * request->unit_bytes_size() > kReadRegions) {
+        uint64_t(request->keys_size()) * request->unit_bytes_size() > kPeerRegionBudget) {
       SetStatus(Status::Error("native L1 read names more regions than its reply may carry"),
                 response);
       response->set_incarnation(manager_->Incarnation());
@@ -416,16 +413,28 @@ class L1Peer final : public PeerApi {
       return PeerReadRegion{known ? indices[index - 1] : 0, region.offset(), region.bytes()};
     };
     if (response.sources_size() == 0 && response.regions_size() != 0) {
-      // An owner from before `by_slot`: every region of every key. Each key is
-      // then a source of its own, read at slot 0.
+      // An owner from before `by_slot`: every region of every key. A key is slot
+      // 0 of a source of its own or, where it follows the key before it in every
+      // region, one slot further on in that key's, to be copied with it.
       const int units = static_cast<int>(read.unit_bytes.size());
       if (units == 0 || response.regions_size() % units != 0)
         return {Status::Error("native L1 read is not a whole number of keys"), result.incarnation};
+      const auto next = [](const PeerReadRegion& a, const PeerReadRegion& b) {
+        return a.handle_index == b.handle_index && a.bytes == b.bytes &&
+               a.offset + a.bytes == b.offset;
+      };
+      std::vector<PeerReadRegion> last;
       for (int first = 0; first < response.regions_size(); first += units) {
-        result.slots.push_back({static_cast<uint32_t>(result.sources.size()), 0});
-        auto& regions = result.sources.emplace_back();
+        std::vector<PeerReadRegion> regions;
         regions.reserve(units);
         for (int r = 0; r < units; ++r) regions.push_back(get(response.regions(first + r)));
+        if (std::equal(last.begin(), last.end(), regions.begin(), regions.end(), next)) {
+          result.slots.push_back({result.slots.back().source, result.slots.back().slot + 1});
+        } else {
+          result.slots.push_back({static_cast<uint32_t>(result.sources.size()), 0});
+          result.sources.push_back(regions);
+        }
+        last = std::move(regions);
       }
     }
     for (const pb::PeerReadSource& source : response.sources()) {

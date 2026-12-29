@@ -314,7 +314,7 @@ class FabricMemoryApi final : public MemoryApi {
 
   CopyOutcome CopyBatchTracked(int dst_device, const std::vector<Fragment>& fragments) override {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (unknown_) return {false, false, "previous FABRIC copy completion unknown"};
+    if (unknown_) return {false, false, kUnknownBefore};
     if (fragments.empty()) return {true, true, {}};
     DeviceScope scope(dst_device);
     if (!scope.ok()) return Failed("could not select FABRIC destination GPU");
@@ -327,12 +327,18 @@ class FabricMemoryApi final : public MemoryApi {
     // KV payload; the only payload addresses are the imported source allocation
     // and the caller's final destination slots.
     std::vector<fabric::CopySegment> segments;
-    if (!Resolve(dst_device, fragments, &segments, &error)) return Failed(std::move(error));
+    const bool resolved = Resolve(dst_device, fragments, &segments, &error);
+    const bool engines = resolved && sdma_ && fabric::SdmaCopyUsable();
+    lock.lock();
+    // Another copy may have ended unknown meanwhile: after that none starts.
+    if (unknown_) return {false, false, kUnknownBefore};
+    if (!resolved) return Failed(std::move(error));
     // UMBP_L1_FABRIC_COPY_SDMA: the segments on the destination GPU's SDMA
     // engines, which leaves its compute units to the engine serving on it. A
     // copy the engines did not take, or did not finish, is done again by the
     // kernel below: by then none of it is in flight.
-    if (sdma_ && fabric::SdmaCopyUsable()) {
+    if (engines) {
+      lock.unlock();
       std::string sdma_error;
       if (auto sdma = fabric::SdmaCopy::Submit(dst_device, segments, &sdma_error)) {
         switch (sdma->Wait()) {
@@ -346,9 +352,9 @@ class FabricMemoryApi final : public MemoryApi {
         }
       }
       MORI_UMBP_WARN("[L1Fabric] SDMA copy not done ({}), using the copy kernel", sdma_error);
+      lock.lock();
+      if (unknown_) return {false, false, kUnknownBefore};
     }
-    lock.lock();
-    if (unknown_) return {false, false, "previous FABRIC copy completion unknown"};
     // Match the MORI-IO multi-segment copy budget. The segments come in the
     // order of their destinations, which finds every pair to merge.
     auto plan = fabric::PlanCopy(std::move(segments), 1536, true, /*remoteIsSrc=*/false);
@@ -398,6 +404,7 @@ class FabricMemoryApi final : public MemoryApi {
   }
 
  private:
+  static constexpr char kUnknownBefore[] = "previous FABRIC copy completion unknown";
   static CopyOutcome Failed(std::string error) { return {false, true, std::move(error)}; }
   CopyOutcome Unknown(std::string error) {
     unknown_ = true;
@@ -423,6 +430,10 @@ class FabricMemoryApi final : public MemoryApi {
   bool Locate(int device, const void* ptr, uint64_t bytes, bool written, Span* span,
               std::string* error) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (unknown_) {
+      *error = kUnknownBefore;  // and nothing is mapped any more
+      return false;
+    }
     for (const auto& [token, mapping] : mappings_) {
       const Descriptor& descriptor = mapping->descriptor;
       span->begin = reinterpret_cast<uintptr_t>(mapping->data);

@@ -347,6 +347,9 @@ struct PeerReadRequest {
   std::vector<uint64_t> unit_bytes;
   std::string layout;
 };
+// Regions of all its keys together that a read from before reads by slot may
+// come to: what an older reader asks for at most, and what an older owner takes.
+inline constexpr size_t kPeerRegionBudget = 8192;
 // Slot 0 of a region of one of the owner's pools; slot i is i * bytes further on.
 struct PeerReadRegion {
   uint32_t handle_index = 0;  // Zero-based index into PeerReadResult::handles.
