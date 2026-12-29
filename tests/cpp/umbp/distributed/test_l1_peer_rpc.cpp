@@ -366,7 +366,9 @@ TEST_P(L1PeerWireTest, RoundTripsPreserveRegionsAndOneReplayableGrant) {
     ASSERT_TRUE(decoded.status.ok);
     EXPECT_EQ(decoded.available, slots);
     EXPECT_EQ(decoded.handles, handles);
-    EXPECT_EQ(decoded.sources.size(), from == &server ? pools : slots);
+    // From before `by_slot`: one for every run of slots, and here either every
+    // key follows the one before it or none does.
+    EXPECT_EQ(decoded.sources.size(), from == &server || pools == 1 ? pools : slots);
     check(Places(decoded));
   }
   const auto stub = pb::UMBPL1Pool::NewStub(
@@ -402,6 +404,33 @@ TEST_P(L1PeerWireTest, RoundTripsPreserveRegionsAndOneReplayableGrant) {
 }
 
 // The regions of every key fit in a reply only for so many keys.
+// An owner from before `by_slot` spells every key out. Those that lie slot after
+// slot are read as one range a region, as an owner of today would have them.
+TEST_F(L1PeerRpcTest, KeysOfAnOlderOwnerAreJoinedWhereOneFollowsTheOther) {
+  ASSERT_TRUE(owner->Attach("six", "s", 0, 96, {RpcDescriptor(96), 0, "hip_fabric"}).status.ok);
+  ASSERT_TRUE(owner->BindLayout("six", Layout{6, {{0, 12}, {72, 4}}}).ok);
+  ASSERT_EQ(owner->Allocate("six", 6).slots.size(), 6u);
+  for (uint32_t slot = 0; slot < 6; ++slot)
+    ASSERT_TRUE(owner->Apply("six", {{OpKind::kPublish, slot, std::to_string(slot)}}).ok);
+  ControlledPeer before(owner.get());
+  PeerServer server(before);
+  const std::vector<uint32_t> order{1, 2, 4, 5, 3, 0};
+  PeerReadRequest read{"1:six", owner->Incarnation(), "s", {}, {12, 4}};
+  for (uint32_t slot : order) read.keys.push_back(std::to_string(slot));
+  const auto decoded = server.peer->AcquireRead(read);
+  ASSERT_TRUE(decoded.status.ok) << decoded.status.error;
+  std::vector<std::pair<uint32_t, uint32_t>> slots;
+  for (const auto& key : decoded.slots) slots.emplace_back(key.source, key.slot);
+  EXPECT_EQ(slots, (std::vector<std::pair<uint32_t, uint32_t>>{
+                       {0, 0}, {0, 1}, {1, 0}, {1, 1}, {2, 0}, {3, 0}}));
+  const auto places = Places(decoded);
+  ASSERT_EQ(places.size(), 12u);
+  for (size_t k = 0; k < order.size(); ++k) {
+    EXPECT_EQ(places[2 * k].offset, order[k] * 12u);
+    EXPECT_EQ(places[2 * k + 1].offset, 72 + order[k] * 4u);
+  }
+}
+
 TEST_F(L1PeerRpcTest, OnlyAReaderThatTakesSlotsMayNameManyKeys) {
   auto service = MakeL1PoolService(std::shared_ptr<PoolManager>(owner.get(), [](PoolManager*) {}));
   PeerServer server(*service);

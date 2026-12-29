@@ -38,6 +38,7 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -549,10 +550,13 @@ std::string NewIncarnation() {
 // them, in one go under its lock, and the pins stay until the copy has landed.
 constexpr size_t kPeerReadKeys = 1024;
 constexpr size_t kPeerRegions = 4096;
+// Ranges a read may come to, one per key and region: its copy is planned in one
+// go, and the plan is held in host memory.
+constexpr size_t kPeerReadRanges = size_t{1} << 19;
 // One Holds call, and what a peer that does not say what it takes is asked for
-// in one call (`PeerProbeResult::max_keys`): so many keys, and keys * regions.
+// in one call (`PeerProbeResult::max_keys`): so many keys, and no more than
+// kPeerRegionBudget regions of them.
 constexpr size_t kPeerKeys = 128;
-constexpr size_t kPeerRegionBudget = 8192;
 // Bound concurrent receipts, not the lifetime number of reads. Admission epochs
 // fence late Acquire calls before released tombstones are reclaimed.
 constexpr size_t kPeerReceipts = 65536;
@@ -609,6 +613,10 @@ PeerReleaseResult ReleaseDrained(PeerApi& peer, const std::string& operation,
 }
 size_t PeerWindow(const std::vector<uint64_t>& units) {
   return units.empty() ? 0 : std::min(kPeerKeys, kPeerRegionBudget / units.size());
+}
+// Keys one read may name, whatever the peer takes.
+size_t ReadWindow(const std::vector<uint64_t>& units) {
+  return units.empty() ? 0 : std::min(kPeerReadKeys, kPeerReadRanges / units.size());
 }
 bool ValidPeerShape(const std::vector<std::string>& keys, const std::vector<uint64_t>& units,
                     size_t max_keys) {
@@ -5049,13 +5057,22 @@ Status PoolManager::ReleaseRead(const std::string& operation_id,
 std::vector<CopyOutcome> PoolManager::CopyParts(
     const Pool& pool, const std::vector<std::vector<MemoryApi::Fragment>>& fragments) {
   std::vector<CopyOutcome> outcomes(fragments.size(), CopyOutcome{true, true, {}});
+  std::vector<size_t> parts;
+  for (size_t p = 0; p < fragments.size(); ++p)
+    if (!fragments[p].empty()) parts.push_back(p);
   const auto copy = [&](size_t p) {
-    if (!fragments[p].empty())
-      outcomes[p] = TryCopyBatch(*api_, pool.parts[p].device, fragments[p]);
+    outcomes[p] = TryCopyBatch(*api_, pool.parts[p].device, fragments[p]);
   };
   std::vector<std::thread> workers;
-  for (size_t p = 1; p < fragments.size(); ++p) workers.emplace_back(copy, p);
-  copy(0);
+  workers.reserve(parts.size());
+  for (size_t i = 1; i < parts.size(); ++i) {
+    try {
+      workers.emplace_back(copy, parts[i]);
+    } catch (const std::system_error&) {
+      copy(parts[i]);  // No thread to be had: here, and one after the other.
+    }
+  }
+  if (!parts.empty()) copy(parts[0]);
   for (std::thread& worker : workers) worker.join();
   return outcomes;
 }
@@ -5069,7 +5086,10 @@ bool PoolManager::PlanPeerCopy(const Pool& pool, const PeerReadResult& read,
   // Up to where the regions of each source are read, in slots.
   std::vector<uint64_t> ends(read.sources.size(), 0);
   for (const PeerReadSlot& key : read.slots) {
-    if (key.source >= ends.size()) return false;
+    if (key.source >= ends.size()) {
+      *error = "native L1 read names a pool it does not describe";
+      return false;
+    }
     ends[key.source] = std::max(ends[key.source], uint64_t{key.slot} + 1);
   }
   // Keys next to each other on both sides are one copy per region.
@@ -5104,15 +5124,20 @@ bool PoolManager::PlanPeerCopy(const Pool& pool, const PeerReadResult& read,
   // Per source and region, where slot 0 is mapped.
   std::vector<std::vector<const char*>> from(read.sources.size());
   for (size_t s = 0; s < read.sources.size(); ++s) {
-    if (read.sources[s].size() != regions) return false;
+    if (read.sources[s].size() != regions) {
+      *error = "native L1 read describes a pool with another number of regions";
+      return false;
+    }
     from[s].reserve(regions);
     for (size_t r = 0; r < regions; ++r) {
       const auto [part_index, region_index] = pool.region_order[r];
       const Part& part = pool.parts[part_index];
       const PeerReadRegion& region = read.sources[s][r];
       if (region.handle_index >= read.handles.size() ||
-          region.bytes != part.layout.regions[region_index].unit_bytes)
+          region.bytes != part.layout.regions[region_index].unit_bytes) {
+        *error = "native L1 read describes a region of another size or of no descriptor";
         return false;
+      }
       const std::string& handle = read.handles[region.handle_index];
       View& view = views[{part.device, region.handle_index}];
       if (view.bytes == 0 && !GetFabricViewBytes(handle, &view.bytes, error)) return false;
@@ -5240,6 +5265,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
   const auto holders_of = [&](size_t at) -> uint32_t {
     return at - located_from < located.size() ? located[at - located_from] & ~gone : 0;
   };
+  const size_t longest = ReadWindow(units);
   // Bound each read, not the whole fetch. Finish and release one window before
   // acquiring the next. A failed window ends the fetch, and so does one that
   // comes short, unless another peer may hold the next key.
@@ -5250,7 +5276,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
         located.empty() ? keys.size() - leading : located_from + located.size() - leading;
     // The next keys, as many as one call to a peer that takes `most` may name.
     const auto window = [&](size_t most) {
-      const size_t size = std::min({most == 0 ? PeerWindow(units) : most, kPeerReadKeys, left});
+      const size_t size = std::min({most == 0 ? PeerWindow(units) : most, longest, left});
       return std::vector<std::string>(keys.begin() + leading, keys.begin() + leading + size);
     };
     // Use one peer per window. Resolve and pin again for each window, preserving
@@ -5278,7 +5304,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       uint32_t probe = located_from + located.size() > leading ? unknown : ~uint32_t{0};
       if (holders_of(leading) != 0) {
         // The one that holds the longest run of what a read may name.
-        const size_t most = std::min(kPeerReadKeys, left);
+        const size_t most = std::min(longest, left);
         size_t run = 0;
         for (size_t p = 0; p < peers.size(); ++p) {
           size_t held = 0;
@@ -5293,7 +5319,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
         lock.unlock();
         if (options.probe_only) {
           named = true;  // Nothing is asked of the peer, whatever it takes.
-          suffix = window(kPeerReadKeys);
+          suffix = window(longest);
           best.available = static_cast<uint32_t>(run);
           if (run == suffix.size()) probe = 0;
         } else if (known) {
@@ -5320,17 +5346,21 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
         if (!ValidPeerShape(asked, units, kPeerReadKeys)) break;
         ++probes;
         PeerProbeResult found = peers[p]->Probe(group, asked, units, pool->peer_layout);
-        const bool usable = found.status.ok && found.layout == pool->peer_layout &&
-                            !found.incarnation.empty() && found.available <= asked.size();
-        lock.lock();
-        if (usable) {
-          peer_identities_[p] =
-              PeerIdentity{found.incarnation, found.read_epoch, now_(), found.max_keys};
-        } else {
-          peer_identities_[p].max_keys = 0;  // Another server by now, maybe, which takes less.
+        if (!found.status.ok && !found.incarnation.empty() && asked.size() > PeerWindow(units)) {
+          // It answers, and refuses: another server by now, maybe, which takes less.
+          asked = window(0);
+          ++probes;
+          found = peers[p]->Probe(group, asked, units, pool->peer_layout);
         }
+        if (!found.status.ok || found.layout != pool->peer_layout || found.incarnation.empty() ||
+            found.available > asked.size()) {
+          continue;
+        }
+        lock.lock();
+        peer_identities_[p] =
+            PeerIdentity{found.incarnation, found.read_epoch, now_(), found.max_keys};
         lock.unlock();
-        if (!usable || found.available <= best.available) continue;
+        if (found.available <= best.available) continue;
         chosen = peers[p];
         chosen_at = p;
         best = std::move(found);
@@ -5397,7 +5427,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     const uint64_t acquire_micros = micros_since(acquire_started);
     std::vector<std::pair<int, void*>> mappings;
     std::vector<std::vector<MemoryApi::Fragment>> fragments(pool->parts.size());
-    std::string error;
+    std::string error = read.status.ok ? "the answer does not fit the question" : read.status.error;
     bool valid = read.status.ok && read.layout == pool->peer_layout &&
                  read.incarnation == best.incarnation && read.available <= reserved &&
                  read.slots.size() == read.available;
@@ -5489,6 +5519,9 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
           pool_id, best.incarnation, operation, read.available, bytes, PeerDevices(pool->parts),
           read.handles.size(), probes, probe_micros, acquire_micros, micros, release_micros,
           map_micros);
+    } else if (!retry_probe) {
+      MORI_UMBP_WARN("[L1Peer] read not done operation={} owner={} keys={}: {}", operation,
+                     best.incarnation, reserved, outcome.error);
     }
     lock.unlock();
     search_started = std::chrono::steady_clock::now();

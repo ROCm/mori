@@ -218,7 +218,9 @@ class LoopPeer final : public PeerApi {
                         const std::string& layout = "") override {
     ++probes;
     if (down) return {Status::Error("unreachable")};
-    if (takes_less && keys.size() > 128) return {Status::Error("oversized request")};
+    if (takes_less && keys.size() > 128) {
+      return {Status::Error("oversized request"), owner->Incarnation()};
+    }
     auto result = owner->Probe(group, keys, units, layout);
     if (takes_less) result.max_keys = 0;
     return result;

@@ -15,9 +15,10 @@ discovery stops at the first valid full-window hit. Fetch stops at an incomplete
 window, an unrecovered read/copy failure, or an unconfirmed release, returning
 the confirmed prefix unless completion is unknown.
 Probe-only Fetch counts the same windowed prefix without acquiring read pins.
-Limits are eight peers, 4,096 layout regions and 1,024 keys per window. A peer
-from before this limit is asked for at most 128 keys and 8,192 region entries at
-a time, 21 keys of a 380-region layout. Copies on the SDMA engines
+Limits are eight peers, 4,096 layout regions and, per window, 1,024 keys and
+524,288 ranges (keys times regions; reached from 513 regions on). A peer from
+before this limit is asked for at most 128 keys and 8,192 ranges at a time, 21
+keys of a 380-region layout. Copies on the SDMA engines
 (`UMBP_L1_FABRIC_COPY_SDMA=1`) of different fetches run side by side as well; the
 copy kernel makes one at a time.
 
