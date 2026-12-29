@@ -812,8 +812,7 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
       session->duplicates.push_back(std::move(duplicate));
     }
     session->told.clear();
-    while (!session->recent.empty() &&
-           now - session->recent.front().at >= after) {
+    while (!session->recent.empty() && now - session->recent.front().at >= after) {
       session->duplicates.push_back(std::move(session->recent.front()));
       session->recent.pop_front();
       if (session->duplicates.size() > kMaxDuplicates) session->duplicates.pop_front();

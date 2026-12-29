@@ -1582,9 +1582,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     config.peer_addresses = peer_addresses;
     // The leases of this node's store: what a pool's probe found (as
     // `PeerPool` reads it) and what another node reads, half a second.
-    config.duplicate_age = std::clamp(
-        GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", config.duplicate_age),
-        std::chrono::milliseconds(500), std::chrono::milliseconds(600000));
+    config.duplicate_age =
+        std::clamp(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", config.duplicate_age),
+                   std::chrono::milliseconds(500), std::chrono::milliseconds(600000));
     l1_master_ = std::make_shared<L1MasterClient>(config, l1_manager_.get());
     l1_manager_->SetMaster(l1_master_);
     l1_master_->Start();
