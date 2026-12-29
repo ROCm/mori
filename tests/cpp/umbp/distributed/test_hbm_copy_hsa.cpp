@@ -25,8 +25,11 @@
 // HSA_SDMA_LINEAR_B2B once, when it initialises, so main() sets both variables
 // before anything touches HIP.  Needs a GPU and ROCr's batch copy; skips without.
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -35,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "src/io/fabric/hsa_agents.hpp"
 #include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
 
@@ -343,6 +347,16 @@ TEST(HsaBatchCopy, SizeRuleIsAFloorOfEightKiBAndNoCap) {
   EXPECT_TRUE(HsaShapeEligible(2, 2 * kHsaMinMeanFragmentBytes));
   EXPECT_TRUE(HsaShapeEligible(793, 793 * 8448));  // an indexer row of the KV pool
   EXPECT_TRUE(HsaShapeEligible(72, 72 * 786432));  // over the gather kernel's 128 KiB cap
+}
+
+// Asked of ROCr itself: when RocrHasBatchCopy() is wrong, the other tests only skip.
+TEST(HsaBatchCopy, RocrHasBatchCopyAgreesWithRocr) {
+#ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
+  EXPECT_EQ(mori::io::fabric::RocrHasBatchCopy(),
+            ::dlsym(RTLD_DEFAULT, "hsa_amd_memory_async_batch_copy") != nullptr);
+#else
+  EXPECT_FALSE(mori::io::fabric::RocrHasBatchCopy());
+#endif
 }
 
 // The standalone server decides by this test whether to put
