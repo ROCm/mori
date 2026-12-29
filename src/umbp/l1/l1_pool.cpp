@@ -2355,6 +2355,10 @@ bool PoolManager::TakeBackLocked(Holders* holders) {
   // keeps its wait: until then the index may have the copy that went, and a
   // write would be answered "already there".
   if (duty == Duty::kMine || duty == Duty::kDropped || duty == Duty::kTold) return false;
+  // Of an earlier copy, gone since. This one the master has not heard of yet:
+  // it is asked about like any other, and not written before that, or a drop
+  // of what is written would be told to nobody.
+  if (duty != Duty::kLeft && !HeardLocked(*holders)) return false;
   SetDutyLocked(holders, holders->drop_told ? Duty::kDropped : Duty::kMine);
   if (holders->drop_told) holders->ask = MasterMillisLocked();
   if (duty == Duty::kLeft && !holders->empty()) {

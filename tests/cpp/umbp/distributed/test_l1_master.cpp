@@ -1964,6 +1964,37 @@ TEST_F(L1MasterTest, WhatTheMasterSaidOfAKeyGoesWithTheCopyItWasSaidOf) {
   EXPECT_TRUE(store->Has("a"));
 }
 
+TEST_F(L1MasterTest, AKeyTakenBackOfACopyThatWentIsNotTheWordOnTheNextOne) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  const auto used = Publish(d, {"a"});
+  PumpAll();
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  // p's copy goes, and d starts its session over, which takes the key back
+  // from it. p hears so when it has the block again, still being written.
+  EvictAll(p);
+  d.pools->MasterLost();
+  while (Pump(d)) {
+  }
+  const auto slots = p.pools->Allocate("p", 1).slots;
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[0], "a"}}, /*stamp=*/5).ok);
+  while (Pump(p)) {
+  }
+  // Nor is the new copy written once it has landed, before the master knows
+  // of it: a drop of what is written now would be told to nobody.
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kRelease, slots[0], ""}}).ok);
+  ASSERT_TRUE(p.pools->Commit("p", 5).ok);
+  for (int i = 0; i < 400 && Stats(p).master_asked_keys < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(Stats(p).master_asked_keys, 2u);
+  EXPECT_FALSE(store->Has("a"));
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 2; }));
+  EXPECT_TRUE(StaysUnwritten("a"));
+  Release(d, used);
+}
+
 TEST_F(L1MasterTest, ANewSessionSaysWhatHasNotLandedYetWhenItHas) {
   Server& p = Bring("p");
   const auto slots = p.pools->Allocate("p", 2).slots;
