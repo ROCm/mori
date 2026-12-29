@@ -53,6 +53,23 @@ inline uint64_t LogicalPageBytes(size_t i, size_t num_pages, uint64_t page_size,
   return (i + 1 == num_pages) ? (total_size - i * page_size) : page_size;
 }
 
+// One past the last page of the run starting at `first`: pages that follow each other in
+// one buffer, so that a single copy covers them.  A run stops before it would exceed
+// `max_bytes`.  `bytes` receives the bytes of the object in the run.
+inline size_t PageRunEnd(const std::vector<PageLocation>& pages, size_t first, uint64_t page_size,
+                         size_t total_size, uint64_t max_bytes, uint64_t* bytes) {
+  const uint64_t begin = PageOffset(pages[first], page_size);
+  *bytes = LogicalPageBytes(first, pages.size(), page_size, total_size);
+  size_t next = first + 1;
+  while (next < pages.size() && pages[next].buffer_index == pages[first].buffer_index &&
+         PageOffset(pages[next], page_size) == begin + (next - first) * page_size &&
+         (next + 1 - first) * page_size <= max_bytes) {
+    *bytes += LogicalPageBytes(next, pages.size(), page_size, total_size);
+    ++next;
+  }
+  return next;
+}
+
 // Does `size` plausibly occupy exactly `num_pages` pages of `page_size`?
 // One page fewer would not hold it; one more would not have been allocated.
 inline bool SizeMatchesAllocation(uint64_t size, size_t num_pages, uint64_t page_size) {
