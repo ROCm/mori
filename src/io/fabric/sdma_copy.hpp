@@ -74,8 +74,9 @@ class SdmaCopy {
   std::unique_ptr<Impl> impl_;
 };
 
-// False once a copy failed or was given up on: whatever stopped one will stop
-// the next, and the callers still have the kernel.
+// False once a copy failed or was given up on, and always on a ROCr without the
+// batch copy: whatever stopped one will stop the next, and the callers still
+// have the kernel.
 bool SdmaCopyUsable();
 
 // SdmaModeAdvice for this process's HSA_SDMA_LINEAR_B2B and HIP device

@@ -72,6 +72,14 @@ bool HostGpusAreGfx125() {
   return result;
 }
 
+void MarkNotTaken(HsaCopyBatch* batches, size_t count, const char* why) {
+  for (size_t b = 0; b < count; ++b) {
+    batches[b].status = HsaCopyStatus::kNotTaken;
+    batches[b].error = why;
+    batches[b].seconds = 0;
+  }
+}
+
 }  // namespace
 
 const char* HsaSdmaLinearB2bValue() { return HostGpusAreGfx125() ? "0" : "1"; }
@@ -97,11 +105,7 @@ HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string
   return HsaCopyStatus::kNotTaken;
 }
 void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
-  for (size_t b = 0; b < count; ++b) {
-    batches[b].status = HsaCopyStatus::kNotTaken;
-    batches[b].error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
-    batches[b].seconds = 0;
-  }
+  MarkNotTaken(batches, count, "ROCr headers have no hsa_amd_memory_async_batch_copy");
 }
 uint64_t HsaBatchCopyCount() { return 0; }
 
@@ -114,6 +118,8 @@ using mori::io::fabric::EnvAsks;
 using mori::io::fabric::GetHsaAgents;
 using mori::io::fabric::HsaAgents;
 using mori::io::fabric::HsaSignals;
+using mori::io::fabric::RocrBatchCopy;
+using mori::io::fabric::RocrHasBatchCopy;
 
 namespace {
 
@@ -176,6 +182,12 @@ bool HsaBatchCopyEnabled() { return HsaBatchCopyRequested() && HsaBatchCopyAvail
 
 bool HsaBatchCopyAvailable() {
   static const bool enabled = [] {
+    if (!RocrHasBatchCopy()) {
+      MORI_UMBP_WARN(
+          "[HsaBatchCopy] a caller requested HSA copies but this ROCr has no "
+          "hsa_amd_memory_async_batch_copy, keeping HIP copies");
+      return false;
+    }
     // With SDMA disabled there is no engine for the batch copy to run on.
     // Keep ordinary HIP D2D rather than claiming an SDMA copy landed.
     if (const char* sdma = std::getenv("HSA_ENABLE_SDMA");
@@ -229,6 +241,10 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
 }
 
 void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
+  if (!RocrHasBatchCopy()) {
+    MarkNotTaken(batches, count, "this ROCr has no hsa_amd_memory_async_batch_copy");
+    return;
+  }
   const auto started = std::chrono::steady_clock::now();
   const HsaAgents& agents = GetHsaAgents();
   auto agent_of = [&agents](int device, hsa_agent_t* agent) {
@@ -325,7 +341,7 @@ void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
       copy.dst_list = op.dst.data();
       copy.dst_agent_list = op.dst_agent.data();
       copy.size_list = op.bytes.data();
-      const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
+      const hsa_status_t status = RocrBatchCopy(&copy);
       if (status != HSA_STATUS_SUCCESS) {
         HsaSignals().Release(op.signal);
         batch.error = "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
