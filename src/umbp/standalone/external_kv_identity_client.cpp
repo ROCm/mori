@@ -154,7 +154,9 @@ bool ExternalKvIdentityClient::SendHeartbeatOnceLocked() {
 void ExternalKvIdentityClient::HeartbeatLoop() {
   using Clock = std::chrono::steady_clock;
   using std::chrono::milliseconds;
-  ConnectionWatch connection(*static_cast<grpc::Channel*>(channel_.get()));
+  constexpr milliseconds kRetry{500};  // after one that got no answer
+  auto& channel = *static_cast<grpc::Channel*>(channel_.get());
+  ConnectionWatch connection(channel);
   auto due = Clock::now() + milliseconds(heartbeat_interval_ms_);
   while (running_.load()) {
     {
@@ -165,12 +167,14 @@ void ExternalKvIdentityClient::HeartbeatLoop() {
     if (!running_.load()) break;
 
     // Before the next one is due there is something to do only if the master went
-    // away: a new one is to know this worker as soon as it is up.
-    const bool lost = connection.Lost();
-    if (!lost && answering_ && Clock::now() < due) continue;
+    // away: a new one is to know this worker as soon as it is up. While there is
+    // none, the wait for a connection is the pause between two tries.
+    if (!connection.Lost() && Clock::now() < due) continue;
+    channel.WaitForConnected(std::chrono::system_clock::now() + kRetry);
     std::lock_guard rpc_lock(rpc_mu_);
     SendHeartbeatOnceLocked();
-    due = Clock::now() + milliseconds(heartbeat_interval_ms_);
+    const milliseconds interval(heartbeat_interval_ms_);
+    due = Clock::now() + (answering_ ? interval : std::min(kRetry, interval));
   }
 }
 

@@ -50,7 +50,6 @@
 #include <numeric>
 #include <optional>
 #include <random>
-#include <set>
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
@@ -1979,8 +1978,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     lifelines_.erase(fd);
     close(fd);
     {
+      const auto now = std::chrono::steady_clock::now();
       std::lock_guard<std::mutex> lock(external_identity_lifecycle_mu_);
-      gone_.insert(client_id);
+      for (auto it = gone_.begin(); it != gone_.end();)
+        it = now - it->second > std::chrono::hours(1) ? gone_.erase(it) : std::next(it);
+      gone_[client_id] = now;
     }
     // On a thread of its own: it waits for the data calls that the client left behind, and
     // the next client is to connect meanwhile.
@@ -2598,9 +2600,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   std::map<std::string, std::shared_ptr<ClientMemory>> memory_;
   std::map<IpcKey, IpcMapping> ipc_maps_;
   std::mutex external_identity_lifecycle_mu_;
-  // Clients whose lifeline ended. What one asked for before it died may be served only
-  // after its release, and would then stay registered. Under the mutex above.
-  std::set<std::string> gone_;
+  // Clients whose lifeline ended within the last hour, and when. What one asked for before
+  // it died may be served only after its release, and would then stay registered. Under the
+  // mutex above.
+  std::map<std::string, std::chrono::steady_clock::time_point> gone_;
   std::mutex external_identity_mu_;
   std::map<std::string, std::shared_ptr<ExternalKvIdentityClient>> external_identities_;
 
