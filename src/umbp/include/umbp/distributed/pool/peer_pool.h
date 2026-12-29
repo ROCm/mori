@@ -62,13 +62,29 @@ struct PoolAllocateResult {
   bool owner_pull = false;
 };
 
+// A remote node's registered memory, as the ranges that lie in it name it. An
+// L1 block is hundreds of ranges in a handful of registrations: the ranges
+// share one descriptor instead of carrying a copy each.
+class FabricDirectMemory {
+ public:
+  FabricDirectMemory() = default;
+  FabricDirectMemory(TransferRef ref)  // NOLINT(google-explicit-constructor)
+      : ref_(std::make_shared<const TransferRef>(std::move(ref))) {}
+  // Null for a range that names no memory. Ranges of one registration that
+  // came in one request return the same address.
+  const TransferRef* Get() const { return ref_.get(); }
+
+ private:
+  std::shared_ptr<const TransferRef> ref_;
+};
+
 // One byte range of an object and where it lives in a remote node's
 // exportable HBM: the source of an owner-pull write, or the destination of an
 // owner-push read.
 struct FabricDirectRange {
   uint64_t object_offset = 0;
   uint64_t size = 0;
-  TransferRef remote;
+  FabricDirectMemory remote;
   uint64_t remote_offset = 0;
 };
 
@@ -136,6 +152,8 @@ struct PoolEvictRequest {
   uint32_t backend_id = BackendRegistry::kMaxBackends;  // overrides tier when set
   // Capacity charge for queued demotions of unclassified keys.
   uint64_t bytes = 0;
+  // Dropped also where the tier would move it to the next one.
+  bool drop = false;
 };
 
 // The implicit peer-local default Pool. It owns logical key placement and
@@ -293,6 +311,11 @@ class PeerPool {
     std::lock_guard<std::mutex> lock(transition_mutex_);
     return queued_transition_keys_.empty() && transition_queue_.empty() && !transition_running_;
   }
+  // Test seam: how many keys the watermark scans have looked at so far.
+  uint64_t WatermarkScannedForTest() const {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    return watermark_scanned_;
+  }
   // Test seam: the work counted as queued for each tier (queued_by_tier_).
   std::vector<size_t> QueuedByTierForTest() {
     std::lock_guard<std::mutex> lock(transition_mutex_);
@@ -321,7 +344,16 @@ class PeerPool {
   // its answer used at once, each time one runs out, so the medium's own order
   // only covers what the source has nothing for; an empty answer is not asked
   // for again for kRankedCandidatesMinInterval.
-  void SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process = false);
+  // `held`: whoever answers has what it names in a cache of its own, and writes
+  // it here again when it lets go of it. That is dropped, not moved to the next
+  // tier, where it would take the place of keys only this pool has. It is asked
+  // for only while that is worth the second write (`NamesPay`): when a key
+  // would go for good that was used lately (fifteen minutes;
+  // UMBP_L1_STORE_EVICT_HELD_WITHIN_MS), or a tier's moves to the next fall
+  // behind.
+  void SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process = false,
+                                  bool held = false);
+  void SetNamedWhileUsedWithinForTest(std::chrono::milliseconds within);
 
   // Told what this pool drops of its own accord, with no pool lock held: the
   // drops of Evict() (before each batch, then what became of it), a demotion
@@ -357,13 +389,14 @@ class PeerPool {
     // The class the put carried, applied when the slot commits.
     PoolRules::ClassId cls;
   };
-  // Adds to `items`, under `tag`, the copies that read the writer's ranges
+  class DirectPlan;
+  // Adds to `plan`, under `tag`, the copies that read the writer's ranges
   // into `slot`'s tier pages. False, with nothing added, when the ranges do
   // not account for the whole object or do not fit the pages; nothing of the
   // object is then published.
   bool AppendPullItems(uint32_t backend_id, const PullSlot& slot,
                        const std::vector<FabricDirectRange>& ranges, size_t tag,
-                       std::vector<TransferItem>* items) const;
+                       DirectPlan* plan) const;
   // Makes the other node's mori-io engine known to this one, under a name of
   // its own so it never collides with that node's entry as a storage peer.
   bool KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const;
@@ -449,6 +482,15 @@ class PeerPool {
   void StopLocalEviction();
   size_t LocalEvictionPass();  // lowest tier first; returns keys evicted
   size_t ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermarks& watermarks);
+  // Whether to drop what the caches above hold rather than the medium's own
+  // coldest. The one costs a second write later. It pays where the other would
+  // cost a key that was in use lately: the medium's coldest in the lowest tier,
+  // and in a tier over one that is full, the coldest of that. In a tier that is
+  // `all_but_full` although the next has room, it frees at once.
+  bool NamesPay(uint32_t backend_id, bool all_but_full) const;
+  // Whether local eviction alone makes room in the tier: a cache above names
+  // what it holds, which an offload at the watermark would not ask for.
+  bool LeftToLocalEviction(LogicalTierGraph::TierIndex tier) const;
   std::optional<std::vector<EvictionOffer>> RankedCandidates(uint32_t backend_id, TierType tier,
                                                              uint64_t bytes,
                                                              std::chrono::milliseconds wait);
@@ -488,6 +530,8 @@ class PeerPool {
   // millions of placements, so neither the scan nor the queue may be
   // proportional to that.
   size_t EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex tier, size_t max_count);
+  // The key's placement is on another tier now: last to come in that one's order.
+  void MoveAccessLocked(const PoolPlacedKey& placed);
   void MaybeEnqueueWatermarkOffloadLocked();
   bool WatermarkDrivenLocked(const TransitionJob& job) const;
   TransitionPlan PlanTransitionLocked(const TransitionJob& job);
@@ -544,15 +588,25 @@ class PeerPool {
   uint64_t prefetched_bytes_ = 0;
   std::unordered_map<std::string, PendingPlacement> pending_keys_;
   std::map<std::pair<uint32_t, uint64_t>, std::string> pending_slots_;
-  std::unordered_map<std::string, std::list<std::string>::iterator> last_access_;
+  // Where a key stands in `access_order_`.
+  struct Access {
+    LogicalTierGraph::TierIndex tier = 0;
+    std::list<std::string>::iterator at;
+  };
+  std::unordered_map<std::string, Access> last_access_;
   // Reads served for a key from a tier whose trigger is kOnHits. Separate from
   // last_access_, which is an LRU position and carries no count. Cleared when the
   // promotion is queued and whenever the key leaves the access index, so it
   // cannot outlive the key it counts for.
   std::unordered_map<std::string, uint32_t> promote_hit_counts_;
-  // Hottest key is at the front. Stable list iterators let a touch splice an
+  // Hottest key is at the front, a list for each tier: what a tier moves down
+  // it finds without going through the keys of the tiers below, which are the
+  // older ones and can be many. A key that comes to a tier is its hottest, as
+  // in the medium's own order. Stable list iterators let a touch splice an
   // existing key without allocating a tree node or copying the key.
-  std::list<std::string> access_order_;
+  std::vector<std::list<std::string>> access_order_;
+  // Keys the watermark scans have looked at, for a test.
+  uint64_t watermark_scanned_ = 0;
   // Earliest next scan per tier, moved forward only when a scan found nothing
   // to queue. A pressured tier with no candidates must not make every commit
   // batch pay for another walk.
@@ -601,8 +655,12 @@ class PeerPool {
   std::atomic<uint64_t> local_evict_no_candidate_{0};
   std::atomic<uint64_t> local_evict_stalled_{0};
   std::atomic<uint64_t> local_evict_master_keys_{0};
-  EvictionCandidateSource candidate_source_;           // guarded by local_evict_mutex_
-  bool candidate_source_in_process_ = false;           // guarded by local_evict_mutex_
+  EvictionCandidateSource candidate_source_;  // guarded by local_evict_mutex_
+  bool candidate_source_in_process_ = false;  // guarded by local_evict_mutex_
+  bool candidate_source_held_ = false;        // guarded by local_evict_mutex_
+  // `NamesPay`: what has not been used for longer is hardly asked for again,
+  // and the second write is certain. Guarded by local_evict_mutex_.
+  std::chrono::milliseconds named_while_used_within_;
   std::shared_ptr<const DropObserver> drop_observer_;  // guarded by local_evict_mutex_
   std::shared_ptr<const DropObserver> DropObserverNow() const;
   // At most one source query in flight per backend; pass thread only.  Last

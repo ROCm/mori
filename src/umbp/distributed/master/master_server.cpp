@@ -817,6 +817,8 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     sync.peers.assign(request->peers().begin(), request->peers().end());
     sync.takes_keys = request->takes_keys();
     sync.complete = request->complete();
+    sync.unnamed = request->unnamed();
+    sync.skips_unshared = request->skips_unshared();
     sync.runs.reserve(static_cast<size_t>(request->runs_size()));
     for (const auto& run : request->runs()) {
       L1Directory::Run out;
@@ -841,6 +843,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     response->set_restart(reply.restart);
     response->mutable_granted()->Reserve(static_cast<int>(reply.granted.size()));
     for (const bool granted : reply.granted) response->add_granted(granted);
+    response->set_unshared(reply.unshared);
     for (const L1Directory::Run& run : reply.runs) {
       auto* out = response->add_runs();
       out->set_kind(run.kind == L1Directory::RunKind::kTakenBack ? ::umbp::L1KeyRun::TAKEN_BACK
@@ -854,10 +857,23 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     return grpc::Status::OK;
   }
 
+  grpc::Status L1Locate(grpc::ServerContext* /*ctx*/, const ::umbp::L1LocateRequest* request,
+                        ::umbp::L1LocateResponse* response) override {
+    const L1Directory::Located located = l1_.Locate(
+        request->node_id(), request->space(), {request->keys().begin(), request->keys().end()});
+    for (const std::string& address : located.servers) response->add_servers(address);
+    response->mutable_holders()->Reserve(static_cast<int>(located.holders.size()));
+    for (const uint32_t holders : located.holders) response->add_holders(holders);
+    return grpc::Status::OK;
+  }
+
   grpc::Status L1Duplicates(grpc::ServerContext* /*ctx*/,
                             const ::umbp::L1DuplicatesRequest* request,
                             ::umbp::L1DuplicatesResponse* response) override {
-    for (L1Directory::Run& run : l1_.Duplicates(request->node_id(), request->max_keys())) {
+    const bool ssd = request->ssd_keys() != 0;
+    for (L1Directory::Run& run :
+         l1_.Duplicates(request->node_id(), ssd ? request->ssd_keys() : request->max_keys(),
+                        std::chrono::milliseconds(request->min_age_ms()), ssd)) {
       auto* out = response->add_runs();
       out->set_space(std::move(run.space));
       for (std::string& key : run.keys) out->add_keys(std::move(key));
@@ -953,20 +969,21 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 
 namespace {
 
-// The directory asks the index where a block is stored: in memory, which is
-// what a store that has to evict asks about. A copy on a node's SSD is no room
-// its DRAM could get back.
+// The directory asks the index where a block is stored: on which nodes, and
+// whether in memory or on an SSD. A store that has to make room on the one
+// gets nothing back for a copy on the other.
 L1Directory::Options DirectoryOptions(const IMasterMetadataStore& store) {
   L1Directory::Options options;
   options.stored_on = [&store](const std::string& store_key) {
-    std::vector<std::string> nodes;
+    std::vector<L1Directory::StoredAt> places;
     for (Location& at : store.LookupBlock(store_key)) {
-      if (at.tier == TierType::SSD) continue;
-      if (std::find(nodes.begin(), nodes.end(), at.node_id) == nodes.end()) {
-        nodes.push_back(std::move(at.node_id));
-      }
+      const bool ssd = at.tier == TierType::SSD;
+      const bool known = std::any_of(places.begin(), places.end(), [&](const auto& place) {
+        return place.ssd == ssd && place.node_id == at.node_id;
+      });
+      if (!known) places.push_back(L1Directory::StoredAt{std::move(at.node_id), ssd});
     }
-    return nodes;
+    return places;
   };
   return options;
 }
@@ -996,8 +1013,8 @@ MasterServer::MasterServer(MasterServerConfig config)
   // And of every block a node's store has now: the directory names what a
   // pool holds as well to the store that has to evict.
   store_->SetBlocksStoredObserver(
-      [this](const std::string& node_id, std::vector<std::string>&& keys) {
-        l1_directory_.Stored(node_id, keys);
+      [this](const std::string& node_id, TierType tier, std::vector<std::string>&& keys) {
+        l1_directory_.Stored(node_id, keys, tier == TierType::SSD);
       },
       [this] { return l1_directory_.Active(); });
   service_->SetEvictionManager(eviction_manager_.get());

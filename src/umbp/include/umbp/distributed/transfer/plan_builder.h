@@ -59,13 +59,17 @@ inline size_t HashCombine(size_t seed, size_t value) {
   return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
 }
 
-// An empty plan between `item`'s endpoints.
-inline TransferPlan PlanBetween(const TransferItem& item, TransferDirection dir) {
+// An empty plan between two endpoints, or between `item`'s.
+inline TransferPlan PlanBetween(const TransferRef& src, const TransferRef& dst,
+                                TransferDirection dir) {
   TransferPlan plan;
-  plan.src = item.src;
-  plan.dst = item.dst;
+  plan.src = src;
+  plan.dst = dst;
   plan.dir = dir;
   return plan;
+}
+inline TransferPlan PlanBetween(const TransferItem& item, TransferDirection dir) {
+  return PlanBetween(item.src, item.dst, dir);
 }
 
 // Appends a segment, extending the last one when both sides are contiguous,

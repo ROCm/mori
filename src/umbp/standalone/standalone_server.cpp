@@ -57,6 +57,7 @@
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
+#include "umbp/common/env_time.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/metrics/prometheus_metric_sink.h"
@@ -1225,7 +1226,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Flush(grpc::ServerContext*, const ::umbp::Empty*,
                      ::umbp::BoolResponse* response) override {
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    // Flush copies no data, so it doesn't need to wait for the reads and writes in flight.
+    DataPathLock lock(client_mu_, DataLocking());
     if (shutdown_.load()) {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
@@ -1542,8 +1544,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // UMBP_L1_MASTER=1: the master keeps a directory of what the L1 pools of
   // every server hold (doc/design-l1-master.md). This server tells it what
   // its pools gain and lose, leaves a last copy unwritten when the master
-  // says a peer holds the key and writes it, and hears from it of a store
-  // drop on another node. Off by default.
+  // says a peer holds the key and writes it, hears from it of a store drop on
+  // another node, and asks it where to read a block from. Off by default.
   void ConnectL1Master(const std::vector<std::string>& peer_addresses) {
     if (!EnvSwitchOn("UMBP_L1_MASTER")) return;
     const bool has_master = backend_config_.distributed.has_value() &&
@@ -1579,14 +1581,25 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
           config.l1_address);
     }
     config.peer_addresses = peer_addresses;
+    // On a decode server: the blocks it generated, which no other server has
+    // unless a later request asked for them.
+    const char* generated = std::getenv("UMBP_L1_DRAM_WRITE_GENERATED");
+    config.skips_unshared = generated != nullptr && std::string(generated) == "0";
+    // The leases of this node's store: what a pool's probe found (as
+    // `PeerPool` reads it) and what another node reads, half a second.
+    config.duplicate_age =
+        std::clamp(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", config.duplicate_age),
+                   std::chrono::milliseconds(500), std::chrono::milliseconds(600000));
     l1_master_ = std::make_shared<L1MasterClient>(config, l1_manager_.get());
     l1_manager_->SetMaster(l1_master_);
     l1_master_->Start();
     MORI_UMBP_INFO(
         "[StandaloneServer] L1 master: the pools report to the master at {} as {} (l1 address "
-        "{}, {} peers)",
+        "{}, {} peers); a last copy no other server has ever held is {} "
+        "(UMBP_L1_DRAM_WRITE_GENERATED)",
         config.master_address, config.node_id,
-        config.l1_address.empty() ? "none" : config.l1_address, peer_addresses.size());
+        config.l1_address.empty() ? "none" : config.l1_address, peer_addresses.size(),
+        config.skips_unshared ? "not written" : "written like any other");
   }
 
   DataPathLocking DataLocking() const {
@@ -1901,7 +1914,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (!RegisterBackendMemory(
             buffer.ptr, buffer.mapped_size,
             gpu ? mori::io::MemoryLocationType::GPU : mori::io::MemoryLocationType::CPU,
-            request.device_id(),
+            gpu ? SimClientGpus::Add(request.sim_gpu().empty() ? std::to_string(request.device_id())
+                                                               : request.sim_gpu(),
+                                     request.sim_place())
+                : -1,
             gpu ? MemoryRegistration::kLocalCopyOnly : MemoryRegistration::kPinned)) {
       munmap(buffer.ptr, buffer.mapped_size);
       SetBool(response, false, "simulated backend registration failed");

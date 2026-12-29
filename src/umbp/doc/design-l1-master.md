@@ -51,9 +51,7 @@ things follow, each patched on its own so far.
 ## 2. Goals
 
 - One place that knows which servers hold a key in L1.
-- Problems 1, 2 and 4 handled by that place, with less mechanism than today.
-  Problem 3 can be answered from the same place; that is a change of its own
-  (4.5).
+- Problems 1 to 4 handled by that place, with less mechanism than today.
 - A block in one place: in a pool while a pool uses it, in a store after.
 - A decision for the coordination RPCs: `PeerHolds` (in `main`, default off)
   and `RefreshKeys` / `BatchRefresh` (draft #1194).
@@ -74,6 +72,7 @@ which a store evicts what no pool holds.
 | Strongly consistent master | Every publish and eviction is a master transaction | A round trip in `Allocate` and `Apply`; the pools stop when the master does. The control plane's own design note rejects this for the store. |
 | Every server keeps every other server's holdings | The master (or gossip) replicates all holdings to all servers; each decides alone | Traffic grows with servers × keys; two servers can still decide at once to rely on each other, so a tie-break is needed anyway. |
 | The engine says where it pushed | The prefill engine tells its pool which decode node took the block | Exact for one case, but needs engine changes, says nothing once the decode node evicts, and does not touch problems 2 and 3. Can be added later as a hint. |
+| Probe the peers side by side (problem 3 only) | `FetchPeers` calls every peer at once | The wait becomes the slowest peer's, but every fetch still costs every peer a call, a miss included. Independent of the directory; it could be added for the peers the directory does not answer for. |
 | **A directory in the master, asked ahead of time** | Servers report holdings in an ordered stream; the master answers one question bindingly | Chosen: below. |
 
 Where the directory lives:
@@ -82,7 +81,7 @@ Where the directory lives:
 |---|---|
 | A new process | One more binary, address and failure to handle; it would not see the store's index, which problem 2 needs. |
 | One of the servers | Roles differ per server; needs an election when it goes. |
-| **The existing `umbp_master`** | It already knows every node, its liveness and the store's index; every server already has its address. One new class and two RPCs. |
+| **The existing `umbp_master`** | It already knows every node, its liveness and the store's index; every server already has its address. One new class and three RPCs. |
 
 The master's external-KV index (hash → node → tier, behind
 `ReportExternalKvBlocks` / `RevokeExternalKvBlocks` / `MatchExternalKv`; the
@@ -102,6 +101,7 @@ counters. What is needed beyond a map is exactly what it lacks.
   │  writer ahead ─────► asks ────┼─────►│   (* = left to B)    │   │                  │
   │  ◄── leave it / write it ─────┼──────┤                      │   │                  │
   │  ◄── taken back, store dropped┼──────┤                      │   │                  │
+  │  FetchPeers ──► L1Locate ─────┼─────►│                      │   │                  │
   │  store evicts ► L1Duplicates ─┼─────►│                      │   │                  │
   └───────────────────────────────┘      │  ▲ block gone, new   │   └──────────────────┘
                                          │  block index (store) │
@@ -233,6 +233,26 @@ granted, and only to the server that asked.
   notice comes within 10 s (another node still has the block,
   say) the writer ahead stops waiting and writes the key as this server's
   own; an eviction never waits.
+- **What a decode server generated.** The master also grants an ask when no
+  other server has ever held the block and the asker does without such
+  blocks (`UMBP_L1_DRAM_WRITE_GENERATED=0`, for decode servers). A prompt's
+  blocks come to a decode server from the prefill server, which said that it
+  holds them; what the decode server generates is its alone until a later
+  request takes it from there. Only the master sees the difference. It goes
+  by two things: whether another server has held the block at the same time,
+  and whether a store has had it, since the prefill server may have written
+  the block and let it go before the decode server has said that it holds
+  it. Where a request does not carry on from what the last one generated
+  (reasoning that is left out of the next prompt), none of these blocks is
+  ever read: in a 300-session agent trace 14 of 6,573 requests read one,
+  while they made up a tenth of a 4,400 GiB store after 15 minutes. If a
+  request does, and comes before the copy has gone, the prefill server takes
+  the block and it is one like any other. If it comes later, one answer is
+  computed again. A block held since before its server's account was
+  complete (4.3) counts as held by others: where it came from is not known.
+  The master marks the key as left, so a server that has taken it is not
+  left it in turn; when that server's copy goes, the first is made
+  responsible as by any take-back.
 - **How long a grant is believed.** Two seconds after the master's last
   answer. The server's client says the master is gone after as long, but an
   eviction reads the clock itself: a client that hangs in a call does not
@@ -340,10 +360,47 @@ as they are: a node's own drops reach its pools at once.
 
 ### 4.5 Finding a block (problem 3)
 
-Not part of this change. The directory knows which servers hold a key, so a
-fetch could ask it once, in place of a probe of every peer per window. That
-puts a call to the master on the path of a request's first token, pays only
-where a server has several peers, and is to be measured there first.
+`L1Locate(space, keys)` returns the servers the master answers for, of those
+the asker reads from, and, per key, which of them hold it. The master
+answers for a server that is alive, has finished saying what it held, holds
+nothing it cannot name (4.6), and has no key of the group under another
+generation.
+
+With the master on, every read asks it: `FetchPeers` calls it once for each
+8,192 keys its own pools lack, and then reads window by window (as many keys
+as the peer takes, up to 1,024) from the peer that holds the longest run of
+them. That peer is not probed. It is asked for the whole window, not for the
+run the master knows of, and `AcquireRead` answers with what it has: so a key
+published there since its last call to the master (5 to 50 ms) comes along
+with the rest. What the peer does not have is looked for at the next peer
+that holds it by the master's word. A read costs one call to the master and,
+per window, the read itself, whatever the number of servers; without the
+master it is a probe of each peer in turn for every window, until one has the
+window whole. A `probe_only` fetch is answered from the master's word alone.
+
+What `AcquireRead` has to name (the peer's incarnation and its read epoch, of
+60 s) a probe used to bring. It is remembered from the last probe of the
+peer, with the number of keys it takes, so a peer is probed the first time it
+is read from and once a minute after. A peer that refuses a read (it has
+restarted, or its epoch has ended) is probed for that window, and the read
+goes on. When one does not answer, the fetch goes on at another holder, and
+it is probed before it is read from again: it holds up no more than it does
+without the master.
+
+Probed as before are: the peers the master does not answer for (no session
+there, an older server, a session still being told, a peer that cleared), for
+what the others do not hold; and every peer when the master cannot be asked
+(200 ms deadline, then left alone for 5 s) and after a `Clear` of the asker's
+group. One question is about 8,192 keys at most: a longer read asks again each
+time it gets to the end of them. Peers are matched by the address they are
+listed under in `UMBP_L1_PEERS`.
+
+The directory is a hint in both directions. A holder that has gone since
+costs a read that grants nothing. A key published since the peer's last call
+is missed when it is the first of a window: such a read finds the block in the
+store or not at all. In the runs of 2026-12-27 less than 1% of the requests of
+a conversation came within 50 ms of the end of the last one, and what those
+answers had generated was under 0.001% of all prompt tokens.
 
 ### 4.6 In the pool manager
 
@@ -359,11 +416,12 @@ where a server has several peers, and is to be measured there first.
 | `STORE_DROPPED` from the master | clears the mark; a key dropped here, or one this server was told to write, is asked about again 200 ms later |
 | `STORE_DROPPING` from the master | clears the mark; the key is this server's and is not offered until `STORE_DROPPED` follows, nor is a key left to another server that comes back in between |
 | `Clear`, `StoreCleared`, a pool quarantined, without the store or not FABRIC | new session |
+| `FetchPeers` | asks `MasterApi::Locate` once and reads from the peers it names (4.5) |
 | `Holds` (#1211, until removed) | answers "nothing held" with the master on |
 
 `PoolManager::TakeMasterEvents`, `ApplyMasterReply` and `MasterLost` are the
-calls the client thread makes; `MasterApi` is the one call the pools make
-(`Duplicates`, on an eviction of the store).
+calls the client thread makes; `MasterApi` is the two calls the pools make
+(`Locate` on a fetch, `Duplicates` on an eviction of the store).
 The client (`standalone/l1_master_client.h`) owns the channel and the thread
 and nothing else. The asks ride in the stream, so the writer thread makes no
 RPC and no pool is held busy for one. A publish and an eviction gain one
@@ -371,7 +429,9 @@ queued key under the lock they already hold.
 
 A group whose pools are cut in more than one way (pools over different
 numbers of allocations) has no one name for a key: it is left out, and
-written as without the master. The server's other groups take part as any.
+written as without the master. A server with such a group says so
+(`unnamed`), and `L1Locate` does not answer for it; its other groups take
+part as any.
 
 ### 4.7 What a store gives up first (problem 4)
 
@@ -387,14 +447,45 @@ again when its copy cools, so the store's copy is one too many until then.
 A block whose holders have all asked about it is not named: its copy goes
 soon, and was written for that.
 
+- **Only while room is short.** What is named is written a second time when
+  its copy cools, and that write makes the store drop one more block, which may
+  be a named one again: with a full store the writes grow until every block
+  that leaves a pool is written. That pays for a block that would go otherwise
+  and is still in use, not for one nobody has asked for in a while. So a store
+  asks for names only while its own coldest block has been used in the last
+  fifteen minutes (`PeerPool::NamesPay`, `UMBP_L1_STORE_EVICT_HELD_WITHIN_MS`).
+  The limit has to be longer than the pauses after which a session comes back.
+  Measured with a 300-session agent trace whose pauses last up to five minutes,
+  on 2,750 GiB of DRAM: 96.6 % of the prompts' tokens found with fifteen
+  minutes, 94.4 % with five, 93.2 % without the master.
+- **A store with an SSD below its memory.** While the SSD has room, the memory
+  moves everything down in its own order and asks for no names: the move costs
+  less than the second write. Once the SSD is full, and drops what has been
+  used lately, what is named is dropped from the memory, not
+  moved down: moved, it would take the SSD's room for a second copy, in front
+  of blocks only the store has, and the SSD, which goes by when a block came to
+  it, would later drop it as old although it had been in use all the time. The
+  rest is moved down in the memory's own order. When the moves fall so far
+  behind that the memory is all but full, it drops what is named whatever the
+  SSD has: a drop frees at once. The SSD is named, when it has to make room,
+  the duplicates it has itself (`ssd_keys` in the request; the directory keeps
+  its notes for the two apart). The walk of the server's own pools is not used
+  there: a pool does not know which medium a key is on. The two take turns on
+  one thread, so a pass over either asks for names for 200 ms at most and goes
+  by its own order from there. All this is for an SSD that lets go of one key at
+  a time (`UMBP_SSD_LAYOUT=offset_allocator`). With the segment log, the
+  default, a whole segment goes, the emptiest and coldest first: such an SSD is
+  named nothing, and no key of it is the next to go, so the memory asks for
+  names as soon as the SSD is full.
 - **How it knows.** When a server says it holds a key, or has used it again,
-  the directory looks up which nodes store the block in memory
-  (`L1Directory::Options::stored_on`, the index's `LookupBlock`); when a node
+  the directory looks up which nodes store the block, and whether in memory
+  or on an SSD (`L1Directory::Options::stored_on`, the index's
+  `LookupBlock`); when a node
   reports blocks its store has gained (`SetBlocksStoredObserver`), it looks
   up whether a pool holds them. A block with both is noted for the node, once
   it has been there for 5 s (`duplicate_after`: a store does not evict what
   was looked up or read a moment ago). The most recently noted is named
-  first. At most 262,144 notes per node; a note is only a reason to look: the
+  first. At most 262,144 notes per node and medium; a note is only a reason to look: the
   block is checked again when it is named. What no event could note (the
   node's server had no session yet, or a holder had not finished its
   account: after a restart of the master, say) is found by going through the
@@ -446,6 +537,7 @@ setting: large enough for the evictions of a burst, and no larger.
 | Only peers that are fetch sources are asked | the master counts only holders the asker reads from |
 | The writer thread blocked on a peer, the pool busy (2 s per peer) | no call on the writer thread |
 | #1194 `UMBP_L1_STORE_RECHECK*`, `BatchRefresh` for it | `STORE_DROPPED` notices |
+| A probe of every peer per window | `L1Locate` once per read, then the read from the peer that holds the keys; a probe only of peers the master does not answer for |
 | `UMBP_L1_STORE_EVICT_HELD`: a store is named what its own server's pools hold | `L1Duplicates`: what any server's pools hold, on any node |
 
 **RPC decisions.**
@@ -471,8 +563,8 @@ setting: large enough for the evictions of a burst, and no larger.
   is a call inside the store, not between the L1 pools.
 - `PeerProbe`, `AcquireRead`, `ReleaseRead`: data path, unchanged.
 
-New: `L1Sync` and `L1Duplicates` on `UMBPMaster`; `PoolStats` fields 54 to
-57.
+New: `L1Sync`, `L1Locate` and `L1Duplicates` on `UMBPMaster`; `PoolStats`
+fields 54 to 57.
 
 ## 6. Failures
 
@@ -497,8 +589,8 @@ New: `L1Sync` and `L1Duplicates` on `UMBPMaster`; `PoolStats` fields 54 to
 | A lists B under an address B does not announce (`UMBP_L1_PEERS` against B's `UMBP_L1_PEER_ADDRESS`) | Nothing is ever left to A on B's account: A writes its own last copies (B may still be left keys on A's account, if it lists A as A announces itself). The master warns once per session of A that no server announces the address; a server that announces a wildcard address (`0.0.0.0`) warns at its start. |
 | A is still saying what it holds (new session) | It asks nothing yet and writes its last copies. Nobody is left a key on A's account until A has said everything and has had the answer: until then A still believes the marks from before its session, and a drop while it had none was told to nobody. |
 | Master restarts | Every server gets `restart`, forgets its grants, writes what it is responsible for (everything, at first), says again what it holds, and then forgets its marks. A grant from before the restart is acted on for at most 2 s. |
-| Master unreachable, or hangs | After 2 s without an answer no grant is believed, and every last copy is written as without the switch. No call of an engine waits for the master: asks and events are queued (and dropped with the session). A store that evicts waits for `L1Duplicates` 200 ms at most and then leaves it alone for 1 s. Whether the store can take the write without the master is the store's matter, as today. |
-| Old server, new master | It never opens a session: it counts for nobody and writes everything. Its `PeerHolds` calls are answered "nothing held" by a server with the master on, and `UNIMPLEMENTED` once the RPC is removed. |
+| Master unreachable, or hangs | After 2 s without an answer no grant is believed, and every last copy is written as without the switch. Fetches probe every peer. No call of an engine waits for the master: asks and events are queued (and dropped with the session), `Locate` has a 200 ms deadline and is then left alone for 5 s. Whether the store can take the write without the master is the store's matter, as today. |
+| Old server, new master | It never opens a session: it counts for nobody, writes everything, and is probed by its peers as before. Its `PeerHolds` calls are answered "nothing held" by a server with the master on, and `UNIMPLEMENTED` once the RPC is removed. |
 | New server, old master | `L1Sync` is `UNIMPLEMENTED`: the server logs it, stays without a session and behaves as without the switch; it asks again every 30 s. |
 
 ## 7. More servers
@@ -523,6 +615,8 @@ Per pool (`PoolStats` 54 to 57, and at the end of the `backing store pool=`
 line while the switch is on): `master_asked_keys`, `left_to_peer_slots`
 (grants), `left_to_peer_evictions` (last copies that went without a write on
 a grant), `taken_back_slots` (grants withdrawn, by the master or locally).
+The line ends in `unshared=` once a decode server has let go of blocks it
+alone had (4.2; counted for the server, part of `left_to_peer`).
 The master logs sessions as they start and end. A server logs how many
 blocks of its node's store the master has named, every 8,192.
 
@@ -572,9 +666,9 @@ blocks of its node's store the master has named, every 8,192.
   is left of the key; slots an engine reserves ahead of a forward (#1258), and
   the save of one it gives up.
 - `test_l1_master_rpc`: over gRPC against a `MasterServer`: the same rule,
-  a server that stops, and what its pools do from then on, a master that
-  restarts, one that hangs, one that does not know the RPC, and the store's
-  side through real heartbeats: a `REMOVE`,
+  a server that stops, and what its pools do from then on, a peer listed
+  twice, a master that restarts, one that hangs, one that does
+  not know the RPC, and the store's side through real heartbeats: a `REMOVE`,
   one of two copies, a full sync, a node that leaves, a key taken back
   at a drop here that is left again after the heartbeat, and a store named
   what another server's pool holds of the blocks its node has reported.
@@ -658,3 +752,6 @@ blocks of its node's store the master has named, every 8,192.
   forgotten, and one offer per stored block afterwards. Sessions restart on
   a `Clear` of any group, on a master restart and after 2 s without the
   master, not in steady state.
+- **Reads through the master have not been measured yet.** With one peer the
+  calls saved are the probes of a read's windows after the first; what it
+  saves with several needs a deployment that has them.

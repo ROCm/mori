@@ -40,6 +40,7 @@
 
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
+#include "mori/utils/sim_links.hpp"
 #include "server_env.h"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/grpc_limits.h"
@@ -247,6 +248,12 @@ class StandaloneProcessClient::VirtualMemoryExporter final : public MemoryExport
     req.set_size(size);
     req.set_kind(::umbp::MEMORY_KIND_VIRTUAL);
     req.set_device_id(loc == mori::io::MemoryLocationType::GPU ? device : -1);
+    if (loc == mori::io::MemoryLocationType::GPU) {
+      req.set_sim_gpu(SimGpuName(device));
+      if (const auto links = SimLinks::Get()) {
+        req.set_sim_place(links->Place(MORI_SIM_GPU, device, reinterpret_cast<void*>(ptr)));
+      }
+    }
     req.set_worker_node_id(client.standalone_config_.worker_node_id);
     req.set_worker_node_address(client.standalone_config_.worker_node_address);
     for (const auto& tag : client.standalone_config_.tags) req.add_tags(tag);

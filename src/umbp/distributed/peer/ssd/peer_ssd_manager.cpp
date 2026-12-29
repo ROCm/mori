@@ -167,6 +167,7 @@ void PeerSsdManager::TouchLocked(const std::string& key) {
   if (it == owned_.end()) return;
   lru_.splice(lru_.begin(), lru_, it->second.lru_it);  // move-to-front; iterator stays valid
   it->second.lru_it = lru_.begin();
+  it->second.used = std::chrono::steady_clock::now();
 }
 
 std::vector<bool> PeerSsdManager::WriteBatch(const std::vector<std::string>& keys,
@@ -353,6 +354,15 @@ size_t PeerSsdManager::Touch(const std::vector<std::string>& keys) {
 void PeerSsdManager::SetRetiredFileHook(std::function<void(int fd)> on_close,
                                         std::chrono::milliseconds grace) {
   if (backend_) backend_->SetRetiredFileHook(std::move(on_close), grace);
+}
+
+std::optional<std::chrono::milliseconds> PeerSsdManager::ColdestIdle() const {
+  if (OrdersEviction()) return std::nullopt;
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto coldest = lru_.empty() ? owned_.end() : owned_.find(lru_.back());
+  if (coldest == owned_.end()) return std::nullopt;
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                               coldest->second.used);
 }
 
 std::vector<EvictionOffer> PeerSsdManager::EvictionCandidates(size_t max_count) {

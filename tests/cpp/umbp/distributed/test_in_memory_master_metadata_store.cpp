@@ -252,11 +252,11 @@ TEST(InMemoryStore, WhatANodeGainsIsSaidWhileSomebodyListens) {
   bool listening = false;
   std::vector<std::string> stored;
   store.SetBlocksStoredObserver(
-      [&](const std::string& node, std::vector<std::string>&& keys) {
+      [&](const std::string& node, TierType tier, std::vector<std::string>&& keys) {
         // After the index has them: the observer may look them up.
         for (const std::string& key : keys) {
           EXPECT_FALSE(store.LookupBlock(key).empty());
-          stored.push_back(node + ":" + key);
+          stored.push_back(node + ":" + key + (tier == TierType::SSD ? " on SSD" : ""));
         }
       },
       [&] { return listening; });
@@ -266,12 +266,12 @@ TEST(InMemoryStore, WhatANodeGainsIsSaidWhileSomebodyListens) {
   EXPECT_TRUE(stored.empty());
   listening = true;
   ASSERT_EQ(Beat(store, "n1", 2,
-                 {Remove("k1", TierType::DRAM), Add("k2", TierType::DRAM, 10),
-                  Add("k3", TierType::DRAM, 10)},
+                 {Remove("k1", TierType::DRAM), Add("k1", TierType::SSD, 10),
+                  Add("k2", TierType::DRAM, 10), Add("k3", TierType::DRAM, 10)},
                  kT0)
                 .status,
             HeartbeatResult::APPLIED);
-  EXPECT_EQ(stored, (std::vector<std::string>{"n1:k2", "n1:k3"}));
+  EXPECT_EQ(stored, (std::vector<std::string>{"n1:k2", "n1:k3", "n1:k1 on SSD"}));
   // A node that says everything it has.
   stored.clear();
   ASSERT_EQ(store

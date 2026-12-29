@@ -308,6 +308,11 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
 add_executable(bench_umbp_pool_rules bench_pool_rules.cpp)
 target_link_libraries(bench_umbp_pool_rules PRIVATE umbp_common)
 
+# Owner push bench: the request, its unpacking and the planning of a push of L1
+# blocks, without the copy. Standalone executable, not a CTest target.
+add_executable(bench_umbp_fabric_push bench_fabric_push.cpp)
+target_link_libraries(bench_umbp_fabric_push PRIVATE umbp_common)
+
 # Metadata, storage and L1 tests.
 
 # Compile the interface header in isolation to catch missing includes.
@@ -561,6 +566,11 @@ endif()
 add_test(NAME test_batch_resolve_codec COMMAND test_batch_resolve_codec)
 # Virtual storage and modeled transfers through the production control plane; no GPU needed.
 umbp_add_grpc_binary(test_umbp_sim test_sim.cpp GTest::gtest_main)
+add_library(test_sim_link_model MODULE ${CMAKE_SOURCE_DIR}/tests/cpp/utils/sim_link_model.cpp)
+target_include_directories(test_sim_link_model PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_dependencies(test_umbp_sim test_sim_link_model)
+target_compile_definitions(test_umbp_sim
+                           PRIVATE TEST_SIM_LINK_LIB="$<TARGET_FILE:test_sim_link_model>")
 add_test(NAME umbp_sim COMMAND test_umbp_sim)
 set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0")
 add_test(NAME umbp_sim_fused COMMAND test_umbp_sim

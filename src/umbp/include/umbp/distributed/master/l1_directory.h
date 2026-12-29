@@ -63,6 +63,12 @@ namespace mori::umbp {
 // when its copy cools. A block is then in the store or in a pool, not in
 // both, whichever server's pool and whichever node's store that is.
 //
+// It also knows what no server can see by itself: whether a block was ever in
+// more than one server. What a decode server generated was not, unless a later
+// request asked for it. Such a server can ask not to write that
+// (`skips_unshared`): where a request does not bring back what the last one
+// generated, the blocks would only take the room of others.
+//
 // Everything a server says arrives through `Sync`, one call of a server at a
 // time, in the order things happened there. Thread-safe; nothing is kept
 // across a restart.
@@ -74,15 +80,21 @@ class L1Directory {
   // next new one once every place has been taken.
   static constexpr uint32_t kMaxNodes = 4096;
 
+  // A node whose store has a block, and on which medium.
+  struct StoredAt {
+    std::string node_id;
+    bool ssd = false;  // or in memory
+  };
+
   struct Options {
     // A server that has not called for this long is gone: its holdings are
     // dropped and what was left to others on its account is taken back.
     std::chrono::milliseconds session_ttl{5000};
     std::function<Clock::time_point()> now = [] { return Clock::now(); };
-    // The nodes whose store has a block in memory, by the name the pools give
-    // it there. Called without a lock of the directory held. Null:
-    // `Duplicates` names nothing.
-    std::function<std::vector<std::string>(const std::string& store_key)> stored_on;
+    // The nodes whose store has a block, by the name the pools give it there.
+    // Called without a lock of the directory held. Null: `Duplicates` names
+    // nothing.
+    std::function<std::vector<StoredAt>(const std::string& store_key)> stored_on;
     // How long after a block was taken into a pool, or stored, it is first
     // named by `Duplicates`: a store does not evict what was looked up or
     // read a moment ago (the leases of both are over by then).
@@ -135,11 +147,17 @@ class L1Directory {
     bool takes_keys = false;
     // Everything the server held when the session started has been said.
     bool complete = false;
+    // It holds blocks of a group it cannot name: `Locate` does not answer for it.
+    bool unnamed = false;
+    // The last copy of a block that no other server has ever held need not be
+    // written: an ASK about one is granted.
+    bool skips_unshared = false;
     std::vector<Run> runs;  // kHold, kDrop and kAsk, in order
   };
   struct SyncReply {
     bool restart = false;       // unknown session or a missed call: start a new session
     std::vector<bool> granted;  // one per kAsk key, in request order
+    uint32_t unshared = 0;      // of those granted, the ones no other server has ever held
     // kTakenBack, kStoreDropping and kStoreDropped, in this order. A key both
     // asked about in the request and taken back here was granted and then
     // taken back: it is the server's.
@@ -156,6 +174,22 @@ class L1Directory {
 
   SyncReply Sync(const SyncRequest& request);
 
+  // Where a fetch of `node_id` may find `keys`. `servers` are the ones the
+  // directory can answer for: alive, done saying what they held, and with no
+  // key of this group in another key space; bit i of holders[k] says
+  // servers[i] holds keys[k]. A server not listed is not known not to hold a
+  // key: the asker probes it as without the directory. A hint: a holder may
+  // have gone since, and a key published within a server's last call
+  // interval is not known yet; the read itself finds out.
+  struct Located {
+    std::vector<std::string> servers;  // L1 addresses
+    std::vector<uint32_t> holders;
+  };
+  Located Locate(const std::string& node_id, const std::string& space,
+                 const std::vector<std::string>& keys);
+  // The nodes whose servers hold `key`, by name: for tests and logs.
+  std::vector<std::string> HeldBy(const std::string& space, const std::string& key);
+
   // Whether a server has a session: nothing below does anything without one.
   bool Active() const { return active_sessions_.load(std::memory_order_relaxed) != 0; }
   // Ends the session of every server that has not called for the session
@@ -167,13 +201,15 @@ class L1Directory {
   // store; other keys are passed over): every server that holds one of them
   // in L1 is told.
   void StoreDropped(const std::vector<std::string>& store_keys);
-  // `node_id`'s store has `store_keys` now: those a pool holds, and is not
-  // about to let go of, are among its `Duplicates`.
-  void Stored(const std::string& node_id, const std::vector<std::string>& store_keys);
+  // `node_id`'s store has `store_keys` now, in memory or on its SSD: those a
+  // pool holds, and is not about to let go of, are among its `Duplicates`.
+  void Stored(const std::string& node_id, const std::vector<std::string>& store_keys,
+              bool ssd = false);
 
-  // What the store of `node_id` can give up first: keys it has that a server
-  // holds in L1 too and will write again itself, the copy still in use there
-  // (it has not asked about it since it was taken or last used). At most
+  // What the store of `node_id` can give up first: keys it has in memory, or
+  // on its SSD (`ssd`), that a server holds in L1 too and will write again
+  // itself, the copy still in use there (it has not asked about it since it
+  // was taken or last used). At most
   // `max_keys`, the most recently taken first. Every server that holds one is
   // told that the store is about to drop it, and only what all of them have
   // heard is named: from then on each writes its copy before that goes. The
@@ -181,20 +217,23 @@ class L1Directory {
   // named by a later call. A key the store keeps after all is named again
   // later. A key is not named twice for one use: once dropped and written
   // again, by a server that does not ask, it stays.
-  std::vector<Run> Duplicates(const std::string& node_id, size_t max_keys);
+  // `min_age`: in place of `duplicate_after`, from a store whose leases are
+  // shorter or longer than that; 0: that.
+  std::vector<Run> Duplicates(const std::string& node_id, size_t max_keys,
+                              std::chrono::milliseconds min_age = std::chrono::milliseconds(0),
+                              bool ssd = false);
 
   struct Stats {
     size_t sessions = 0;  // alive
     size_t entries = 0;
     uint64_t asked = 0;
     uint64_t granted = 0;
+    uint64_t unshared = 0;  // of those, the ones no other server has ever held
     uint64_t taken_back = 0;
     uint64_t store_dropped = 0;  // notices queued
     uint64_t duplicates = 0;     // keys named by `Duplicates`
   };
   Stats GetStats() const;
-  // The nodes whose servers hold `key`, by name: for tests and logs.
-  std::vector<std::string> HeldBy(const std::string& space, const std::string& key);
 
  private:
   static constexpr size_t kShards = 64;
@@ -238,11 +277,17 @@ class L1Directory {
     // a copy that is there again was written by a server that does not ask,
     // and would be at once if it were dropped again (`Duplicates`).
     bool dropped = false;
-    // Its holders have been told that a store is about to drop it, and nobody
-    // has taken or used it since: whoever does has not been told, and may
-    // count it as stored. It is not told of again through a second note of the
-    // key, only when the store turns out to have kept it.
-    bool named = false;
+    // Its holders have been told that a store is about to drop it, from its
+    // memory or (`[1]`) from its SSD, and nobody has taken or used it since:
+    // whoever does has not been told, and may count it as stored. It is not
+    // told of again through a second note of the key there, only when the
+    // store turns out to have kept it.
+    bool named[2] = {false, false};
+    // Two servers have held it at one time: the one had it from the other. Or a
+    // store has had it: the one it came from wrote it, and let its copy go
+    // before the other had said that it holds it. Or it is not known: held
+    // since before its server said what it holds.
+    bool shared = false;
 
    private:
     static constexpr size_t kInline = 2;
@@ -267,6 +312,19 @@ class L1Directory {
     Clock::time_point at;  // when it was noted; once its holders were told, when that was
     bool again = false;    // named before: looked at once more, for a store that kept it
   };
+  // What one medium of a node's store may give up first: `recent` in the order
+  // it came; what has been there for `duplicate_after`, taken from its end;
+  // and what its holders have been told of, to be named once all have heard.
+  struct Notes {
+    std::deque<Duplicate> recent;
+    std::deque<Duplicate> duplicates;
+    std::vector<Duplicate> told;
+    // Where `ScanForDuplicates` has got to (kShards: nowhere), and when the
+    // next round may start.
+    size_t scan_shard = kShards;
+    size_t scan_bucket = 0;
+    Clock::time_point scan_not_before{};
+  };
   struct Session {
     Session(std::string id, uint16_t at) : node_id(std::move(id)), index(at) {}
     // Whose slot this is. Changed only when the slot of a server that is
@@ -283,7 +341,7 @@ class L1Directory {
     // these, not through everything every server holds.
     std::unordered_set<const std::string*> held;
     // The nodes it reads from, as far as they are known. Set by its own call
-    // and read by it freely; by others (a take-back) under `mutex`.
+    // and read by it freely; by others (`Locate`, a take-back) under `mutex`.
     std::vector<uint16_t> peers;
     std::vector<Notice> to_confirm;  // told in the last reply: heard with the next call
     bool warned_peers = false;       // said once that a peer it lists is unknown
@@ -295,10 +353,14 @@ class L1Directory {
     // it gets it. Until then it would not write a block it wrongly believes
     // stored, and nobody is left a key on its account.
     std::atomic<bool> settled{false};
+    std::atomic<bool> unnamed{false};
+    std::atomic<bool> skips_unshared{false};
     std::atomic<int64_t> last_call_ns{0};
     // What other nodes' calls leave for this one, and what they read of it.
     std::mutex mutex;
+    std::string l1_address;
     std::vector<std::string> peer_addresses;
+    std::vector<uint32_t> spaces;  // the key spaces it holds keys of
     std::deque<Notice> taken_back;
     std::deque<Notice> store_dropped;
     uint32_t notices = 0;  // queued so far in this slot: the next one's number
@@ -306,17 +368,7 @@ class L1Directory {
     // server is known to have heard: it has called since.
     uint32_t confirming = 0;
     std::atomic<uint32_t> heard{0};
-    // What this node's store may give up first: `recent` in the order it came;
-    // what has been there for `duplicate_after`, taken from its end; and what
-    // its holders have been told of, to be named once all have heard.
-    std::deque<Duplicate> recent;
-    std::deque<Duplicate> duplicates;
-    std::vector<Duplicate> told;
-    // Where `ScanForDuplicates` has got to (kShards: nowhere), and when the
-    // next round may start.
-    size_t scan_shard = kShards;
-    size_t scan_bucket = 0;
-    Clock::time_point scan_not_before{};
+    Notes notes[2];  // of this node's memory, and of its SSD
   };
 
   static std::string EntryKey(uint32_t space, const std::string& key);
@@ -340,9 +392,10 @@ class L1Directory {
   // left to that no longer reads from a responsible holder is made
   // responsible again and told.
   void KeepWriterLocked(Holders* holders, uint32_t space, const std::string& key);
-  void Hold(Session* session, uint32_t space, const std::string& key);
+  void Hold(Session* session, uint32_t space, const std::string& key, bool stored);
   void Drop(Session* session, uint32_t space, const std::string& key);
-  bool Ask(Session* session, uint32_t space, const std::string& key);
+  // `unshared`: counts what is granted because no other server has ever held it.
+  bool Ask(Session* session, uint32_t space, const std::string& key, uint32_t* unshared);
   // The server has heard `notices`.
   void Confirm(Session* session, const std::vector<Notice>& notices);
   // Take `session`'s node out of every entry. With its call lock held.
@@ -353,23 +406,25 @@ class L1Directory {
   // Whether a store copy of `holder`'s key is one too many: the server writes
   // the block itself, and not soon.
   bool Keeps(const Holder& holder) const;
-  // The key is held here and stored there: `node_id`'s store may drop it.
-  void NoteDuplicate(const std::string& node_id, uint32_t space, const std::string& key);
+  // The key is held here and stored there: that store may drop it.
+  void NoteDuplicate(const StoredAt& at, uint32_t space, const std::string& key);
   // Notes what no event did: blocks held and stored since before the node's
   // server or its holders had a session. A slice of a shard at a time, until
   // `until`; a round starts when `Duplicates` runs out of notes, at most every
   // `duplicate_scan`.
-  void ScanForDuplicates(Session* session, const std::string& node_id, Clock::time_point until);
-  // Whether `node_id`'s store has the block.
-  bool StoredOn(const std::string& node_id, const Duplicate& duplicate);
+  void ScanForDuplicates(Session* session, const StoredAt& at, Clock::time_point until);
+  // Whether that store has the block.
+  bool StoredOn(const StoredAt& at, const Duplicate& duplicate);
   // Whether `duplicate` is one still; then its holders are told of the drop to
-  // come, and `waiting` has the number of the notice for each.
-  bool TellDuplicate(const Duplicate& duplicate, std::unordered_map<uint16_t, uint32_t>* waiting);
+  // come, from the store's memory or its SSD, and `waiting` has the number of
+  // the notice for each.
+  bool TellDuplicate(const Duplicate& duplicate, bool ssd,
+                     std::unordered_map<uint16_t, uint32_t>* waiting);
   // Whether it is one still (`stored`: the node's store has it) and every
   // server that holds it has been told (kUntold: one has it anew) and has
   // heard.
   enum class Verdict : uint8_t { kNo, kUntold, kNotYet, kYes };
-  Verdict NameDuplicate(const Duplicate& duplicate, bool stored);
+  Verdict NameDuplicate(const Duplicate& duplicate, bool ssd, bool stored);
 
   const Options options_;
   std::mutex table_mutex_;  // node ids, L1 addresses and the making of sessions
@@ -389,6 +444,7 @@ class L1Directory {
   Clock::time_point last_expiry_{};
   std::atomic<uint64_t> asked_{0};
   std::atomic<uint64_t> granted_{0};
+  std::atomic<uint64_t> unshared_{0};
   std::atomic<uint64_t> taken_back_{0};
   std::atomic<uint64_t> store_dropped_{0};
   std::atomic<uint64_t> duplicates_{0};

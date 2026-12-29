@@ -198,11 +198,11 @@ size_t InMemoryMasterMetadataStore::ApplyEventsToShards(const std::string& node_
 void InMemoryMasterMetadataStore::NoteBlocksStored(const std::string& node_id,
                                                    const std::vector<KvEvent>& events) const {
   if (!blocks_stored_ || (blocks_stored_listening_ && !blocks_stored_listening_())) return;
-  std::vector<std::string> keys;
+  std::map<TierType, std::vector<std::string>> keys;
   for (const KvEvent& ev : events) {
-    if (ev.kind == KvEvent::Kind::ADD) keys.push_back(ev.key);
+    if (ev.kind == KvEvent::Kind::ADD) keys[ev.tier].push_back(ev.key);
   }
-  if (!keys.empty()) blocks_stored_(node_id, std::move(keys));
+  for (auto& [tier, stored] : keys) blocks_stored_(node_id, tier, std::move(stored));
 }
 
 void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(

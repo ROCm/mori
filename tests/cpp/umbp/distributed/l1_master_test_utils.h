@@ -209,4 +209,39 @@ class NoPeer final : public PeerApi {
   }
 };
 
+// Another server of this process, and how often it was called.
+class LoopPeer final : public PeerApi {
+ public:
+  explicit LoopPeer(PoolManager* owner) : owner(owner) {}
+  PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& units,
+                        const std::string& layout = "") override {
+    ++probes;
+    if (down) return {Status::Error("unreachable")};
+    if (takes_less && keys.size() > 128) return {Status::Error("oversized request")};
+    auto result = owner->Probe(group, keys, units, layout);
+    if (takes_less) result.max_keys = 0;
+    return result;
+  }
+  PeerReadResult AcquireRead(const PeerReadRequest& request) override {
+    ++reads;
+    if (down) return {Status::Error("unreachable")};
+    if (takes_less && request.keys.size() > 128) {
+      return {Status::Error("oversized request"), owner->Incarnation()};
+    }
+    return owner->AcquireRead(request);
+  }
+  PeerReleaseResult ReleaseRead(const std::string& op, const std::string& incarnation,
+                                bool drained) override {
+    if (down) return {Status::Error("unreachable"), {}};
+    return {owner->ReleaseRead(op, incarnation, drained), owner->Incarnation()};
+  }
+  PoolManager* owner;
+  std::atomic<int> probes{0};
+  std::atomic<int> reads{0};
+  std::atomic<bool> down{false};
+  // A server from before it said how many keys it takes: it takes 128.
+  std::atomic<bool> takes_less{false};
+};
+
 }  // namespace mori::umbp::l1

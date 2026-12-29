@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -267,6 +268,17 @@ TEST(PageBackend, LargeBufferRegistersAsSeveralRegions) {
 // multiples of both (lcm(4096, 3000) = 1536000 bytes), so each starts on a
 // backing page and no allocator page straddles two registrations.
 TEST(PageBackend, RegionsEndOnBackingAndAllocatorPages) {
+  // The geometry assumes 4 KiB pages: keep UMBP_HOST_USE_THP out of it.
+  const char* thp = std::getenv("UMBP_HOST_USE_THP");
+  const std::optional<std::string> saved_thp = thp ? std::optional<std::string>(thp) : std::nullopt;
+  unsetenv("UMBP_HOST_USE_THP");
+  struct RestoreThp {
+    const std::optional<std::string>& value;
+    ~RestoreThp() {
+      if (value) setenv("UMBP_HOST_USE_THP", value->c_str(), 1);
+    }
+  } restore_thp{saved_thp};
+
   constexpr uint64_t kOddPage = 3000;
   PageBackend::OwnershipConfig cfg;
   cfg.buffer_sizes = {2500 * kOddPage};  // mapped as 7503872 bytes of 4 KiB pages
@@ -1324,6 +1336,20 @@ std::vector<std::string> OfferedOrder(PageBackend& backend) {
 }
 
 }  // namespace
+
+TEST(PageBackendTouch, TheColdestKeySaysHowLongItHasBeenIdle) {
+  auto backend = MakeOrderedBackend();
+  EXPECT_FALSE(backend->ColdestIdle().has_value());
+  PutKey(*backend, "a");
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  PutKey(*backend, "b");
+  EXPECT_GE(backend->ColdestIdle(), std::chrono::milliseconds(60));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(backend->Touch({"a"}), 1u);
+  // Now "b" is, put 20 ms ago.
+  EXPECT_GE(backend->ColdestIdle(), std::chrono::milliseconds(20));
+  EXPECT_LT(backend->ColdestIdle(), std::chrono::milliseconds(60));
+}
 
 TEST(PageBackendTouch, MovesRecencyWithoutALease) {
   auto backend = MakeOrderedBackend();

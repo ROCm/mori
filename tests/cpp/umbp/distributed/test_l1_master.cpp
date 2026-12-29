@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -59,14 +60,43 @@ class LoopMaster final : public MasterApi {
  public:
   LoopMaster(std::unique_ptr<L1Directory>* directory, std::string node)
       : directory_(directory), node_(node) {}
-  bool Duplicates(size_t max_keys, std::vector<MasterReply::Keys>* named) override {
+  bool Locate(const std::string& space, const std::vector<std::string>& keys,
+              std::vector<uint32_t>* holders, uint32_t* unknown) override {
+    if (++locates > answers || down) return false;
+    const auto located = (*directory_)->Locate(node_, space, keys);
+    // As the server's client does it: by the name each peer is listed under.
+    *unknown = 0;
+    for (size_t p = 0; p < peers.size(); ++p) {
+      if (std::find(located.servers.begin(), located.servers.end(), peers[p]) ==
+          located.servers.end()) {
+        *unknown |= uint32_t{1} << p;
+      }
+    }
+    holders->assign(keys.size(), 0);
+    for (size_t k = 0; k < keys.size(); ++k) {
+      for (size_t i = 0; i < located.servers.size(); ++i) {
+        if (((located.holders[k] >> i) & 1) == 0) continue;
+        for (size_t p = 0; p < peers.size(); ++p) {
+          if (peers[p] == located.servers[i]) (*holders)[k] |= uint32_t{1} << p;
+        }
+      }
+    }
+    return true;
+  }
+  bool Duplicates(size_t max_keys, StoreMedium medium,
+                  std::vector<MasterReply::Keys>* named) override {
     ++duplicates;
     if (down) return false;
-    for (auto& run : (*directory_)->Duplicates(node_, max_keys)) {
+    for (auto& run : (*directory_)
+                         ->Duplicates(node_, max_keys, std::chrono::milliseconds(0),
+                                      medium == StoreMedium::kSsd)) {
       named->push_back({run.space, run.keys});
     }
     return true;
   }
+  std::vector<std::string> peers;  // names, in ConfigurePeers order
+  std::atomic<int> locates{0};
+  int answers = std::numeric_limits<int>::max();  // so many questions, and then no more
   std::atomic<int> duplicates{0};
   std::atomic<bool> down{false};
 
@@ -80,11 +110,13 @@ struct Server {
   std::shared_ptr<TestMemory> memory;
   std::unique_ptr<PoolManager> pools;
   std::shared_ptr<LoopMaster> master;
+  std::vector<std::shared_ptr<LoopPeer>> peers;
   // The servers it tells the master it reads from.
   std::vector<std::string> reads_from;
   uint64_t session = 0;
   uint64_t seq = 0;
   bool takes_keys_said = false;  // what the last batch told the master
+  bool skips_unshared = false;
 };
 
 struct ServerOptions {
@@ -96,14 +128,18 @@ struct ServerOptions {
   double ahead = 1.0;
   bool write_at_eviction = true;
   bool write_at_publish = false;
+  bool adaptive = false;  // write-through until the store asks for room
   bool remove_on_load = false;
   uint32_t remove_delay_ms = 0;
-  // Whether the server reads from anybody at all (a peer that holds nothing,
-  // by default) or from nobody.
+  uint32_t ahead_writers = 1;
+  bool skips_unshared = false;  // a decode server: what it alone has ever had is not written
+  std::vector<Server*> peers;
+  // Without `peers`: whether the server reads from anybody at all (a peer
+  // that holds nothing, by default) or from nobody.
   bool reads_from_somebody = true;
   // Told to the master as the servers read from; by default every server a
   // test brings.
-  std::vector<std::string> reads_from = {"d", "p", "q", "old"};
+  std::vector<std::string> reads_from = {"d", "p", "q", "old", "s1", "s2", "dst"};
 };
 
 class L1MasterTest : public ::testing::Test {
@@ -113,8 +149,12 @@ class L1MasterTest : public ::testing::Test {
     store = std::make_shared<SharedStore>();
   }
   void TearDown() override {
-    // A writer may be inside the store: the managers go before it does.
-    for (auto& server : servers) server->pools.reset();
+    // A writer may be inside the store: the managers go before it does. And
+    // those that read from others before those: one may still have a read to
+    // release there.
+    for (auto server = servers.rbegin(); server != servers.rend(); ++server) {
+      (*server)->pools.reset();
+    }
   }
   // A server with one pool, named after it, in group "g".
   Server& Bring(const std::string& name, const ServerOptions& options = {}) {
@@ -122,23 +162,31 @@ class L1MasterTest : public ::testing::Test {
     Server& server = *servers.back();
     server.name = name;
     server.reads_from = options.reads_from;
+    server.skips_unshared = options.skips_unshared;
     // On the test's clock, which only the test moves.
     server.memory = std::make_shared<TestMemory>(arenas);
     server.pools = std::make_unique<PoolManager>(server.memory, [this] {
       return PoolManager::Clock::time_point(std::chrono::milliseconds(clock_ms.load()));
     });
     std::vector<std::shared_ptr<PeerApi>> peers;
-    if (options.reads_from_somebody) peers.push_back(std::make_shared<NoPeer>());
+    for (Server* peer : options.peers) {
+      server.peers.push_back(std::make_shared<LoopPeer>(peer->pools.get()));
+      peers.push_back(server.peers.back());
+    }
+    if (peers.empty() && options.reads_from_somebody) peers.push_back(std::make_shared<NoPeer>());
     server.pools->ConfigurePeers(peers);
     BackingStoreOptions store_options;
     store_options.ahead = options.ahead;
     store_options.write_at_publish = options.write_at_publish;
+    store_options.adaptive = options.adaptive;
     store_options.write_at_eviction = options.write_at_eviction;
     store_options.remove_on_load = options.remove_on_load;
     store_options.remove_delay_ms = options.remove_delay_ms;
+    store_options.ahead_writers = options.ahead_writers;
     server.pools->SetBackingStore(store, store_options);
     if (options.master) {
       server.master = std::make_shared<LoopMaster>(&directory, name);  // the slot, not the object
+      for (Server* peer : options.peers) server.master->peers.push_back(peer->name);
       server.pools->SetMaster(server.master);
     }
     Attach(server, name);
@@ -149,11 +197,11 @@ class L1MasterTest : public ::testing::Test {
     return server;
   }
   void Attach(Server& server, const std::string& pool, const std::string& group = "g",
-              const Layout& layout = kLayout) {
+              const Layout& layout = kLayout, uint64_t bytes = kBytes) {
     const unsigned char token = static_cast<unsigned char>(++tokens);
-    handles[pool] = Descriptor(token, kBytes);
-    (*arenas)[handles[pool]] = std::vector<unsigned char>(kBytes, 0xDA);
-    ASSERT_TRUE(server.pools->Attach(pool, group, token, kBytes, {handles[pool], 0, "hip_fabric"})
+    handles[pool] = Descriptor(token, bytes);
+    (*arenas)[handles[pool]] = std::vector<unsigned char>(bytes, 0xDA);
+    ASSERT_TRUE(server.pools->Attach(pool, group, token, bytes, {handles[pool], 0, "hip_fabric"})
                     .status.ok);
     ASSERT_TRUE(server.pools->BindLayout(pool, layout).ok);
     ASSERT_EQ(server.pools->Open(pool).num_slots, layout.num_slots);
@@ -216,6 +264,8 @@ class L1MasterTest : public ::testing::Test {
     request.peers = server.reads_from;
     request.takes_keys = batch.takes_keys;
     request.complete = batch.complete;
+    request.unnamed = batch.unnamed;
+    request.skips_unshared = server.skips_unshared;
     for (const auto& run : batch.runs) {
       const auto kind = run.kind == MasterEvents::Kind::kHold   ? L1Directory::RunKind::kHold
                         : run.kind == MasterEvents::Kind::kDrop ? L1Directory::RunKind::kDrop
@@ -231,6 +281,7 @@ class L1MasterTest : public ::testing::Test {
     }
     MasterReply answer;
     answer.granted = reply.granted;
+    answer.unshared = reply.unshared;
     for (const auto& run : reply.runs) {
       (run.kind == L1Directory::RunKind::kTakenBack       ? answer.taken_back
        : run.kind == L1Directory::RunKind::kStoreDropping ? answer.store_dropping
@@ -286,9 +337,9 @@ class L1MasterTest : public ::testing::Test {
     options.session_ttl = std::chrono::hours(1);
     options.duplicate_after = std::chrono::milliseconds(0);
     options.duplicate_wait = std::chrono::milliseconds(0);  // the test hands the batches over
-    options.stored_on = [this](const std::string& store_key) -> std::vector<std::string> {
+    options.stored_on = [this](const std::string& store_key) -> std::vector<L1Directory::StoredAt> {
       if (!store->Has(store_key.substr(store_key.rfind('/') + 1))) return {};
-      return {store_node};
+      return {{store_node, store_ssd}};
     };
     return std::make_unique<L1Directory>(options);
   }
@@ -311,6 +362,7 @@ class L1MasterTest : public ::testing::Test {
   std::shared_ptr<Arenas> arenas;
   std::shared_ptr<SharedStore> store;
   std::string store_node = "p";
+  bool store_ssd = false;  // on its SSD, or in memory
   std::unique_ptr<L1Directory> directory = NewDirectory();
   std::vector<std::unique_ptr<Server>> servers;
   std::map<std::string, std::string> handles;
@@ -369,6 +421,35 @@ TEST_F(L1MasterTest, AKeyAnotherServerHoldsIsLeftToItAndWrittenOnceByIt) {
   EXPECT_EQ(store->Offers("a"), 1);
   EXPECT_EQ(Stats(d).lost_slots, 0u);
   EXPECT_EQ(Stats(d).left_to_peer_evictions, 0u);
+}
+
+TEST_F(L1MasterTest, SeveralWritersSideBySideWriteEachBlockOnce) {
+  ServerOptions many;
+  many.ahead_writers = 4;
+  many.session = false;
+  Server& p = Bring("p", many);
+  for (const char* pool : {"p2", "p3"}) Attach(p, pool, std::string("g-") + pool);
+  while (Pump(p)) {
+  }
+  std::vector<std::string> keys;
+  for (uint32_t i = 0; i < kSlots; ++i) keys.push_back("k" + std::to_string(i));
+  std::vector<std::string> all;
+  for (const char* pool : {"p", "p2", "p3"}) {
+    const auto slots = p.pools->Allocate(pool, kSlots).slots;
+    ASSERT_EQ(slots.size(), kSlots);
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      all.push_back(std::string(pool) + "-" + keys[i]);
+      ASSERT_TRUE(p.pools->Apply(pool, {{OpKind::kPublish, slots[i], all.back()}}).ok);
+      ASSERT_TRUE(p.pools->Apply(pool, {{OpKind::kRelease, slots[i], ""}}).ok);
+    }
+  }
+  ASSERT_TRUE(Eventually([&] {
+    return std::all_of(all.begin(), all.end(), [&](const auto& key) { return store->Has(key); });
+  }));
+  for (const std::string& key : all) EXPECT_EQ(store->Offers(key), 1) << key;
+  uint64_t lost = 0;
+  for (const auto& row : p.pools->Stats()) lost += row.lost_slots;
+  EXPECT_EQ(lost, 0u);
 }
 
 TEST_F(L1MasterTest, OfTwoServersThatHoldAKeyOneWritesIt) {
@@ -843,6 +924,10 @@ TEST_F(L1MasterTest, AGroupWhosePoolsAreCutDifferentlyIsLeftOut) {
   ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
   // Nothing of "g2" was said.
   EXPECT_EQ(directory->GetStats().entries, 1u);
+  // And since the master does not know what p holds of "g2", p says so:
+  // the master does not answer for it when another server looks for a block.
+  EXPECT_TRUE(Take(p).unnamed);
+  EXPECT_FALSE(Take(d).unnamed);
   EXPECT_TRUE(Take(p).complete);
 }
 
@@ -1317,6 +1402,34 @@ TEST_F(L1MasterTest, AStoreDropsFirstWhatAPoolOfAnotherServerHolds) {
   EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
 }
 
+TEST_F(L1MasterTest, AnSsdIsNamedWhatTheMasterSaysItHasAndNothingElse) {
+  ServerOptions options;
+  options.ahead = 0.0;
+  Server& p = Bring("p", options);
+  // In p's pool and in the memory of its node.
+  store->Seed("a");
+  ASSERT_EQ(p.pools->Fetch("p", {"a"}).slots.size(), 1u);
+  PumpAll();
+  const auto named = [&](StoreMedium medium) {
+    std::vector<std::string> keys;
+    for (int turn = 0; turn < 2; ++turn) {
+      for (const auto& run : p.pools->ReleaseToStore(20, PoolManager::kReleaseKeys, medium)) {
+        keys.insert(keys.end(), run.keys.begin(), run.keys.end());
+      }
+      PumpAll();
+    }
+    return keys;
+  };
+  // p's pool does not know that; the master does.
+  EXPECT_EQ(named(StoreMedium::kSsd), std::vector<std::string>{});
+  // Without the master's answer it is named all the same: the store passes
+  // over what is not on the medium it asked for.
+  p.master->down = true;
+  EXPECT_EQ(named(StoreMedium::kSsd), std::vector<std::string>{"a"});
+  p.master->down = false;
+  EXPECT_EQ(named(StoreMedium::kMemory).front(), "a");
+}
+
 TEST_F(L1MasterTest, ABlockNamedToTheStoreIsWrittenAgainThoughTheStoreHasNotReportedItYet) {
   Server& d = Bring("d");
   Server& p = Bring("p");
@@ -1732,6 +1845,33 @@ TEST_F(L1MasterTest, AWriteThroughServerOffersAgainWhatItForgotWasStored) {
   EXPECT_EQ(Stats(p).lost_slots, 0u);
 }
 
+// A store on another node may drop a block as soon as it has it, and the master
+// can tell this server only if it knows that the block is held here.
+TEST_F(L1MasterTest, WriteThroughWaitsUntilTheMasterKnowsTheBlockIsHeld) {
+  ServerOptions through;
+  through.write_at_publish = true;
+  Server& p = Bring("p", through);
+  const auto stays_unwritten = [&](const std::string& key) {  // with no call to the master
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    return !store->Has(key);
+  };
+  Publish(p, {"a"});
+  EXPECT_TRUE(stays_unwritten("a"));
+  PumpAll();
+  EXPECT_TRUE(Eventually([&] { return store->Has("a"); }));
+  // Nor one that lands after a new session was told what the pools hold, when
+  // all of that is offered again.
+  p.pools->MasterLost();
+  const auto slots = p.pools->Allocate("p", 1).slots;
+  ASSERT_EQ(slots.size(), 1u);
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[0], "b"}}, /*stamp=*/1).ok);
+  PumpAll();
+  ASSERT_TRUE(p.pools->Commit("p", 1).ok);
+  EXPECT_TRUE(stays_unwritten("b"));
+  PumpAll();
+  EXPECT_TRUE(Eventually([&] { return store->Has("b"); }));
+}
+
 TEST_F(L1MasterTest, ADropBeforeTheMasterKnewWhatThePoolsHoldIsNotMissed) {
   ServerOptions late;
   late.session = false;
@@ -1867,6 +2007,37 @@ TEST_F(L1MasterTest, WhatTheMasterSaidOfAKeyGoesWithTheCopyItWasSaidOf) {
   EXPECT_TRUE(store->Has("a"));
 }
 
+TEST_F(L1MasterTest, AKeyTakenBackOfACopyThatWentIsNotTheWordOnTheNextOne) {
+  Server& d = Bring("d");
+  Server& p = Bring("p");
+  const auto used = Publish(d, {"a"});
+  PumpAll();
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  // p's copy goes, and d starts its session over, which takes the key back
+  // from it. p hears so when it has the block again, still being written.
+  EvictAll(p);
+  d.pools->MasterLost();
+  while (Pump(d)) {
+  }
+  const auto slots = p.pools->Allocate("p", 1).slots;
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kPublish, slots[0], "a"}}, /*stamp=*/5).ok);
+  while (Pump(p)) {
+  }
+  // Nor is the new copy written once it has landed, before the master knows
+  // of it: a drop of what is written now would be told to nobody.
+  ASSERT_TRUE(p.pools->Apply("p", {{OpKind::kRelease, slots[0], ""}}).ok);
+  ASSERT_TRUE(p.pools->Commit("p", 5).ok);
+  for (int i = 0; i < 400 && Stats(p).master_asked_keys < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(Stats(p).master_asked_keys, 2u);
+  EXPECT_FALSE(store->Has("a"));
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 2; }));
+  EXPECT_TRUE(StaysUnwritten("a"));
+  Release(d, used);
+}
+
 TEST_F(L1MasterTest, ANewSessionSaysWhatHasNotLandedYetWhenItHas) {
   Server& p = Bring("p");
   const auto slots = p.pools->Allocate("p", 2).slots;
@@ -1969,6 +2140,9 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     options.ahead = aheads[pick(4)];
     options.remove_on_load = pick(2) == 0;
     options.remove_delay_ms = 1 + pick(3);
+    const uint32_t mode = pick(4);
+    options.write_at_publish = mode == 0;
+    options.adaptive = mode == 1;
     Server& server = Bring(names[i], options);
     if (options.remove_on_load) removes.insert(&server);
   }
@@ -2061,6 +2235,19 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
     PumpAll();
     said(nullptr);
   };
+  // A block is in the store and a drop of it still unheard of only here, where
+  // an eviction's write is taken whatever the index says. In truth it would
+  // have been answered "already there", so what follows is a copy written after
+  // everybody had heard.
+  const auto hear_of_earlier = [&](const std::string& key) {
+    const auto of_key = [&](const Drop& drop) { return drop.key == key; };
+    if (std::none_of(unheard.begin(), unheard.end(), of_key)) return;
+    for (const Drop& drop : unheard) {
+      if (of_key(drop)) hear(drop);
+    }
+    unheard.erase(std::remove_if(unheard.begin(), unheard.end(), of_key), unheard.end());
+    pump_all();
+  };
   const auto check = [&](const char* when, int step) {
     for (const std::string& key : alive) {
       if (Where(key) != "nowhere") continue;
@@ -2073,6 +2260,9 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   };
   const int steps = 500;
   for (int step = 0; step < steps; ++step) {
+    for (const std::string& key : keys) {
+      if (store->Has(key)) hear_of_earlier(key);
+    }
     // What a server's load and remove freed, its node reports later.
     for (const std::string& key : store->TakeRemoved()) dropped(key, nullptr, pick(6));
     for (size_t i = 0; i < unheard.size();) {
@@ -2341,7 +2531,544 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
   }
 }
 
+TEST_P(L1MasterRandomTest, OnlyWhatADecodeServerAloneHasEverHadGoesUnwritten) {
+  // As prefill and decode servers do it: a prompt's blocks come to d from a
+  // server that has said it holds them; what d generates is d's alone, until a
+  // later request takes it from there. Whatever two servers have had is lost
+  // only when the store drops it while no pool holds it.
+  std::mt19937 random(seed + 500);
+  const auto pick = [&](uint32_t n) { return static_cast<uint32_t>(random() % n); };
+  const double aheads[] = {1.0, 0.5, 0.0};
+  ServerOptions prefill, decode;
+  prefill.ahead = aheads[pick(3)];
+  const uint32_t mode = pick(3);
+  prefill.write_at_publish = mode == 0;
+  prefill.adaptive = mode == 1;
+  decode.ahead = aheads[pick(2)];
+  decode.skips_unshared = true;
+  Server& d = Bring("d", decode);
+  std::vector<Server*> givers = {&Bring("p", prefill)};
+  if (pick(2) == 0) givers.push_back(&Bring("q", prefill));
+  const std::string space = Space(d);
+  std::set<std::string> kept, own;
+  int generated = 0;
+  const auto any = [&](const std::set<std::string>& of) {
+    return *std::next(of.begin(), pick(static_cast<uint32_t>(of.size())));
+  };
+  const auto give = [&](Server& giver, const std::string& key) {
+    Note(giver.name + " has " + key);
+    if (!Holds(giver, key)) Cache(giver, {key});
+    while (Pump(giver)) {
+    }
+    kept.insert(key);
+  };
+  const auto push = [&](const std::string& key) {
+    Note("d gets " + key);
+    if (!Holds(d, key)) Cache(d, {key});
+    while (Pump(d)) {
+    }
+  };
+  // The store drops `key` on the node of `node`, or on one without a server.
+  const auto drop = [&](const std::string& key, Server* node) {
+    Note("the store drops " + key + (node == nullptr ? "" : " on the node of " + node->name));
+    store->Erase(key);
+    if (node != nullptr) {
+      node->pools->StoreWillDrop(space, {key});
+      node->pools->StoreDropped(space, {key}, {true});
+    }
+    directory->StoreDropped({standalone::L1StoreKey(space, key)});
+    if (Where(key) == "nowhere") kept.erase(key);
+    PumpAll();
+  };
+  for (int step = 0; step < 500; ++step) {
+    Server& giver = *givers[pick(static_cast<uint32_t>(givers.size()))];
+    const uint32_t op = pick(100);
+    if (op < 25) {
+      const std::string key = "k" + std::to_string(pick(12));
+      give(giver, key);
+      // d may say that it has it when the giver has written it and let it go.
+      if (pick(3) == 0) {
+        Note(giver.name + " evicts all it caches");
+        Evict(giver);
+        while (Pump(giver)) {
+        }
+      }
+      if (pick(4) != 0) push(key);
+    } else if (op < 45) {
+      const std::string key = "g" + std::to_string(generated++);
+      Note("d generates " + key);
+      Cache(d, {key});
+      own.insert(key);
+    } else if (op < 55 && !own.empty()) {
+      const std::string key = any(own);
+      if (Holds(d, key)) {
+        while (Pump(d)) {
+        }
+        own.erase(key);
+        give(giver, key);
+      }
+    } else if (op < 65) {
+      Server& server = pick(2) == 0 ? d : giver;
+      Note(server.name + " evicts all it caches");
+      Evict(server);
+    } else if (op < 75 && !kept.empty()) {
+      const std::string key = any(kept);
+      if (store->Has(key)) {
+        drop(key, pick(3) == 0 ? nullptr : pick(2) == 0 && Holds(d, key) ? &d : &giver);
+      }
+    } else if (op < 82) {
+      std::vector<std::string> named;
+      for (const auto& run : giver.pools->ReleaseToStore((1 + pick(4)) * 20)) {
+        named.insert(named.end(), run.keys.begin(), run.keys.end());
+      }
+      for (const std::string& key : named) {
+        if (store->Has(key) && Where(key) != "store ") drop(key, &giver);
+      }
+    } else if (op < 90) {
+      const int moves[] = {5, 50, 250, 1200, 11000};
+      clock_ms += moves[pick(5)];
+      PumpAll();
+    } else if (op < 95) {
+      Note("every server calls the master");
+      PumpAll();
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1 + pick(3)));
+    }
+    for (auto key = own.begin(); key != own.end();) {
+      key = Where(*key) == "nowhere" ? own.erase(key) : std::next(key);
+    }
+    for (const std::string& key : kept) {
+      ASSERT_NE(Where(key), "nowhere")
+          << "seed " << seed << ", step " << step << ": " << key << Log();
+    }
+  }
+  for (int round = 0; round < 3; ++round) {
+    PumpAll();
+    clock_ms += 300;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  for (auto& server : servers) Evict(*server);
+  for (const std::string& key : kept) {
+    EXPECT_TRUE(store->Has(key)) << "seed " << seed << ": " << key << Log();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(Seeds, L1MasterRandomTest, ::testing::Range(1u, 41u));
+
+// Where a read finds a block (4.5): `dst` reads from `s1` and `s2`.
+class L1MasterReadTest : public L1MasterTest {
+ protected:
+  void BringThree() {
+    s1 = &Bring("s1");
+    s2 = &Bring("s2");
+    ServerOptions reader;
+    reader.peers = {s1, s2};
+    dst = &Bring("dst", reader);
+  }
+  FetchResult Probe(const std::vector<std::string>& keys) {
+    FetchOptions options;
+    options.probe_only = true;
+    return dst->pools->Fetch("dst", keys, options);
+  }
+  // The first region of a slot, and what a block holds there.
+  unsigned char* At(const std::string& pool, uint32_t slot) {
+    return (*arenas)[handles[pool]].data() + size_t{slot} * 16;
+  }
+  static unsigned char Content(const std::string& key) {
+    return static_cast<unsigned char>(1 + std::hash<std::string>{}(key) % 200);
+  }
+  // Publish `keys` with their content; held.
+  std::vector<uint32_t> Hold(Server& server, const std::vector<std::string>& keys,
+                             const std::string& in = "") {
+    const std::string pool = in.empty() ? server.name : in;
+    const auto slots = server.pools->Allocate(pool, static_cast<uint32_t>(keys.size())).slots;
+    EXPECT_EQ(slots.size(), keys.size());
+    for (size_t i = 0; i < slots.size(); ++i) {
+      std::memset(At(pool, slots[i]), Content(keys[i]), 16);
+      EXPECT_TRUE(server.pools->Apply(pool, {{OpKind::kPublish, slots[i], keys[i]}}).ok);
+    }
+    return slots;
+  }
+  // As an engine reads: into slots it holds. How many of `keys` came, from the
+  // first on, each with its own content; the slots are given back.
+  size_t Read(const std::vector<std::string>& keys, const std::string& pool = "dst") {
+    FetchOptions into;
+    into.dst_slots = dst->pools->Allocate(pool, static_cast<uint32_t>(keys.size())).slots;
+    EXPECT_EQ(into.dst_slots.size(), keys.size());
+    for (uint32_t slot : into.dst_slots) std::memset(At(pool, slot), 0, 16);
+    const size_t came = dst->pools->Fetch(pool, keys, into).slots.size();
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const unsigned char* at = At(pool, into.dst_slots[i]);
+      const unsigned char want = i < came ? Content(keys[i]) : 0;
+      EXPECT_TRUE(from_store || (at[0] == want && at[15] == want)) << keys[i] << ": " << int{at[0]};
+    }
+    for (uint32_t slot : into.dst_slots) {
+      EXPECT_TRUE(dst->pools->Apply(pool, {{OpKind::kRelease, slot, ""}}).ok);
+    }
+    return came;
+  }
+  // Calls to a peer since the last time: {probes, reads}.
+  std::pair<int, int> Calls(size_t peer) {
+    return {dst->peers[peer]->probes.exchange(0), dst->peers[peer]->reads.exchange(0)};
+  }
+  int Locates() { return dst->master->locates.exchange(0); }
+  using C = std::pair<int, int>;
+  bool from_store = false;  // the test's store brings a content of its own
+  Server* s1 = nullptr;
+  Server* s2 = nullptr;
+  Server* dst = nullptr;
+};
+
+TEST_F(L1MasterReadTest, AReadGoesToThePeerTheMasterNames) {
+  BringThree();
+  Hold(*s1, {"a0", "a1"});
+  Hold(*s2, {"b0", "b1", "b2", "b3"});
+  PumpAll();
+  // The first read of a peer needs a probe of it: a read has to name who it is.
+  EXPECT_EQ(Read({"b0", "b1", "b2"}), 3u);
+  EXPECT_EQ(Calls(1), C(1, 1));
+  EXPECT_EQ(Calls(0), C(0, 0));
+  // From then on the read is all there is, after one question to the master.
+  EXPECT_EQ(Read({"b0", "b1", "b2", "b3"}), 4u);
+  EXPECT_EQ(Calls(1), C(0, 1));
+  EXPECT_EQ(Locates(), 2);
+  // What nobody holds asks no peer.
+  EXPECT_EQ(Read({"nobody", "b0"}), 0u);
+  EXPECT_EQ(Calls(0), C(0, 0));
+  EXPECT_EQ(Calls(1), C(0, 0));
+  EXPECT_EQ(Locates(), 1);
+}
+
+TEST_F(L1MasterReadTest, TheMasterAnswersAFetchThatOnlyProbes) {
+  BringThree();
+  Hold(*s1, {"k0", "k1"});
+  Hold(*s2, {"k1", "k2", "k3"});
+  PumpAll();
+  EXPECT_EQ(Probe({"k0", "k1", "k2", "k3", "nobody"}).available, 4u);
+  EXPECT_EQ(Probe({"nobody"}).available, 0u);
+  EXPECT_EQ(Calls(0), C(0, 0));
+  EXPECT_EQ(Calls(1), C(0, 0));
+  EXPECT_EQ(Locates(), 2);
+}
+
+// Pools of 300 slots, "s1+" and so on, and as many keys.
+class L1MasterLongReadTest : public L1MasterReadTest {
+ protected:
+  void SetUp() override {
+    L1MasterReadTest::SetUp();
+    BringThree();
+    for (Server* server : {s1, s2, dst}) AttachWide(*server, server->name + "+");
+    for (int i = 0; i < 300; ++i) keys.push_back("w" + std::to_string(i));
+  }
+  void AttachWide(Server& server, const std::string& pool) {
+    Attach(server, pool, "g+", Layout{300, {{0, 16}, {4800, 4}}}, 6000);
+  }
+  std::vector<std::string> keys;
+};
+
+TEST_F(L1MasterLongReadTest, AReadOfManyBlocksAsksTheMasterOnce) {
+  Hold(*s1, keys, "s1+");
+  PumpAll();
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  // 128 keys until s1 has said how many it takes, and the rest at once.
+  EXPECT_EQ(Calls(0), C(1, 2));
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  EXPECT_EQ(Calls(0), C(0, 1));
+  EXPECT_EQ(Calls(1), C(0, 0));
+  EXPECT_EQ(Locates(), 2);
+}
+
+TEST_F(L1MasterLongReadTest, ItGoesToThePeerThatHoldsMostOfIt) {
+  Hold(*s1, {keys.begin(), keys.begin() + 200}, "s1+");
+  Hold(*s2, keys, "s2+");
+  PumpAll();
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  Calls(0);
+  Calls(1);
+  // Not the first of two that hold the first 128.
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  EXPECT_EQ(Calls(0), C(0, 0));
+  EXPECT_EQ(Calls(1), C(0, 1));
+}
+
+// A server from before longer reads takes 128 keys at a time. When one has
+// taken the place of a newer server, the first read of it finds that out.
+TEST_F(L1MasterLongReadTest, AnOlderPeerIsAskedForLess) {
+  Hold(*s1, keys, "s1+");
+  PumpAll();
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  Calls(0);
+  Server& again = Bring("s1 again");
+  AttachWide(again, "again+");
+  Hold(again, keys, "again+");
+  dst->peers[0]->owner = again.pools.get();
+  dst->peers[0]->takes_less = true;
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  EXPECT_EQ(Calls(0), C(1, 4));  // one refused, then three of 128 keys at most
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  EXPECT_EQ(Calls(0), C(0, 3));
+  dst->peers[0]->owner = s1->pools.get();
+}
+
+// One question is about 8,192 blocks at most: a longer prompt takes one more.
+TEST_F(L1MasterReadTest, APromptLongerThanOneQuestionIsFoundToItsEnd) {
+  BringThree();
+  const Layout wide{9000, {{0, 16}, {144000, 4}}};
+  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 180000);
+  std::vector<std::string> keys;
+  for (int i = 0; i < 9000; ++i) keys.push_back("w" + std::to_string(i));
+  // The end of the first question is then in the middle of a window.
+  Hold(*s1, {keys.begin(), keys.begin() + 1000}, "s1+");
+  Hold(*s2, {keys.begin() + 1000, keys.end()}, "s2+");
+  PumpAll();
+  FetchOptions probe;
+  probe.probe_only = true;
+  EXPECT_EQ(dst->pools->Fetch("dst+", keys, probe).available, 9000u);
+  EXPECT_EQ(Locates(), 2);
+  EXPECT_EQ(Read(keys, "dst+"), 9000u);
+  EXPECT_EQ(Locates(), 2);
+  EXPECT_EQ(Calls(0).first, 1);  // to learn who it is
+  EXPECT_EQ(Calls(1).first, 1);
+}
+
+// Nothing of the first answer counts once the second question has failed: the
+// rest is read as without the master, and ends where that would.
+TEST_F(L1MasterReadTest, WhenALaterQuestionFailsTheRestIsReadAsWithoutTheMaster) {
+  ServerOptions off;
+  off.master = false;  // the master does not answer for s1
+  s1 = &Bring("s1", off);
+  s2 = &Bring("s2");
+  ServerOptions reader;
+  reader.peers = {s1, s2};
+  dst = &Bring("dst", reader);
+  const Layout wide{8600, {{0, 16}, {137600, 4}}};
+  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 172000);
+  std::vector<std::string> keys;
+  for (int i = 0; i < 8600; ++i) keys.push_back("w" + std::to_string(i));
+  Hold(*s2, {keys.begin(), keys.begin() + 8300}, "s2+");
+  PumpAll();
+  dst->master->answers = 1;
+  EXPECT_EQ(Read(keys, "dst+"), 8300u);
+  EXPECT_EQ(Locates(), 2);
+  // Both once at the start, until s2 is known, and once for the window after
+  // the first 8,192 keys, which comes short.
+  EXPECT_EQ(Calls(0).first, 2);
+  EXPECT_EQ(Calls(1).first, 2);
+}
+
+TEST_F(L1MasterReadTest, WhatAPeerHasGainedSinceItLastCalledComesAlong) {
+  BringThree();
+  Hold(*s1, {"k0", "k1"});
+  PumpAll();
+  EXPECT_EQ(Read({"k0"}), 1u);
+  // The master does not know of "k2" yet. The peer is asked for the whole
+  // window, and answers with what it has.
+  Hold(*s1, {"k2"});
+  EXPECT_EQ(Read({"k0", "k1", "k2", "k3"}), 3u);
+}
+
+TEST_F(L1MasterReadTest, AReadGoesOnAtTheNextPeer) {
+  BringThree();
+  Hold(*s1, {"k0", "k1"});
+  Hold(*s2, {"k2", "k3"});
+  PumpAll();
+  EXPECT_EQ(Read({"k0", "k1", "k2", "k3", "nobody"}), 4u);
+  EXPECT_EQ(Locates(), 1);
+  EXPECT_EQ(Read({"k0", "k1", "k2", "k3", "nobody"}), 4u);
+  EXPECT_EQ(Calls(0), C(1, 2));
+  EXPECT_EQ(Calls(1), C(1, 2));
+}
+
+TEST_F(L1MasterReadTest, ThePeerThatHoldsMoreOfItIsReadFrom) {
+  BringThree();
+  Hold(*s1, {"k0"});
+  Hold(*s2, {"k0", "k1", "k2"});
+  PumpAll();
+  EXPECT_EQ(Read({"k2"}), 1u);  // who s2 is
+  EXPECT_EQ(Read({"k0"}), 1u);  // and s1, the first of two that hold it
+  Calls(0);
+  Calls(1);
+  EXPECT_EQ(Read({"k0", "k1", "k2"}), 3u);
+  EXPECT_EQ(Calls(0), C(0, 0));
+  EXPECT_EQ(Calls(1), C(0, 1));
+}
+
+// A Clear moves a group to a key space of its own, of which the master knows
+// no other server: what the peers still have is found by asking them.
+TEST_F(L1MasterReadTest, AfterAClearEveryPeerIsProbedAsBefore) {
+  BringThree();
+  Hold(*s2, {"k0"});
+  PumpAll();
+  ASSERT_TRUE(dst->pools->Clear("dst").ok);
+  PumpAll();
+  Locates();
+  EXPECT_EQ(Read({"k0"}), 1u);
+  EXPECT_EQ(Locates(), 0);
+  EXPECT_EQ(Calls(0), C(1, 0));
+  EXPECT_EQ(Calls(1), C(1, 1));
+}
+
+TEST_F(L1MasterReadTest, ACopyThatHasGoneSinceIsLookedForElsewhere) {
+  BringThree();
+  const auto held = Hold(*s1, {"k0"});
+  Hold(*s2, {"k0"});
+  PumpAll();
+  EXPECT_EQ(Read({"k0"}), 1u);
+  EXPECT_EQ(Calls(0), C(1, 1));
+  Calls(1);
+  // s1's copy goes, and the master does not know yet: the read there grants
+  // nothing, and s2 has the block.
+  Release(*s1, held);
+  EvictAll(*s1);
+  EXPECT_EQ(Read({"k0"}), 1u);
+  EXPECT_EQ(Calls(0), C(0, 1));
+  EXPECT_EQ(Calls(1).second, 1);
+}
+
+TEST_F(L1MasterReadTest, ACopyThatHasGoneEverywhereIsReadFromTheStore) {
+  BringThree();
+  const auto held = Hold(*s2, {"gone"});
+  PumpAll();
+  EXPECT_EQ(Read({"gone"}), 1u);
+  Release(*s2, held);
+  EvictAll(*s2);
+  ASSERT_TRUE(store->Has("gone"));
+  from_store = true;
+  EXPECT_EQ(Read({"gone"}), 1u);
+}
+
+TEST_F(L1MasterReadTest, APeerWhoseReadEpochHasEndedIsProbedAndRead) {
+  BringThree();
+  Hold(*s1, {"k0", "k1"});
+  PumpAll();
+  clock_ms += 50000;
+  EXPECT_EQ(Read({"k0"}), 1u);
+  EXPECT_EQ(Calls(0), C(1, 1));
+  // An epoch is 60 s long, and s1's began before dst heard of it: the read is
+  // refused, and goes through after a probe.
+  clock_ms += 11000;
+  EXPECT_EQ(Read({"k0", "k1"}), 2u);
+  EXPECT_EQ(Calls(0), C(1, 2));
+  // What dst knows is over by its own account: probed first.
+  clock_ms += 61000;
+  EXPECT_EQ(Read({"k0", "k1"}), 2u);
+  EXPECT_EQ(Calls(0), C(1, 1));
+}
+
+TEST_F(L1MasterReadTest, APeerThatHasRestartedIsProbedAndRead) {
+  BringThree();
+  Hold(*s1, {"k0"});
+  PumpAll();
+  EXPECT_EQ(Read({"k0"}), 1u);
+  Calls(0);
+  // Another process under s1's address, which holds the block as well.
+  Server& again = Bring("s1 again");
+  Hold(again, {"k0"});
+  dst->peers[0]->owner = again.pools.get();
+  EXPECT_EQ(Read({"k0"}), 1u);
+  EXPECT_EQ(Calls(0), C(1, 2));
+  dst->peers[0]->owner = s1->pools.get();
+}
+
+TEST_F(L1MasterReadTest, APeerThatDoesNotAnswerIsProbedBeforeItIsReadFromAgain) {
+  BringThree();
+  Hold(*s1, {"k0"});
+  PumpAll();
+  EXPECT_EQ(Read({"k0"}), 1u);
+  Calls(0);
+  // Gone, and the master has not missed it yet. One read finds out; every
+  // read that is not answered may have to be released later.
+  dst->peers[0]->down = true;
+  EXPECT_EQ(Read({"k0"}), 0u);
+  EXPECT_EQ(Calls(0).second, 1);
+  EXPECT_EQ(Read({"k0"}), 0u);
+  EXPECT_EQ(Read({"k0"}), 0u);
+  EXPECT_EQ(Calls(0), C(2, 0));
+  dst->peers[0]->down = false;
+  EXPECT_EQ(Read({"k0"}), 1u);
+  EXPECT_EQ(Calls(0), C(1, 1));
+}
+
+// The master names a server until its session has run out. The read that finds
+// it gone goes on at another holder, as it would after a probe.
+TEST_F(L1MasterReadTest, WhatAPeerThatIsGoneHeldIsReadFromAnotherHolder) {
+  BringThree();
+  Hold(*s1, {"k0", "k1"});
+  Hold(*s2, {"k0", "k1"});
+  PumpAll();
+  EXPECT_EQ(Read({"k0"}), 1u);  // from s1, the first of the two
+  EXPECT_EQ(Calls(0), C(1, 1));
+  dst->peers[0]->down = true;
+  EXPECT_EQ(Read({"k0", "k1"}), 2u);
+  EXPECT_EQ(Calls(0), C(0, 1));
+  EXPECT_EQ(Calls(1), C(1, 1));
+  // From then on it is probed first, and not read from.
+  EXPECT_EQ(Read({"k0", "k1"}), 2u);
+  EXPECT_EQ(Calls(0).second, 0);
+}
+
+TEST_F(L1MasterReadTest, WithoutAnAnswerEveryPeerIsProbedAsBefore) {
+  BringThree();
+  Hold(*s2, {"b0"});
+  PumpAll();
+  dst->master->down = true;
+  EXPECT_EQ(Probe({"b0"}).available, 1u);
+  EXPECT_EQ(Calls(0), C(1, 0));  // asked first, as listed
+  EXPECT_EQ(Calls(1), C(1, 0));
+  // Nor is the master asked before this server has a session with it.
+  dst->master->down = false;
+  dst->pools->MasterLost();
+  Locates();
+  EXPECT_EQ(Probe({"b0"}).available, 1u);
+  EXPECT_EQ(Locates(), 0);
+  EXPECT_EQ(Calls(0), C(1, 0));
+  EXPECT_EQ(Read({"b0"}), 1u);
+}
+
+TEST_F(L1MasterReadTest, APeerTheMasterDoesNotAnswerForIsProbedAsBefore) {
+  // s1 runs without the master (an older server, or the switch off there):
+  // the master cannot say what it holds.
+  ServerOptions off;
+  off.master = false;
+  s1 = &Bring("s1", off);
+  s2 = &Bring("s2");
+  ServerOptions reader;
+  reader.peers = {s1, s2};
+  dst = &Bring("dst", reader);
+  Hold(*s1, {"a", "c"});
+  Hold(*s2, {"b"});
+  PumpAll();
+  // A key s1 holds is still found there; the master answers for s2.
+  EXPECT_EQ(Probe({"a"}).available, 1u);
+  EXPECT_EQ(Calls(0), C(1, 0));
+  EXPECT_EQ(Calls(1), C(0, 0));
+  // A key s2 holds needs no probe, one nobody holds that of s1.
+  EXPECT_EQ(Probe({"b"}).available, 1u);
+  EXPECT_EQ(Calls(0), C(0, 0));
+  EXPECT_EQ(Probe({"nobody"}).available, 0u);
+  EXPECT_EQ(Calls(0), C(1, 0));
+  EXPECT_EQ(Calls(1), C(0, 0));
+  // And a read goes from one to the other, whichever comes first.
+  EXPECT_EQ(Probe({"b", "c", "nobody"}).available, 2u);
+  EXPECT_EQ(Read({"b", "c", "nobody"}), 2u);
+  EXPECT_EQ(Read({"a", "b", "nobody"}), 2u);
+}
+
+TEST_F(L1MasterReadTest, WithOnePeerTheMasterIsAskedAsWell) {
+  s1 = &Bring("s1");
+  ServerOptions reader;
+  reader.peers = {s1};
+  dst = &Bring("dst", reader);
+  Hold(*s1, {"a"});
+  PumpAll();
+  EXPECT_EQ(Read({"a"}), 1u);
+  Calls(0);
+  Locates();
+  EXPECT_EQ(Read({"a"}), 1u);
+  EXPECT_EQ(Read({"nobody"}), 0u);
+  EXPECT_EQ(Locates(), 2);
+  EXPECT_EQ(Calls(0), C(0, 1));
+}
 
 }  // namespace
 }  // namespace mori::umbp::l1
