@@ -299,6 +299,35 @@ TEST_F(L1DirectoryTest, AStoreIsNamedWhatAPoolOfAnyServerHoldsToo) {
   EXPECT_EQ(NamedOnceHeard("b", {&b}), Keys{});
 }
 
+TEST_F(L1DirectoryTest, HowOldABlockMustBeToBeNamedIsTheStoresToSay) {
+  Server b(&directory, "b");
+  Server a(&directory, "a");
+  Store("a", {"k1", "k2"});
+  b.Hold({"k1"});
+  ms += 200;
+  b.Hold({"k2"});
+  ms += 100;
+  // A store that keeps what was looked up in it for a quarter of a second.
+  const auto named = [&](int age) {
+    Keys keys;
+    for (const auto& run : directory.Duplicates("a", 100, std::chrono::milliseconds(age))) {
+      keys.insert(keys.end(), run.keys.begin(), run.keys.end());
+    }
+    return keys;
+  };
+  EXPECT_EQ(named(250), Keys{});
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropping), Keys{"k1"});
+  b.Call();
+  EXPECT_EQ(named(250), Keys{"k1"});
+  // One that does not say: a second, as this directory was set up.
+  ms += 600;
+  EXPECT_EQ(Named("a"), Keys{});
+  EXPECT_TRUE(b.Call().runs.empty());
+  ms += 400;
+  EXPECT_EQ(Named("a"), Keys{});
+  EXPECT_EQ(Of(b.Call(), Kind::kStoreDropping), (Keys{"k1", "k2"}));
+}
+
 TEST_F(L1DirectoryTest, WhatIsAboutToGoIsSaidBeforeWhatHasGone) {
   Server a(&directory, "a"), b(&directory, "b");
   Store("a", {"k", "j"});
@@ -689,7 +718,9 @@ TEST(L1DirectoryThreadsTest, StoresAskWhileServersCallAndNodesReport) {
   for (int s = 0; s < kServers; ++s) {
     threads.emplace_back([&, s] {
       std::mt19937 random(static_cast<uint32_t>(s) + 1);
-      for (int step = 0; step < kSteps; ++step) {
+      // Until the stores have had their turn as well: on a busy machine they
+      // may not run before all of this is over.
+      for (int step = 0; step < kSteps || (named.load() == 0 && step < 100 * kSteps); ++step) {
         const std::string key = "k" + std::to_string(random() % kKeys);
         const uint32_t op = random() % 10;
         if (op < 5) {
