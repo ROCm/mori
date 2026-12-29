@@ -1685,6 +1685,11 @@ size_t PoolManager::ReleaseSliceLocked(Pool* pool, size_t want,
   return walked;
 }
 
+bool PoolManager::NamesHeldKeys() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return store_options_.release_held;
+}
+
 // Prefer recently used keys because their L1 copies are likely to survive longest.
 // The pools take turns, a slice each, with the lock given up after every
 // slice and left alone for several times as long as the slice took: every

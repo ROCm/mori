@@ -584,7 +584,8 @@ class PeerPool {
   std::unordered_map<std::string, uint32_t> promote_hit_counts_;
   // Hottest key is at the front, a list for each tier: what a tier moves down
   // it finds without going through the keys of the tiers below, which are the
-  // older ones and can be many. Stable list iterators let a touch splice an
+  // older ones and can be many. A key that comes to a tier is its hottest, as
+  // in the medium's own order. Stable list iterators let a touch splice an
   // existing key without allocating a tree node or copying the key.
   std::vector<std::list<std::string>> access_order_;
   // Keys the watermark scans have looked at, for a test.

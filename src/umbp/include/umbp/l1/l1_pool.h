@@ -663,6 +663,8 @@ class PoolManager {
   // (`MasterApi::Duplicates`); the walk of this server's own follows for what
   // that leaves wanting. Not for an SSD: the pools do not know what medium a
   // key is on, the master does.
+  // Whether it ever names any: not with `release_held` off.
+  bool NamesHeldKeys() const;
   static constexpr size_t kReleaseKeys = 65536;
   std::vector<StoreKeys> ReleaseToStore(uint64_t bytes, size_t max_keys = kReleaseKeys,
                                         StoreMedium medium = StoreMedium::kMemory);

@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "umbp/common/config.h"
+#include "umbp/distributed/distributed_client.h"
 #include "umbp/l1/l1_pool.h"
 #include "umbp/standalone/l1_backing_store.h"
 #include "umbp/umbp_client.h"
@@ -99,7 +100,7 @@ class L1BackingStoreTest : public ::testing::Test {
 
   // A store of `pages` pages in this process: no master, no peers. With
   // `policy`, the tiers that file names.
-  void BringStore(size_t pages, const std::string& policy = "") {
+  static UMBPConfig StoreConfig(size_t pages, const std::string& policy = "") {
     UMBPConfig config;
     config.dram.capacity_bytes = pages * kPage;
     config.dram.prefault = false;
@@ -111,7 +112,10 @@ class L1BackingStoreTest : public ::testing::Test {
     distributed.peer_service_port = 0;
     distributed.backend_policy_path = policy;
     config.distributed = distributed;
-    client = CreateUMBPClient(config);
+    return config;
+  }
+  void BringStore(size_t pages, const std::string& policy = "") {
+    client = CreateUMBPClient(StoreConfig(pages, policy));
     ASSERT_NE(client, nullptr);
     store = standalone::MakeL1BackingStore(client.get(), mori::io::MemoryLocationType::CPU);
   }
@@ -710,6 +714,32 @@ TEST_F(L1BackingStoreTest, WithTheSwitchOffAFullStoreGoesByItsOwnOrderAlone) {
   EXPECT_TRUE(InStore("a"));
   EXPECT_TRUE(InStore("b"));
   EXPECT_TRUE(manager->Fetch("r0", {"c"}).slots.empty()) << "gone for good";
+}
+
+// It is told of no names either: with an SSD it moves down as one without pools.
+TEST_F(L1BackingStoreTest, WithTheSwitchOffTheStoreHasNobodyToAsk) {
+  struct Listening final : DistributedClient {
+    using DistributedClient::DistributedClient;
+    bool SetLocalEvictionHooks(LocalEvictionHooks hooks) override {
+      asks = hooks.candidates != nullptr;
+      tells = hooks.dropped != nullptr;
+      return true;
+    }
+    bool asks = false;
+    bool tells = false;
+  };
+  BringStore(16);
+  for (const bool names : {true, false}) {
+    l1::BackingStoreOptions options;
+    options.release_held = names;
+    manager = std::make_shared<PoolManager>(l1::MakeHostMemoryApi());
+    manager->SetBackingStore(store, options);
+    Listening listening(StoreConfig(16));
+    ASSERT_TRUE(standalone::ConnectL1StoreEviction(&listening, manager));
+    EXPECT_EQ(listening.asks, names);
+    EXPECT_TRUE(listening.tells);
+    manager.reset();
+  }
 }
 
 // UMBP_L1_DRAM_LOAD_REMOVE=1 against the real store: the copy it served is given

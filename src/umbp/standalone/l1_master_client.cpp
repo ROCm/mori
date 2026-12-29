@@ -253,9 +253,13 @@ bool L1MasterClient::Duplicates(size_t max_keys, l1::StoreMedium medium,
   if (now < duplicates_not_before_ns_.load(std::memory_order_relaxed)) return false;
   ::umbp::L1DuplicatesRequest request;
   request.set_node_id(config_.node_id);
-  request.set_max_keys(static_cast<uint32_t>(std::min(max_keys, kDuplicateKeys)));
+  const auto wanted = static_cast<uint32_t>(std::min(max_keys, kDuplicateKeys));
+  if (medium == l1::StoreMedium::kSsd) {
+    request.set_ssd_keys(wanted);
+  } else {
+    request.set_max_keys(wanted);
+  }
   request.set_min_age_ms(static_cast<uint32_t>(config_.duplicate_age.count()));
-  request.set_ssd(medium == l1::StoreMedium::kSsd);
   ::umbp::L1DuplicatesResponse response;
   grpc::ClientContext context;
   SetDeadline(&context, config_.duplicates_deadline);

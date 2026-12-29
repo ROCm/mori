@@ -119,7 +119,8 @@ class SsdBackendTest : public ::testing::Test {
   SsdBackend* Start(uint32_t staging_pages = 8,
                     std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
                     uint64_t ssd_capacity = 64ULL * 1024 * 1024,
-                    std::chrono::milliseconds pending_ttl = std::chrono::milliseconds{30000}) {
+                    std::chrono::milliseconds pending_ttl = std::chrono::milliseconds{30000},
+                    UMBPSsdLayoutMode layout = UMBPSsdLayoutMode::SegmentedLog) {
     SsdBackend::Config cfg;
     cfg.page_size = kPageSize;
     cfg.staging_pages = staging_pages;
@@ -129,6 +130,7 @@ class SsdBackendTest : public ::testing::Test {
     cfg.ssd.ssd.enabled = true;
     cfg.ssd.ssd.storage_dir = dir_.string();
     cfg.ssd.ssd.capacity_bytes = ssd_capacity;
+    cfg.ssd.ssd.layout_mode = layout;
     cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;  // avoid io_uring container flakiness
 
     auto owned = std::make_unique<SsdBackend>(std::move(cfg));
@@ -404,7 +406,9 @@ TEST_F(SsdBackendTest, TouchCountsTheKeysTheTierHolds) {
 }
 
 TEST_F(SsdBackendTest, TheColdestKeySaysHowLongItHasBeenIdle) {
-  SsdBackend* backend = Start();
+  SsdBackend* backend = Start(8, std::chrono::milliseconds{500}, 64ULL << 20,
+                              std::chrono::seconds{30}, UMBPSsdLayoutMode::OffsetAllocator);
+  ASSERT_FALSE(backend->OwnsEvictionOrder());
   EXPECT_FALSE(backend->ColdestIdle().has_value());
   ASSERT_TRUE(Put(backend, "key-a", Payload(4096, 1)));
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -412,6 +416,14 @@ TEST_F(SsdBackendTest, TheColdestKeySaysHowLongItHasBeenIdle) {
   EXPECT_GE(backend->ColdestIdle(), std::chrono::milliseconds(100));
   EXPECT_EQ(backend->Touch({"key-a", "key-b"}), 2u);
   EXPECT_LT(backend->ColdestIdle(), std::chrono::milliseconds(100));
+}
+
+// A segment goes as a whole: the coldest key says nothing of what goes next.
+TEST_F(SsdBackendTest, WhereSegmentsGoAsAWholeNoKeyIsTheColdest) {
+  SsdBackend* backend = Start();
+  ASSERT_TRUE(backend->OwnsEvictionOrder());
+  ASSERT_TRUE(Put(backend, "key-a", Payload(4096, 1)));
+  EXPECT_FALSE(backend->ColdestIdle().has_value());
 }
 
 TEST_F(SsdBackendTest, GetOfAnUnknownKeyMisses) {

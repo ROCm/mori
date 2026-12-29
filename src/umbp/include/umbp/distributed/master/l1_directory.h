@@ -261,11 +261,12 @@ class L1Directory {
     // a copy that is there again was written by a server that does not ask,
     // and would be at once if it were dropped again (`Duplicates`).
     bool dropped = false;
-    // Its holders have been told that a store is about to drop it, and nobody
-    // has taken or used it since: whoever does has not been told, and may
-    // count it as stored. It is not told of again through a second note of the
-    // key, only when the store turns out to have kept it.
-    bool named = false;
+    // Its holders have been told that a store is about to drop it, from its
+    // memory or (`[1]`) from its SSD, and nobody has taken or used it since:
+    // whoever does has not been told, and may count it as stored. It is not
+    // told of again through a second note of the key there, only when the
+    // store turns out to have kept it.
+    bool named[2] = {false, false};
     // Two servers have held it at one time: the one had it from the other. Or a
     // store has had it: the one it came from wrote it, and let its copy go
     // before the other had said that it holds it. Or it is not known: held
@@ -396,13 +397,15 @@ class L1Directory {
   // Whether that store has the block.
   bool StoredOn(const StoredAt& at, const Duplicate& duplicate);
   // Whether `duplicate` is one still; then its holders are told of the drop to
-  // come, and `waiting` has the number of the notice for each.
-  bool TellDuplicate(const Duplicate& duplicate, std::unordered_map<uint16_t, uint32_t>* waiting);
+  // come, from the store's memory or its SSD, and `waiting` has the number of
+  // the notice for each.
+  bool TellDuplicate(const Duplicate& duplicate, bool ssd,
+                     std::unordered_map<uint16_t, uint32_t>* waiting);
   // Whether it is one still (`stored`: the node's store has it) and every
   // server that holds it has been told (kUntold: one has it anew) and has
   // heard.
   enum class Verdict : uint8_t { kNo, kUntold, kNotYet, kYes };
-  Verdict NameDuplicate(const Duplicate& duplicate, bool stored);
+  Verdict NameDuplicate(const Duplicate& duplicate, bool ssd, bool stored);
 
   const Options options_;
   std::mutex table_mutex_;  // node ids, L1 addresses and the making of sessions

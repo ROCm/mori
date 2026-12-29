@@ -249,7 +249,7 @@ void L1Directory::Hold(Session* session, uint32_t space, const std::string& key,
   const auto entry = shard.entries.try_emplace(entry_key).first;
   Holders& holders = entry->second;
   holders.dropped = false;
-  holders.named = false;
+  holders.named[0] = holders.named[1] = false;
   const size_t own = holders.find(session->index);
   if (own != holders.size()) {
     // Used again, after its writer had come to it: what was said of the copy
@@ -712,7 +712,7 @@ bool L1Directory::StoredOn(const StoredAt& at, const Duplicate& duplicate) {
   });
 }
 
-bool L1Directory::TellDuplicate(const Duplicate& duplicate,
+bool L1Directory::TellDuplicate(const Duplicate& duplicate, bool ssd,
                                 std::unordered_map<uint16_t, uint32_t>* waiting) {
   const std::string entry_key = EntryKey(duplicate.space, duplicate.key);
   Shard& shard = ShardOf(entry_key);
@@ -720,11 +720,11 @@ bool L1Directory::TellDuplicate(const Duplicate& duplicate,
   const auto entry = shard.entries.find(entry_key);
   if (entry == shard.entries.end() || entry->second.dropped) return false;
   Holders& holders = entry->second;
-  if (holders.named && !duplicate.again) return false;
+  if (holders.named[ssd] && !duplicate.again) return false;
   bool kept = false;
   for (size_t i = 0; i < holders.size() && !kept; ++i) kept = Keeps(holders[i]);
   if (!kept) return false;
-  holders.named = true;
+  holders.named[ssd] = true;
   for (size_t i = 0; i < holders.size(); ++i) {
     const uint16_t node = holders[i].node;
     if (!Alive(node)) continue;
@@ -735,14 +735,14 @@ bool L1Directory::TellDuplicate(const Duplicate& duplicate,
   return true;
 }
 
-L1Directory::Verdict L1Directory::NameDuplicate(const Duplicate& duplicate, bool stored) {
+L1Directory::Verdict L1Directory::NameDuplicate(const Duplicate& duplicate, bool ssd, bool stored) {
   const std::string entry_key = EntryKey(duplicate.space, duplicate.key);
   Shard& shard = ShardOf(entry_key);
   std::lock_guard<std::mutex> lock(shard.mutex);
   const auto entry = shard.entries.find(entry_key);
   if (entry == shard.entries.end() || entry->second.dropped) return Verdict::kNo;
   Holders& holders = entry->second;
-  if (stored && !holders.named) return Verdict::kUntold;
+  if (stored && !holders.named[ssd]) return Verdict::kUntold;
   bool kept = false;
   for (size_t i = 0; stored && i < holders.size(); ++i) {
     // One that has not heard may let its copy go in the belief that the block
@@ -752,7 +752,7 @@ L1Directory::Verdict L1Directory::NameDuplicate(const Duplicate& duplicate, bool
   }
   // Not one after all (the store let it go by itself, its copies have cooled):
   // should it become one again, the note of that counts.
-  if (!kept) holders.named = false;
+  if (!kept) holders.named[ssd] = false;
   return kept ? Verdict::kYes : Verdict::kNo;
 }
 
@@ -782,7 +782,7 @@ void L1Directory::ScanForDuplicates(Session* session, const StoredAt& at, Clock:
       for (size_t looked = 0; bucket < buckets && looked < kScanSlice; ++bucket, ++looked) {
         for (auto entry = entries.begin(bucket); entry != entries.end(bucket); ++entry, ++looked) {
           Holders& holders = entry->second;
-          if (holders.dropped || holders.named) continue;
+          if (holders.dropped || holders.named[at.ssd]) continue;
           bool kept = false;
           for (size_t i = 0; i < holders.size() && !kept; ++i) kept = Keeps(holders[i]);
           if (!kept) continue;
@@ -854,7 +854,7 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
       break;
     }
     for (Duplicate& duplicate : batch) {
-      if (!StoredOn(at, duplicate) || !TellDuplicate(duplicate, &waiting)) continue;
+      if (!StoredOn(at, duplicate) || !TellDuplicate(duplicate, ssd, &waiting)) continue;
       duplicate.at = now;
       told.push_back(std::move(duplicate));
     }
@@ -877,10 +877,10 @@ std::vector<L1Directory::Run> L1Directory::Duplicates(const std::string& node_id
   std::vector<Duplicate> later;
   size_t named = 0;
   for (Duplicate& duplicate : told) {
-    const Verdict verdict = NameDuplicate(duplicate, StoredOn(at, duplicate));
+    const Verdict verdict = NameDuplicate(duplicate, ssd, StoredOn(at, duplicate));
     if (verdict == Verdict::kNo) continue;
     if (verdict == Verdict::kUntold) {
-      if (!TellDuplicate(duplicate, &waiting)) continue;
+      if (!TellDuplicate(duplicate, ssd, &waiting)) continue;
       duplicate.at = now;
       later.push_back(std::move(duplicate));
       continue;

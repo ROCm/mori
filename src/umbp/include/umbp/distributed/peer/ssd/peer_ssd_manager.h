@@ -132,6 +132,8 @@ class PeerSsdManager {
   // key (ChargedBytes of its size).
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count);
   // How long ago the least recently used key was written, read or touched.
+  // Nothing when the tier orders its own eviction: a segment goes as a whole,
+  // emptiest and coldest first, whenever its keys were used.
   std::optional<std::chrono::milliseconds> ColdestIdle() const;
 
   // True when only the tier's own order frees space (the segment-log SSD tier

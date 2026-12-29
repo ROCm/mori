@@ -5901,7 +5901,8 @@ bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
   const bool own_victims = !master_client_ || config_.eviction_mode == PeerEvictionMode::kLocal;
   if (own_victims) {
     PeerPool::EvictionCandidateSource source;
-    if (hooks.candidates) {
+    const bool held = static_cast<bool>(hooks.candidates);
+    if (held) {
       source = [candidates = std::move(hooks.candidates)](
                    TierType tier, const std::string&,
                    uint64_t bytes) -> std::optional<std::vector<EvictionOffer>> {
@@ -5912,8 +5913,7 @@ bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
         return offers;
       };
     }
-    default_pool_->SetEvictionCandidateSource(std::move(source), /*in_process=*/true,
-                                              /*held=*/true);
+    default_pool_->SetEvictionCandidateSource(std::move(source), /*in_process=*/true, held);
   } else if (hooks.candidates) {
     MORI_UMBP_INFO(
         "[PoolClient] local eviction candidates ignored: this node's victims are ranked by the "

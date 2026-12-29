@@ -426,14 +426,15 @@ message L1SyncResponse {
 // some server holds too, and will write again when its copy cools.
 message L1DuplicatesRequest {
   string node_id    = 1;  // the node whose store asks
-  uint32 max_keys   = 2;
+  uint32 max_keys   = 2;  // of the blocks it has in memory
   // How long this store keeps what was looked up or read in it from eviction:
   // a block is named no sooner after it was stored, or taken into a pool.
   // 0: the master's own idea of it.
   uint32 min_age_ms = 3;
-  // It is the node's SSD that has to make room: blocks it has there.  Not
-  // set: its memory.
-  bool ssd          = 4;
+  // It is the node's SSD that has to make room: of the blocks it has there, in
+  // place of `max_keys`, which is 0 then.  A master that does not know the
+  // field names none, and not what is in memory.
+  uint32 ssd_keys   = 4;
 }
 message L1DuplicatesResponse {
   message Keys {

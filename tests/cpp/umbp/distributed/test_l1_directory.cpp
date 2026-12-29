@@ -314,16 +314,14 @@ TEST_F(L1DirectoryTest, EachMediumOfAStoreIsNamedWhatItHasItself) {
   EXPECT_EQ(NamedOnceHeard("a", {&b}, 100, /*ssd=*/true), (Keys{"s2", "s1"}));
   EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{"m1"});
   // The memory kept one after all and moves it down: from then on it is the
-  // SSD that can give it up.
+  // SSD that can give it up, though nobody has used it since it was named.
   Lose({"m1", "m2", "s1", "s2"});
   stored[standalone::L1StoreKey(kSpace, "moved")].clear();
   Store("a", {"moved"}, /*ssd=*/true);
   ms += 1000;
   b.Call();
-  EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{});
-  b.Hold({"moved"});  // used again: it is to be told of once more
-  ms += 1000;
   EXPECT_EQ(NamedOnceHeard("a", {&b}, 100, /*ssd=*/true), Keys{"moved"});
+  EXPECT_EQ(NamedOnceHeard("a", {&b}), Keys{});
 }
 
 TEST_F(L1DirectoryTest, ABlockHeldSinceBeforeTheNodeHadASessionIsFoundOnItsSsdToo) {

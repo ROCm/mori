@@ -428,11 +428,15 @@ soon, and was written for that.
   rest is moved down in the memory's own order. When the moves fall so far
   behind that the memory is all but full, it drops what is named whatever the
   SSD has: a drop frees at once. The SSD is named, when it has to make room,
-  the duplicates it has itself (`ssd` in the request; the directory keeps its
-  notes for the two apart). The walk of the server's own pools is not used
+  the duplicates it has itself (`ssd_keys` in the request; the directory keeps
+  its notes for the two apart). The walk of the server's own pools is not used
   there: a pool does not know which medium a key is on. The two take turns on
   one thread, so a pass over either asks for names for 200 ms at most and goes
-  by its own order from there.
+  by its own order from there. All this is for an SSD that lets go of one key at
+  a time (`UMBP_SSD_LAYOUT=offset_allocator`). With the segment log, the
+  default, a whole segment goes, the emptiest and coldest first: such an SSD is
+  named nothing, and no key of it is the next to go, so the memory asks for
+  names as soon as the SSD is full.
 - **How it knows.** When a server says it holds a key, or has used it again,
   the directory looks up which nodes store the block, and whether in memory
   or on an SSD (`L1Directory::Options::stored_on`, the index's

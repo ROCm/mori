@@ -357,6 +357,7 @@ void PeerSsdManager::SetRetiredFileHook(std::function<void(int fd)> on_close,
 }
 
 std::optional<std::chrono::milliseconds> PeerSsdManager::ColdestIdle() const {
+  if (OrdersEviction()) return std::nullopt;
   std::lock_guard<std::mutex> lock(mutex_);
   const auto coldest = lru_.empty() ? owned_.end() : owned_.find(lru_.back());
   if (coldest == owned_.end()) return std::nullopt;

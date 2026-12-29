@@ -319,6 +319,8 @@ bool ConnectL1StoreEviction(IUMBPClient* client, const std::shared_ptr<l1::PoolM
     }
     return offers;
   };
+  // One that is named nothing moves down to its SSD as a store without pools.
+  if (!pools->NamesHeldKeys()) hooks.candidates = nullptr;
   hooks.will_drop = [weak](const std::vector<std::string>& store_keys) {
     const auto manager = weak.lock();
     if (manager == nullptr) return;
