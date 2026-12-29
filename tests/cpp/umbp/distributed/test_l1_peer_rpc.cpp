@@ -117,11 +117,14 @@ class ControlledPeer : public pb::UMBPL1Pool::Service {
     response->set_incarnation(result.incarnation);
     response->set_available(result.available);
     for (const auto& handle : result.handles) response->add_handles(handle);
-    for (const auto& region : result.regions) {
-      auto* out = response->add_regions();
-      out->set_handle_index(region.handle_index + 1);
-      out->set_offset(region.offset);
-      out->set_bytes(region.bytes);
+    // An owner from before `by_slot`: every region of every key.
+    for (const auto& key : result.slots) {
+      for (const auto& region : result.sources[key.source]) {
+        auto* out = response->add_regions();
+        out->set_handle_index(region.handle_index + 1);
+        out->set_offset(region.offset + key.slot * region.bytes);
+        out->set_bytes(region.bytes);
+      }
     }
     if (rewrite) rewrite(response);
     if (!Wait(context, Block::kAcquireReply)) return Cancelled();
@@ -304,9 +307,23 @@ TEST_F(L1PeerRpcTest, HoldsAnswersPerKeyAndAnOwnerFromBeforeTheCallHoldsNothing)
   EXPECT_TRUE(old_server.peer->Probe("g", {"a"}, {16}).status.ok);  // the peer itself is fine
 }
 
+// Where every region of every key granted lies, key by key.
+std::vector<PeerReadRegion> Places(const PeerReadResult& read) {
+  std::vector<PeerReadRegion> places;
+  for (const auto& key : read.slots) {
+    for (PeerReadRegion region : read.sources.at(key.source)) {
+      region.offset += key.slot * region.bytes;
+      places.push_back(region);
+    }
+  }
+  return places;
+}
+
 class L1PeerWireTest : public ::testing::TestWithParam<std::tuple<uint32_t, uint32_t, uint32_t>> {};
 
-TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant) {
+// One grant, asked for again and again: by this reader of an owner that knows
+// `by_slot` and of one from before it, and by a reader from before it.
+TEST_P(L1PeerWireTest, RoundTripsPreserveRegionsAndOneReplayableGrant) {
   const auto [slots, regions, pools] = GetParam();
   auto owner = std::make_shared<PoolManager>(std::make_shared<RpcMemory>());
   Layout layout{slots, {}};
@@ -333,17 +350,48 @@ TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant)
   }
   auto service = MakeL1PoolService(owner);
   PeerServer server(*service);
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    const auto decoded = server.peer->AcquireRead(read);
+  ControlledPeer before(owner.get());
+  PeerServer server_before(before);
+  const auto check = [&](const std::vector<PeerReadRegion>& places) {
+    ASSERT_EQ(places.size(), slots * regions);
+    for (uint32_t i = 0; i < slots * regions; ++i) {
+      EXPECT_EQ(places[i].handle_index, (i / regions) % pools);
+      EXPECT_EQ(places[i].offset,
+                layout.regions[i % regions].offset + (i / regions) * read.unit_bytes[i % regions]);
+      EXPECT_EQ(places[i].bytes, read.unit_bytes[i % regions]);
+    }
+  };
+  for (PeerServer* from : {&server, &server, &server_before}) {
+    const auto decoded = from->peer->AcquireRead(read);
     ASSERT_TRUE(decoded.status.ok);
     EXPECT_EQ(decoded.available, slots);
-    ASSERT_EQ(decoded.regions.size(), slots * regions);
     EXPECT_EQ(decoded.handles, handles);
-    for (uint32_t i = 0; i < slots * regions; ++i) {
-      EXPECT_EQ(decoded.regions[i].handle_index, (i / regions) % pools);
-      EXPECT_EQ(decoded.regions[i].offset,
-                layout.regions[i % regions].offset + (i / regions) * read.unit_bytes[i % regions]);
-      EXPECT_EQ(decoded.regions[i].bytes, read.unit_bytes[i % regions]);
+    EXPECT_EQ(decoded.sources.size(), from == &server ? pools : slots);
+    check(Places(decoded));
+  }
+  const auto stub = pb::UMBPL1Pool::NewStub(
+      grpc::CreateChannel(server.address, grpc::InsecureChannelCredentials()));
+  pb::AcquireReadRequest request;
+  request.set_operation_id(read.operation_id);
+  request.set_expected_incarnation(read.expected_incarnation);
+  request.set_group(read.group);
+  for (const auto& key : read.keys) request.add_keys(key);
+  for (const auto unit : read.unit_bytes) request.add_unit_bytes(unit);
+  for (bool by_slot : {false, true}) {
+    pb::AcquireReadResponse reply;
+    grpc::ClientContext context;
+    request.set_by_slot(by_slot);
+    ASSERT_TRUE(stub->AcquireRead(&context, request, &reply).ok());
+    ASSERT_TRUE(reply.ok()) << reply.error();
+    std::vector<PeerReadRegion> spelled_out;
+    for (const auto& region : reply.regions())
+      spelled_out.push_back({region.handle_index() - 1, region.offset(), region.bytes()});
+    if (by_slot) {
+      EXPECT_TRUE(spelled_out.empty());
+      EXPECT_EQ(static_cast<uint32_t>(reply.key_slots_size()), slots);
+    } else {
+      EXPECT_EQ(reply.sources_size() + reply.key_slots_size(), 0);
+      check(spelled_out);
     }
   }
   EXPECT_FALSE(owner->Apply("0", {{OpKind::kPublish, 0, "replacement"}}).ok);
@@ -351,6 +399,33 @@ TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant)
       server.peer->ReleaseRead(read.operation_id, read.expected_incarnation, true).status.ok);
   EXPECT_TRUE(owner->Apply("0", {{OpKind::kPublish, 0, "replacement"}}).ok);
   EXPECT_FALSE(server.peer->AcquireRead(read).status.ok);
+}
+
+// The regions of every key fit in a reply only for so many keys.
+TEST_F(L1PeerRpcTest, OnlyAReaderThatTakesSlotsMayNameManyKeys) {
+  auto service = MakeL1PoolService(std::shared_ptr<PoolManager>(owner.get(), [](PoolManager*) {}));
+  PeerServer server(*service);
+  // How many a server takes is in its answer to a probe; one from before says nothing.
+  EXPECT_GT(server.peer->Probe("g", {"a"}, {16}).max_keys, 1000u);
+  ControlledPeer before(owner.get());
+  EXPECT_EQ(PeerServer(before).peer->Probe("g", {"a"}, {16}).max_keys, 0u);
+  const auto stub = pb::UMBPL1Pool::NewStub(
+      grpc::CreateChannel(server.address, grpc::InsecureChannelCredentials()));
+  for (bool by_slot : {false, true}) {
+    pb::AcquireReadRequest request;
+    request.set_operation_id(by_slot ? "1:slots" : "1:regions");
+    request.set_expected_incarnation(owner->Incarnation());
+    request.set_group("other");
+    for (int i = 0; i < 1000; ++i) request.add_keys("missing");
+    for (int i = 0; i < 9; ++i) request.add_unit_bytes(16);
+    request.set_by_slot(by_slot);
+    pb::AcquireReadResponse reply;
+    grpc::ClientContext context;
+    ASSERT_TRUE(stub->AcquireRead(&context, request, &reply).ok());
+    EXPECT_EQ(reply.ok(), by_slot) << reply.error();
+    EXPECT_EQ(reply.incarnation(), owner->Incarnation());
+    EXPECT_EQ(reply.available(), 0u);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Shapes, L1PeerWireTest,
@@ -520,9 +595,10 @@ TEST(L1NamedWire, RoundTripsSchemaAndMultipleHandles) {
   ASSERT_TRUE(read.status.ok) << read.status.error;
   EXPECT_EQ(read.layout, schema);
   ASSERT_EQ(read.handles.size(), 2u);
-  ASSERT_EQ(read.regions.size(), 2u);
-  EXPECT_EQ(read.regions[0].handle_index, 0u);
-  EXPECT_EQ(read.regions[1].handle_index, 1u);
+  const auto places = Places(read);
+  ASSERT_EQ(places.size(), 2u);
+  EXPECT_EQ(places[0].handle_index, 0u);
+  EXPECT_EQ(places[1].handle_index, 1u);
   request.layout += "wrong";
   EXPECT_FALSE(server.peer->AcquireRead(request).status.ok);
   EXPECT_TRUE(server.peer->ReleaseRead(request.operation_id, owner->Incarnation(), true).status.ok);
