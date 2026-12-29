@@ -22,12 +22,14 @@
 """XGMI transfers on the SDMA engines (XgmiBackendConfig.sdma_copy)."""
 
 import ctypes
+import functools
 import os
 import re
 import subprocess
 import sys
 import threading
 import time
+import traceback
 
 import pytest
 import torch
@@ -58,6 +60,49 @@ def make_engine(key, mode=XgmiSdmaCopy.REQUIRE, relay=False):
         BackendType.XGMI, XgmiBackendConfig(sdma_copy=mode, sdma_relay=relay)
     )
     return engine
+
+
+needs_relay = pytest.mark.skipif(
+    torch.cuda.device_count() < 3, reason="requires 3 GPUs"
+)
+
+# What runs in processes of its own, for their logs and environments: one process for each
+# environment, since starting one takes most of the time. "small" needs a fresh one.
+RELAYED = ("small", "skewed_write", "skewed_read")
+CASES = {
+    "": (
+        *(RELAYED if torch.cuda.device_count() > 2 else ()),
+        *("batches_write", "batches_read"),
+        *("strided_OFF", "strided_PREFER", "strided_REQUIRE"),
+    ),
+    "HSA_SDMA_LINEAR_B2B=0": ("batches_write", "batches_read"),
+    "HSA_ENABLE_PEER_SDMA=0": ("told_PREFER", "told_REQUIRE", "strided_PREFER"),
+    "HSA_REV_COPY_DIR=1": ("told_PREFER", "told_REQUIRE"),
+    "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True": ("expandable",),
+}
+
+
+@functools.lru_cache(maxsize=None)
+def _outputs(env):
+    added = dict([env.split("=", 1)]) if env else {}
+    try:
+        out = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), *CASES[env]],
+            env={**os.environ, "MORI_IO_LOG_LEVEL": "trace", **added},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=90,
+        ).stdout
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"") + b"\ntimed out"
+    parts = re.split(r"^CASE (\w+)\n", out.decode(errors="replace"), flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def output_of(case, env=""):
+    out = _outputs(env).get(case, "did not run: an earlier case ended the process")
+    assert "RESULT " in out, out[-4000:]
+    return out
 
 
 def make_pair(key, mode=XgmiSdmaCopy.REQUIRE):
@@ -133,15 +178,13 @@ def rocr_copies_in_batches():
 
 
 @pytest.mark.parametrize("op", ("write", "read"))
-@pytest.mark.parametrize("b2b", (None, "0"), ids=("batches", "one_by_one"))
-def test_small_segments(op, b2b):
-    env = {"MORI_IO_LOG_LEVEL": "trace"}
-    if b2b:
-        env["HSA_SDMA_LINEAR_B2B"] = b2b
-    out = in_a_process_of_its_own(f"batches_{op}", **env)
-    assert "RESULT ok" in out, out[-4000:]
+@pytest.mark.parametrize(
+    "env", ("", "HSA_SDMA_LINEAR_B2B=0"), ids=("batches", "single")
+)
+def test_small_segments(op, env):
+    out = output_of(f"batches_{op}", env)
     if rocr_copies_in_batches():
-        assert ("submissions of the SDMA batch copy" in out) == (b2b is None)
+        assert ("submissions of the SDMA batch copy" in out) == (env == "")
 
 
 def run_strided(mode):
@@ -188,15 +231,12 @@ def run_strided(mode):
 
 @pytest.mark.parametrize("mode", ("OFF", "PREFER", "REQUIRE"))
 def test_strided_reads(mode):
-    out = in_a_process_of_its_own(f"strided_{mode}", MORI_IO_LOG_LEVEL="trace")
-    assert "RESULT ok" in out, out[-4000:]
+    out = output_of(f"strided_{mode}")
     assert out.count("issued on SDMA") == (0 if mode == "OFF" else 2)
 
 
 def test_strided_reads_fall_back_to_2d_copies():
-    env = {"MORI_IO_LOG_LEVEL": "trace", "HSA_ENABLE_PEER_SDMA": "0"}
-    out = in_a_process_of_its_own("strided_PREFER", **env)
-    assert "RESULT ok" in out, out[-4000:]
+    out = output_of("strided_PREFER", "HSA_ENABLE_PEER_SDMA=0")
     assert "issued on SDMA" not in out
 
 
@@ -266,27 +306,10 @@ def run_skewed(op, may_refuse=False, sizes=((5 << 20) + 4099, 300 << 10)):
         assert torch.equal(dst.cpu(), data.flip(0))
 
 
-needs_relay = pytest.mark.skipif(
-    torch.cuda.device_count() < 3, reason="requires 3 GPUs"
-)
-
-
-def in_a_process_of_its_own(what, **env):
-    done = subprocess.run(
-        [sys.executable, os.path.abspath(__file__), what],
-        env={**os.environ, **env},
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    return done.stdout + done.stderr
-
-
 @needs_relay
 @pytest.mark.parametrize("op", ("write", "read"))
 def test_relays_take_load_off_the_busiest_link(op):
-    out = in_a_process_of_its_own(f"skewed_{op}", MORI_IO_LOG_LEVEL="trace")
-    assert "RESULT ok" in out, out[-4000:]
+    out = output_of(f"skewed_{op}")
     relayed = [int(n) for n in re.findall(r"issued on SDMA, .*relayed=(\d+)", out)]
     assert relayed[0] > 0, "nothing of the most loaded transfer went through a relay"
 
@@ -294,8 +317,7 @@ def test_relays_take_load_off_the_busiest_link(op):
 @needs_relay
 def test_small_batches_open_no_relay():
     """A relay takes a hardware queue, which others may need."""
-    out = in_a_process_of_its_own("small", MORI_IO_LOG_LEVEL="trace")
-    assert "RESULT ok" in out, out[-4000:]
+    out = output_of("small")
     assert out.count("New SDMA route") == torch.cuda.device_count() - 1, out[-4000:]
 
 
@@ -303,9 +325,7 @@ def test_small_batches_open_no_relay():
 def test_memory_a_gpu_does_not_map_is_not_copied_by_it():
     """Other GPUs may map none or a part of the memory of expandable segments. A GPU that copied
     the rest would fault, which hangs the copy or ends the process."""
-    conf = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
-    out = in_a_process_of_its_own("expandable", **conf)
-    assert "RESULT ok" in out, out[-4000:]
+    output_of("expandable", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True")
 
 
 def _slot_owner(conn, slot_bytes, rounds):
@@ -389,17 +409,17 @@ def _buffer_owner(conn, nbytes):
         torch.cuda.synchronize(1)
         mem = engine.register_torch_tensor(buf)
         conn.send((engine.get_engine_desc().pack(), mem.pack()))
-        conn.recv()
-        conn.send(bool((buf == 9).all()))
-        conn.recv()
+        while conn.recv() == "check":
+            conn.send(bool((buf == 9).all()))
+            buf.zero_()
+            torch.cuda.synchronize(1)
+            conn.send("cleared")
     except Exception as e:
         conn.send(repr(e))
 
 
-@pytest.mark.parametrize("relay", (False, True), ids=("direct", "relays"))
-@pytest.mark.parametrize("keep_status", (True, False), ids=("kept", "dropped"))
-def test_deregistering_the_peer_waits_for_copies_in_flight(keep_status, relay):
-    """Closing the peer's mapping under a running copy would fault the GPU and end the process."""
+@pytest.fixture(scope="module")
+def buffer_owner():
     nbytes = 1 << 30
     ctx = mp.get_context("spawn")
     conn, child_conn = ctx.Pipe()
@@ -410,29 +430,39 @@ def test_deregistering_the_peer_waits_for_copies_in_flight(keep_status, relay):
         assert conn.poll(120), "the target process did not come up"
         got = conn.recv()
         assert isinstance(got, tuple), got
-        engine = make_engine("sdma_dereg_initiator", relay=relay)
-        desc = EngineDesc.unpack(got[0])
-        engine.register_remote_engine(desc)
-        src = torch.full((nbytes,), 9, dtype=torch.uint8, device="cuda:0")
-        torch.cuda.synchronize(0)
-        mem = engine.register_torch_tensor(src)
-        uid = engine.allocate_transfer_uid()
-        args = [mem], [[0]], [MemoryDesc.unpack(got[1])], [[0]], [[nbytes]], [uid]
-        (status,) = engine.batch_write(*args)
-        assert status.InProgress(), "too small to be in flight here"
-        if not keep_status:
-            del status
-        engine.deregister_remote_engine(desc)
-        if keep_status:
-            wait_ok(status)
-        conn.send("check")
-        assert conn.poll(60)
-        assert conn.recv() is True, "the write did not finish"
+        yield conn, EngineDesc.unpack(got[0]), MemoryDesc.unpack(got[1]), nbytes
         conn.send("done")
     finally:
         child.join(30)
         if child.is_alive():
             child.kill()
+
+
+@pytest.mark.parametrize("relay", (False, True), ids=("direct", "relays"))
+@pytest.mark.parametrize("keep_status", (True, False), ids=("kept", "dropped"))
+def test_deregistering_the_peer_waits_for_copies_in_flight(
+    buffer_owner, keep_status, relay
+):
+    """Closing the peer's mapping under a running copy would fault the GPU and end the process."""
+    conn, desc, remote, nbytes = buffer_owner
+    engine = make_engine(f"sdma_dereg_{keep_status}_{relay}", relay=relay)
+    engine.register_remote_engine(desc)
+    src = torch.full((nbytes,), 9, dtype=torch.uint8, device="cuda:0")
+    torch.cuda.synchronize(0)
+    mem = engine.register_torch_tensor(src)
+    uid = engine.allocate_transfer_uid()
+    (status,) = engine.batch_write([mem], [[0]], [remote], [[0]], [[nbytes]], [uid])
+    assert status.InProgress(), "too small to be in flight here"
+    if not keep_status:
+        del status
+    engine.deregister_remote_engine(desc)
+    if keep_status:
+        wait_ok(status)
+    conn.send("check")
+    assert conn.poll(60)
+    assert conn.recv() is True, "the write did not finish"
+    assert conn.poll(60)
+    assert conn.recv() == "cleared"
 
 
 @pytest.mark.parametrize("relay", (False, True), ids=("direct", "relays"))
@@ -512,7 +542,7 @@ def test_one_gpu_has_no_link_to_use(mode):
         assert torch.equal(src.cpu(), dst.cpu())
 
 
-def _child_told_not_to_use_sdma(mode):
+def run_told_another_way(mode):
     a, b = make_pair("sdma_env", getattr(XgmiSdmaCopy, mode))
     src = torch.randint(0, 256, (2 << 20,), dtype=torch.uint8, device="cuda:0")
     dst = torch.zeros_like(src, device="cuda:1")
@@ -532,29 +562,33 @@ def _child_told_not_to_use_sdma(mode):
 def test_rocr_told_to_copy_another_way(env, mode):
     """ROCr would then copy with a kernel, or on the other GPU, without saying so. Trying an
     engine is a copy too."""
-    name, value = env.split("=")
-    out = in_a_process_of_its_own(mode, **{name: value, "MORI_IO_LOG_LEVEL": "trace"})
+    out = output_of(f"told_{mode}", env)
     refused = f"RESULT failed: XGMI: SDMA copy not started: {env}"
     assert (refused if mode == "REQUIRE" else "RESULT equal: True") in out, out[-4000:]
     assert "New SDMA route" not in out, "an engine was tried"
 
 
-if __name__ == "__main__":
-    what = sys.argv[1]
+def run_case(case):
+    what, _, arg = case.partition("_")
+    if what == "told":
+        run_told_another_way(arg)
+        return
     if what == "expandable":
         run_skewed("write", may_refuse=True)
-        print("RESULT ok")
     elif what == "small":
         run_skewed("write", sizes=[4 << 10])
-        print("RESULT ok")
-    elif what.startswith("strided_"):
-        run_strided(what[len("strided_") :])
-        print("RESULT ok")
-    elif what.startswith("batches_"):
-        run_batches(what[len("batches_") :])
-        print("RESULT ok")
-    elif what.startswith("skewed_"):
-        run_skewed(what[len("skewed_") :])
-        print("RESULT ok")
     else:
-        _child_told_not_to_use_sdma(what)
+        {"skewed": run_skewed, "batches": run_batches, "strided": run_strided}[what](
+            arg
+        )
+    print("RESULT ok", flush=True)
+
+
+if __name__ == "__main__":
+    for case in sys.argv[1:]:
+        print(f"CASE {case}", flush=True)
+        try:
+            run_case(case)
+        except Exception:  # the test of this case fails on it, the others go on
+            traceback.print_exc()
+        sys.stdout.flush()
