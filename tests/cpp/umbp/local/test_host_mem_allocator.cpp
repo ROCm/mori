@@ -123,6 +123,7 @@ void TestAnonymousAllocFreeRoundTrip() {
   assert(handle.mapped_size >= handle.requested_size);
   assert(handle.mapped_size % GetPageSize() == 0);
   assert(reinterpret_cast<uintptr_t>(handle.ptr) % handle.actual_alignment == 0);
+  assert(!HostMemAllocator::HugeBackedBytes(handle.ptr, std::numeric_limits<size_t>::max()));
   TouchRange(handle);
 
   allocator.Free(handle);
@@ -134,7 +135,11 @@ void TestAnonymousAllocFreeRoundTrip() {
   std::printf("    PASS\n");
 }
 
-bool HostThpEnabled() {
+bool ThpEnabledForProcess() {
+#if defined(__linux__) && defined(PR_GET_THP_DISABLE)
+  // A launcher can disable THP for its children even when sysfs says madvise.
+  if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1) return false;
+#endif
   std::ifstream enabled("/sys/kernel/mm/transparent_hugepage/enabled");
   std::string mode;
   return enabled.is_open() && std::getline(enabled, mode) &&
@@ -148,7 +153,7 @@ bool CheckThpHandle(const HostBufferHandle& handle, size_t bytes) {
   assert(handle.valid());
   assert(handle.requested_size == bytes);
   assert(handle.actual_backing == HostBufferBacking::kAnonymous);
-  if (!HostThpEnabled()) {
+  if (!ThpEnabledForProcess()) {
     assert(handle.mapped_size == AlignUp(bytes, GetPageSize()));
     assert(handle.actual_alignment == GetPageSize());
     return false;
@@ -172,6 +177,15 @@ void TestAnonymousThpWhenEnabled() {
   constexpr size_t bytes = (64ULL << 20) + 12345;
   auto handle = allocator.Alloc(bytes, opts);
   const bool full = CheckThpHandle(handle, bytes);
+  if (full) {
+    // PAGEMAP_SCAN returns whole base pages, even for a one-byte query.
+    const auto* base = static_cast<const char*>(handle.ptr);
+    const size_t page = GetPageSize();
+    assert(HostMemAllocator::HugeBackedBytes(base, 1) == 1);
+    assert(HostMemAllocator::HugeBackedBytes(base, page + 1) == page + 1);
+    assert(HostMemAllocator::HugeBackedBytes(base + page - 1, 2) == 2);
+    assert(HostMemAllocator::HugeBackedBytes(base + handle.mapped_size - 1, 1) == 1);
+  }
   TouchRange(handle);
   allocator.Free(handle);
   assert(!handle.valid());
@@ -207,7 +221,7 @@ void TestAnonymousThpWhenEnabled() {
   assert(plain.actual_alignment == GetPageSize());
   assert(plain.mapped_size == AlignUp(bytes, GetPageSize()));
   allocator.Free(plain);
-  std::printf("    PASS (%s)\n", full ? "fully THP-backed" : "partial THP coverage on this host");
+  std::printf("    PASS (%s)\n", full ? "fully THP-backed" : "base-page alignment reported");
 }
 
 void TestThpSplitIsDetected() {
@@ -277,11 +291,12 @@ void TestThpDisabledUsesBasePages() {
     HostMemAllocator allocator;
     constexpr size_t bytes = 8 * kHugepage2Mb + 12345;
     auto handle = allocator.Alloc(bytes, HostBufferOptions{});
-    const bool ok = handle.valid() && handle.actual_alignment == GetPageSize() &&
-                    handle.mapped_size == AlignUp(bytes, GetPageSize());
-    if (handle.valid()) TouchRange(handle);
+    // Exercise the same assertions as a test launched with THP disabled.
+    assert(!ThpEnabledForProcess());
+    assert(!CheckThpHandle(handle, bytes));
+    TouchRange(handle);
     allocator.Free(handle);
-    _exit(ok ? 0 : 1);
+    _exit(0);
   }
   int status = 0;
   assert(waitpid(pid, &status, 0) == pid);
@@ -340,6 +355,7 @@ void TestSmapsHugeBytesIsALowerBound() {
   // A fully huge merged VMA fully covers the buffer.
   const std::string all = SmapsVma(kBase, kBase + 64 * kMiB, 64 * kKiBPerMiB, 0, 0);
   assert(scan(all, kBase, kBase + 32 * kMiB) == 32 * kMiB);
+  assert(scan(all, kBase + 1, kBase + 4098) == 4097);
 
   // A buffer spanning two VMAs (e.g. split by mprotect), plus VMAs before
   // and after it that must not count.

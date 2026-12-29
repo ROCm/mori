@@ -411,7 +411,9 @@ std::optional<size_t> PagemapScanHugeBytes(uintptr_t begin, uintptr_t end) {
   if (fd < 0) return std::nullopt;
   PageRegion regions[64];
   size_t huge = 0;
-  for (uintptr_t cursor = begin; cursor < end;) {
+  // PAGEMAP_SCAN requires a page-aligned start and rounds the end up.
+  // Count only the requested bytes of the first and last pages.
+  for (uintptr_t cursor = begin - begin % GetPageSize(); cursor < end;) {
     PmScanArg arg{};
     arg.size = sizeof(arg);
     arg.start = cursor;
@@ -421,12 +423,15 @@ std::optional<size_t> PagemapScanHugeBytes(uintptr_t begin, uintptr_t end) {
     arg.category_mask = kPageIsHuge;
     arg.return_mask = kPageIsHuge;
     const long found = ioctl(fd, kPagemapScan, &arg);
-    if (found < 0) {
+    if (found < 0 || arg.walk_end <= cursor) {
       close(fd);
       return std::nullopt;
     }
-    for (long i = 0; i < found; ++i) huge += regions[i].end - regions[i].start;
-    if (arg.walk_end <= cursor) break;
+    for (long i = 0; i < found; ++i) {
+      const auto lo = std::max<uint64_t>(begin, regions[i].start);
+      const auto hi = std::min<uint64_t>(end, regions[i].end);
+      if (hi > lo) huge += hi - lo;
+    }
     cursor = arg.walk_end;
   }
   close(fd);
@@ -436,6 +441,7 @@ std::optional<size_t> PagemapScanHugeBytes(uintptr_t begin, uintptr_t end) {
 
 std::optional<size_t> HugeBackedBytesImpl(const void* ptr, size_t size) {
   const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+  if (size > std::numeric_limits<uintptr_t>::max() - begin) return std::nullopt;
   const uintptr_t end = begin + size;
 #ifdef __linux__
   if (auto huge = PagemapScanHugeBytes(begin, end)) return huge;
