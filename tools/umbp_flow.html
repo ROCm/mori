@@ -1,0 +1,1259 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:">
+<title>KV traffic map · UMBP replay</title>
+<style>
+:root{
+ --ink:#15283d;--muted:#53677d;--line:#d7e0ea;--bg:#f0f4f8;--load:#027768;--write:#7348ad;
+ --handoff:#175cb2;--blue:#1868b0;--faint:#f5f8fc;--teal:#018975;--move:#646994;
+ --edge:14px;--pad:clamp(18px,2.7vw,44px);
+}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.46 'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,'DejaVu Sans',sans-serif;color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums}
+button,select{font:inherit;color:inherit;appearance:none;border:0;cursor:pointer;background:none;padding:0;font-variant-numeric:tabular-nums}
+button,select,summary{-webkit-tap-highlight-color:transparent}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #1876cf;outline-offset:3px;z-index:2}
+svg{display:block;overflow:visible}
+h1,h2,h3,p{margin:0} h1{font-size:30px;line-height:1.16;letter-spacing:-1px} h2{font-size:16px;letter-spacing:-.32px;line-height:1.22}h3{font-size:14px}
+label,summary{cursor:pointer}
+b,strong{font-weight:650}
+small{font-size:12px;color:var(--muted)}
+.wrap{max-width:1550px;margin:auto;padding:0 var(--pad)}
+.topline{background:#11253a;color:#fff}
+.topline .wrap{display:flex;align-items:center;min-height:54px;gap:13px}
+.brand{font-size:18px;font-weight:750;letter-spacing:.7px}
+.topline .pipe{height:21px;width:1px;background:#486179;margin:0 4px}
+.topline .tag{color:#c2d0df;font-size:13px}
+.right{margin-left:auto}
+.guide{font-size:13px;display:inline-flex;align-items:center;gap:7px;color:#f7fbff;border-radius:4px;padding:6px}
+.guide:hover{background:#30465d}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;font-size:11px;font-weight:680;line-height:1.3;border-radius:5px;letter-spacing:.25px}
+.badge.measured{background:#e2f5ee;color:#006753;border:1px solid #9bd2be}
+.title{display:flex;align-items:center;justify-content:space-between;gap:20px;margin:24px 0 17px;flex-wrap:wrap}
+.subtitle{color:var(--muted);font-size:13px;margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.filters{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.segments{display:inline-flex;align-items:stretch;padding:3px;background:#e6edf4;border:1px solid #dce4ec;border-radius:10px;gap:1px}
+.segments button{font-size:12px;font-weight:600;color:#53677d;padding:7px 12px;border-radius:7px;white-space:nowrap;display:flex;align-items:center;justify-content:center;gap:5px}
+.segments button:hover{color:var(--ink);background:#edf3f7}
+.segments button[aria-pressed=true]{background:#fff;color:var(--ink);box-shadow:0 1px 3px #203a5826,0 0 0 1px #c6d2df66}
+.filters .segments button{font-size:13px}
+.filters .segments [aria-pressed=true]{color:white;background:#1c3956}
+.filters .segments [aria-pressed=true] .muted{color:#aabed1}
+.time{border:1px solid #d4deea;display:inline-flex;align-items:center;gap:8px;color:#405672;font-size:13px;border-radius:9px;height:40px;padding:0 12px;background:#fff;position:relative}
+.time select{height:100%;padding:0 18px 0 0;outline-offset:3px}
+.time .chev{position:absolute;right:9px;pointer-events:none}
+[hidden]{display:none!important}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);border-radius:var(--edge);background:#fff;box-shadow:0 2px 3px #11263b03;padding:14px 0;margin-bottom:18px}
+.metric{padding:0 22px;border-right:1px solid var(--line)}.metric:last-child{border:0}
+.metric label{font-size:12px;font-weight:500;color:var(--muted);cursor:inherit}
+.metric strong{font-size:25px;letter-spacing:-.7px;line-height:1.3;display:block;margin-top:2px}
+.metric:first-child strong{color:var(--load)}
+.metric em{font-size:14px;letter-spacing:0;font-weight:500;font-style:normal;margin-left:5px;color:var(--muted)}
+.main{display:grid;grid-template-columns:minmax(0,1fr) clamp(332px,26.7vw,394px);gap:18px;align-items:start}
+.panel{border-radius:var(--edge);background:white;border:1px solid var(--line);overflow:hidden;box-shadow:0 2px 4px #1b364504}
+.panelhead{display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:10px 18px;min-height:57px}
+.panelhead .segments{background:#eff3f7;border:0;border-radius:8px}
+.panelhead .segments button{padding:5px 11px}
+.role{display:flex;align-items:center;gap:10px}
+.role h2{font-size:17px}
+.role .mark{display:flex;align-items:center;justify-content:center;border-radius:7px;width:30px;height:30px;font-weight:700;background:#daeafc;color:#1e5da0;font-size:16px}
+.role.d .mark{background:#eae3fc;color:#6446a7}
+.role .loc{font-size:12px;color:var(--muted);margin-left:auto}
+.map{background-color:#f7f9fc;background-image:radial-gradient(#cbd7e780 .9px,transparent 1px);background-size:15px 15px;display:grid;grid-template-columns:minmax(0,1fr) clamp(180px,16vw,250px) minmax(0,1fr);padding:15px 22px 18px}
+.lane{min-width:0}
+.role{height:36px;margin-bottom:10px}
+.node{
+ width:100%;display:block;text-align:left;padding:12px 15px;border-radius:11px;border:1px solid #cbd7e4;background:#fff;position:relative;
+ box-shadow:0 1px 3px #183b5510;min-height:114px;transition:box-shadow .13s,border-color .13s
+}
+.node:hover{border-color:#5d8a9f;box-shadow:0 2px 5px #1935491f}
+.node[aria-pressed=true]{background:#fff;box-shadow:0 0 0 1px var(--teal),0 0 0 5px #03a08e17;border-color:var(--teal)}
+.node .nodehead{display:flex;align-items:center;gap:8px}
+.node .tier{display:inline-flex;align-items:center;justify-content:center;height:25px;gap:5px;background:#e0f6f1;color:#016f62;font-size:12px;font-weight:700;border-radius:6px;padding:0 7px}
+.t2 .tier{background:#e7f0ff;color:#205ca4}
+.t3 .tier{background:#f1ebfd;color:#6941a7}
+.node .name{font-size:16px;letter-spacing:-.3px}
+.node .space{margin-left:auto;color:var(--muted);font-size:11px;letter-spacing:-.25px;text-align:right}
+.space b{font-weight:600;color:var(--ink)}
+.occupancy{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 5px;margin-top:6px;font-size:12px;color:var(--muted)}
+.occupancy b{color:var(--ink);letter-spacing:-.25px}
+.occupancy .age{margin-left:auto;font-size:11px}
+.occupancy.stale .age{color:#974416;font-weight:650}
+.occupancy+.gauge{margin:3px 0 7px;height:6px}
+@media(max-width:810px){.occupancy{font-size:11px}}
+.gauge{display:block;margin:10px 0 9px;height:5px;border-radius:4px;background:#e6ecf3;position:relative;overflow:hidden}
+.gauge span{display:block;border-radius:4px;background:#149b88;height:100%}
+.t2 .gauge span{background:#4281cd}
+.t3 .gauge span{background:#8a67c8}
+.gauge.none{background:repeating-linear-gradient(120deg,#dbe4ed 0 4px,#f2f5f8 4px 8px)}
+.served{display:flex;align-items:center;gap:6px;justify-content:space-between;margin-top:11px;padding:6px 9px;background:#eef7f6;border-radius:6px;color:#275b58;font-size:12px}
+.served span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.served b{font-size:13px;color:#00695d;white-space:nowrap}
+@media(max-width:810px){.served{font-size:11px;padding-inline:6px}.served b{font-size:12px}}
+.values{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.values>span{display:flex;flex-direction:column;justify-content:flex-end;overflow-wrap:anywhere}
+.values small{font-size:11px;line-height:1.25;letter-spacing:-.12px}
+.values strong{font-size:16px;letter-spacing:-.44px;line-height:1.25}
+.values span:last-child{text-align:right}
+.values .na{color:#8492a4}
+.vertical{display:grid;grid-template-columns:1fr 1fr;height:55px;padding:0 5px}
+.flow{color:var(--accent);appearance:none;font-size:12px;position:relative;font-weight:600}
+.read{--accent:var(--load)} .write{--accent:var(--write)} .hand{--accent:var(--handoff)}
+.flow::after{content:"";position:absolute;inset:5px 5px;border-radius:7px;pointer-events:none}
+.flow:hover::after,.flow[aria-pressed=true]::after{background:color-mix(in srgb,var(--accent) 6%,transparent);box-shadow:inset 0 0 0 1px currentColor}
+.flow:disabled{cursor:default}
+.flow.blank{--accent:#64788f}
+.vertical .flow{display:flex;align-items:center;justify-content:center;gap:10px;line-height:1.25}
+.vertical .flow span+span{display:flex;flex-direction:column;align-items:flex-start}
+.vertical .flow small{color:var(--muted);font-weight:500;font-size:11px}
+.center{display:flex;flex-direction:column;min-width:0}
+.centerlabel{height:36px;display:flex;justify-content:center;align-items:center;font-size:10px;letter-spacing:1.1px;text-transform:uppercase;color:#60748b;font-weight:650;margin-bottom:10px}
+.cross{height:114px;display:flex;justify-content:space-evenly;flex-direction:column}
+.cross .flow{width:100%;display:block}
+.cross .flow:after{inset:-4px 7px}
+.cross .flow b{margin-left:4px}
+.stores{background:#fff;border:1px solid var(--line);border-radius:10px;margin:0 13px;padding:12px 9px 9px;flex-grow:1;display:flex;flex-direction:column;justify-content:space-between}
+.stores .bucket{text-transform:uppercase;letter-spacing:1px;font-size:10px;font-weight:700;margin-bottom:3px;text-align:center;color:var(--muted)}
+.stores .flow{display:flex;flex-direction:column;align-items:center;width:100%;justify-content:center;min-height:46px;line-height:1.28}
+.stores .flow:after{inset:0}
+.stores .flow>span{font-size:11px}
+.stores .flow b{font-size:15px;letter-spacing:-.35px}
+.stores hr{border:0;border-bottom:1px solid var(--line);width:calc(100% - 10px);margin:4px auto}
+.stores .note{font-size:11.5px;color:var(--muted);padding:6px;text-align:center}
+.center .middle{height:55px;display:flex;align-items:center;justify-content:center}
+.middle .badge{font-size:10px;color:var(--muted);border:1px dashed #c4d2df;background:#f7fafd;padding:4px 9px}
+.legend{display:flex;gap:10px 16px;padding:12px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);align-items:center;flex-wrap:wrap}
+.key{display:inline-flex;align-items:center;gap:6px}
+.swatch{width:9px;height:9px;border-radius:3px;display:inline-block;flex-shrink:0;background:var(--accent)}
+.key.used{--accent:linear-gradient(90deg,#415f7b 33%,#4281cd 33% 66%,#8a67c8 66%)}
+.legend .swatch{width:15px;height:3px;border-radius:0}
+.legend .right{font-size:11.5px}
+.inspector{min-width:0;overflow:hidden}
+.intro{background:#18324b;color:#fff;padding:16px 20px 18px;position:relative}
+.intro .kicker{color:#9adfd5;display:flex;align-items:center;gap:8px;font-size:10.5px;letter-spacing:1.4px;font-weight:700;text-transform:uppercase}
+.intro .kicker .small{font-size:11px;color:#c4d7e8;font-weight:500;text-transform:none;letter-spacing:0;margin-left:auto}
+.intro h2{margin-top:10px;margin-bottom:4px;letter-spacing:-.5px;font-size:21px}
+.intro .sub{color:#cbddec;font-size:12px}
+.intro .back{float:right;margin-left:12px;color:#c5dae9;font-size:12px;border-radius:6px;display:none}
+.inspectBody{padding:0 20px 14px}
+.part{padding:15px 0;border-bottom:1px solid var(--line)}
+.part:last-child{border-bottom:0;padding-bottom:3px}
+.part h3{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:9px;letter-spacing:-.16px;font-size:14px}
+.part h3 small{letter-spacing:0;font-weight:500}
+.part p,.callout{font-size:12px;line-height:1.54;color:var(--muted);margin:7px 0 0}
+.part h3 + p{margin:0}
+.item{display:flex;justify-content:space-between;align-items:center;gap:6px;line-height:1.4;margin-top:6px;font-size:12.5px;color:var(--muted)}
+.item b{color:var(--ink);letter-spacing:-.18px;font-size:13px}
+.item i{font-style:normal;font-size:11px;color:var(--muted);font-weight:400}
+.item.hot b{color:#974416}
+.item .key{min-width:0}
+.callout{background:#ecf7f5;color:#255a59;padding:11px 12px;border-radius:8px;margin:12px 0 0}
+.callout.no{background:#f2f5f9;color:#4c6378}
+.chart{display:flex;align-items:flex-end;gap:2px;height:82px;position:relative;background:repeating-linear-gradient(#e4ebf2 0 1px,transparent 1px 50%);margin:12px 0 0}
+.chart .bar{flex:1;border-radius:2px 2px 0 0;background:#267aab;opacity:.8}
+.chart .bar:hover,.chart .bar:focus{opacity:1}
+.ticks{display:flex;justify-content:space-between;color:var(--muted);font-size:11px;padding-top:4px}
+.footer{display:flex;gap:10px;align-items:baseline;color:var(--muted);padding:15px 2px 25px;font-size:12px;line-height:1.5}
+.footer button{font-weight:600;color:#165ba0;flex-shrink:0}
+.footer button:hover{text-decoration:underline}
+[role=dialog],dialog{border-radius:16px;border:1px solid var(--line);background:#fff;box-shadow:0 22px 50px #14283c24;color:var(--ink);max-width:min(660px,95vw);padding:0;max-height:90vh}
+dialog::backdrop{background:#10293870}
+dialog header{background:white;padding:16px 23px;border-bottom:1px solid var(--line);display:flex;align-items:center;position:sticky;top:0}
+dialog header h2{font-size:20px}
+dialog header button{padding:6px;background:var(--faint);border-radius:6px;color:#38546c}
+.guidebody{padding:16px 23px 25px;color:#38536c;font-size:13.5px}
+.guidebody h3{margin:15px 0 5px;color:var(--ink);font-size:15px}
+.guidebody p+p{margin-top:7px}
+.guidebody code{color:#13566e;background:#e9f4f8;border-radius:4px;padding:1px 4px}
+.sronly{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
+@media(min-width:1550px){.map{padding:18px 32px}.node{padding:14px 19px}.vertical,.center .middle{height:64px}.cross{height:118px}.node .space,.values small{font-size:12px}}
+@media(max-width:1260px){.wrap{--pad:22px}.main{gap:14px}.map{padding:15px 14px}.node{padding:11px;min-height:110px}.node .tier svg{display:none}.role .loc,.node .space{font-size:11px}.node .name{font-size:15px}.values strong{font-size:15px}.intro,.inspectBody{padding-left:15px;padding-right:15px}.role{gap:6px}.role h2{font-size:16px}.legend{gap:8px 13px}.stores{margin:0 9px}.vertical .flow{gap:7px}.title{gap:10px}.filters{gap:8px}.filters .segments button{padding:7px 10px}}
+@media(max-width:1120px){.main{grid-template-columns:1fr}.map{grid-template-columns:minmax(0,1fr) 216px minmax(0,1fr);padding:17px 22px}.node{padding:12px 15px}.node .tier svg{display:block}.inspector .intro .back{display:block}.inspectBody{display:grid;grid-template-columns:1fr 1fr;gap:0 22px}.inspector .part{border:0}.inspectBody .callout{grid-column:1/-1}.intro{padding:14px 20px}.intro h2{font-size:19px;margin:5px 0 3px}.title{margin:16px 0}h1{font-size:26px}.filters .segments button{padding:7px 9px;font-size:12px}.metric{padding:0 15px}}
+@media(max-width:810px){.wrap{--pad:14px}.suffix{display:none}.map{padding:13px 12px;grid-template-columns:minmax(0,1fr) 175px minmax(0,1fr)}.node{padding:10px}.node .tier svg{display:none}.node .space{font-size:10px}.node .name{font-size:14px}.role .loc{font-size:10px}.metric strong{font-size:21px}.metric{padding:0 12px}.vertical .flow{gap:5px}.stores{margin:0 7px}.panelhead{padding:10px 12px}.legend .right{display:none}.metric label,.panelhead small{font-size:11px}.topline .wrap{gap:8px}.role h2{font-size:14px}.role .mark{width:25px;height:25px}.values strong{font-size:14px}}
+@media(max-width:680px){
+ .title{margin:16px 0 12px;gap:13px}.subtitle{font-size:12px;gap:6px}.topline .wrap{min-height:49px}.topline .tag{font-size:11px}.topline .pipe{margin:0}.brand{font-size:16px}.guide{font-size:12px;gap:5px}
+ .map{grid-template-columns:1fr;gap:16px;padding:11px 17px 17px}.center{border-top:1px solid var(--line);padding-top:10px}.lane.d{order:1}.center{order:2}.lane{order:0}
+ .role{margin-bottom:7px}.role h2{font-size:17px}.role .loc{font-size:12px}.role .mark{width:29px;height:29px}.node{padding:11px 15px}.node .name,.values strong{font-size:16px}.node .tier svg{display:block}.node .space{font-size:11px}
+ .vertical,.center .middle{height:47px}.vertical .flow{gap:10px}.centerlabel{margin-bottom:0;font-size:11px}.cross{padding:0 12px}.stores{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:12px}.stores .bucket,.stores .note,.stores hr{grid-column:1/-1}
+ .cross .flow:before{content:attr(data-route) '   ·   ';font-size:11px}.legend{font-size:11px}.time{height:34px;font-size:12px}.metrics{grid-template-columns:1fr 1fr;gap:13px 0;padding:12px 0;margin-bottom:12px}.metric:nth-child(2n){border:none}.metric strong{font-size:21px;margin-top:0}.metric em{font-size:12px}.metric label{font-size:12px}
+ .filters{width:100%}.filters .segments{width:100%}.filters .segments button{flex:1;padding:6px 5px}.filters .segments button:last-child{flex-grow:1.35}.panelhead h2{font-size:14px}.panelhead{gap:7px;padding:9px 12px}.panelhead small{max-width:112px}.panelhead .segments button{padding:5px 8px;font-size:11px}.panelhead .segments{gap:0;flex-shrink:0}
+ .inspectBody{display:block;padding:0 17px 15px}.inspector .part{border-bottom:1px solid var(--line)}.footer{flex-wrap:wrap}.footer .right{margin:0}.guidebody{padding:12px 17px 17px}
+ .jump{display:flex!important;align-items:center;justify-content:space-between;margin-bottom:10px;padding:8px 12px;font-size:12px}
+}
+@media(max-width:399px){.topline .tag{font-size:10px}.guide{font-size:11px}.filters .segments button{font-size:11px}.wrap{--pad:10px}.subtitle{font-size:11px}.subtitle .badge{font-size:10px}.panelhead .segments button{padding:5px 6px}.panelhead h2{font-size:13px}.panelhead small{font-size:10px}.map{padding:10px 12px}.metric label{font-size:11px}.metric strong{font-size:20px}.metric em{font-size:11px}.topline .wrap{gap:6px}}
+.title{margin:18px 0 12px}.title>div:first-child{min-width:0;flex:1 1 480px}
+#note{font-size:12px;color:var(--muted);overflow-wrap:anywhere;margin-top:4px}
+#warning{font-size:12px;color:#7c430a;border-left:3px solid #d69340;background:#fff5df;padding:8px 12px;margin-bottom:12px}
+#warning:empty,#note:empty{display:none}
+.timeline{padding:10px 16px;margin-bottom:12px}.controls,.caption,.stepper,.range{display:flex;align-items:center;gap:7px}
+.controls{gap:12px}.controls input[type=range]{flex:1;min-width:80px;cursor:pointer;accent-color:var(--teal);height:24px}
+input[type=number]{border-radius:6px;border:1px solid #c1cfdd;background:#fafcff;height:30px;padding:0 5px;width:73px;font:inherit}
+.range{font-size:12px;color:var(--muted)}.controls button,.filters select{border:1px solid #d1dce8;padding:6px 10px;font-size:13px;background:white;border-radius:7px;font-weight:600}
+.controls button:hover{background:#e9eff5}.controls button[aria-pressed=true]{background:#e3f4f1;border-color:#b3dcd4;color:#075b51}
+.controls button:disabled{opacity:.5;cursor:default}#play{background:#123757;color:white;border-color:#123757;min-width:78px}
+.filters select{appearance:auto;max-width:190px;padding:8px}
+.caption{justify-content:space-between;gap:14px;margin-top:5px;font-size:12px;color:var(--muted);flex-wrap:wrap}
+#window{font-weight:550;color:#18324b}
+.metrics{padding:10px 0;margin-bottom:12px}.metric{overflow-wrap:anywhere;min-width:0}
+.metric strong{font-size:23px}.metric strong.read{color:var(--load)}.metric strong.write{color:var(--write)}
+.node .space{font-weight:550}
+.t1 .occupancy+.gauge span{background:#415f7b}
+.lane button.t1{padding-block:9px}
+.t1 .served{margin-top:6px;padding-block:4px}
+.t1 .occupancy{margin-top:4px}
+.item b{text-align:right}.role h2,.flow,.item,.intro,.sub,.subtitle,.caption,.role .loc,.stores,.part{overflow-wrap:anywhere}
+.role h2{min-width:0;font-size:16px}.role .loc{max-width:55%;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.role .loc.gap{color:#9b481a;font-weight:600}
+.bad{color:#9b481a}
+#coverage{font-variant-numeric:tabular-nums}
+#coverage.gap{font-weight:600;color:#9b481a}
+#selected{max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.stores .flow{padding:3px 0}.center .cross{margin-top:0}
+.map .flow:focus-visible,.map .node:focus-visible{outline-offset:-3px}
+.flow b{font-weight:600}.item.look{border-top:1px dashed #d6e0ea;margin-top:9px;padding-top:8px}
+.intro .sub{font-size:11.5px}.part{padding:12px 0}
+@media(max-width:1000px){
+ .controls{gap:7px;flex-wrap:wrap}.filters select{max-width:140px}.caption{gap:3px}
+}
+@media(max-width:810px){
+ .caption{flex-direction:column;align-items:start}.range{width:100%}.timeline{padding:10px 12px}
+ .controls .range{justify-content:flex-end}.range input[type=number]{width:66px}
+ .controls button{font-size:12px;padding:6px 9px}.filters{gap:6px}.filters select{max-width:135px}
+ .title{gap:9px}.role .mark{flex-shrink:0}.role h2{font-size:15px}.metric strong{font-size:19px}
+}
+@media(max-width:680px){
+ .metric{padding:3px 10px}.metric label{font-size:11px}.metric strong{font-size:18px}.metric em{font-size:12px}
+ .filters{width:auto}.topline .tag{font-size:11px}.panelhead{padding:8px 12px}.panelhead h2{font-size:14px}
+ #selected{display:none}.controls input[type=range]{flex:1 0 90px;min-width:0}.controls{gap:8px}
+ .controls .range{justify-content:space-between}.range{gap:5px}.stepper{gap:5px}
+ .controls button{padding:6px 7px}#play{min-width:68px}.range input[type=number]{width:60px}
+}
+/* Fixed-size tracks keep the labels and click targets stable as traffic changes. */
+.flow .arrow{display:block;position:relative;flex:none;color:var(--accent);pointer-events:none}
+.arrow::before,.arrow::after{content:"";position:absolute;display:block;background:currentColor}
+.arrow::after{clip-path:polygon(0 0,100% 50%,0 100%);height:calc(var(--stroke) + 8px);width:10px;right:0;top:50%;transform:translateY(-50%)}
+.arrow.horizontal{width:100%;height:21px}
+.arrow.horizontal::before{left:0;right:9px;height:var(--stroke);top:50%;transform:translateY(-50%)}
+.arrow.vertical-track{height:100%;width:21px}
+.arrow.vertical-track::before{top:0;bottom:9px;width:var(--stroke);left:50%;transform:translateX(-50%)}
+.arrow.vertical-track::after{clip-path:polygon(0 0,100% 0,50% 100%);height:10px;width:calc(var(--stroke) + 8px);bottom:0;left:50%;top:auto;transform:translateX(-50%)}
+.arrow.reverse{transform:rotate(180deg)}
+.flow.zero .arrow{color:#657a90}
+.flow.blank .arrow::before{background:repeating-linear-gradient(to right,currentColor 0 4px,transparent 4px 8px)}
+.flow.blank .vertical-track::before{background:repeating-linear-gradient(to bottom,currentColor 0 4px,transparent 4px 8px)}
+.flow.blank .arrow::after{background:#99a8b8}
+.vertical .flow{min-width:0;gap:5px}
+.vertical .flow span+span{min-width:0;text-align:left}
+.cross .flow{min-height:48px}
+.stores .flow.remote{padding:2px 5px 0;min-height:57px}
+.stores .flow.remote .arrow{width:94%}
+.scale{display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:#3b536c;font-size:12px}
+.scale i{display:inline-block;background:#526b84;width:20px;height:1px;flex-shrink:0}
+.scale .sample{height:12px;width:32px;clip-path:polygon(0 43%,100% 0,100% 100%,0 57%)}
+.scale .broken{background:repeating-linear-gradient(to right,#657a90 0 4px,transparent 4px 8px)}
+.scale .spacer{margin-left:5px}
+@media(max-width:810px){.vertical .flow{gap:2px}.vertical .flow b{font-size:11px}.scale{font-size:11px}}
+@media(max-width:680px){.cross .flow:before{display:none}.stores .flow.remote{min-height:63px}.vertical .flow{gap:5px}.vertical .flow b{font-size:12px}}
+/* Four opposite-Store routes connect the actual sides of the L1 and
+   shared Store cards. Labels and transparent stroke targets stay clickable. */
+.center.direct .cross{height:94px;flex:none}
+.direct .cross .flow{min-height:44px}
+.direct .cross .flow:after{inset:0 5px}
+.paths{position:relative;height:280px;flex:none;text-align:center}
+.paths .flow{position:absolute;width:50%;height:44px;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.3}
+.paths .flow span,.endpoints span{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.paths .flow span{font-size:10px}
+.paths .flow b{font-size:12px;font-weight:700;letter-spacing:-.35px}
+.paths .flow:after{inset:1px 3px}
+.paths .flow[data-id=prx],.paths .flow[data-id=dwx]{left:0}
+.paths .flow[data-id=drx],.paths .flow[data-id=pwx]{right:0}
+.paths .flow.read{top:0}
+.paths .flow.write{top:213px}
+.wires{position:absolute;left:0;top:51px;width:100%;height:155px;overflow:visible}
+.wires g{cursor:pointer}
+.wires .target{stroke:transparent;stroke-width:21;pointer-events:stroke}
+.wires .line{stroke:currentColor;pointer-events:none}
+.wires .clearance{stroke:#f7f9fc;pointer-events:none}
+.wires .tip{fill:currentColor}
+.wires .blank .line{stroke-dasharray:4 4}
+.wires .blank,.wires .zero{color:#657a90}
+.wires .lit .clearance,.wires g:hover .clearance{stroke:#b7cede}
+.wires .lit .line{filter:brightness(.8)}
+.wires .dim{opacity:.37}
+.store-tip{position:absolute;top:260px;width:100%;color:#53677d;font-size:11px;line-height:1.3}
+.endpoints{display:none}
+@media(min-width:681px){
+ .lane button.t1{min-height:190px}
+ .lane button.t2{min-height:128px}
+}
+@media(max-width:1250px){.paths .flow b{font-size:11px}.paths .flow span{font-size:9px;letter-spacing:-.4px}}
+@media(max-width:680px){
+ .endpoints{display:grid;grid-template-columns:1fr 1fr;gap:10px;text-align:center}
+ .endpoints span{border:1px solid #cfdae6;background:white;border-radius:6px;padding:5px;font-weight:600;font-size:12px}
+ .paths .flow b{font-size:12px}.paths .flow span{font-size:10px;letter-spacing:0}
+ .direct .centerlabel{height:30px}
+}
+.medium{display:inline-block;box-sizing:border-box;min-width:0;max-width:100%;vertical-align:middle;
+ font-size:10px;font-weight:600;color:#204d72;background:#e7eff8;border-radius:4px;
+ text-transform:none;letter-spacing:0;line-height:1.3;white-space:nowrap;
+ overflow:hidden;text-overflow:ellipsis;padding:1px 5px}
+.medium.unknown{background:#eaf0f5;color:#576a80;font-weight:500}
+.direct .centerlabel{flex-direction:column;gap:2px}
+.direct .centerlabel .medium,.store-tip .medium{font-size:11px}
+.store-tip .medium{display:block;width:fit-content;margin:4px auto 0}
+.vertical .flow .medium{margin-top:2px;max-width:100%}
+.vertical .flow>span+span{max-width:calc(100% - 26px)}
+@media(max-width:810px){.vertical .flow .medium{padding:0 3px;font-size:9.5px}}
+@media(max-width:680px){.direct .centerlabel{height:43px}.paths{height:304px}.vertical .flow .medium{font-size:10px}}
+.nodehead.layout{gap:6px}
+.nodehead .gpus{font-weight:700;font-size:11px;background:#e7eff8;color:#203f60;
+ border-radius:4px;padding:2px 5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.nodehead.layout .space{white-space:nowrap}
+@media(min-width:681px) and (max-width:910px){
+ .nodehead.layout{gap:4px}
+ .nodehead.layout .tier svg{display:none}
+ .nodehead.layout .gpus{font-size:10px;padding-inline:3px;letter-spacing:-.15px}
+}
+@media(max-width:370px){
+ .nodehead.layout .tier svg{display:none}
+ .nodehead.layout .gpus{font-size:10px}
+}
+.map .handoff{grid-column:1/-1;grid-row:1;width:100%;display:grid;align-items:center;
+ grid-template-columns:minmax(48px,1fr) minmax(0,3fr) minmax(48px,1fr);gap:9px;
+ margin:0 0 9px;padding:8px 12px;background:#edf4fd;border:1px solid #cddff4;border-radius:10px;line-height:1.25}
+.handoff .end{font-size:14px;font-weight:650;color:#1d3e62}
+.handoff .end small{display:block;font-weight:500;font-size:11px;margin-top:2px}
+.handoff .summary{display:block;min-width:0}
+.handoff .captioned{display:flex;justify-content:center;flex-wrap:wrap;align-items:center;gap:4px 12px}
+.handoff .captioned b{font-size:15px;font-weight:750;letter-spacing:-.25px}
+.handoff .status{font-size:11px;display:block;font-weight:500;color:#405e7a}
+.handoff .status.warn{color:#964213;font-weight:650}
+.handoff .arrow{margin:1px auto}
+.handoff:after{inset:0;border-radius:9px}
+@media(max-width:680px){
+ .map .handoff{gap:2px;padding:8px 5px;margin:0}
+ .handoff .captioned{gap:3px;font-size:11px;flex-direction:column}
+ .handoff .captioned b{font-size:14px}
+ .handoff .status{font-size:10px}
+ .handoff .end{font-size:13px}
+}
+/* Dedicated Store-load view. SVG routes follow the card edges after
+   layout so label widths and occupancy changes never cover a tier. */
+.topology{--dram:#006f66;--ssd:#7441a5}
+.topology .panelhead{flex-wrap:wrap}
+.topology #selected{flex:1;min-width:0}
+#mode{margin-left:auto}
+#mode:not([hidden])+#quantity{margin-left:0}
+#mode button[aria-pressed=true]{background:#183c5c;color:white}
+.map.loads{position:relative;padding-left:36px;padding-right:36px}
+.map.loads .vertical{display:flex;align-items:center;min-height:59px;height:auto}
+.sourceRoute{width:100%;min-height:55px;display:flex;align-items:center;padding-left:54px;text-align:left;gap:4px 9px;flex-wrap:wrap;line-height:1.25}
+.sourceRoute:after{inset:3px 1px 3px 46px}
+.sourceRoute b{font-size:13px}
+.sourceRoute .medium{font-size:10px}
+.sourceRoute .sourceName{display:flex;justify-content:space-between;gap:6px;align-items:baseline}
+.sourceRoute .amount{display:block;line-height:1.5}
+.sourceRoute .sourcePct{font-weight:500}
+.sourceRoute.l2,.loadSummary .l2,.storeLines .l2{--accent:var(--dram)}
+.sourceRoute.l3,.loadSummary .l3,.storeLines .l3{--accent:var(--ssd)}
+.sourceRoute.blank,.sourceRoute.zero{color:#657a90}
+.storeLines.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.storeLines .target,.storeLines .tip{pointer-events:stroke}
+.storeLines .tip{pointer-events:visiblePainted}
+.storeLines .dim{opacity:.55}
+.loadSummary{display:flex;gap:5px 18px;flex-wrap:wrap;align-items:center;background:#f5f8fb;
+ padding:11px 18px;border-top:1px solid var(--line);font-size:12px;color:#445e76}
+.loadSummary b{color:var(--accent);font-size:13px}
+.loadSummary small{font-size:11px}
+.loadSummary .note{flex-basis:100%;font-size:11.5px}
+.sourceScope{line-height:1.5;text-align:center;padding:10px;font-size:11.5px;color:#445e76;margin-top:auto}
+@media(min-width:681px){
+ .loads.reverse .sourceRoute{padding-left:0;padding-right:54px;justify-content:flex-end}
+ .loads.reverse .sourceRoute:after{inset:3px 46px 3px 1px}
+ .loads .lane.reader .sourceRoute .amount{font-weight:700}
+}
+@media(min-width:681px) and (max-width:810px){
+ .map.loads{padding-left:30px;padding-right:30px;grid-template-columns:minmax(0,1fr) 147px minmax(0,1fr)}
+ .loads .nodehead.layout .gpus{font-size:9.5px;padding-inline:2px}
+ .loads .sourceRoute{font-size:11px}
+ .loads .sourceRoute b{font-size:12px}
+}
+@media(max-width:680px){
+ #mode:not([hidden]){order:1;margin-left:0}
+ #mode:not([hidden])+#quantity{margin-left:auto}
+ .map.loads{padding:10px 40px 14px 26px;grid-template-columns:minmax(0,1fr)}
+ .loads .lane.reader{order:0}
+ .loads .lane.supplier{order:1}
+ .loads .lane.supplier .sourceRoute{padding-left:0;padding-right:46px;justify-content:flex-end}
+ .loads .lane.supplier .sourceRoute:after{inset:3px 39px 3px 1px}
+ .loads .nodehead.layout .tier svg{display:none}
+ .loads .nodehead.layout .gpus{font-size:9px;padding-inline:2px;letter-spacing:-.1px}
+ .loads .nodehead.layout .name{font-size:14px}
+ .loads .nodehead.layout .space{font-size:10px}
+ .loads .nodehead.layout{gap:4px}
+ .loads .handoff{margin-left:-12px;width:calc(100% + 38px)}
+ .loads .sourceScope{display:none}
+ .loadSummary{padding:9px 12px;gap:6px 11px}
+}
+</style>
+<header class="topline">
+ <div class="wrap"><svg width="29" height="27" viewBox="0 0 30 28" aria-hidden="true"><path d="M2 17L15 24 28 17V21L15 28 2 21Z" fill="#2894be"/><path d="M2 10L15 17 28 10V14L15 21 2 14Z" fill="#49d3c0"/><path d="M2 7L15 0 28 7 15 14Z" fill="#87ead7"/></svg><span class="brand">UMBP</span><span class="pipe"></span><span class="tag">Offline replay</span><button class="guide right" data-guide><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="7"/><path d="M8 7v5M8 4v1.5"/></svg>Reading guide</button></div>
+</header>
+<main class="wrap">
+<div class="title">
+ <div>
+  <h1>KV traffic map</h1>
+  <p class="subtitle"><span id="origin" class="badge measured">UMBP capture</span><span id="sub"></span></p>
+  <p id="note"></p>
+ </div>
+ <div class="filters">
+  <select id="left" aria-label="Left instance"></select>
+  <span aria-hidden="true">⇄</span>
+  <select id="right" aria-label="Right instance"></select>
+ </div>
+</div>
+<div id="warning" role="status"></div>
+<section class="timeline panel" aria-label="Replay timeline">
+ <div class="controls">
+  <div class="stepper">
+   <button id="prev" aria-label="Previous interval">◀</button>
+   <button id="play">▶ Play</button>
+   <button id="next" aria-label="Next interval">▶</button>
+  </div>
+  <input type="range" id="scrub" aria-label="Scrub intervals" min="1" value="1">
+  <div class="range">
+   <label for="a">Bins</label><input id="a" type="number" min="1" step="1" value="1" aria-label="First interval">
+   <label for="b">to</label><input id="b" type="number" min="1" step="1" value="1" aria-label="Last interval">
+   <button id="all" aria-pressed="true">Whole run</button>
+  </div>
+ </div>
+ <div class="caption"><span id="window"></span><span id="coverage"></span></div>
+</section>
+<section id="metrics" class="metrics" aria-label="Requester totals"></section>
+<div class="main">
+ <section class="panel topology" aria-label="KV flow diagram">
+  <div class="panelhead">
+   <h2>Instance topology</h2><small id="selected"></small>
+   <div id="mode" class="segments" role="group" aria-label="Topology view" hidden>
+    <button data-mode="loads">Store loads</button><button data-mode="all">All traffic</button>
+   </div>
+   <div id="quantity" class="segments right" role="group" aria-label="Display units">
+    <button data-unit="rate" aria-pressed="true">Rate</button>
+    <button data-unit="volume" aria-pressed="false">Transfer volume</button>
+   </div>
+  </div>
+  <div id="map" class="map"></div>
+  <div class="loadSummary" id="loadSummary" hidden></div>
+  <div class="legend">
+   <span class="key read"><i class="swatch"></i><span id="readKey">Load</span></span>
+   <span class="key write"><i class="swatch"></i><span id="writeKey">Offload</span></span>
+   <span class="key used"><i class="swatch"></i>Cached HBM · Used DRAM / SSD</span>
+   <span class="scale"><i class="sample" aria-hidden="true"></i><span id="scaleMax"></span><i class="spacer" aria-hidden="true"></i>Zero<i class="broken spacer" aria-hidden="true"></i>— Unavailable</span>
+<span class="right" id="outside">Store arrows cover DRAM or SSD · P/D handoff outside UMBP</span>
+  </div>
+ </section>
+ <aside id="inspector" class="panel inspector" tabindex="-1" aria-label="Selected flow detail"></aside>
+</div>
+<div class="footer"><span id="foot"></span><button data-guide class="right">Data &amp; definitions</button></div>
+</main>
+<dialog id="guide" aria-labelledby="guide-title">
+<header><h2 id="guide-title">Reading guide</h2><button class="right" id="close">Close</button></header>
+<div class="guidebody">
+<p>Choose any two recorded instances. Select a tier or arrow to inspect its source and time window. Arrowheads follow payload direction. Each requester observes its own transfers. Traffic in opposite directions may share a link. These counters cannot reveal link saturation or interference.</p>
+<p>The MoRI-IO P/D path is independent of UMBP peer fetch. Only direct FABRIC telemetry from the selected prefill to decode pair is eligible. Each displayed interval needs every configured sender and receiver. Missing intervals contribute neither time nor payload. A dash means unavailable. Observed zero completed bytes is distinct from an absent measurement.</p>
+<p>Connectivity labels describe the supplied deployment evidence for a path family. Select an arrow for details. Unknown means that no evidence was supplied. Transfer counters alone cannot identify the medium, which can include several physical links or copy engines.</p>
+<p>Diagonal arrows connect each L1 directly to the opposite Store port at the L2 edge. The port covers both DRAM and SSD. Lines cross without joining. Select a path or its destination label to bring it to the front.</p>
+<p>Store loads connects each serving tier to the only requester verified for the full recording. Teal means DRAM and purple means SSD. Each arrow reports bytes resolved at that backend for all clients. Delivery may complete later. Requester counters confirm only the serving node. The four source arrows use one independent width scale. Select an arrow for the exact scope and rates.</p>
+<p>All traffic shows combined Store paths, writes and internal movements. Teal and purple indicate load and offload directions. Select a Store load or tier to inspect that server’s DRAM and SSD composition. When there is no verified single reader, only this view is available.</p>
+<p>Each diagram uses its own linear arrow scale in each selected window. Positive widths run from 2 to 12 pixels in proportion to the displayed rate or volume. A thin gray arrow marks measured zero. A dashed arrow marks an unavailable measurement. Widths rescale on selection, so compare exact labels across windows.</p>
+<h3>Replay</h3>
+<p>Select an inclusive range of bins, step or scrub to one bin, or play one bin every 0.8 seconds. The whole-run view aggregates all observed intervals. Dates and nominal bin boundaries use UTC. Multi-host alignment assumes synchronized UTC clocks. The inspector gives the reporting host’s actual bounds and elapsed time. First and last intervals can be partial.</p>
+<p>Rates divide observed bytes or slots by the sum of actual monotonic sample durations for that reporting instance. A gap contributes neither bytes nor seconds. Empty bins stay empty. We never interpolate or stretch counters across gaps. A stop marker is unavailable if the writer was interrupted. A missing or unconfigured endpoint shows a dash. Zero means no recorded activity on a measured path.</p>
+<h3>L1 pools</h3>
+<p>Served to a peer is the selected opposite requester's completed L1 copy payload. A missing peer capture or mapping makes this field unavailable. That same payload appears on the peer arrow. P/D handoff and HBM occupancy are outside these transfer counters.</p>
+<p>Cached HBM uses the latest L1 cache-list count at or before the selected UTC end for each rank. It includes LRU and kept entries and excludes engine KV in use. These cache snapshots can arrive at different times. The total requires coverage of all ranks. The displayed age uses the oldest reading. Readings older than 90 seconds are marked stale. Vacancy can include unsettled slots, so these counts cannot determine active KV.</p>
+<p>The L1 card counts Store slots successfully installed and logical writeback acknowledgements, including duplicate and pending writes.</p>
+<h3>Requester payload</h3>
+<p>The four summary numbers cover all ranged Store endpoints for each selected requester, including unassigned routes. Local arrows cover ranged traffic to the instance’s own Store, whether served by DRAM or SSD. Remote arrows use configured aliases. The inspector lists any unassigned traffic. Peer L1 reads bypass Store. Local pool copies, peer payload, logical writeback acknowledgements and Store transfers are separate, overlapping views.</p>
+<h3>Backing Store</h3>
+<p>L2 and L3 bars show occupied space against verified capacity, in GiB. Each is the latest available Store reading at or before the selected UTC end time. The age is relative to that end. Values older than 90 seconds are marked stale. Reported readings can be rounded. An absent reading is unavailable. Transfer volume is cumulative payload in the selected window and cannot determine occupancy.</p>
+<p>Tier load counts bytes resolved by a backend for all clients. Commit volume includes internal moves. Busy retries and failures are separate. Tier movement arrows report actual writes, even if a target is later discarded. Never add these movements or backend counters to requester bytes.</p>
+<p>A tier with no events anywhere in the capture is unverified. No capacity or wire utilization is inferred. The native capture cannot see engine-only cache hits, token-weighted prefix hit, recomputation, P/D handoff, EP, TTFT or ITL. No synthetic data are substituted.</p>
+</div>
+</dialog>
+<script>
+'use strict';
+const data = /*__UMBP_FLOW__*/;
+const $ = id => document.getElementById(id);
+const dash = '—';
+const names = ['','HBM','DRAM','SSD'];
+const icons=[
+  '',
+  'M5 5h10v10H5zM8 8h4v4H8zM7 2v3m3-3v3m3-3v3M7 15v3m3-3v3m3-3v3M2 7h3m-3 3h3m-3 3h3M15 7h3m-3 3h3m-3 3h3',
+  'M2 4h16v10H2zM5 7v4M8 7v4m4-4v4m3-4v4M5 14v2m3-2v2m4-2v2m3-2v2',
+  'M2 11l2-7h12l2 7v5H2zM2 11h16M5 13.5h2m6 0h2'
+];
+const icon=t=>'<svg aria-hidden="true" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"><path d="'+icons[t]+'"/></svg>';
+const st = {a:0,b:data.count-1,unit:'rate',selected:'p1'};
+const rate = () => st.unit === 'rate';
+const n = (x,d=0) => x == null ? dash : x.toLocaleString('en-US',{maximumFractionDigits:d});
+const counted = (v,h) => v == null ? dash : n(rate()?v/h.sec:v,rate()?2:0);
+const fmt = (x,d=2) => x>0 && x<.01 ? '<0.01' : n(x,d);
+const byteBase=x=>x>=2**30?3:x>=2**20?2:x>=1024?1:0;
+const byteUnit=i=>['B','KiB','MiB','GiB'][i]+(rate()?'/s':'');
+const amount=(value,h)=>rate()?value/h.sec:value;
+const bytes = (value,h,withUnit=true) => {
+ if (value == null || !h.sec) return dash;
+ const x=amount(value,h), i=byteBase(x);
+ const q=fmt(x/1024**i), u=byteUnit(i);
+ return withUnit?q+' '+u:q+'<em>'+u+'</em>';
+};
+const stamp = (t,date=false) => {
+ const time=new Date(t/1000).toISOString().slice(0,23).replace('T',' ');
+ return date?time:time.slice(11);
+};
+const bounds = (s,e,full=false) => stamp(s,full)+' – '+stamp(e,Math.floor(e/864e8)!==Math.floor(s/864e8))+' UTC';
+const heading = h => !h ? 'Unavailable' : h.role === 'decode' ? 'Decode' : h.role === 'prefill' ? 'Prefill' : 'Remote only';
+const ident = h => h ? h.id : dash;
+const labels = new Map();
+for (const h of data.hosts) {
+ h.seen = new Set();
+ h.others = new Set();
+ for (const frame of h.frames) {
+  if (!frame) continue;
+  for(const [event,endpoint] of frame[4]) {
+   h.seen.add(event);
+   if(endpoint==='other') h.others.add(event);
+  }
+ }
+ labels.set(h.id,h);
+}
+// Keep a known alias selectable even if only the requester was captured.
+for (const id of data.missing) labels.set(id,{id,role:null,frames:[],begin:0});
+const hosts = [...labels.values()];
+const left = hosts.find(h=>h.role==='prefill') || hosts[0];
+const right = hosts.find(h=>h!==left&&h.role==='decode') || hosts.find(h=>h!==left);
+for(const id of ['left','right']){
+ for(const h of hosts) $(id).add(new Option(heading(h)+' · '+h.id,h.id));
+ $(id).disabled=hosts.length<=1;
+}
+$('left').value=left.id;
+if(right) $('right').value=right.id;
+else $('right').replaceChildren(new Option('No capture',''));
+function aggregate(host) {
+ return aggregateBins(host,null);
+}
+function aggregateBins(host,other) {
+ const out={host,id:ident(host),sec:0,bins:0,partial:0,totals:new Map(),from:null,to:null};
+ if(!host) return out;
+ const end=Math.min(st.b-host.begin,host.frames.length-1);
+ for(let i=Math.max(0,st.a-host.begin);i<=end;i++){
+  const f=host.frames[i];
+  if(!f||(other&&!other.frames[i+host.begin-other.begin])) continue;
+  if(out.from==null) out.from=f[0];
+  out.to=f[1]; out.sec+=f[2]/1e6; out.bins++; if(f[3]) out.partial++;
+  for(const [event,alias,...v] of f[4]){
+   const key=event+'/'+alias;
+   const row=out.totals.get(key) || [0,0,0,0,0];
+   for(let j=0;j<5;j++) row[j]+=v[j];
+   out.totals.set(key,row);
+  }
+ }
+ return out;
+}
+const zero=[0,0,0,0,0];
+function counter(h,event,alias=h.id){
+ if(!h.sec) return null;
+ if(alias==='*'){
+  const values=zero.slice();
+  for(const [k,v] of h.totals) if(k.startsWith(event+'/')) v.forEach((x,i)=>values[i]+=x);
+  return values;
+ }
+ if(alias!==h.id && alias!=='other'){
+  const known=event==='peer_copy'?h.host.peers:h.host.nodes;
+  if(!known.includes(alias)) return null;
+ }
+ return h.totals.get(event+'/'+alias)||zero;
+}
+function tierKnown(h,t){
+ if(!h.sec) return false;
+ if(t===1) return true;
+ const prefix=t===2?'dram_':'ssd_';
+ return [...h.host.seen].some(k=>k.startsWith(prefix)||k==='demote'||k==='promote');
+}
+function nodeData(h,t) {
+ const part=t===2?'dram':'ssd';
+ const known=tierKnown(h,t);
+ const get=e=>known?counter(h,e):null;
+ const load=get(t===1?'load':part+'_resolve');
+ const write=t===1?(known?[get('ahead')[0]+get('eviction')[0]]:null):get(part+'_commit');
+ return {h,t,known,load,write,evict:get(part+'_evict')};
+}
+let selected = new Map();
+function attrs(id,details) {
+ selected.set(id,details);
+ return 'data-id="'+id+'" aria-pressed="'+(st.selected===id)+'"';
+}
+// Occupancy is a point-in-time Store reading, independent of transfer counters.
+const cursorEnd=()=>data.start+data.period*(st.b+1);
+function atCursor(samples){
+ if(!Array.isArray(samples)) return null;
+ let lo=0,hi=samples.length;
+ const end=cursorEnd();
+ while(lo<hi){
+  const m=(lo+hi)>>>1;
+  if(samples[m][0]<=end) lo=m+1;
+  else hi=m;
+ }
+ return lo?samples[lo-1]:null;
+}
+function reading(at,used,total){
+ const age=(cursorEnd()-at)/1e6;
+ return {at,used,total,age,stale:age>90,percent:used*100/total};
+}
+function occupancy(h,t){
+ const sample=atCursor(h.host?.resident?.[names[t]]);
+ return sample?reading(...sample):null;
+}
+function cachedHbm(h){
+ const ranks=h.host?.hbm;
+ if(!ranks?.length) return null;
+ const details=ranks.map(r=>{
+  const sample=atCursor(r.samples);
+  const total=r.slots*r.slot_bytes;
+  if(!sample) return {...r,total,observed:null};
+  const [at,cached,vacant]=sample;
+  return {...r,cached,vacant,total,observed:reading(at,cached*r.slot_bytes,total)};
+ });
+ const seen=details.filter(r=>r.observed);
+ const total=details.reduce((sum,r)=>sum+r.total,0);
+ const used=seen.reduce((sum,r)=>sum+r.observed.used,0);
+ const observed=seen.length===details.length?
+  reading(Math.min(...seen.map(r=>r.observed.at)),used,total):null;
+ return {details,total,observed,coverage:seen.length+'/'+details.length+' ranks'};
+}
+const gib=v=>fmt(v/2**30,2);
+function occupiedBar(o,hbm){
+ const cached=hbm!==undefined;
+ const label=cached?'Cached':'Used';
+ if(!o) {
+  const note=hbm?'Cached — / '+gib(hbm.total)+' GiB · '+hbm.coverage:label+' / capacity unavailable';
+  return '<span class="occupancy">'+note+'</span><span class="gauge none"></span>';
+ }
+ const when=(cached?'Oldest rank reading · ':'')+stamp(o.at,true)+' UTC';
+ return '<span title="'+when+'" class="occupancy'+(o.stale?' stale':'')+'">'+label+' <b>'+
+  gib(o.used)+' / '+gib(o.total)+' GiB</b> · '+fmt(o.percent,1)+'%'+
+  '<span class="age">'+(o.stale?'Stale · ':'')+(cached&&hbm.details.length>1?'Oldest ':'')+n(Math.floor(o.age))+'s old</span></span>'+
+  '<span class="gauge"><span style="width:'+Math.min(100,o.percent)+'%"></span></span>';
+}
+function servedLabel(d){
+ return d.peer.host?'Served to '+d.peer.id:'Peer service';
+}
+function servedCard(d){
+ return '<span class="served"><span>'+servedLabel(d)+'</span><b>'+bytes(d.served,d.peer)+'</b></span>';
+}
+function node(key,h,t,peer) {
+ const d=nodeData(h,t);
+ if(t===1){
+  d.hbm=cachedHbm(h);
+  d.peer=peer;
+  d.served=counter(peer,'peer_copy',h.id)?.[1];
+ }
+ const scale=t!==1&&d.known?byteBase(amount(Math.max(d.load[1],d.write[1]),h)):0;
+ const layout=t===1&&h.host?.layout;
+ const unit=t===1?(layout?'':'Logical · ')+(rate()?'slots/s':'slots'):byteUnit(scale);
+ const describe=v=>t===1?counted(v?.[0],h):v?fmt(amount(v[1],h)/1024**scale):dash;
+ const value=(name,v)=>'<span><small>'+name+'</small><strong class="'+(v===dash?'na':'')+'">'+v+'</strong></span>';
+ return '<button class="node t'+t+'" '+attrs(key+t,d)+' aria-label="'+h.id+' L'+t+' '+names[t]+' details">'+
+  '<span class="nodehead'+(layout?' layout':'')+'"><span class="tier">'+icon(t)+'L'+t+'</span><b class="name">'+names[t]+'</b>'+
+  (layout?'<span class="gpus"></span>':'')+
+  '<span class="space">'+(d.known?unit:t===1?(layout?'Gap':'No samples'):'No traffic samples')+'</span></span>'+
+  (t===1?occupiedBar(d.hbm?.observed,d.hbm):occupiedBar(occupancy(h,t)))+
+  '<span class="values">'+
+  value(t===1?'Store load':'Resolved',describe(d.load))+value(t===1?'Write ack':'Committed',describe(d.write))+
+  '</span>'+(t===1?servedCard(d):'')+'</button>';
+}
+// Compare all visible directions on one linear scale. Convert bytes using
+// the reporting host's monotonic duration before comparing rates.
+function drawWidths(measure,format){
+ const items=[...$('map').querySelectorAll('button.flow')].map(el=>[el,measure(el.dataset.id)]);
+ const peakOf=group=>Math.max(0,...items.filter(([el])=>el.hasAttribute('data-source')===group).map(([,x])=>x??0));
+ const peak=peakOf(false), sources=peakOf(true);
+ for(const [el,x] of items){
+  el.classList.toggle('zero',x===0);
+  el.classList.toggle('blank',x==null);
+  const width=x>0 ? 2+10*x/(el.hasAttribute('data-source')?sources:peak) : 1;
+  el.style.setProperty('--stroke',width.toFixed(3)+'px');
+ }
+ $('scaleMax').textContent=$('map').classList.contains('loads')?
+  'Peak widths · Store '+(sources?format(sources):dash)+' · Peer / P/D '+(peak?format(peak):dash):
+  peak?'Arrow width · up to '+format(peak)+' in this window':
+  items.some(([,x])=>x!=null)?'No payload on these paths':'No observed paths';
+}
+function arrow(vertical,reverse){
+ return '<span aria-hidden="true" class="arrow '+(vertical?'vertical-track':'horizontal')+(reverse?' reverse':'')+'"></span>';
+}
+// Medium annotations describe operator-verified or configured paths.
+const mediumTag=family=>'<span class="medium" data-medium="'+family+'"></span>';
+function mediaFor(family){
+ const m=data.media?.[family];
+ if(typeof m?.label==='string'&&m.label.trim()&&typeof m.detail==='string'&&m.detail.trim()) return m;
+ return {label:'Link unknown',detail:'The report contains no transport evidence for this path.',unknown:true};
+}
+function layoutName(layout){
+ return n(layout.gpus)+' GPU'+(layout.gpus===1?'':'s')+' · '+layout.parallelism;
+}
+function labelMedia(){
+ for(const el of $('map').querySelectorAll('.gpus')){
+  const d=selected.get(el.closest('[data-id]').dataset.id);
+  const label=layoutName(d.h.host.layout);
+  el.textContent=el.title=label;
+ }
+ for(const el of $('map').querySelectorAll('[data-medium]')){
+  const m=mediaFor(el.dataset.medium);
+  el.textContent=m.label;
+  el.title=m.label+' · '+m.detail;
+  el.classList.toggle('unknown',!!m.unknown);
+ }
+ for(const el of $('map').querySelectorAll('.flow[data-id]')){
+  const d=selected.get(el.dataset.id);
+  if(d.event==='mori_io') continue;
+  el.setAttribute('aria-label',el.getAttribute('aria-label')+' · '+mediaFor(d.family).label);
+ }
+}
+function route(id,h,event,alias,src,dst,title,style,hint,layout) {
+ const internal=event==='promote'||event==='demote';
+ const v=internal&&(!tierKnown(h,2)||!tierKnown(h,3))?null:counter(h,event,alias);
+ const q=bytes(v?.[1],h);
+ const dir=src+' → '+dst;
+ const label=title+' · '+dir;
+ const family=internal?'tier':event==='peer_copy'?'peer':layout==='remote'?'remote':'local';
+ const tag=attrs(id,{h,event,alias,v,src,dst,title,style,hint,family});
+ const start='<button class="flow '+style+' '+layout+(v?'':' blank')+'" '+tag+' aria-label="'+label+' '+q+'" title="'+label+'">';
+ if(layout==='up'||layout==='down') return start+arrow(true,layout==='up')+'<span><small>'+title+'</small><b>'+q+'</b>'+mediumTag(family)+'</span></button>';
+ if(layout==='remote') return start+'<span>'+dir+'</span><b>'+q+'</b></button>';
+ return start+'<span>'+title+' <b>'+q+'</b></span>'+arrow(false,layout==='in')+'</button>';
+}
+const readHint='Confirmed ranged payload at the requester. Remote whole-object fills can include bytes outside the requested view.';
+const writeHint='Ranged payload acknowledged as written. Already-present and in-flight objects add no payload.';
+const moveHint='An internal tier transition wrote these bytes. Its target commit may also appear on the tier card.';
+const peerHint='Completed direct L1 fetches at the requester. Store I/O and P/D handoff are excluded. Zero peer fetches can coexist with active P/D handoffs.';
+function lane(key,h,peer,reader){
+ const x=h.id, l1=x+' L1', store=x+' Store', dram=x+' DRAM', ssd=x+' SSD';
+ const role=heading(h.host);
+ const kind=reader?(reader===h.id?' reader':' supplier'):'';
+ const head='<div class="lane '+key+kind+'"><div class="role '+(role==='Decode'?'d':'p')+'">'+
+  '<span class="mark">'+(h.host?role[0]:dash)+'</span><h2>'+role+'</h2><span class="loc '+(!h.sec?'gap':'')+'" title="'+x+'">'+x+(!h.sec?' · gap':'')+'</span></div>'+
+  node(key,h,1,peer);
+ if(reader) return head+sourceRoute(h,key,2,reader)+node(key,h,2)+sourceRoute(h,key,3,reader)+node(key,h,3)+'</div>';
+ return head+'<div class="vertical">'+
+  route(key+'r',h,'store_read',x,store,l1,'Store load','read','Local DRAM or SSD. '+readHint,'up')+
+  route(key+'w',h,'store_write',x,l1,store,'Store write','write','Local DRAM or SSD. '+writeHint,'down')+'</div>'+
+  node(key,h,2)+'<div class="vertical">'+
+  route(key+'u',h,'promote',x,ssd,dram,'Promotion','read',moveHint,'up')+
+  route(key+'m',h,'demote',x,dram,ssd,'Demotion','write',moveHint,'down')+'</div>'+
+  node(key,h,3)+'</div>';
+}
+// The Store port is shared by both tiers. No remote-tier attribution is available.
+function drawRoutes(highlight=st.selected){
+ if($('tierPaths')) return drawTierPaths(highlight);
+ const svg=$('routes');
+ const paths=['prx','pwx','drx','dwx'];
+ const focus=paths.includes(highlight);
+ const strand=id=>{
+  const button=$('map').querySelector('[data-id="'+id+'"]');
+  const load=id==='prx'||id==='drx';
+  const flip=id==='drx'||id==='dwx';
+  const muted=button.classList.contains('blank')?' blank':button.classList.contains('zero')?' zero':'';
+  const size=parseFloat(button.style.getPropertyValue('--stroke'));
+  const head=size/2+4;
+  const transform=flip?'translate(200 0) scale(-1 1)':'';
+  // Separate parallel lanes run in opposite directions. Leave a light
+  // clearance at crossings so that no intersection reads as a junction.
+  const line=load?'M9 0 H26 Q36 0 46 10 L154 98 Q164 108 174 108 H200':
+                  'M0 32 H26 Q36 32 46 42 L154 130 Q164 140 174 140 H191';
+  const tip=load?'M0 0 L10 '+head+' V-'+head+' Z':'M200 140 L190 '+(140-head)+' V'+(140+head)+' Z';
+  const shape='<path vector-effect="non-scaling-stroke" fill="none" d="'+line+'"';
+  return '<g data-wire="'+id+'" class="'+(load?'read':'write')+muted+(focus?(highlight===id?' lit':' dim'):'')+
+   '" color="var(--accent)" transform="'+transform+'"><title>'+button.title+'</title>'+
+   shape+' class="clearance" stroke-width="'+(size+5)+'"/>'+
+   shape+' class="line" stroke-width="'+size+'"/><path class="tip" d="'+tip+'"/>'+
+   shape+' class="target"/></g>';
+ };
+ const order=paths.filter(id=>id!==highlight);
+ if(focus) order.push(highlight);
+ svg.innerHTML=order.map(strand).join('');
+}
+// Only direct, interval-based MoRI-IO counters are eligible. The
+// independent PP sender clocks govern rates. Never sum sender durations.
+function ioWindow(log) {
+ const lo=data.start+st.a*data.period, hi=cursorEnd();
+ const windows=new Map();
+ for(const [start,end,rank,dt,rows] of log.frames){
+  if(start<lo||end>hi) continue;
+  if(!windows.has(start)) windows.set(start,new Map());
+  windows.get(start).set(rank,{dt,rows});
+ }
+ const senders=new Map(log.senders.map(rank=>[rank,{rank,elapsed:0,bytes:0}]));
+ const receivers=new Map(log.receivers.map(rank=>[rank,{rank,bytes:0}]));
+ const o={bins:0,first:null,last:null,span:(hi-lo)/1e6,senders,receivers,
+  batches:0,bytes:0,failed:0,pending:0,submitted:0,issued:0,unknown:0};
+ for(const [at,parts] of windows){
+  if(!log.senders.every(rank=>parts.has(rank)&&parts.get(rank).rows.length===receivers.size)) continue;
+  const latest=o.last==null||at+log.period_us>o.last;
+  if(latest){o.last=at+log.period_us;o.pending=0}
+  o.first=o.first==null?at:Math.min(o.first,at);
+  o.bins++;
+  for(const [rank,{dt,rows}] of parts){
+   const sender=senders.get(rank);
+   sender.elapsed+=dt;
+   for(const [dp,completed,payload,failed,pending,submitted,issued,unknown] of rows){
+    sender.bytes+=payload;
+    receivers.get(dp).bytes+=payload;
+    o.bytes+=payload;o.batches+=completed;o.failed+=failed;o.unknown+=unknown;
+    o.submitted+=submitted;o.issued+=issued;
+    if(latest) o.pending+=pending;
+   }
+  }
+ }
+ o.seconds=o.bins*log.period_us/1e6;
+ o.rate=o.bins?[...senders.values()].reduce((acc,r)=>acc+r.bytes/(r.elapsed/1e6),0):null;
+ o.partial=o.seconds<o.span;
+ return o;
+}
+function ioPath(a,b){
+ const log=data.mori_io;
+ const reverse=(b.host?.role==='prefill'&&a.host?.role==='decode')||
+  (log?.source===b.id&&log?.destination===a.id);
+ const p=reverse?b:a, d=reverse?a:b;
+ const match=log?.schema===1&&log.provider==='mori.io.fabric'&&log.run===data.run&&
+  log.source===p.id&&log.destination===d.id;
+ if(!match&&(p.host?.role!=='prefill'||d.host?.role!=='decode')) return '';
+ const o=match?ioWindow(log):null;
+ const measure=o?.bins?(rate()?o.rate:o.bytes):null;
+ const amount=measure==null?'Unavailable':bytes(measure,{sec:1});
+ const title='MoRI-IO P/D';
+ const status=!match?'No direct telemetry for this pair':!o.bins?'No complete sender interval in selection':
+  n(o.seconds,6)+' / '+n(o.span,6)+' s covered'+(o.partial?' · Partial':'')+
+  (o.failed||o.unknown?' · Check outcomes':'');
+ const label=title+' · '+p.id+' → '+d.id+' · '+amount+' · '+status;
+ const end=id=>'<span class="end">'+id+'<small>'+(id===p.id?'Prefill':'Decode')+'</small></span>';
+ const info={event:'mori_io',o,measure,src:p.id,dst:d.id};
+ return '<button class="handoff flow hand" '+attrs('mori_io',info)+' aria-label="'+label+'" title="'+label+'">'+
+  end(a.id)+'<span class="summary"><span class="captioned">'+title+'<b>'+amount+'</b></span>'+
+  arrow(false,reverse)+'<span class="status'+(o&&(o.partial||o.failed||o.unknown)?' warn':'')+'">'+status+
+  '</span></span>'+end(b.id)+'</button>';
+}
+function middle(a,b,reader){
+ const x=a.id, y=b.id;
+ const ports=t=>'<div class="endpoints"><span>'+x+' '+t+'</span><span>'+y+' '+t+'</span></div>';
+ const top='<div class="center direct"><div class="centerlabel">Peer L1 fetch'+mediumTag('peer')+'</div>'+ports('L1')+'<div class="cross">'+
+  route('dpeer',b,'peer_copy',x,x+' L1',y+' L1',x+' → '+y,'read',peerHint,'out')+
+  route('ppeer',a,'peer_copy',y,y+' L1',x+' L1',y+' → '+x,'read',peerHint,'in')+
+  '</div>';
+ if(reader) return top+'<div class="sourceScope">Resolved by tier<br>Reader · '+reader+'</div></div>';
+ return top+'<div class="paths"><svg class="wires" id="routes" viewBox="0 0 200 140" preserveAspectRatio="none" aria-hidden="true"></svg>'+
+  route('prx',a,'store_read',y,y+' Store',x+' L1','Remote load','read',readHint,'remote')+
+  route('drx',b,'store_read',x,x+' Store',y+' L1','Remote load','read',readHint,'remote')+
+  route('pwx',a,'store_write',y,x+' L1',y+' Store','Remote offload','write',writeHint,'remote')+
+  route('dwx',b,'store_write',x,y+' L1',x+' Store','Remote offload','write',writeHint,'remote')+
+  '<div class="store-tip">Remote Store · DRAM or SSD'+mediumTag('remote')+'</div></div>'+ports('Store')+'</div>';
+}
+// A requester observes its serving node, never the backend tier. Keep
+// the two denominators separate. Tier movement and occupancy are excluded.
+function tierSources(h){
+ const read=event=>h.sec&&h.host.seen.has(event)?counter(h,event)[1]:null;
+ const bytes=[read('dram_resolve'),read('ssd_resolve')];
+ return {h,bytes,values:bytes.map(x=>x==null?null:amount(x,h))};
+}
+function sharedSources(a,b,span){
+ if(!a.host||!b.host||!a.sec||!b.sec) return null;
+ const left=tierSources(b.bins===span?a:aggregateBins(a.host,b.host));
+ const right=tierSources(a.bins===span?b:aggregateBins(b.host,a.host));
+ const sum=key=>left[key].map((value,i)=>value==null||right[key][i]==null?null:value+right[key][i]);
+ return {h:left.h,other:right.h,bytes:sum('bytes'),values:sum('values')};
+}
+let requestedView='loads';
+function readerFor(a,b){
+ const id=data.store_reader;
+ if(!id||data.hosts.length!==2||data.missing.length||!a.host||!b.host||a.id===b.id) return null;
+ if(id!==a.id&&id!==b.id) return null;
+ // The annotation applies to the full capture. Do not require read and
+ // resolution bytes to match inside a short selection.
+ const other=id===a.id?b:a;
+ return other.host.seen?.has('store_read')?null:id;
+}
+const total=s=>s&&s.bytes.every(x=>x!=null)?s.bytes[0]+s.bytes[1]:null;
+const portion=(s,i)=>total(s)?fmt(s.bytes[i]*100/total(s),1)+'%':dash;
+function sourceRoute(h,key,t,reader){
+ const i=t-2, id=key+'s'+t, s=tierSources(h);
+ const name=names[t], family=reader===h.id?'local':'remote';
+ const v=s.bytes[i]==null?null:counter(h,i?'ssd_resolve':'dram_resolve');
+ const value=bytes(v?.[1],h);
+ const info={event:'source',h,src:h.id+' L'+t+' '+name,dst:reader+' L1',reader,v,family,
+  title:name+' resolution',sourceTier:t,key};
+ const desc=info.src+' → '+info.dst+' · resolved '+value+' · '+portion(s,i);
+ return '<div class="vertical"><button data-source="'+key+t+'" class="flow sourceRoute l'+t+'" '+
+  attrs(id,info)+' title="'+desc+'" aria-label="'+desc+'"><span><span class="sourceName">'+
+  name+' <span class="sourcePct">'+portion(s,i)+'</span></span><b class="amount">'+value+
+  '</b></span>'+mediumTag(family)+'</button></div>';
+}
+function readerPayload(d){
+ const reader=aggregate(labels.get(d.reader));
+ return bytes(counter(reader,'store_read',d.h.id)?.[1],reader);
+}
+function sourceDetails(h){
+ const s=tierSources(h);
+ const fields=['DRAM','SSD'].map((name,i)=>item(name+' · '+portion(s,i),bytes(s.bytes[i],h))).join('');
+ return part('Store sources · '+h.id,fields+
+  item('Resolved total',bytes(total(s),h))+
+  '<p>All clients of this server. Shares use successfully resolved bytes. They require both tier counters and a positive total. Resolution can precede delivery. Requester transfers identify the serving node only.</p>');
+}
+function sourceSummary(a,b,reader,span){
+ $('loadSummary').hidden=!reader;
+ if(!reader) return;
+ const pair=sharedSources(a,b,span), combined=total(pair);
+ const counts=(pair?.h.bins||0)+'/'+span+(span===1?' shared bin':' shared bins');
+ const values=combined?['DRAM','SSD'].map((name,i)=>
+   '<b class="l'+(i+2)+'">'+name+' '+portion(pair,i)+' · '+bytes(pair.values[i],{sec:1})+'</b>').join(''):
+   '<small>'+(combined===0?'No resolved bytes':'Incomplete tier coverage')+'</small>';
+ $('loadSummary').innerHTML='<strong>Both Stores</strong>'+values+'<small>'+counts+'</small>'+
+  '<span class="note">Resolved for all clients · '+reader+' is the only verified reader. Delivery may complete in a different interval.</span>';
+}
+function drawTierPaths(highlight=st.selected){
+ const svg=$('tierPaths'), map=$('map'), rect=map.getBoundingClientRect();
+ if(!svg||!rect.width) return;
+ const mobile=matchMedia('(max-width:680px)').matches;
+ const mirrored=!mobile&&map.classList.contains('reverse');
+ const box=el=>{
+  const r=el.getBoundingClientRect();
+  return {l:mirrored?rect.right-r.right:r.left-rect.left,
+   r:mirrored?rect.right-r.left:r.right-rect.left,t:r.top-rect.top,b:r.bottom-rect.top};
+ };
+ const target=box(map.querySelector('.reader .t1'));
+ const ids=['ps2','ps3','ds2','ds3'];
+ const focus=ids.includes(highlight);
+ const path=id=>{
+  const d=selected.get(id), local=d.h.id===d.reader, ssd=d.sourceTier===3;
+  const button=map.querySelector('[data-id="'+id+'"]');
+  const tier=box(map.querySelector('[data-id="'+button.dataset.source+'"]'));
+  const size=parseFloat(button.style.getPropertyValue('--stroke')), head=size/2+4;
+  const y=tier.t-29;
+  let line,tip;
+  const x=mobile&&!local?tier.r-27:tier.l+28;
+  if(local&&!ssd){
+   line='M'+x+' '+tier.t+' V'+(target.b+9);
+   tip='M'+x+' '+target.b+' l-'+head+' 10 h'+(head*2)+' Z';
+  }else if(local){
+   const rail=tier.l-(mobile?15:19), end=target.b-30;
+   tip='M'+target.l+' '+end+' l-10 -'+head+' v'+(head*2)+' Z';
+   line='M'+x+' '+tier.t+' V'+(y+9)+' q0 -9 -9 -9 H'+(rail+7)+' q-7 0 -7 -7 V'+(end+6)+' q0 -6 6 -6 H'+(target.l-9);
+  }else if(mobile){
+   const rail=tier.r+(ssd?31:14), end=target.b-(ssd?70:31);
+   line='M'+x+' '+tier.t+' V'+(y+8)+' q0 -8 8 -8 H'+(rail-6)+' q6 0 6 -6 V'+(end+5)+' q0 -5 -5 -5 H'+(target.r+9);
+   tip='M'+target.r+' '+end+' l10 -'+head+' v'+(head*2)+' Z';
+  }else{
+   const end=target.b-(ssd?24:67);
+   const a=target.r+25,b=tier.l-24;
+   line='M'+x+' '+tier.t+' V'+(y+10)+' q0 -10 -10 -10 H'+(b+12)+
+    ' Q'+b+' '+y+' '+(b-10)+' '+(y-11)+' L'+(a+10)+' '+(end+11)+
+    ' Q'+a+' '+end+' '+(a-12)+' '+end+' H'+(target.r+9);
+   tip='M'+target.r+' '+end+' l10 -'+head+' v'+(head*2)+' Z';
+  }
+  const state=button.classList.contains('blank')?' blank':button.classList.contains('zero')?' zero':'';
+  const shape='<path fill="none" d="'+line+'"';
+  return '<g data-wire="'+id+'" class="l'+d.sourceTier+state+(focus?(id===highlight?' lit':' dim'):'')+
+   '" color="var(--accent)"><title>'+button.title+'</title>'+
+   shape+' class="clearance" stroke-width="'+(size+4)+'"/>'+shape+' class="line" stroke-width="'+size+'"/>'+
+   '<path class="tip" d="'+tip+'"/>'+shape+' class="target"/></g>';
+ };
+ const mirror=mirrored?'translate('+rect.width+' 0) scale(-1 1)':'';
+ svg.innerHTML='<g transform="'+mirror+'">'+ids.map(path).join('')+'</g>';
+}
+new ResizeObserver(()=>{if($('tierPaths')) drawTierPaths()}).observe($('map'));
+function metrics(h){
+ const metric=(event,title,style)=>'<div class="metric"><label>'+h.id+' · '+title+'</label>'+
+  '<strong class="'+style+'">'+bytes(counter(h,event,'*')?.[1],h,false)+'</strong></div>';
+ return metric('store_read','All Store loads','read')+metric('store_write','All Store offloads','write');
+}
+const part=(title,body,note='')=>'<section class="part"><h3>'+title+'<small>'+note+'</small></h3>'+body+'</section>';
+const item=(label,value,style='')=>'<div class="item '+style+'"><span>'+label+'</span><b>'+value+'</b></div>';
+const about=(msg)=>'<p class="callout no">'+msg+'</p>';
+const title=(h,name,label)=>'<div class="intro"><div class="kicker">'+h.id+' · '+heading(h.host)+'<span class="small">'+(rate()?'Rate':'Transfer volume')+'</span></div>'+
+  '<h2>'+name+'</h2><div class="sub">'+label+'</div></div>';
+function timeInfo(h) {
+ const span=st.b-st.a+1;
+ return part('Observation window',
+  (h.sec?'<p>'+bounds(h.from,h.to,true)+'</p>':'<p>No observed intervals</p>')+
+  item('Observed time',h.sec?n(h.sec,6)+' s':dash)+
+  item('Bins · partial',h.bins+' / '+span+' · '+h.partial,h.bins<span?'hot':'')+
+  (h.bins<span?'<p>Gaps are excluded from totals and rates.</p>':''),h.id);
+}
+function endpointTable(h,event,label){
+ if(!h.sec) return '';
+ const peers=event==='peer_copy';
+ const entries=new Set(peers?h.host.peers:[h.id,...h.host.nodes]);
+ if(h.host.others.has(event)) entries.add('other');
+ return [...entries].map(alias=>{
+  const tag=alias===h.id?'Local':alias==='other'?'Unassigned':alias;
+  return item(label+' · '+tag,bytes(counter(h,event,alias)[1],h),alias==='other'?'hot':'');
+ }).join('');
+}
+function layoutDetail(h){
+ const layout=h.host?.layout;
+ if(!layout) return '';
+ let note='This card summarizes the selected instance.';
+ if(layout.parallelism==='PP2'&&layout.gpus===2&&h.host.role==='prefill'&&h.host.hbm?.length===1)
+  note='For a pool that combines both PP parts, the logical slot size covers both GPUs.';
+ if(layout.parallelism==='DEP4'&&layout.gpus===4&&h.host.role==='decode'&&h.host.hbm?.length===4)
+  note='Decode capacity combines four GPU ranks. Each rank reports its own cache-list samples.';
+ return part('L1 coverage','<b id="layoutName"></b><p>'+note+'</p>');
+}
+function cachedDetail(hbm){
+ if(!hbm) return about('No independent L1 capacity or cache-list readings are available.');
+ const o=hbm.observed;
+ return part('Cached HBM',
+  item('Cached / capacity',(o?gib(o.used):dash)+' / '+gib(hbm.total)+' GiB')+
+  (o?item('Oldest reading at window end',n(o.age,1)+' s'+(o.stale?' · stale':''),o.stale?'hot':''):
+   '<p>Aggregate usage requires one reading from each rank at or before this window end.</p>')+
+  hbm.details.map(r=>{
+   const sample=r.observed;
+   return item('Rank '+r.rank+' · cached / slots',(sample?n(r.cached):dash)+' / '+n(r.slots),'look')+
+    item('Cached / capacity',(sample?gib(sample.used):dash)+' / '+gib(r.total)+' GiB')+
+    item('Slot size',n(r.slot_bytes)+' B')+
+    (sample?item('Vacant slots',n(r.vacant))+
+     item('Reading age',n(sample.age,1)+' s'+(sample.stale?' · stale':''),sample.stale?'hot':'')+
+     '<p>'+stamp(sample.at,true)+' UTC</p>':'<p>No reading by this window end.</p>');
+  }).join('')+
+  '<p>Cache-list snapshots include LRU and kept slots. They exclude engine KV in use. Ranks report asynchronously. Vacancy can include unsettled slots and cannot establish active usage.</p>',
+  hbm.coverage);
+}
+function servedDetail(d){
+ const p=d.peer;
+ return part('L1 peer service',item(servedLabel(d),bytes(d.served,p))+
+  (d.served!=null?'<p>Confirmed by '+p.id+' over '+n(p.sec,6)+' s of requester samples.</p>':'')+
+  '<p>P/D handoff bypasses these counters. Store loads and write acknowledgements count logical slots transferred or accepted. They do not measure HBM occupancy.</p>');
+}
+function l1Info(d){
+ const h=d.h, get=e=>counter(h,e), slot=v=>counted(v?.[0],h);
+ return part('Logical L1 activity',
+  item('Installed from Store',slot(d.load))+item('Write-ahead',slot(get('ahead')))+item('Eviction writes',slot(get('eviction')))+
+  item('Other local pools',slot(get('local_copy')))+item('Peer L1',slot(counter(h,'peer_copy','*')))+
+  item('Failed probe / fetch calls',n(get('lookup')[3])+' / '+n(get('fetch')[3]))+
+  item('Write failures · slots',n(get('ahead')[3]+get('eviction')[3]),'look')+
+  item('No-op Store writes · objects',n(get('duplicate')[0])),rate()?'slots/s':'slots')+
+  part('Requester payload',
+   endpointTable(h,'store_read','Store load')+endpointTable(h,'store_write','Store offload')+endpointTable(h,'peer_copy','Peer load')+
+   item('Local L1 copies',bytes(get('local_copy')[1],h)),rate()?'rate':'volume');
+}
+function occupiedDetail(h,t) {
+ const o=occupancy(h,t);
+ if(!o) return about('No Store occupancy reading is available at or before the selected end time.');
+ return part('Store occupancy',
+  item('Used / capacity',gib(o.used)+' / '+gib(o.total)+' GiB')+
+  item('Occupied',fmt(o.percent,1)+'%')+
+  item('Sample age at window end',n(o.age,1)+' s',o.stale?'hot':'')+
+  '<p>'+stamp(o.at,true)+' UTC · reported reading</p>',o.stale?'Stale':'');
+}
+function tierInfo(d){
+ const h=d.h, r=d.load, c=d.write;
+ return part('Backend activity',
+  item('Resolved bytes',bytes(r[1],h))+item('Committed bytes',bytes(c[1],h))+item('Freed bytes',bytes(d.evict[1],h))+
+  item('Resolved objects',n(r[0]),'look')+item('Committed objects',n(c[0]))+item('Evicted objects',n(d.evict[0])))+
+  part('Retries and failures',
+  item('Busy retries',n(r[4]))+item('Failed resolves',n(r[3]))+item('Failed commits',n(c[3])))+
+  about('Resolved bytes describe backend work for all clients. Commits can include internal tier moves. Keep both separate from confirmed requester payload.');
+}
+function flowInfo(d){
+ const {event,h,v}=d;
+ const unit=event==='peer_copy'?'Slots':event==='demote'||event==='promote'?'Transition writes':'Transfer units';
+ const unknown=h.host?.others.has(event);
+ return part('Observed payload',item('Transfer volume',n(v?.[1])+(v?' B':''))+
+   item('Rate',v?n(v[1]/h.sec,2)+' B/s':dash)+item(unit,n(v?.[0]))+
+   (unknown?item('Unassigned · all routes',bytes(counter(h,event,'other')[1],h),'hot'):'')+
+   '<p>'+d.hint+'</p>')+
+   (v?'':about('No observation for this route. Check the capture, alias mapping and tier availability.'))+
+   (event.startsWith('store')||event==='peer_copy'?part('Reporting requester',item('Instance',h.id)+
+    endpointTable(h,event,event==='peer_copy'?'Peer':'Store')):'');
+}
+function inspectIO(d){
+ const o=d.o;
+ const notes=about('MoRI-IO FABRIC counts batches that reached successful completion on the sender, including state. It excludes decode readiness and request-level completion. UMBP peer fetches reuse cached L1 data and exclude this handoff.');
+ let details;
+ if(!o?.bins){
+  details=about(o?'No fully contained UTC interval has all sender and receiver counters for this selection.':
+   'No verified direct transport data for this pair. Peer fetch counters cannot establish P/D traffic.');
+ }else{
+  details=part('Completed payload',
+   item('Transfer volume',n(o.bytes)+' B')+item('Rate',n(o.rate,2)+' B/s')+
+   item('Completed batches',n(o.batches))+item('Failed batches',n(o.failed),o.failed?'hot':'')+
+   item('Unknown batches',n(o.unknown),o.unknown?'hot':'')+
+   item('Pending at last close',n(o.pending))+item('Submitted batches',n(o.submitted))+
+   item('Submitted bytes',n(o.issued)+' B'))+
+   part(o.partial?'Partial transport coverage':'Direct transport coverage',
+    '<p>'+bounds(o.first,o.last,true)+'</p>'+
+    item('Observed / selected',n(o.seconds,6)+' / '+n(o.span,6)+' s',o.partial?'hot':'')+
+    item('Complete bins',n(o.bins))+
+    '<p>Only fully contained UTC bins with all ranks contribute. Gaps are excluded. Rates sum the completed payload per sender divided by its own observed monotonic time.</p>')+
+   part('Prefill senders',[...o.senders.values()].map(r=>
+    item('PP '+r.rank+' · '+n(r.elapsed/1e6,6)+' s',n(r.bytes)+' B')).join(''))+
+   part('Decode destinations',[...o.receivers.values()].map(r=>
+    item('DP '+r.rank,n(r.bytes)+' B')).join(''));
+ }
+ $('selected').textContent='MoRI-IO · P/D';
+ $('inspector').innerHTML='<div class="intro"><div class="kicker">MoRI-IO<span class="small">'+
+  (rate()?'Rate':'Transfer volume')+'</span></div><h2>P/D handoff</h2><div class="sub">'+d.src+' → '+d.dst+
+  (o?' · Direct FABRIC counters':' · Unavailable')+'</div></div><div class="inspectBody">'+details+notes+'</div>';
+}
+function inspect(){
+ drawRoutes();
+ const d=selected.get(st.selected);
+ if(d.event==='mori_io') return inspectIO(d);
+ const h=d.h;
+ const name=d.t?'L'+d.t+' · '+names[d.t]:d.title;
+ const main=d.t?(d.t===1?'L1 pool counters':'Backend counters · all clients'):d.src+' → '+d.dst;
+ const detail=d.event==='source'?sourceDetails(h)+
+  part('Selected path',item('Reader · both tiers',readerPayload(d))+
+   item('Resolved volume',d.v?n(d.v[1])+' B':dash)+
+   item('Resolved rate',d.v?n(d.v[1]/h.sec,2)+' B/s':dash)+
+   '<p>'+d.reader+' is the only verified reader in this recording. The tier arrow shows backend resolution. The requester confirms total payload for this Store, without tier attribution.</p>'):
+  !h.sec?about('This instance has no observations in the selected range.'):
+  !d.t?flowInfo(d)+(d.event==='store_read'?sourceDetails(aggregate(labels.get(d.alias))):''):!d.known?about('No transfer events establish this tier in the capture. Its traffic counters are unavailable.'):d.t===1?l1Info(d):sourceDetails(h)+tierInfo(d);
+ $('selected').textContent=h.id+' · '+name;
+ $('inspector').innerHTML=title(h,name,main)+'<div class="inspectBody">'+(d.t>1?occupiedDetail(h,d.t):d.t===1?layoutDetail(h)+servedDetail(d)+cachedDetail(d.hbm):part('Connectivity','<b id="transport"></b><p id="evidence"></p>'))+detail+timeInfo(h)+'</div>';
+ if(d.t===1&&h.host?.layout) $('layoutName').textContent=layoutName(h.host.layout);
+ if(!d.t){
+  const m=mediaFor(d.family);
+  if(d.event==='source'&&d.sourceTier===3){
+   const tier=mediaFor('tier');
+   $('transport').textContent=tier.label+' · '+m.label;
+   $('evidence').textContent='SSD link · '+tier.detail+' Store link · '+m.detail;
+  }else{
+   $('transport').textContent=m.label;
+   $('evidence').textContent=m.detail;
+  }
+  if(d.event==='source'){
+   const note=document.createElement('p');
+   note.textContent='Labels describe available links. Backend bytes do not measure traffic on individual links.';
+   $('evidence').after(note);
+  }
+ }
+}
+function render() {
+ const a=aggregate(labels.get($('left').value)), b=aggregate(labels.get($('right').value));
+ const span=st.b-st.a+1, whole=span===data.count;
+ $('a').value=st.a+1; $('b').value=st.b+1;
+ $('scrub').value=st.a+1;
+ $('prev').disabled=st.a===0&&span===1;
+ $('next').disabled=st.b===data.count-1&&span===1;
+ $('all').setAttribute('aria-pressed',whole);
+ const lo=data.start+data.period*st.a, hi=lo+data.period*span;
+ const windowLabel=whole?'Whole run':span===1?'Bin '+(st.a+1)+' / '+data.count:'Bins '+(st.a+1)+'–'+(st.b+1);
+ $('window').textContent=windowLabel+' · '+bounds(lo,hi,true);
+ $('scrub').setAttribute('aria-valuetext',$('window').textContent);
+ const shown=[a,b].filter(h=>h.host);
+ $('coverage').classList.toggle('gap',shown.some(h=>h.bins!==span));
+ $('coverage').textContent=shown.map(h=>h.id+' '+h.bins+'/'+span+(h.partial?' ('+h.partial+' partial)':'')).join(' · ');
+ $('metrics').innerHTML=metrics(a)+metrics(b);
+ const eligible=readerFor(a,b), reader=requestedView==='loads'?eligible:null;
+ $('mode').hidden=!eligible;
+ for(const el of document.querySelectorAll('[data-mode]')) el.setAttribute('aria-pressed',el.dataset.mode===(reader?'loads':'all'));
+ $('map').classList.toggle('loads',!!reader);
+ $('map').classList.toggle('reverse',reader===b.id);
+ $('readKey').textContent=reader?'DRAM source':'Load';
+ $('writeKey').textContent=reader?'SSD source':'Offload';
+ sourceSummary(a,b,reader,span);
+ selected.clear();
+ const last=document.activeElement?.dataset.id;
+ const handoff=ioPath(a,b);
+ if(st.selected==='mori_io'&&!handoff) st.selected='p1';
+ $('map').innerHTML=handoff+lane('p',a,b,reader)+middle(a,b,reader)+lane('d',b,a,reader)+
+  (reader?'<svg class="wires storeLines" id="tierPaths" aria-hidden="true"></svg>':'');
+ if(!selected.has(st.selected)){
+  st.selected='p1';
+  $('map').querySelector('[data-id="p1"]').setAttribute('aria-pressed',true);
+ }
+ $('origin').textContent=data.mori_io?'UMBP + MoRI-IO':'UMBP capture';
+ $('outside').textContent=reader?'Shares use backend bytes · Peer fetch is separate':selected.get('mori_io')?.o?'Blue P/D uses direct MoRI-IO · Store arrows cover DRAM or SSD':
+  'Store arrows cover DRAM or SSD · MoRI-IO P/D unavailable';
+ labelMedia();
+ drawWidths(id=>{
+  const d=selected.get(id);
+  return d.event==='mori_io'?d.measure:d.v?amount(d.v[1],d.h):null;
+ },peak=>bytes(peak,{sec:1}));
+ if(last) document.querySelector('[data-id="'+last+'"]')?.focus({preventScroll:true});
+ for(const el of document.querySelectorAll('[data-unit]')) el.setAttribute('aria-pressed',el.dataset.unit===st.unit);
+ inspect();
+}
+let timer=null;
+function pause(){
+ clearInterval(timer);timer=null;
+ $('play').textContent='▶ Play';
+}
+function show(i){
+ st.a=st.b=Math.min(data.count-1,Math.max(0,i));
+ render();
+}
+$('play').onclick=()=>{
+ if(timer!==null) return pause();
+ show(st.a===st.b&&st.a===data.count-1?0:st.a);
+ $('play').textContent='Ⅱ Pause';
+ timer=setInterval(()=>{
+  if(st.a<data.count-1) show(st.a+1);
+  if(st.a===data.count-1) pause();
+ },800);
+};
+$('prev').onclick=()=>{pause();show(st.a===st.b?st.a-1:st.b)};
+$('next').onclick=()=>{pause();show(st.a===st.b?st.a+1:st.a)};
+$('scrub').oninput=e=>{pause();show(Number(e.target.value)-1)};
+$('all').onclick=()=>{pause();st.a=0;st.b=data.count-1;render()};
+for(const id of ['a','b','scrub']) $(id).max=data.count;
+for(const id of ['a','b']){
+ $(id).onchange=e=>{
+  pause();
+  const val=e.target.valueAsNumber;
+  if(!Number.isInteger(val)||val<1||val>data.count){render();return}
+  st[id]=val-1;
+  if(st.a>st.b) st[id==='a'?'b':'a']=val-1;
+  render();
+ };
+}
+for(const id of ['left','right']){
+ $(id).onchange=()=>{
+  const other=id==='left'?'right':'left';
+  if($(id).value===$(other).value) $(other).value=$(id).dataset.last;
+  for(const el of [$('left'),$('right')]) el.dataset.last=el.value;
+  st.selected=id==='left'?'p1':'d1';
+  render();
+ };
+ $(id).dataset.last=$(id).value;
+}
+$('quantity').onclick=e=>{
+ if(!e.target.dataset.unit) return;
+ st.unit=e.target.dataset.unit;render();
+};
+$('mode').onclick=e=>{
+ if(!e.target.dataset.mode) return;
+ requestedView=e.target.dataset.mode;
+ render();
+};
+$('map').onclick=e=>{
+ const wire=e.target.closest('[data-wire]');
+ const el=wire?$('map').querySelector('[data-id="'+wire.dataset.wire+'"]'):e.target.closest('button[data-id]');
+ if(!el) return;
+ st.selected=el.dataset.id;
+ for(const button of $('map').querySelectorAll('[data-id]')) button.setAttribute('aria-pressed',button===el);
+ inspect();
+ if(innerWidth<=1120) $('inspector').focus();
+};
+for(const el of document.querySelectorAll('[data-guide]')) el.onclick=()=>{pause();$('guide').showModal()};
+$('close').onclick=()=>$('guide').close();
+$('sub').textContent=data.run+' · '+data.hosts.length+' capture'+(data.hosts.length===1?'':'s')+' · '+data.count+' bins × '+n(data.period/1e6,3)+' s';
+$('warning').textContent=data.warnings.join(' • ');
+$('note').textContent=data.note;
+$('foot').textContent='UTC bin alignment assumes synchronized clocks. Rates use observed monotonic time. Gaps are excluded.';
+render();
+</script>
+</html>

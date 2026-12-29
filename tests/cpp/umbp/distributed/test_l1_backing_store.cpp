@@ -41,6 +41,7 @@
 #include <thread>
 #include <vector>
 
+#include "flow_capture_test.h"
 #include "umbp/common/config.h"
 #include "umbp/l1/l1_pool.h"
 #include "umbp/standalone/l1_backing_store.h"
@@ -282,6 +283,53 @@ TEST_F(L1BackingStoreTest, AnEvictedSlotIsStoredAsOneObjectAndReadBackIntoAnothe
   ASSERT_EQ(filled.copied_slots, 2u);
   EXPECT_TRUE(Holds(0, held.slots[0], 3));
   EXPECT_TRUE(Holds(0, held.slots[1], 1));
+}
+
+TEST_F(L1BackingStoreTest, FlowSeparatesLogicalCopiesAndCommittedPayload) {
+  flow::test::Capture output;
+  auto session = flow::Session::StartFromEnv();
+  ASSERT_TRUE(session);
+  Bring();
+  Cache(0, {"private-content", "b", "c"}, 1);
+  EvictAll(0);
+  FetchOptions probe;
+  probe.probe_only = true;
+  std::vector<std::string> keys{"private-content", "b", "c", "absent", "tail"};
+  ASSERT_EQ(manager->Fetch("r1", keys, probe).available, 3u);
+  ASSERT_EQ(manager->Fetch("r1", keys).copied_bytes, 3 * kSlotBytes);
+  keys.resize(3);
+  ASSERT_EQ(manager->Fetch("r1", keys, probe).available, 3u);
+  ASSERT_EQ(manager->Fetch("r0", keys).copied_bytes, 3 * kSlotBytes);
+  session.reset();
+  const auto rows = output.Read();
+  EXPECT_NE(rows.find(R"(["probe","P0",3,0,4,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["lookup","P0",6,0,1,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["fetch","P0",6,0,1,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["load","P0",3,27000,0,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["local_copy","P0",3,27000,0,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["eviction","P0",3,0,0,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["store_read","P0",3,27000,0,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["store_write","P0",3,27000,0,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["dram_resolve","P0",3,27000,0,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["dram_commit","P0",3,27000,0,0,0])"), std::string::npos);
+  EXPECT_EQ(rows.find("private-content"), std::string::npos);
+}
+
+TEST_F(L1BackingStoreTest, FlowCountsRepeatedRangedWritesOnce) {
+  flow::test::Capture output;
+  auto session = flow::Session::StartFromEnv();
+  ASSERT_TRUE(session);
+  Bring();
+  const auto src = reinterpret_cast<uintptr_t>(memory[0][0].data());
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(client->BatchPutRanges({"repeat"}, {128}, {{src}}, {{128}}, {{0}}),
+              std::vector<bool>{true});
+  }
+  session.reset();
+  const auto rows = output.Read();
+  EXPECT_NE(rows.find(R"(["store_write","P0",1,128,0,0,0])"), std::string::npos) << rows;
+  EXPECT_NE(rows.find(R"(["duplicate","P0",1,0,0,0,0])"), std::string::npos) << rows;
+  EXPECT_NE(rows.find(R"(["dram_commit","P0",1,128,0,0,0])"), std::string::npos) << rows;
 }
 
 TEST_F(L1BackingStoreTest, TheObjectsAreTheStoresOwn) {

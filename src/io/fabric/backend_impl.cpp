@@ -126,6 +126,7 @@ size_t AlignToFabricGranularity(int device, size_t size) {
 // eventMu protects the event until Finish returns it to the pool.
 struct TransferCompletion {
   TransferStatus* status{nullptr};
+  fabric::pd::Observation obs;
   hipEvent_t event{nullptr};
   hipStream_t stream{nullptr};
   int eventDevice{-1};
@@ -138,6 +139,7 @@ struct TransferCompletion {
     mapping.reset();
     eventPool->PutEvent(event, eventDevice);
     event = nullptr;
+    obs.Settle(err == hipSuccess ? fabric::pd::Result::Success : fabric::pd::Result::Failed);
     if (err == hipSuccess) {
       status->SetCode(StatusCode::SUCCESS);
     } else {
@@ -183,9 +185,11 @@ struct TransferCompletion {
 };
 
 void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, hipStream_t stream,
-                           int eventDevice, EventPool* eventPool, std::shared_ptr<void> mapping) {
+                           int eventDevice, EventPool* eventPool, std::shared_ptr<void> mapping,
+                           fabric::pd::Observation obs) {
   auto completion = std::make_shared<TransferCompletion>();
   completion->status = status;
+  completion->obs = obs;
   completion->event = event;
   completion->stream = stream;
   completion->eventDevice = eventDevice;
@@ -200,9 +204,10 @@ void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, hipStream_t
 // `mapping` is the imported remote allocation, held as the kernel's completion
 // holds it: the session that issued the transfer does not outlive this call.
 void ArmSdmaTransferCompletion(TransferStatus* status, std::unique_ptr<fabric::SdmaCopy> copy,
-                               std::shared_ptr<void> mapping) {
+                               std::shared_ptr<void> mapping, fabric::pd::Observation obs) {
   auto completion = std::make_shared<fabric::SdmaCompletion<fabric::SdmaCopy>>(
-      std::move(copy), std::move(mapping), [status](bool ok, const std::string& error) {
+      std::move(copy), std::move(mapping), [status, obs](bool ok, const std::string& error) {
+        obs.Settle(ok ? fabric::pd::Result::Success : fabric::pd::Result::Failed);
         if (ok) {
           status->SetCode(StatusCode::SUCCESS);
         } else {
@@ -332,17 +337,28 @@ FabricBackendSession::FabricBackendSession(void* localAddr, std::shared_ptr<void
 
 void FabricBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size_t size,
                                      TransferStatus* status, TransferUniqueId id, bool isRead) {
-  BatchReadWrite({localOffset}, {remoteOffset}, {size}, status, id, isRead);
+  Issue({localOffset}, {remoteOffset}, {size}, status, id, isRead, {});
 }
 
 void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeVec& remoteOffsets,
                                           const SizeVec& sizes, TransferStatus* status,
                                           TransferUniqueId id, bool isRead) {
+  auto obs = isRead ? fabric::pd::Observation{} : pdRoute_.Begin(sizes, id);
+  fabric::pd::Scope scope{obs};
+  Issue(localOffsets, remoteOffsets, sizes, status, id, isRead, obs);
+}
+
+void FabricBackendSession::Issue(const SizeVec& localOffsets, const SizeVec& remoteOffsets,
+                                 const SizeVec& sizes, TransferStatus* status, TransferUniqueId id,
+                                 bool isRead, fabric::pd::Observation obs) {
+  using fabric::pd::Path;
+  using fabric::pd::Result;
   assert(sizes.size() == localOffsets.size());
   assert(sizes.size() == remoteOffsets.size());
   ScopedHipDeviceGuard deviceGuard;
   hipError_t err = hipSetDevice(localDevice);
   if (err != hipSuccess) {
+    obs.Settle(Result::Rejected);
     status->Update(StatusCode::ERR_GPU_OP,
                    std::string("FABRIC: Failed to set device: ") + hipGetErrorString(err));
     return;
@@ -358,10 +374,12 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
   auto plan = fabric::PlanCopy(std::move(segments), backend->FabricCopyMaxBlocks(),
                                static_cast<bool>(funcs), isRead);
   if (!plan.error.empty()) {
+    obs.Settle(Result::Rejected);
     status->Update(StatusCode::ERR_GPU_OP, plan.error);
     return;
   }
   if (plan.segments.empty()) {
+    obs.Settle(Result::Empty);
     status->SetCode(StatusCode::SUCCESS);
     return;
   }
@@ -374,7 +392,8 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
     if (auto copy = fabric::SdmaCopy::Submit(localDevice, plan.segments, &sdmaError,
                                              fabric::SdmaCopy::Stalled::kKeepWaiting)) {
       status->SetCode(StatusCode::IN_PROGRESS);
-      ArmSdmaTransferCompletion(status, std::move(copy), remoteAddr);
+      ArmSdmaTransferCompletion(status, std::move(copy), remoteAddr, obs);
+      obs.Submit(Path::Sdma);
       MORI_IO_TRACE("FABRIC: Transfer issued on SDMA, id={}, segments={}, isRead={}", id,
                     plan.segments.size(), isRead);
       return;
@@ -385,6 +404,7 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
   hipStream_t stream = streamPool->GetNextStream(localDevice);
   hipEvent_t event = eventPool->GetEvent(localDevice);
   if (stream == nullptr || event == nullptr) {
+    obs.Settle(Result::Rejected);
     status->Update(StatusCode::ERR_BAD_STATE, "FABRIC: Failed to get stream or event from pool");
     if (event != nullptr) eventPool->PutEvent(event, localDevice);
     return;
@@ -410,6 +430,7 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
       }
       if (hooks && hooks->onDrain) hooks->onDrain(true, stream);
     }
+    obs.Settle(submitted ? Result::Partial : Result::Rejected);
     // Publish only after the drain, preserving the original submission error.
     status->Update(StatusCode::ERR_GPU_OP, message);
     eventPool->PutEvent(event, localDevice);
@@ -467,7 +488,8 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
   }
 
   status->SetCode(StatusCode::IN_PROGRESS);
-  ArmTransferCompletion(status, event, stream, localDevice, eventPool, remoteAddr);
+  ArmTransferCompletion(status, event, stream, localDevice, eventPool, remoteAddr, obs);
+  obs.Submit(funcs ? Path::Kernel : Path::Memcpy);
   MORI_IO_TRACE("FABRIC: Transfer issued, id={}, segments={}, isRead={}", id, plan.segments.size(),
                 isRead);
 }
@@ -844,8 +866,10 @@ BackendSession* FabricBackend::CreateSession(const MemoryDesc& local, const Memo
   void* localAddr = reinterpret_cast<void*>(local.data);
   auto remoteAddr = GetImportedAddress(remote, localDevice, nullptr);
   if (localAddr == nullptr || remoteAddr == nullptr) return nullptr;
-  return new FabricBackendSession(localAddr, std::move(remoteAddr), localDevice, this,
-                                  streamPool.get(), eventPool.get());
+  auto* session = new FabricBackendSession(localAddr, std::move(remoteAddr), localDevice, this,
+                                           streamPool.get(), eventPool.get());
+  session->pdRoute_ = fabric::pd::Select(myEngKey, local, remote);
+  return session;
 }
 
 bool FabricBackend::PopInboundTransferStatus(EngineKey /*remote*/, TransferUniqueId /*id*/,

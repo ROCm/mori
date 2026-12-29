@@ -48,6 +48,7 @@
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/env_time.h"
+#include "umbp/common/flow_capture.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/common/parallel_for.h"
 #include "umbp/common/range_utils.h"
@@ -2076,12 +2077,14 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
     items.reserve(range_total);
   }
 
+  uint64_t flow_duplicates = 0;
   for (size_t r = 0; r < requests.size(); ++r) {
     MediumBackend* const backend = backend_of[r];
     const auto& request = requests[r];
     const AllocateResult& alloc_res = allocations[r].allocation;
     if (alloc_res.outcome == AllocateOutcome::kSuccessAlreadyExists || allocations[r].in_flight) {
       (*results)[request.result_index] = true;
+      ++flow_duplicates;
       continue;
     }
     if (alloc_res.outcome != AllocateOutcome::kSuccessAllocated) continue;
@@ -2119,6 +2122,7 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
     to_abort.clear();
   };
 
+  if (flow_duplicates) flow::Record(flow::Event::Duplicate, {flow_duplicates});
   if (pending.empty()) {
     flush_aborts();
     return;
@@ -2143,6 +2147,7 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
     commit_owner.push_back(write.request_index);
   }
 
+  size_t flow_commits = 0;
   double put_bytes = 0.0;
   {
     PhaseTimer commit_timer(sinks.commit);
@@ -2155,10 +2160,13 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
       }
       (*results)[request.result_index] = true;
       put_bytes += static_cast<double>(request.object_size);
+      ++flow_commits;
     }
   }
   flush_aborts();
 
+  if (flow_commits)
+    flow::Record(flow::Event::StoreWrite, {flow_commits, static_cast<uint64_t>(put_bytes)});
   if (committed_bytes != nullptr) *committed_bytes += put_bytes;
   if (put_bytes > 0.0) {
     // One update for the batch rather than two per key; the totals are the
@@ -3693,13 +3701,16 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   ScopedRangedReport ranged_report("get", phases, ranged_debug, local_bytes, remote_bytes);
 
   // Aggregate counters per batch to avoid taking AddCounter's lock for every key.
+  size_t local_reads = 0;
   double local_get_bytes = 0.0;
   auto record_local_get = [&](size_t index) {
+    ++local_reads;
     local_get_bytes +=
         static_cast<double>(std::accumulate(sizes[index].begin(), sizes[index].end(), size_t{0}));
   };
   auto flush_local_get_bytes = [&] {
     if (local_get_bytes == 0.0) return;
+    flow::Record(flow::Event::StoreRead, {local_reads, static_cast<uint64_t>(local_get_bytes)});
     local_bytes += local_get_bytes;
     CountMetric(MORI_UMBP_METRIC_CLIENT_OUTBOUND_GET_BYTES_TOTAL,
                 MORI_UMBP_METRIC_CLIENT_OUTBOUND_GET_BYTES_TOTAL_HELP, {{"traffic", "local"}},
@@ -4242,6 +4253,7 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
         if (tag < scatter_tag_to_j.size()) scatter_failed.insert(scatter_tag_to_j[tag]);
       }
     }
+    flow::Batch remote_reads(flow::Event::StoreRead);
     std::unordered_set<size_t> scattered(scatter_tag_to_j.begin(), scatter_tag_to_j.end());
 
     for (size_t j = 0; j < count; ++j) {
@@ -4261,6 +4273,7 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
         unit_ok[unit.original] = false;
         continue;
       }
+      if (remote_reads) remote_reads.Add(unit.route->node_id, {1, unit.bytes});
       remote_bytes += static_cast<double>(unit.bytes);
 
       // Make the NEXT read of this key local.  Two ways, and exactly one of
@@ -4373,6 +4386,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
   routes.resize(valid.size());
 
   std::vector<size_t> remote;
+  flow::Batch duplicates(flow::Event::Duplicate);
   std::vector<LocalRangeWriteRequest> local_writes;
   remote.reserve(valid.size());
   local_writes.reserve(valid.size());
@@ -4381,6 +4395,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     if (!routes[r].has_value()) continue;
     const auto& route = *routes[r];
     if (route.outcome == RoutePutOutcome::kAlreadyExists) {
+      if (duplicates) duplicates.Add({}, {1});
       results[original] = true;
       continue;
     }
@@ -4419,6 +4434,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     dbg->xfer -= dbg->resolve + dbg->classify + dbg->build + dbg->commit;
   }
   if (remote.empty()) return results;
+  flow::Batch remote_writes(flow::Event::StoreWrite);
 
   // Over the fabric a range needs no assembly: registered memory, GPU or host,
   // is an endpoint the fabric copy reads, so each range goes to the owner's
@@ -4461,8 +4477,12 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
       for (const auto& [node, items] : plan.remote_groups) {
         for (const auto& item : items) {
           results[item.index] = outcomes[item.index] != PutEntryOutcome::kFailed;
-          if (outcomes[item.index] == PutEntryOutcome::kSucceeded)
+          if (outcomes[item.index] == PutEntryOutcome::kSucceeded) {
+            if (remote_writes) remote_writes.Add(node, {1, item.size});
             remote_bytes += static_cast<double>(item.size);
+          } else if (duplicates && outcomes[item.index] == PutEntryOutcome::kAlreadyExists) {
+            duplicates.Add({}, {1});
+          }
         }
       }
     }
@@ -4615,7 +4635,10 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
         // kAlreadyExists is success to the caller but moved nothing, matching
         // IsCountedForBandwidth's rule for the whole-object BatchPut family.
         if (outcomes[j] == PutEntryOutcome::kSucceeded) {
+          if (remote_writes) remote_writes.Add(sub_routes[j]->node_id, {1, sub_sizes[j]});
           remote_bytes += static_cast<double>(sub_sizes[j]);
+        } else if (duplicates && outcomes[j] == PutEntryOutcome::kAlreadyExists) {
+          duplicates.Add({}, {1});
         }
       }
     }
@@ -4934,6 +4957,7 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
 
   std::vector<CommitRequest> commits;
   std::vector<uint64_t> aborts;
+  flow::Batch remote_reads(flow::Event::StoreRead);
   commits.reserve(planned.size());
   uint64_t whole_fetches = 0;
   uint64_t whole_bytes = 0;
@@ -4949,6 +4973,7 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
     }
     ++whole_fetches;
     whole_bytes += unit.object_size;
+    if (remote_reads) remote_reads.Add(unit.route->node_id, {1, unit.object_size});
     *remote_bytes += static_cast<double>(unit.object_size);
     // Copy out BEFORE committing.  A pending slot cannot be reclaimed; a
     // committed one is an ordinary evictable object, and reading it after that
@@ -5188,9 +5213,11 @@ std::vector<size_t> PoolClient::GetRangesDirect(
   // No re-cache: the caller's ranges hold only the spans it asked for.
   ExecuteRemoteBatchGetPlan(plan, results, /*recache_remote=*/false, {});
   uint64_t whole = 0, whole_bytes = 0, partial = 0, partial_bytes = 0;
+  flow::Batch remote_reads(flow::Event::StoreRead);
   for (const auto& [node, items] : plan.remote_groups) {
     for (const auto& item : items) {
       if (!(*results)[item.index]) continue;
+      if (remote_reads) remote_reads.Add(node, {1, item.dst_bytes});
       *remote_bytes += static_cast<double>(item.dst_bytes);
       if (RangesTileObjectInOrder(item.size, sizes[item.index], src_offsets[item.index])) {
         ++whole;

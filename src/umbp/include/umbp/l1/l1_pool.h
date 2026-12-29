@@ -1059,8 +1059,11 @@ class PoolManager {
                       const std::string& incarnation);
   void FinishRelease(const std::string& operation, const PeerReleaseResult& result);
   void RetryReleases();
+  FetchResult FetchImpl(const std::string& pool_id, const std::vector<std::string>& keys,
+                        const FetchOptions& options);
   FetchResult FetchLocal(const std::string& pool_id, const std::vector<std::string>& keys,
-                         const FetchOptions& options, bool allow_store = false);
+                         const FetchOptions& options, bool allow_store = false,
+                         bool first_probe = true);
   FetchResult FetchPeers(const std::string& pool_id, const std::vector<std::string>& keys,
                          const FetchOptions& options);
   const Holder* PeerSourceLocked(const std::string& group, const std::string& key,

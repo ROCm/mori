@@ -40,6 +40,7 @@
 #include <tuple>
 #include <vector>
 
+#include "flow_capture_test.h"
 #include "umbp/l1/l1_pool.h"
 
 namespace mori::umbp::l1 {
@@ -323,6 +324,25 @@ TEST_F(L1PeerTest, FailedPartCleanupRetainsOtherOwnersMappings) {
   EXPECT_TRUE(dest->HasPendingCopies());
   EXPECT_FALSE(dest->Detach("pp").ok);
   dest_api->on_unimport = nullptr;
+}
+
+TEST_F(L1PeerTest, FlowRecordsPeerOnlyOnceAtRequester) {
+  flow::test::Capture output;
+  auto session = flow::Session::StartFromEnv();
+  ASSERT_TRUE(session);
+  Publish(*source, "src", {"a", "b"});
+  FetchOptions probe;
+  probe.probe_only = true;
+  ASSERT_EQ(dest->Fetch("dst", {"a", "b", "missing"}, probe).available, 2u);
+  auto result = dest->Fetch("dst", {"a", "b"}, Destinations(2));
+  ASSERT_TRUE(result.status.ok) << result.status.error;
+  ASSERT_EQ(result.copied_bytes, 40u);
+  session.reset();
+  const auto rows = output.Read();
+  EXPECT_NE(rows.find(R"(["probe","P0",0,0,1,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["lookup","P0",2,0,1,0,0])"), std::string::npos);
+  EXPECT_NE(rows.find(R"(["peer_copy","D0",2,40,0,0,0])"), std::string::npos);
+  EXPECT_EQ(rows.find("store_read"), std::string::npos);
 }
 
 TEST_F(L1PeerTest, RemoteHbmPrecedesStoreAndStoreFillsTheRemainingPrefix) {

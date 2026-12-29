@@ -57,6 +57,7 @@
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
+#include "umbp/common/flow_capture.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/metrics/prometheus_metric_sink.h"
@@ -618,6 +619,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     unlink(grpc_path.c_str());
     unlink(fd_socket_path_.c_str());
 
+    flow_session_ = flow::Session::StartFromEnv();
     // Build one manager for the local engine and remote L1 control service.
     // Neither memory API initializes a GPU before an engine attaches a pool.
     try {
@@ -716,6 +718,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (l1_manager_) l1_manager_->StopBackingStore();
     if (l1_manager_ && l1_manager_->HasPendingCopies()) {
       retain_resources_ = true;
+      // The mappings must outlive pending copies. The recorder owns no mappings.
+      flow_session_.reset();
       MORI_UMBP_ERROR(
           "[StandaloneServer] L1 copies have not drained; retaining pools, store client and "
           "all mappings until process exit");
@@ -731,6 +735,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       std::unique_lock<std::shared_mutex> lock(client_mu_);
       client_->Close();
     }
+    flow_session_.reset();
     unlink(UnixPathFromGrpcAddress(address_).c_str());
     unlink(fd_socket_path_.c_str());
   }
@@ -2284,6 +2289,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   std::string fd_socket_path_;
   // Declared before server_ so they outlive it: handlers may still be running
   // until the server is destroyed.
+  std::unique_ptr<flow::Session> flow_session_;
   std::shared_ptr<l1::PoolManager> l1_manager_;
   // The pools' client of the master's L1 directory; null without it. It
   // calls into l1_manager_ from its own thread until it is stopped.

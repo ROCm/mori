@@ -26,6 +26,8 @@
 #include <cstdio>
 #include <utility>
 
+#include "umbp/common/flow_capture.h"
+
 namespace mori::umbp {
 namespace {
 
@@ -182,6 +184,12 @@ std::vector<CommitResult> InstrumentedBackend::BatchCommit(const std::vector<Com
       Add(kCommit, kFailed, 1);
     }
   }
+  if (flow::Enabled() && (Tier() == TierType::DRAM || Tier() == TierType::SSD)) {
+    const size_t ok =
+        std::count_if(out.begin(), out.end(), [](const auto& r) { return r.success; });
+    flow::Record(Tier() == TierType::DRAM ? flow::Event::DramCommit : flow::Event::SsdCommit,
+                 {ok, bytes, 0, out.size() - ok});
+  }
   if (bytes > 0) ops_[kCommit].bytes.fetch_add(bytes, std::memory_order_relaxed);
   if (bytes > 0) {
     auto callback = std::atomic_load(&change_hook_);
@@ -204,6 +212,11 @@ CommitResult InstrumentedBackend::FinishOwnerPull(uint64_t slot_id, const std::s
     result = inner_->FinishOwnerPull(slot_id, key, copied);
   }
   Add(kCommit, result.success ? kOk : kFailed, 1);
+  if (flow::Enabled() && (Tier() == TierType::DRAM || Tier() == TierType::SSD)) {
+    flow::Record(Tier() == TierType::DRAM ? flow::Event::DramCommit : flow::Event::SsdCommit,
+                 {result.success ? 1u : 0u, result.success ? result.bytes_committed : 0, 0,
+                  result.success ? 0u : 1u});
+  }
   if (result.success) {
     ops_[kCommit].bytes.fetch_add(result.bytes_committed, std::memory_order_relaxed);
     NotifyChange({key});
@@ -252,6 +265,28 @@ std::vector<ResolvedEntry> InstrumentedBackend::BatchResolve(
         break;  // not an answer yet: the retry is what gets counted
     }
   }
+  if (flow::Enabled() && (Tier() == TierType::DRAM || Tier() == TierType::SSD)) {
+    flow::Delta stats;
+    stats.bytes = bytes;
+    for (const auto& result : out) {
+      switch (EffectiveResolveOutcome(result)) {
+        case ResolveOutcome::kFound:
+          ++stats.ok;
+          break;
+        case ResolveOutcome::kMissing:
+          ++stats.miss;
+          break;
+        case ResolveOutcome::kFailed:
+          ++stats.failed;
+          break;
+        case ResolveOutcome::kBusy:
+          ++stats.busy;
+          break;
+      }
+    }
+    flow::Record(Tier() == TierType::DRAM ? flow::Event::DramResolve : flow::Event::SsdResolve,
+                 stats);
+  }
   if (bytes > 0) ops_[kResolve].bytes.fetch_add(bytes, std::memory_order_relaxed);
   return out;
 }
@@ -273,6 +308,12 @@ std::vector<EvictResult> InstrumentedBackend::Evict(const std::vector<std::strin
     } else {
       Add(kEvict, kMiss, 1);
     }
+  }
+  if (flow::Enabled() && bytes > 0 && (Tier() == TierType::DRAM || Tier() == TierType::SSD)) {
+    const size_t ok =
+        std::count_if(out.begin(), out.end(), [](const auto& r) { return r.bytes_freed > 0; });
+    flow::Record(Tier() == TierType::DRAM ? flow::Event::DramEvict : flow::Event::SsdEvict,
+                 {ok, bytes});
   }
   if (bytes > 0) ops_[kEvict].bytes.fetch_add(bytes, std::memory_order_relaxed);
   if (bytes > 0) NotifyChange(keys);

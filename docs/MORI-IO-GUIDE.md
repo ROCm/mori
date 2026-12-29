@@ -134,6 +134,9 @@ Use C++ `WaitFor(timeoutMs)` for bounded polling. Keep the status, engine and bo
 buffers alive while the transfer is pending. A persistent GPU fault can block
 `Wait()` indefinitely. A timeout alone does not make the buffers safe to reuse.
 
+For ATOM prefill-to-decode batch writes, see the optional
+[FABRIC sender counters for the UMBP dashboard](MORI-IO-PD-CAPTURE.md).
+
 ## Example: Basic Read/Write
 
 ```python

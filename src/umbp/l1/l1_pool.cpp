@@ -43,6 +43,7 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/env_time.h"
+#include "umbp/common/flow_capture.h"
 #include "umbp/common/hsa_batch_copy.h"
 #include "umbp/l1/l1_fabric.h"
 
@@ -1213,6 +1214,8 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
     stored = StoreBlocks(call, std::move(blocks), /*write=*/true);
   }
   const size_t written = static_cast<size_t>(std::count(stored.begin(), stored.end(), true));
+  flow::Record(ahead ? flow::Event::Ahead : flow::Event::Eviction,
+               {written, 0, 0, slots.size() - written});
   std::lock_guard<std::mutex> lock(mutex_);
   const uint64_t before = pool->written_back_slots + pool->written_ahead_slots;
   (ahead ? pool->written_ahead_slots : pool->written_back_slots) += written;
@@ -3989,7 +3992,8 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
 
 FetchResult PoolManager::FetchLocal(const std::string& pool_id,
                                     const std::vector<std::string>& keys,
-                                    const FetchOptions& options, bool allow_store) {
+                                    const FetchOptions& options, bool allow_store,
+                                    bool first_probe) {
   FetchResult result;
   std::unique_lock<std::mutex> lock(mutex_);
   Pool* pool = FindLocked(pool_id);
@@ -4088,10 +4092,20 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
         return result;
       }
     }
+    // Count only inspected positions on the originating probe. The suffix
+    // may revisit the same keys after a remote L1 probe. A miss here can
+    // still hit in a peer pool or in Store.
+    flow::Delta probes;
     for (size_t i = 0; i < keys.size(); ++i) {
-      if (!in_pools(keys[i], /*local_counts=*/true) && !held_by_store(i)) break;
+      if (in_pools(keys[i], /*local_counts=*/true)) {
+        ++probes.ok;
+      } else {
+        ++probes.miss;
+        if (!held_by_store(i)) break;
+      }
       ++result.available;
     }
+    if (first_probe) flow::Record(flow::Event::Probe, probes);
     return result;
   }
   uint64_t settle_micros = 0;  // waiting for the destinations' owner to commit
@@ -4399,6 +4413,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   }
 
   size_t valid_keys = result.slots.size();
+  uint64_t landed = 0;
   std::vector<std::pair<std::string, uint32_t>> sources;  // runs, for the log
   for (size_t i = 0; i < steps.size(); ++i) {
     const CopyStep& step = steps[i];
@@ -4414,6 +4429,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
         ++step.src->served_out_slots;
       } else {
         ++pool->loaded_slots;
+        ++landed;
       }
       if (sources.empty() || sources.back().first != from) sources.emplace_back(from, 0u);
       ++sources.back().second;
@@ -4503,6 +4519,12 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   pool->copy_micros += result.copy_micros;
   pool->tier_micros += store_micros;
   idle_.notify_all();
+
+  if (landed) flow::Record(flow::Event::Load, {landed, landed * slot_bytes});
+  if (result.copied_slots > landed) {
+    const auto count = result.copied_slots - landed;
+    flow::Record(flow::Event::LocalCopy, {count, count * slot_bytes});
+  }
 
   if (store_dropped != 0) {
     MORI_UMBP_INFO(
@@ -4651,6 +4673,24 @@ std::vector<PoolStats> PoolManager::Stats() const {
 FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std::string>& keys,
                                const FetchOptions& options) {
   CallScope in_call(this, kFetch);
+  if (!flow::Enabled()) return FetchImpl(pool_id, keys, options);
+  auto result = FetchImpl(pool_id, keys, options);
+  // Only one missing position is knowable at the end of a short prefix.
+  // Never count an uninspected suffix, failed call or unknown completion
+  // as a series of misses.
+  flow::Delta end;
+  if (result.status.ok && !result.completion_unknown) {
+    end.ok = options.probe_only ? result.available : result.slots.size();
+    end.miss = end.ok < keys.size();
+  } else {
+    end.failed = 1;
+  }
+  flow::Record(options.probe_only ? flow::Event::Lookup : flow::Event::Fetch, end);
+  return result;
+}
+
+FetchResult PoolManager::FetchImpl(const std::string& pool_id, const std::vector<std::string>& keys,
+                                   const FetchOptions& options) {
   if (!options.probe_only && options.dst_slots.empty())
     return FetchLocal(pool_id, keys, options, true);
   Pool* retained = nullptr;
@@ -4706,7 +4746,7 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
   if (!tail.probe_only)
     tail.dst_slots.assign(options.dst_slots.begin() + leading, options.dst_slots.end());
   const std::vector<std::string> suffix(keys.begin() + leading, keys.end());
-  FetchResult stored = FetchLocal(pool_id, suffix, tail, true);
+  FetchResult stored = FetchLocal(pool_id, suffix, tail, true, /*first_probe=*/false);
   result.status = stored.status;
   result.completion_unknown = stored.completion_unknown;
   if (!stored.status.ok || stored.completion_unknown) {
@@ -5236,6 +5276,10 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       result.copied_slots += read.available;
       result.copied_bytes += bytes;
       result.copy_micros += micros;
+      if (flow::Enabled()) {
+        const auto peer = std::find(peers.begin(), peers.end(), chosen);
+        flow::Batch(flow::Event::PeerCopy).Peer(peer - peers.begin(), {read.available, bytes});
+      }
       pool->fetched_in_slots += read.available;
       pool->fetched_in_bytes += bytes;
       pool->copy_micros += micros;
