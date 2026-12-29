@@ -130,7 +130,7 @@ publishing a completed profile; large timing errors remain visible in a successf
 Concurrent RDMA uses an approximate serialized channel model; independent processes/ranks,
 GPU RDMA endpoints, inter-GPU P2P and distributed framework API totals are not calibrated.
 Gather validation uses one GPU/direction per submit; mixed batches aggregate fixed costs
-per direction. SSD models do not track device cache/placement/post-write state, queue
+per direction and GPU. SSD models do not track device cache/placement/post-write state, queue
 saturation or preparation/cleanup overlap; mixed read/write submits are not independently
 calibrated. Check heldout errors for the actual deployment before reusing parameters.
 

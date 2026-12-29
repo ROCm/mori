@@ -56,6 +56,7 @@
 #include "umbp/distributed/master/master_metrics.h"
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/batch_resolve_codec.h"
+#include "umbp/distributed/peer/direct_ranges.h"
 #include "umbp/distributed/peer/peer_service.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/range_map.h"
@@ -1528,12 +1529,68 @@ bool PoolClient::RangeIsExportable(const void* ptr, size_t size) const {
   if (ptr == nullptr || size == 0) return false;
   std::shared_lock<std::shared_mutex> lock(registered_mem_mutex_);
   const RegisteredRegion* region = FindRegisteredRegionLocked(ptr, size);
-  if (region == nullptr || region->ref.loc != mori::io::MemoryLocationType::GPU ||
-      !region->ref.HasMemoryDesc())
-    return false;
-  const auto& handle = region->ref.mem.fabricHandle;
-  return !std::all_of(handle.begin(), handle.end(), [](char byte) { return byte == 0; });
+  return region != nullptr && Exportable(*region);
 }
+
+bool PoolClient::Exportable(const RegisteredRegion& region) {
+  const auto& handle = region.ref.mem.fabricHandle;
+  return region.ref.loc == mori::io::MemoryLocationType::GPU && region.ref.HasMemoryDesc() &&
+         !std::all_of(handle.begin(), handle.end(), [](char byte) { return byte == 0; });
+}
+
+// The ranges of a block lie in a handful of registrations and mostly follow
+// each other in one. A range in the registration of the range before it takes
+// no lookup, and to a peer that shares descriptors between ranges it goes
+// without one: the descriptor is far larger than the range. Registrations are
+// held in place while this lives.
+class PoolClient::DirectRangeWriter {
+ public:
+  DirectRangeWriter(const PoolClient& client, bool share_desc)
+      : client_(client), share_desc_(share_desc), lock_(client.registered_mem_mutex_) {}
+
+  // Fills `out` with the range at `ptr`. False when the memory is not
+  // registered, or not HBM a peer can reach; `out` then names no memory.
+  bool Write(const void* ptr, size_t size, size_t object_offset, ::umbp::FabricDirectRange* out) {
+    out->set_object_offset(object_offset);
+    out->set_length(size);
+    const bool empty = ptr == nullptr || size == 0;
+    const bool same = !empty && region_ != nullptr && Holds(*region_, ptr, size);
+    if (!same) {
+      region_ = empty ? nullptr : client_.FindRegisteredRegionLocked(ptr, size);
+      if (region_ != nullptr && !Exportable(*region_)) region_ = nullptr;
+    }
+    if (!same || !share_desc_) {
+      const std::string& packed = Packed(region_);
+      out->set_desc(packed.data(), packed.size());
+    }
+    if (region_ == nullptr) return false;
+    out->set_offset(reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(region_->base));
+    return true;
+  }
+
+ private:
+  static bool Holds(const RegisteredRegion& region, const void* ptr, size_t size) {
+    const auto at = reinterpret_cast<uintptr_t>(ptr);
+    const auto base = reinterpret_cast<uintptr_t>(region.base);
+    return at >= base && size <= region.size && at - base <= region.size - size;
+  }
+  // The descriptor of a registration, or of no memory at all for null.
+  const std::string& Packed(const RegisteredRegion* region) {
+    auto& packed = packed_[region];
+    if (packed.empty()) {
+      msgpack::sbuffer buffer;
+      msgpack::pack(buffer, region == nullptr ? mori::io::MemoryDesc{} : region->ref.mem);
+      packed.assign(buffer.data(), buffer.size());
+    }
+    return packed;
+  }
+
+  const PoolClient& client_;
+  const bool share_desc_;
+  std::shared_lock<std::shared_mutex> lock_;
+  const RegisteredRegion* region_ = nullptr;  // the last range's
+  std::unordered_map<const RegisteredRegion*, std::string> packed_;
+};
 
 bool PoolClient::SourceIsExportable(const BatchPutItem& item) const {
   if (item.ranges == nullptr) return RangeIsExportable(item.src, item.size);
@@ -2882,7 +2939,7 @@ void PoolClient::WaitRemoteBatchPut(RemotePutInFlight& f, std::vector<PutEntryOu
   std::vector<TransferFailure> failures;
   if (f.handle != nullptr) f.handle->Wait(&failures);
   ApplyTransferFailures(f.entries, failures, "RemotePut");
-  FinalizeRemotePutEntries(f.entries, f.abort_slots, results, f.stub);
+  FinalizeRemotePutEntries(f.entries, f.abort_slots, results, *f.peer, f.stub);
 }
 
 bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items,
@@ -3092,12 +3149,13 @@ bool PoolClient::BuildRemotePutTransfers(std::vector<RemotePutEntry>& entries,
 void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
                                           std::vector<uint64_t>& abort_slots,
                                           std::vector<PutEntryOutcome>* results,
-                                          ::umbp::UMBPPeer::Stub* stub) {
+                                          PeerConnection& peer, ::umbp::UMBPPeer::Stub* stub) {
   ::umbp::BatchCommitSlotsRequest commit_req;
   std::vector<size_t> commit_indices;
   commit_indices.reserve(entries.size());
   bool any_pull = false;
-  std::unordered_map<mori::io::MemoryUniqueId, std::string> packed_sources;
+  const bool share_desc = peer.ranges_share_desc;
+  std::optional<DirectRangeWriter> source_ranges;
 
   for (size_t idx = 0; idx < entries.size(); ++idx) {
     auto& entry = entries[idx];
@@ -3114,19 +3172,11 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
     // Name the source: the owner's GPU reads it inside this commit, so it
     // stays untouched until the reply (the call below has no deadline).
     any_pull = true;
+    if (!source_ranges) source_ranges.emplace(*this, share_desc);
+    // A source this node has not registered names no memory, and the owner
+    // refuses the commit.
     auto add_range = [&](const void* ptr, size_t size, size_t object_offset) {
-      const auto [ref, offset] = UserBufferRef(const_cast<void*>(ptr), size);
-      auto& packed = packed_sources[ref.mem.id];
-      if (packed.empty()) {
-        msgpack::sbuffer buffer;
-        msgpack::pack(buffer, ref.mem);
-        packed.assign(buffer.data(), buffer.size());
-      }
-      auto* range = commit->add_pull();
-      range->set_object_offset(object_offset);
-      range->set_length(size);
-      range->set_offset(offset);
-      range->set_desc(packed);
+      source_ranges->Write(ptr, size, object_offset, commit->add_pull());
     };
     if (entry.item->ranges != nullptr) {
       for (const auto& range : *entry.item->ranges)
@@ -3135,6 +3185,7 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
       add_range(entry.item->src, entry.item->size, 0);
     }
   }
+  source_ranges.reset();
   if (any_pull) {
     commit_req.set_writer_id(config_.master_config.node_id);
     const auto engine_desc = peer_directory_->PackedLocalEngineDesc();
@@ -3143,8 +3194,11 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
 
   if (!commit_indices.empty()) {
     ::umbp::BatchCommitSlotsResponse commit_resp;
-    grpc::ClientContext commit_ctx;
-    auto commit_status = stub->BatchCommitSlots(&commit_ctx, commit_req, &commit_resp);
+    const auto commit_status = SendDirectRanges(
+        &peer.ranges_share_desc, share_desc && any_pull, &commit_req, [&](const auto& request) {
+          grpc::ClientContext context;
+          return stub->BatchCommitSlots(&context, request, &commit_resp);
+        });
     if (!commit_status.ok() ||
         commit_resp.success_size() != static_cast<int>(commit_indices.size())) {
       if (any_pull && commit_status.error_code() != grpc::StatusCode::UNIMPLEMENTED &&
@@ -5055,42 +5109,31 @@ void PoolClient::NoteRangedInstallFailure(size_t count) {
               static_cast<double>(count));
 }
 
-bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, ::umbp::UMBPPeer::Stub* stub,
+bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnection& peer,
                               std::vector<bool>* results) {
   if (config_.io_engine.mode == UMBPTransferMode::kRdma || config_.sim.enabled) return false;
   // One destination list per key: its own ranges, or the whole object at dst.
   // Owner push is for a batch made entirely of host-resident-tier keys bound
   // for exportable HBM; anything else resolves and pulls as before.
   ::umbp::BatchPushKeysRequest request;
-  std::unordered_map<mori::io::MemoryUniqueId, std::string> packed;
-  for (const auto& item : items) {
-    if (item.route.tier == TierType::HBM || item.dst_ref != nullptr) return false;
-    auto* key = request.add_keys();
-    key->set_key(*item.key);
-    auto add = [&](void* ptr, size_t size, size_t object_offset) {
-      if (!RangeIsExportable(ptr, size)) return false;
-      const auto [ref, offset] = UserBufferRef(ptr, size);
-      auto& desc = packed[ref.mem.id];
-      if (desc.empty()) {
-        msgpack::sbuffer buffer;
-        msgpack::pack(buffer, ref.mem);
-        desc.assign(buffer.data(), buffer.size());
+  const bool share_desc = peer.ranges_share_desc;
+  {
+    DirectRangeWriter writer(*this, share_desc);
+    for (const auto& item : items) {
+      if (item.route.tier == TierType::HBM || item.dst_ref != nullptr) return false;
+      auto* key = request.add_keys();
+      key->set_key(*item.key);
+      if (item.range_dsts != nullptr) {
+        if (!item.Ranged() || item.range_dsts->size() != item.spans->size()) return false;
+        key->mutable_ranges()->Reserve(static_cast<int>(item.spans->size()));
+        for (size_t r = 0; r < item.spans->size(); ++r)
+          if (!writer.Write((*item.range_dsts)[r], (*item.spans)[r].size,
+                            (*item.spans)[r].object_offset, key->add_ranges()))
+            return false;
+      } else if (item.Ranged() || !writer.Write(item.dst, item.size, 0, key->add_ranges())) {
+        // Spans packed into an arena slice are host memory: not a push target.
+        return false;
       }
-      auto* range = key->add_ranges();
-      range->set_object_offset(object_offset);
-      range->set_length(size);
-      range->set_offset(offset);
-      range->set_desc(desc);
-      return true;
-    };
-    if (item.range_dsts != nullptr) {
-      if (!item.Ranged() || item.range_dsts->size() != item.spans->size()) return false;
-      for (size_t r = 0; r < item.spans->size(); ++r)
-        if (!add((*item.range_dsts)[r], (*item.spans)[r].size, (*item.spans)[r].object_offset))
-          return false;
-    } else if (item.Ranged() || !add(item.dst, item.size, 0)) {
-      // Spans packed into an arena slice are host memory: not a push target.
-      return false;
     }
   }
   request.set_reader_id(config_.master_config.node_id);
@@ -5099,8 +5142,12 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, ::umbp::UM
 
   // No deadline: the owner's GPU writes this node's memory until it replies.
   ::umbp::BatchPushKeysResponse response;
-  grpc::ClientContext context;
-  const auto status = stub->BatchPushKeys(&context, request, &response);
+  auto* stub = static_cast<::umbp::UMBPPeer::Stub*>(peer.peer_stub.get());
+  const auto status =
+      SendDirectRanges(&peer.ranges_share_desc, share_desc, &request, [&](const auto& ranges) {
+        grpc::ClientContext context;
+        return stub->BatchPushKeys(&context, ranges, &response);
+      });
   if (!status.ok() || response.success_size() != static_cast<int>(items.size())) {
     // These rejections occur before submission. A broken connection, malformed
     // reply or other RPC error cannot prove that the owner stopped writing.
@@ -5238,7 +5285,7 @@ std::unique_ptr<PoolClient::RemoteGetInFlight> PoolClient::SubmitRemoteBatchGet(
 
   // A host-resident tier into exportable HBM: the owner's GPU writes it
   // straight here, and nothing is left in flight.
-  if (TryOwnerPush(items, stub, results)) return nullptr;
+  if (TryOwnerPush(items, peer, results)) return nullptr;
 
   auto inflight = std::make_unique<RemoteGetInFlight>();
   inflight->peer = &peer;
@@ -5901,18 +5948,19 @@ bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
   const bool own_victims = !master_client_ || config_.eviction_mode == PeerEvictionMode::kLocal;
   if (own_victims) {
     PeerPool::EvictionCandidateSource source;
-    if (hooks.candidates) {
+    const bool held = static_cast<bool>(hooks.candidates);
+    if (held) {
       source = [candidates = std::move(hooks.candidates)](
-                   TierType, const std::string&,
+                   TierType tier, const std::string&,
                    uint64_t bytes) -> std::optional<std::vector<EvictionOffer>> {
-        auto offers = candidates(bytes);
+        auto offers = candidates(tier, bytes);
         // None: the pool goes by its own order at once, not after the wait
         // an empty answer would cost it.
         if (offers.empty()) return std::nullopt;
         return offers;
       };
     }
-    default_pool_->SetEvictionCandidateSource(std::move(source), /*in_process=*/true);
+    default_pool_->SetEvictionCandidateSource(std::move(source), /*in_process=*/true, held);
   } else if (hooks.candidates) {
     MORI_UMBP_INFO(
         "[PoolClient] local eviction candidates ignored: this node's victims are ranked by the "
@@ -6065,6 +6113,7 @@ bool PoolClient::EnsurePeerServiceConnection(PeerConnection& peer) {
                       status.error_message());
       return false;
     }
+    peer.ranges_share_desc = resp.ranges_share_desc();
 
     if (peer_directory_ != nullptr) {
       if (!peer_directory_->EnsureRemoteEngine(peer.node_id, resp.engine_desc())) return false;

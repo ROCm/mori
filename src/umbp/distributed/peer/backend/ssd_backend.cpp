@@ -1160,6 +1160,10 @@ MediumBackend::Holding SsdBackend::GetHolding(const std::string& key) const {
   return result;
 }
 
+std::optional<std::chrono::milliseconds> SsdBackend::ColdestIdle() const {
+  return ssd_ == nullptr ? std::nullopt : ssd_->ColdestIdle();
+}
+
 std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count) {
   if (ssd_ == nullptr || max_count == 0) return {};
   auto candidates = ssd_->EvictionCandidates(max_count);

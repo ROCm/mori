@@ -63,8 +63,9 @@ Python (`python/mori/ops/dispatch_combine_v2/`):
   `world_size * effective_max_recv`; every consumer (gather, scatter, LEC,
   converts, replay) skips it and every count covers rows `[0, total_recv)`.
 - **Stage reads through the arena are peer-written.** Read them at system
-  scope or after the kernel boundary, and drain a block's peer stores before
-  it signals (`s_waitcnt 0` before the grid arrival).
+  scope or after the kernel boundary. Before a block signals, drain its peer
+  stores and write its L2 back (`s_waitcnt 0`, then one system release per
+  block, before the grid arrival).
 - **Issue loads before using them** in new device loops (`levers-intranode.md`) -- write it that way the first time.
 - **FlyDSL behaviour changes are deliberate**, stated in the PR, and covered
   by a test (an exception type, a capability that became conditional).

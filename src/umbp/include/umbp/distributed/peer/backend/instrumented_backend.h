@@ -91,6 +91,9 @@ class InstrumentedBackend final : public MediumBackend {
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
     return inner_->EvictionCandidates(max_count);
   }
+  std::optional<std::chrono::milliseconds> ColdestIdle() const override {
+    return inner_->ColdestIdle();
+  }
   bool OwnsEvictionOrder() const override { return inner_->OwnsEvictionOrder(); }
   size_t Touch(const std::vector<std::string>& keys) override { return inner_->Touch(keys); }
   std::vector<bool> Lease(const std::vector<std::string>& keys,

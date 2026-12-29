@@ -393,6 +393,8 @@ class Communicator:
         self._resources: list[CCOResource] = []
         self._rank: int | None = None
         self._nranks: int | None = None
+        # The same bytes on every rank of this communicator, and on no other live one.
+        self._uid: bytes = b""
 
     @staticmethod
     def get_unique_id() -> UniqueId:
@@ -411,6 +413,7 @@ class Communicator:
         comm = cls()
         uid = unique_id.ptr if isinstance(unique_id, UniqueId) else unique_id
         comm._raw = _cco.comm_create(uid, nranks, rank, per_rank_vmm)
+        comm._uid = uid.tobytes()
         comm._rank = rank
         comm._nranks = nranks
         return comm

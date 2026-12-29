@@ -308,6 +308,11 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
 add_executable(bench_umbp_pool_rules bench_pool_rules.cpp)
 target_link_libraries(bench_umbp_pool_rules PRIVATE umbp_common)
 
+# Owner push bench: the request, its unpacking and the planning of a push of L1
+# blocks, without the copy. Standalone executable, not a CTest target.
+add_executable(bench_umbp_fabric_push bench_fabric_push.cpp)
+target_link_libraries(bench_umbp_fabric_push PRIVATE umbp_common)
+
 # Metadata, storage and L1 tests.
 
 # Compile the interface header in isolation to catch missing includes.
@@ -365,6 +370,20 @@ add_test(NAME test_l1_peer COMMAND test_l1_peer)
 
 umbp_add_gtest_binary(test_l1_peer_rpc umbp_l1)
 add_test(NAME test_l1_peer_rpc COMMAND test_l1_peer_rpc)
+
+# The master's L1 directory on its own (doc/design-l1-master.md): no gRPC, no pools.
+umbp_add_gtest_binary(test_l1_directory umbp_common)
+add_test(NAME test_l1_directory COMMAND test_l1_directory)
+
+# The L1 master end to end in one process: pool managers, a store they share
+# and the directory, with the test handing the batches over.
+umbp_add_gtest_binary(test_l1_master umbp_common)
+add_test(NAME test_l1_master COMMAND test_l1_master)
+
+# The same over gRPC: a MasterServer, the servers' client threads, and a
+# node's heartbeats for the store's side. Loopback only.
+umbp_add_grpc_binary(test_l1_master_rpc test_l1_master_rpc.cpp GTest::gtest_main)
+add_test(NAME test_l1_master_rpc COMMAND test_l1_master_rpc)
 
 umbp_add_gtest_binary(test_page_backend umbp_common)
 add_test(NAME test_page_backend COMMAND test_page_backend)
@@ -535,6 +554,11 @@ endif()
 add_test(NAME test_batch_resolve_codec COMMAND test_batch_resolve_codec)
 # Virtual storage and modeled transfers through the production control plane; no GPU needed.
 umbp_add_grpc_binary(test_umbp_sim test_sim.cpp GTest::gtest_main)
+add_library(test_sim_link_model MODULE ${CMAKE_SOURCE_DIR}/tests/cpp/utils/sim_link_model.cpp)
+target_include_directories(test_sim_link_model PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_dependencies(test_umbp_sim test_sim_link_model)
+target_compile_definitions(test_umbp_sim
+                           PRIVATE TEST_SIM_LINK_LIB="$<TARGET_FILE:test_sim_link_model>")
 add_test(NAME umbp_sim COMMAND test_umbp_sim)
 set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0")
 add_test(NAME umbp_sim_fused COMMAND test_umbp_sim
