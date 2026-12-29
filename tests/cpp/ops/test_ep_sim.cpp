@@ -21,7 +21,7 @@
 // SOFTWARE.
 // The host handlers of the GPU-free EP ops (src/ops/dispatch_combine/sim.cpp) on a runtime made of
 // this file: two ranks in one process, no HIP runtime and no GPU. The kernels' arguments are the
-// ones the FlyDSL kernels of dispatch_combine_v2 take.
+// ones the FlyDSL kernels of dispatch_combine_v2 take (Rank), or those of ops v1 (RankV1).
 #include <gtest/gtest.h>
 
 #include <cstdlib>
@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "mori/ops/dispatch_combine/dispatch_combine.hpp"
 #include "mori/ops/dispatch_combine/sim.hpp"
 #include "mori/ops/dispatch_combine/sim_runtime.h"
 
@@ -40,6 +41,7 @@ struct Post {
   std::vector<uint32_t> rows;
   uint64_t transposeOf;
   double rowBytes;
+  uint32_t recvCap;
   std::vector<char> payload;
 };
 struct Runtime {
@@ -54,6 +56,7 @@ struct Runtime {
 
 // A group handle names the member too, as one process holds both ranks here.
 constexpr int kWorld = 2;
+constexpr uint32_t kSlots = 8;
 uint64_t Group(uint64_t h) { return h / 8; }
 
 int RegisterHandler(const char* name, unsigned flags, mori_sim_handler fn, void*) {
@@ -72,7 +75,7 @@ uint64_t A2aOpen(const char* key, int members, int me, int node, size_t) {
 }
 int A2aPost(mori_sim_call*, const mori_sim_a2a* m, uint64_t* seq) {
   auto& v = g.posts[m->group];
-  Post p{{}, m->transpose_of, m->row_bytes, {}};
+  Post p{{}, m->transpose_of, m->row_bytes, m->recv_cap, {}};
   if (m->rows_to) p.rows.assign(m->rows_to, m->rows_to + kWorld);
   const char* b = static_cast<const char*>(m->payload);
   if (b) p.payload.assign(b, b + m->payload_len);
@@ -93,22 +96,22 @@ int A2aReady(uint64_t h, uint64_t seq) {
 }
 void A2aRelease(uint64_t h, uint64_t seq) { g.released[h] = seq; }
 int A2aInfo(uint64_t h, int* members, int* me, uint64_t* posted, uint32_t* nslot) {
-  *members = kWorld;
-  *me = static_cast<int>(h % 8);
-  *posted = g.posts[h].size();
-  *nslot = 64;
+  if (members) *members = kWorld;
+  if (me) *me = static_cast<int>(h % 8);
+  if (posted) *posted = g.posts[h].size();
+  if (nslot) *nslot = kSlots;
   return 0;
 }
 int Readable(const void* p, size_t) { return p != nullptr; }
 
 // Launches a kernel: the longest registered name that fits, as a runtime matches it.
-int Launch(const char* kernel, const std::vector<uint64_t>& args) {
+int LaunchRaw(const char* kernel, const void* args, size_t size) {
   mori_sim_call c{};
   c.version = MORI_SIM_RUNTIME_VERSION;
   c.size = sizeof(c);
   c.kernel = kernel;
-  c.args = args.data();
-  c.args_size = args.size() * 8;
+  c.args = args;
+  c.args_size = size;
   c.readable = Readable;
   const std::string k = kernel;
   const std::pair<unsigned, mori_sim_handler>* best = nullptr;
@@ -119,6 +122,9 @@ int Launch(const char* kernel, const std::vector<uint64_t>& args) {
   }
   return best ? best->second(&c) : 1;
 }
+int Launch(const char* kernel, const std::vector<uint64_t>& args) {
+  return LaunchRaw(kernel, args.data(), args.size() * 8);
+}
 uint64_t P(const void* p) { return reinterpret_cast<uintptr_t>(p); }
 
 constexpr int kTopk = 2, kEpr = 4, kMaxTok = 4, kMaxRecv = 8;
@@ -128,7 +134,7 @@ struct Rank {
   std::vector<int32_t> topk, outIdx, srcMap, destMap, count;
   int32_t dispBar{0}, combBar{0}, total{-1};
 
-  explicit Rank(int r, const char* group, std::vector<int32_t> ids)
+  explicit Rank(int r, const char* group, std::vector<int32_t> ids, int maxRecv = kMaxRecv)
       : rank(r),
         topk(std::move(ids)),
         outIdx(kMaxRecv * kTopk, -7),
@@ -142,29 +148,90 @@ struct Rank {
                               kMaxTok,
                               kTopk,
                               kEpr,
-                              kMaxRecv,
+                              maxRecv,
                               kMaxTok,
-                              kMaxRecv,
+                              maxRecv,
                               100,
                               50,
                               P(outIdx.data()),
                               P(srcMap.data()),
-                              {P(&dispBar), P(&combBar), P(&total)},
+                              {P(&dispBar), P(&combBar), P(outIdx.data())},
                               group});
   }
-  int Dispatch() {
+  // map: the destination map of a routing handle, else the op's.
+  int Dispatch(int32_t* map = nullptr) {
     const uint64_t n = topk.size() / kTopk;
-    return Launch("ep_dispatch", {0, 0, P(topk.data()), 0, P(destMap.data()), 0, P(&dispBar),
-                                  P(&total), 0, n << 32 | static_cast<uint32_t>(rank)});
+    return Launch("ep_dispatch",
+                  {0, 0, P(topk.data()), 0, P(map ? map : destMap.data()), 0, P(&dispBar),
+                   P(&total), 0, n << 32 | static_cast<uint32_t>(rank)});
   }
-  int Combine() {
-    return Launch("ep_combine", {0, P(destMap.data()), P(&combBar), 0, P(&total), 0, 0, 0});
+  int Combine(const int32_t* map = nullptr) {
+    return Launch("ep_combine",
+                  {0, P(map ? map : destMap.data()), P(&combBar), 0, P(&total), 0, 0, 0});
   }
   int Count() {
     return Launch("local_expert_count_kernel", {P(outIdx.data()), P(&total), P(count.data())});
   }
   std::vector<int32_t> Out() const { return {outIdx.begin(), outIdx.begin() + total * kTopk}; }
   std::vector<int32_t> Src() const { return {srcMap.begin(), srcMap.begin() + total}; }
+};
+
+// A rank of ops v1. The routing handle, if any, owns the destination map, the count and the
+// reverse map.
+struct RankV1 {
+  std::vector<int32_t> topk, outIdx, srcMap, destMap, reverse, count;
+  int32_t total{-1}, handleTotal{-1};
+  uint32_t grid{0};
+  mori::application::SymmMemObj out{}, src{};
+  mori::moe::EpDispatchCombineArgsRaw args;
+
+  RankV1(int rank, const char* group, std::vector<int32_t> ids, bool handle)
+      : topk(std::move(ids)),
+        outIdx(kMaxRecv * kTopk, -7),
+        srcMap(kMaxRecv, -7),
+        destMap(kMaxTok * kTopk, -7),
+        reverse(kMaxRecv, -7),
+        count(kEpr, -7) {
+    auto& c = args.config;
+    c.rank = rank;
+    c.worldSize = c.gpuPerNode = kWorld;
+    c.numExpertPerRank = kEpr;
+    c.numExpertPerToken = kTopk;
+    c.maxNumInpTokenPerRank = kMaxTok;
+    out.localPtr = outIdx.data();
+    src.localPtr = srcMap.data();
+    args.shmemOutIndicesMemObj.cpu = &out;
+    args.dispTokIdToSrcTokIdMemObj.cpu = &src;
+    args.dispatchGridBarrier = &grid;
+    args.tokenIndices = topk.data();
+    args.curRankNumToken = topk.size() / kTopk;
+    args.dispDestTokIdMap = destMap.data();
+    args.totalRecvTokenNum = handle ? &handleTotal : &total;
+    args.dispTokIdToSrcTokIdLocal = handle ? reverse.data() : nullptr;
+    mori::moe::sim::Register({1,
+                              rank,
+                              kWorld,
+                              kWorld,
+                              kMaxTok,
+                              kTopk,
+                              kEpr,
+                              kMaxRecv,
+                              c.MaxNumTokensToSend(),
+                              c.MaxNumTokensToSend(),
+                              0,
+                              0,
+                              0,
+                              0,
+                              {P(&grid), P(outIdx.data())},
+                              group});
+  }
+  int Dispatch() { return LaunchRaw("EpDispatchIntraNodeKernel_bf16_", &args, sizeof(args)); }
+  int Combine() { return LaunchRaw("EpCombineIntraNodeKernel_bf16_", &args, sizeof(args)); }
+  int Count() {
+    const mori::moe::LocalExpertCountArgs a{
+        outIdx.data(), args.totalRecvTokenNum, args.config.rank, kEpr, kTopk, count.data()};
+    return LaunchRaw("LocalExpertCountKernel", &a, sizeof(a));
+  }
 };
 // The ops that `rank` posted in the newest group.
 std::vector<Post>& Posts(int rank) { return g.posts[g.groups.size() * 8 + rank]; }
@@ -228,6 +295,80 @@ TEST(EpSim, OutputsAreThoseOfTheKernels) {
   for (int r = 0; r < kWorld; ++r) {
     EXPECT_EQ(Posts(r)[1].transposeOf, 1u) << "the rows of the dispatch, sent back";
     EXPECT_EQ(Posts(r)[1].rowBytes, 50);
+  }
+}
+
+// A slot with id -1 (padding) is not sent, and hides no other slot of its token.
+TEST(EpSim, NegativeIdsAreNotSent) {
+  setenv("MORI_EP_SIM_ROUTING", "input", 1);
+  Rank a(0, "padding", {-1, -1, -1, 0}), b(1, "padding", {-3, 5});
+  EXPECT_EQ(a.Dispatch(), 0);
+  EXPECT_EQ(b.Dispatch(), 0);
+  g.hook(nullptr, nullptr, 0, 1);
+  EXPECT_EQ(Posts(0)[0].rows, (std::vector<uint32_t>{1, 0}));
+  EXPECT_EQ(Posts(1)[0].rows, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(a.Out(), (V{-1, 0}));
+  EXPECT_EQ(b.Out(), (V{-3, 5}));
+  constexpr int32_t kNone = kWorld * kMaxRecv;
+  EXPECT_EQ((V{a.destMap.begin(), a.destMap.begin() + 4}), (V{kNone, kNone, kNone, 0}));
+  EXPECT_EQ((V{b.destMap.begin(), b.destMap.begin() + 2}), (V{kNone, kMaxRecv}));
+}
+
+// The rows past a rank's receive cap are dropped. The runtime gets the cap to leave them out too.
+TEST(EpSim, ReceiveCapDropsTheRowsPastIt) {
+  setenv("MORI_EP_SIM_ROUTING", "input", 1);
+  constexpr int kCap = 2, kNone = kWorld * kCap;
+  Rank a(0, "cap", {0, 1}, kCap), b(1, "cap", {0, 1, 2, 3}, kCap);
+  EXPECT_EQ(a.Dispatch(), 0);
+  EXPECT_EQ(b.Dispatch(), 0);
+  g.hook(nullptr, nullptr, 0, 1);
+  EXPECT_EQ(Posts(1)[0].rows, (std::vector<uint32_t>{2, 0}));
+  for (int r = 0; r < kWorld; ++r) EXPECT_EQ(Posts(r)[0].recvCap, uint32_t{kCap});
+  EXPECT_EQ(a.total, kCap);
+  EXPECT_EQ(a.Src(), (V{0, kMaxTok}));
+  EXPECT_EQ((V{b.destMap.begin(), b.destMap.begin() + 4}), (V{1, kNone, kNone, kNone}));
+}
+
+// Combine sends back the rows of the dispatch whose destination map it gets.
+TEST(EpSim, CombineOfAnEarlierDispatch) {
+  setenv("MORI_EP_SIM_ROUTING", "input", 1);
+  Rank a(0, "handles", {0, 1}), b(1, "handles", {0, 1});
+  std::vector<int32_t> first(kMaxTok * kTopk), second(kMaxTok * kTopk), unknown(kMaxTok * kTopk);
+  for (auto* map : {&first, &second})
+    for (Rank* r : {&a, &b}) EXPECT_EQ(r->Dispatch(map->data() + r->rank), 0);
+  for (Rank* r : {&a, &b}) {
+    EXPECT_EQ(r->Combine(first.data() + r->rank), 0);
+    EXPECT_EQ(Posts(r->rank)[2].transposeOf, 1u);
+    EXPECT_EQ(r->Combine(second.data() + r->rank), 0);
+    EXPECT_EQ(Posts(r->rank)[3].transposeOf, 2u);
+    // A map that no dispatch filled, or one the runtime has forgotten: an empty op.
+    EXPECT_LT(r->Combine(unknown.data()), 0);
+    EXPECT_EQ(Posts(r->rank)[4].transposeOf, 0u);
+  }
+  while (Posts(0).size() < kSlots)
+    for (Rank* r : {&a, &b}) EXPECT_EQ(r->Combine(second.data() + r->rank), 0);
+  for (Rank* r : {&a, &b}) EXPECT_LT(r->Combine(first.data() + r->rank), 0);
+  for (Rank* r : {&a, &b}) EXPECT_LT(r->Combine(second.data() + r->rank), 0);
+}
+
+// v1: the count of a routing handle is its caller's, and the local expert count finds its op by it.
+TEST(EpSim, RoutingHandleOfOpsV1) {
+  setenv("MORI_EP_SIM_ROUTING", "input", 1);
+  for (const bool handle : {false, true}) {
+    const char* group = handle ? "v1_handle" : "v1";
+    RankV1 a(0, group, {0, 1, 2, 5}, handle), b(1, group, {6, 7, 3, 4}, handle);
+    EXPECT_EQ(a.Dispatch(), 0);
+    EXPECT_EQ(b.Dispatch(), 0);
+    EXPECT_EQ(a.Count(), 0);
+    EXPECT_EQ(b.Count(), 0);
+    g.hook(nullptr, nullptr, 0, 1);
+    EXPECT_EQ(*a.args.totalRecvTokenNum, 3);
+    EXPECT_EQ(a.count, (V{1, 1, 1, 1}));
+    EXPECT_EQ(b.count, (V{1, 1, 1, 1}));
+    EXPECT_EQ(a.Combine(), 0);
+    EXPECT_EQ(b.Combine(), 0);
+    g.hook(nullptr, nullptr, 0, 1);
+    EXPECT_EQ(*a.args.totalRecvTokenNum, handle ? 3 : 0);
   }
 }
 

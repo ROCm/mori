@@ -56,10 +56,14 @@ typedef struct mori_sim_call {
 typedef struct mori_sim_a2a {
   uint64_t group;
   const uint32_t* rows_to;  // rows sent to each rank; NULL with transpose_of
-  uint64_t transpose_of;    // > 0: the rows of that earlier op, sent back (combine)
+  // > 0: the rows of that earlier op, one of the last nslot (a2a_info), sent back (combine)
+  uint64_t transpose_of;
   double row_bytes;
   const void* payload;  // readable by the peers until each releases the op
   size_t payload_len;
+  // > 0: a rank takes this many rows of the op at most, those of the lower ranks first. The others
+  // are not sent, nor sent back.
+  uint32_t recv_cap;
 } mori_sim_a2a;
 
 typedef int (*mori_sim_handler)(mori_sim_call*);  // 0 handled, 1 not ours, < 0 error
@@ -79,7 +83,7 @@ typedef struct mori_sim_runtime_t {
   const void* (*a2a_payload)(uint64_t group, uint64_t seq, int member, size_t* len, int block);
   int (*a2a_ready)(uint64_t group, uint64_t seq);  // every member posted op seq
   void (*a2a_release)(uint64_t group, uint64_t seq);
-  // a member must release op s - nslot before it posts op s
+  // a member must release op s - nslot before it posts op s; an argument may be NULL
   int (*a2a_info)(uint64_t group, int* members, int* me, uint64_t* posted, uint32_t* nslot);
   // Optional (NULL): a host write outside a handler, values that kernel times depend on, counters.
   void (*host_wrote)(void* p, size_t n);

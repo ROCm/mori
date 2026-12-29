@@ -24,11 +24,13 @@
 #include <pybind11/stl.h>
 
 #include <cassert>
+#include <random>
 
 #include "mori/ops/dispatch_combine/launch.hpp"
 #include "mori/ops/dispatch_combine/sim.hpp"
 #include "mori/ops/ops.hpp"
 #include "mori/pybind/profiler_registry.hpp"
+#include "mori/shmem/internal.hpp"
 #include "mori/utils/hip_helper.hpp"
 #include "src/pybind/mori.hpp"
 
@@ -348,16 +350,25 @@ void DeclareEpDispatchCombineHandle(pybind11::module& m) {
   m.def("ep_sim_stats", &sim::Stats);
   m.def(
       "ep_sim_register_v1",
-      [](mori::moe::EpDispatchCombineHandle& h, const std::string& group) {
+      [](mori::moe::EpDispatchCombineHandle& h) {
         const auto& c = h.config;
         const int64_t stride = c.MaxNumTokensToSend();
-        std::vector<uintptr_t> keys{reinterpret_cast<uintptr_t>(h.dispatchGridBarrier),
-                                    reinterpret_cast<uintptr_t>(h.totalRecvTokenNum)};
+        std::vector<uintptr_t> keys{
+            reinterpret_cast<uintptr_t>(h.dispatchGridBarrier),
+            reinterpret_cast<uintptr_t>(h.shmemOutIndicesMemObj.cpu->localPtr)};
+        // The op's ranks are those of shmem. They take the name that rank 0 draws.
+        auto* boot = mori::shmem::ShmemStatesSingleton::GetInstance()->bootStates;
+        if (boot->worldSize != c.worldSize)
+          throw std::invalid_argument("EP sim: the op does not have the ranks of shmem");
+        uint64_t mine = uint64_t{std::random_device{}()} << 32 | std::random_device{}();
+        std::vector<uint64_t> names(c.worldSize);
+        boot->bootNet->Allgather(&mine, names.data(), sizeof(mine));
+        const std::string group = "v1." + std::to_string(names[0]);
         sim::Register({1, c.rank, c.worldSize, c.gpuPerNode, c.maxNumInpTokenPerRank,
                        c.numExpertPerToken, c.numExpertPerRank, c.MaxNumTokensToRecv(), stride,
                        stride, 0, 0, 0, 0, std::move(keys), group});
       },
-      py::arg("handle"), py::arg("group"));
+      py::arg("handle"));
   m.def(
       "ep_sim_register_v2",
       [](const std::string& group, int rank, int world, int gpuPerNode, int maxTok, int topk,

@@ -25,6 +25,9 @@ One SymmArena window holds the symmetric staging; per-rank metadata are plain
 device tensors surfaced to the caller via from_gpu_ptr.
 """
 
+import hashlib
+import itertools
+
 import torch
 
 import flydsl.expr as fx
@@ -377,7 +380,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
     def _sim_register(self):
         """MORI_EP_SIM_ENABLE on a simulated runtime: its handlers for this op's kernels find it by
         these buffers and write its receive-side outputs."""
-        from mori.ops.dispatch_combine import _ep_sim_group, ep_sim_active
+        from mori.ops.dispatch_combine import ep_sim_active
 
         self._sim_rt = ep_sim_active()
         if not self._sim_rt:
@@ -385,8 +388,10 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
         from mori import cpp as mori_cpp
 
         cfg = self.cfg
+        # The ranks of a communicator create their ops in the same order.
+        n = self.comm.__dict__.setdefault("_ep_sim_ops", itertools.count())
         mori_cpp.ep_sim_register_v2(
-            _ep_sim_group(cfg),
+            f"v2.{hashlib.sha1(self.comm._uid).hexdigest()[:16]}.{next(n)}",
             cfg.rank,
             cfg.world_size,
             int(cfg.gpu_per_node or cfg.world_size),
@@ -400,11 +405,10 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                 self.dispatch_barrier.data_ptr(),
                 self.combine_barrier.data_ptr(),
                 self.total_recv.data_ptr(),
+                self.arena.local_ptr("out_idx"),
             ],
-            float(
-                cfg.token_nbytes + self._scale_bytes + cfg.num_experts_per_token * 8 + 4
-            ),
-            float(cfg.combine_token_nbytes),
+            float(cfg.dispatch_wire_nbytes),
+            float(cfg.combine_wire_nbytes),
         )
 
     def recv_tokens(self):

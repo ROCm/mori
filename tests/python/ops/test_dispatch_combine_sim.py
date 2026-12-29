@@ -23,6 +23,7 @@
 MORI_EP_SIM_RUNTIME_LIB=<runtime.so> pytest -k test_runtime, or
 LD_PRELOAD=<runtime.so> python3 test_dispatch_combine_sim.py --runtime [--graph] [--v2]
 """
+import json
 import os
 import socket
 import subprocess
@@ -52,6 +53,41 @@ def test_needs_a_simulated_runtime(monkeypatch):
         ep_sim_active()  # the first step of building an op
 
 
+def test_stats_without_a_runtime():
+    from mori import cpp
+
+    if cpp.ep_sim_runtime_available():
+        pytest.skip("a simulated runtime is loaded")
+    assert '"ops":[]' in cpp.ep_sim_stats()
+
+
+@pytest.mark.parametrize(
+    "quant_type, tokens, scales",
+    [
+        ("fp8_blockwise_1x32", 4096, 4096 // 32),  # an E8M0 byte per group
+        ("fp8_blockwise_1x128", 4096, 4096 // 128 * 4),  # an f32 per block
+        ("none", 2 * 4096, 0),
+    ],
+)
+def test_row_bytes_are_those_of_the_wire(quant_type, tokens, scales):
+    from mori.ops.dispatch_combine_v2 import EpDispatchCombineConfig as Config
+
+    cfg = Config(
+        rank=0,
+        world_size=2,
+        hidden_dim=4096,
+        max_num_inp_token_per_rank=64,
+        num_experts_per_rank=8,
+        num_experts_per_token=TOPK,
+        data_type=torch.bfloat16,
+        combine_mode="scatter",
+        quant_type=quant_type,
+        kernel_backend="flydsl",
+    )
+    assert cfg.combine_wire_nbytes == tokens + scales + TOPK * 4
+    assert cfg.dispatch_wire_nbytes == 2 * 4096 + TOPK * 8 + 4
+
+
 def test_runtime():
     lib = os.environ.get("MORI_EP_SIM_RUNTIME_LIB")
     if not lib:
@@ -71,7 +107,7 @@ def test_runtime():
 RT_WORLD, RT_EPR, RT_MAX_TOK, RT_HIDDEN = 4, 8, 64, 512
 
 
-def _rt_op(rank, version):
+def _rt_op(rank, version, cap=0):
     if version == 1:
         import mori
 
@@ -89,6 +125,7 @@ def _rt_op(rank, version):
                 num_experts_per_rank=RT_EPR,
                 num_experts_per_token=TOPK,
                 gpu_per_node=RT_WORLD,
+                max_total_recv_tokens=cap,
             )
         )
     from mori.cco import Communicator
@@ -107,11 +144,48 @@ def _rt_op(rank, version):
             num_experts_per_token=TOPK,
             data_type=torch.bfloat16,
             combine_mode="gather",
+            max_total_recv_tokens=cap,
         ),
         comm,
     )
     comm.barrier()
     return op
+
+
+def _rt_handles(op, version, inputs, expect):
+    """Dispatch A, dispatch B, then the combines by their routing handles: no launch fails,
+    and A's handle keeps its count."""
+
+    def errors():
+        ops = json.loads(op_stats())["ops"]
+        return [o["dispatch"]["error"] + o["combine"]["error"] for o in ops]
+
+    from mori.cpp import ep_sim_stats as op_stats
+
+    before = errors()
+    kept = []
+    for n in (RT_MAX_TOK, 5):
+        x, w, idx = inputs(n)
+        if version == 1:
+            out = op.dispatch(
+                x, w, None, idx, call_local_expert_count=True, return_routing=True
+            )
+            lec = op.local_expert_count.cpu().tolist()
+            hits = out[3][: int(out[4].item())].cpu() - op.config.rank * RT_EPR
+            want = [int((hits == e).sum()) for e in range(RT_EPR)]
+            expect("handle lec", lec == want)
+        else:
+            out = op.dispatch(x, w, None, idx, return_routing=True, snapshot=True)
+        kept.append((out, idx, int(out[4].item())))
+    for out, idx, count in kept:
+        if version == 1:
+            op.combine(out[0], None, idx, routing=out[5])
+        else:
+            y = op.combine_in_view()[: out[0].shape[0]]
+            op.combine(y, None, out[3], routing=out[5])
+        torch.cuda.synchronize()
+        expect("handle count", int(out[5].total_recv_token_num.item()) == count)
+    expect("handles launch", errors() == before)
 
 
 def _rt_rank(rank, port, graph, version):
@@ -221,6 +295,8 @@ def _rt_rank(rank, port, graph, version):
             expect("uniform layer", max(recv) < 1.3 * min(recv))
         combine(out, idx)
 
+    if not graph:
+        _rt_handles(op, version, inputs, expect)
     if graph:
         x, w, idx = inputs(16)
         g, s = torch.cuda.CUDAGraph(), torch.cuda.Stream()
@@ -234,6 +310,43 @@ def _rt_rank(rank, port, graph, version):
             torch.cuda.synchronize()
             drawn.append(check(f"replay{r}", out, idx, eager=False))
         expect("each replay draws new routing", drawn[0] != drawn[1] != drawn[2])
+    elif version == 2:
+        # a receive cap below what every rank is asked to take
+        op, cap = _rt_op(rank, version, RT_MAX_TOK), RT_MAX_TOK
+        x, w, idx = inputs(RT_MAX_TOK)
+        out = dispatch(x, w, idx)
+        routing = [None] * RT_WORLD
+        dist.all_gather_object(routing, idx.cpu().tolist())
+        rows = [
+            r for ids in routing for r in ids if any(e // RT_EPR == rank for e in r)
+        ]
+        expect("capped total_recv", int(out[4].item()) == min(len(rows), cap))
+        expect("capped rows", out[3][:cap].cpu().tolist() == rows[:cap])
+        combine(out, idx)
+        torch.cuda.synchronize()
+
+        # an op of the ranks 0 and 2 only
+        if rank in (0, 2):
+            from mori.cco import Communicator
+            from mori.ops import dispatch_combine_v2 as v2
+
+            uid = [Communicator.get_unique_id() if rank == 0 else None]
+        group = dist.new_group([0, 2])
+        if rank in (0, 2):
+            dist.broadcast_object_list(uid, src=0, group=group)
+            comm = Communicator.init(2, rank // 2, uid[0], per_rank_vmm=1 << 30)
+            cfg = v2.EpDispatchCombineConfig(
+                rank=rank // 2,
+                world_size=2,
+                hidden_dim=RT_HIDDEN,
+                max_num_inp_token_per_rank=RT_MAX_TOK,
+                num_experts_per_rank=RT_EPR,
+                num_experts_per_token=TOPK,
+                data_type=torch.bfloat16,
+            )
+            pair = v2.EpDispatchCombineOp(cfg, comm)
+            out = pair.dispatch(x, w, None, idx, return_routing=True)
+            expect("two ranks", 0 < int(out[4].item()) <= 2 * RT_MAX_TOK)
     dist.barrier()
     dist.destroy_process_group()
     assert not fails, fails

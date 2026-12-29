@@ -38,9 +38,6 @@ logger = logging.getLogger(__name__)
 TOPK_IDX_DTYPE = torch.int32
 
 
-_ep_sim_ops = 0
-
-
 def ep_sim_active():
     """MORI_EP_SIM_ENABLE=1: the EP ops run on a simulated HIP runtime, which calls
     mori's host handlers for the EP kernels (sim.hpp)."""
@@ -52,30 +49,6 @@ def ep_sim_active():
             "(include/mori/ops/dispatch_combine/sim_runtime.h)"
         )
     return True
-
-
-def _ep_sim_group(config):
-    """All-to-all group name of one simulated op (config: rank, world_size): the same on all its
-    ranks, unique per op and job."""
-    import uuid
-
-    global _ep_sim_ops
-    n, _ep_sim_ops = _ep_sim_ops, _ep_sim_ops + 1
-    if config.world_size == 1:
-        return f"solo.{uuid.uuid4().hex[:16]}"
-    if os.environ.get("MORI_EP_SIM_GROUP"):
-        return f"{os.environ['MORI_EP_SIM_GROUP']}.{n}"
-    if not dist.is_initialized():
-        raise RuntimeError(
-            "MORI_EP_SIM_ENABLE with world_size > 1 needs torch.distributed "
-            "or MORI_EP_SIM_GROUP to name the op's all-to-all group"
-        )
-    # Only the default store is used, so any (or a faked) process-group backend works.
-    store = dist.distributed_c10d._get_default_store()
-    key = f"mori_ep_sim/{dist.get_rank() - config.rank}/{n}"
-    if config.rank == 0:
-        store.set(key, uuid.uuid4().hex[:16])
-    return f"{store.get(key).decode()}.{n}"
 
 
 class EpDispatchCombineKernelType(mori_cpp.EpDispatchCombineKernelType):
@@ -527,7 +500,7 @@ class EpDispatchCombineOp:
             )
 
         if sim:
-            mori_cpp.ep_sim_register_v1(self._handle, _ep_sim_group(config))
+            mori_cpp.ep_sim_register_v1(self._handle)
 
         # Buffers are zeroed as they are allocated, and peers do not wait for that: once
         # a peer reaches dispatch, its kernel writes straight into our buffers. A rank a

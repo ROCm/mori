@@ -253,7 +253,10 @@ struct Values {
 struct Op {
   OpSpec spec;
   std::unique_ptr<Routing> routing;  // null: MORI_EP_SIM_ROUTING=input, the caller's top-k as it is
-  uint64_t seed{0}, group{0}, calls{0}, lastDispatch{0};
+  uint64_t seed{0}, group{0}, calls{0};
+  uint32_t nslot{0};  // how many ops back the runtime remembers
+  std::unordered_map<const void*, uint64_t>
+      dispatchOf;  // destination map -> dispatch that filled it
   std::mutex mu;
   std::deque<Item> q;            // in launch order
   std::vector<int32_t> payload;  // {n, rowsTo[world], ids[n * topk]}
@@ -294,13 +297,10 @@ void Wrote(Hctx* c, void* p, size_t n) {
 }
 
 // The destination of each of a token's top-k slots, or -1: a token goes once to each rank (keyed by
-// its first expert there). Expert ids < 0: v1 drops them, v2's kernel truncates (-1 / epr = rank
-// 0).
+// its first expert there). A slot whose id is no expert's (-1 on padding rows) is not sent.
 void Dests(const OpSpec& s, const int32_t* row, int* d) {
   for (int k = 0; k < s.topk; ++k) {
-    const int32_t e = row[k];
-    d[k] = e < 0 && s.version == 1 ? -1 : e / s.expertsPerRank;
-    if (d[k] < 0 || d[k] >= s.world) d[k] = -1;
+    d[k] = row[k] < 0 || row[k] / s.expertsPerRank >= s.world ? -1 : row[k] / s.expertsPerRank;
     for (int j = 0; j < k && d[k] >= 0; ++j)
       if (d[j] == d[k]) d[k] = -1;
   }
@@ -326,9 +326,8 @@ bool RunDispatch(Op& op, const Item& it, Hctx* c, bool block) {
     std::vector<int64_t> next(s.world, 0);  // this rank's first slot on each rank
     const int32_t* mine = nullptr;
     int myN = 0, recv = 0;
-    // a token comes here if one of its experts is here (v2: ids in (-epr, 0) are rank 0's too)
-    const int32_t hi = (s.rank + 1) * s.expertsPerRank,
-                  lo = s.version == 2 && s.rank == 0 ? 1 - s.expertsPerRank : hi - s.expertsPerRank;
+    // a token comes here if one of its experts is here
+    const int32_t lo = s.rank * s.expertsPerRank, hi = lo + s.expertsPerRank;
     for (int j = 0; j < s.world; ++j) {
       size_t len = 0;
       const auto* p = static_cast<const int32_t*>(rt.a2a_payload(op.group, it.seq, j, &len, block));
@@ -417,11 +416,9 @@ void Drain(Op& op, Hctx* c, bool block, uint64_t limit = 0) {
 // Posts this rank's next all-to-all op; 0 if the runtime refused it. The runtime reuses the slot of
 // op seq - nslot, so this rank first runs its own items up to there.
 uint64_t Post(Op& op, Hctx* c, const mori_sim_a2a& m) {
-  int members = 0, me = 0;
   uint64_t posted = 0, seq = 0;
-  uint32_t nslot = 0;
-  Rt().a2a_info(op.group, &members, &me, &posted, &nslot);
-  if (nslot && posted + 1 > nslot) Drain(op, c, true, posted + 1 - nslot);
+  Rt().a2a_info(op.group, nullptr, nullptr, &posted, nullptr);
+  if (posted + 1 > op.nslot) Drain(op, c, true, posted + 1 - op.nslot);
   return Rt().a2a_post(c, &m, &seq) == 0 ? seq : 0;
 }
 
@@ -436,15 +433,26 @@ void Push(Op& op, Hctx* c, Item it) {
   op.deferred += behind || op.q.size() == before;
 }
 
-int PostEmpty(Op& op, Hctx* c, char kind) {
+// Whether the runtime still knows op `seq` when this rank posts op `next`.
+bool Known(const Op& op, uint64_t seq, uint64_t next) { return seq + op.nslot > next; }
+
+// The dispatch that filled this destination map is op seq.
+void Remember(Op& op, const void* destMap, uint64_t seq) {
+  op.dispatchOf[destMap] = seq;
+  if (op.dispatchOf.size() < 2 * static_cast<size_t>(op.nslot)) return;
+  for (auto it = op.dispatchOf.begin(); it != op.dispatchOf.end();)
+    it = Known(op, it->second, seq) ? std::next(it) : op.dispatchOf.erase(it);
+}
+
+int PostEmpty(Op& op, Hctx* c, char kind, const void* destMap = nullptr) {
   int32_t* p = op.payload.data();
   std::fill(p, p + 1 + op.spec.world, 0);
   const uint64_t seq = Post(op, c,
                             {op.group, reinterpret_cast<uint32_t*>(p + 1), 0, 0, p,
-                             (1 + op.spec.world) * sizeof(int32_t)});
+                             (1 + op.spec.world) * sizeof(int32_t), 0});
   if (!seq) return -1;
   ++op.emptyPosts;
-  if (kind == 'D') op.lastDispatch = seq;
+  if (kind == 'D') Remember(op, destMap, seq);
   Item it{kind, seq};
   it.empty = true;
   Push(op, c, it);
@@ -457,7 +465,8 @@ int PostDispatch(Op& op, Hctx* c, index_t* tokIdx, int n, double rowBytes, Item 
   const OpSpec& s = op.spec;
   const int k = s.topk;
   const size_t bytes = static_cast<size_t>(std::max(n, 0)) * k * 4;
-  if (n < 0 || n > s.maxTok || (n && !c->readable(tokIdx, bytes))) return PostEmpty(op, c, 'D');
+  if (n < 0 || n > s.maxTok || (n && !c->readable(tokIdx, bytes)))
+    return PostEmpty(op, c, 'D', it.destMap);
   int32_t* p = op.payload.data();
   int32_t* ids = p + 1 + s.world;
   const uint64_t call = op.calls++;
@@ -479,18 +488,26 @@ int PostDispatch(Op& op, Hctx* c, index_t* tokIdx, int n, double rowBytes, Item 
     for (int x : d)
       if (x >= 0) ++rowsTo[x], ++it.sent;
   }
-  it.seq = Post(op, c, {op.group, rowsTo, 0, rowBytes, p, (1 + s.world) * 4 + bytes});
+  it.seq = Post(op, c,
+                {op.group, rowsTo, 0, rowBytes, p, (1 + s.world) * 4 + bytes,
+                 static_cast<uint32_t>(s.maxRecv)});
   if (!it.seq) return -1;
-  op.lastDispatch = it.seq;
+  Remember(op, it.destMap, it.seq);
   it.kind = 'D';
   it.n = n;
   Push(op, c, it);
   return 0;
 }
 
-int PostCombine(Op& op, Hctx* c, double rowBytes, Item it) {
-  if (!op.lastDispatch) return PostEmpty(op, c, 'C');  // nothing to send back
-  it.seq = Post(op, c, {op.group, nullptr, op.lastDispatch, rowBytes, nullptr, 0});
+// Sends back the rows of the dispatch that filled `destMap`, the latest one or an earlier one whose
+// routing handle the caller kept.
+int PostCombine(Op& op, Hctx* c, double rowBytes, const void* destMap, Item it) {
+  uint64_t posted = 0;
+  Rt().a2a_info(op.group, nullptr, nullptr, &posted, nullptr);
+  const auto d = op.dispatchOf.find(destMap);
+  if (d == op.dispatchOf.end() || !Known(op, d->second, posted + 1))
+    return PostEmpty(op, c, 'C');  // of no dispatch, or of one that the runtime has forgotten
+  it.seq = Post(op, c, {op.group, nullptr, d->second, rowBytes, nullptr, 0, 0});
   if (!it.seq) return -1;
   it.kind = 'C';
   Push(op, c, it);
@@ -547,7 +564,7 @@ int V1Dispatch(Hctx* c) {
   // routing replay is not simulated; unreadable outputs: an empty post keeps the ranks aligned
   if (a.replayMode || !Ok(c, it.outIdx, mr * k * 4) || !Ok(c, it.srcMap, mr * 4) ||
       !Ok(c, it.totalRecv, 4) || !Ok(c, it.destMap, mt * k * 4))
-    return Tally(op->disp, c, PostEmpty(*op, c, 'D'));
+    return Tally(op->disp, c, PostEmpty(*op, c, 'D', it.destMap));
   op->AddOutput(it.outIdx, mr * k * 4);
   op->AddOutput(it.srcMap, mr * 4);
   op->AddOutput(it.totalRecv, 4);
@@ -575,8 +592,10 @@ int V1Combine(Hctx* c) {
   }
   Item it{};
   it.totalRecv = a.totalRecvTokenNum;
-  it.resetTotal = Ok(c, it.totalRecv, 4);
-  return Tally(op->comb, c, PostCombine(*op, c, a.config.hiddenDim * eb + extra, it));
+  // The count of a routing handle is its caller's: the kernel leaves it.
+  it.resetTotal = a.dispTokIdToSrcTokIdLocal == nullptr && Ok(c, it.totalRecv, 4);
+  return Tally(op->comb, c,
+               PostCombine(*op, c, a.config.hiddenDim * eb + extra, a.dispDestTokIdMap, it));
 }
 
 int LocalExpertCount(Hctx* c, Op* op, const index_t* idx, const index_t* total, int* out) {
@@ -593,10 +612,11 @@ int LocalExpertCount(Hctx* c, Op* op, const index_t* idx, const index_t* total, 
 }
 
 int V1LocalExpertCount(Hctx* c) {
+  // By the indices, which are the op's: the count can be a routing handle's.
   LocalExpertCountArgs a;
   Op* op = Begin(
       c, &a, +[](Hctx*, const LocalExpertCountArgs& x) {
-        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(x.totalRecvTokenNum));
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(x.indices));
       });
   return op ? LocalExpertCount(c, op, a.indices, a.totalRecvTokenNum, a.localExpertCount) : 1;
 }
@@ -628,7 +648,7 @@ int V2Dispatch(Hctx* c) {
   it.destMap = reinterpret_cast<index_t*>(Word(c, 32));
   if (!Ok(c, it.outIdx, mr * k * 4) || !Ok(c, it.srcMap, mr * 4) || !Ok(c, it.totalRecv, 4) ||
       !Ok(c, it.destMap, mt * k * 4))
-    return Tally(op->disp, c, PostEmpty(*op, c, 'D'));
+    return Tally(op->disp, c, PostEmpty(*op, c, 'D', it.destMap));
   op->AddOutput(it.outIdx, mr * k * 4);
   op->AddOutput(it.srcMap, mr * 4);
   op->AddOutput(it.totalRecv, 4);
@@ -650,7 +670,8 @@ int V2Combine(Hctx* c) {
     op = Find(Word(c, off));
   if (!op || op->spec.version != 2) return 1;
   std::lock_guard<std::mutex> g(op->mu);
-  return Tally(op->comb, c, PostCombine(*op, c, op->spec.combRowBytes, Item{}));
+  const void* destMap = reinterpret_cast<const void*>(Word(c, 8));
+  return Tally(op->comb, c, PostCombine(*op, c, op->spec.combRowBytes, destMap, Item{}));
 }
 
 struct V2CountArgs {
@@ -661,7 +682,7 @@ int V2LocalExpertCount(Hctx* c) {
   V2CountArgs a;
   Op* op = Begin(
       c, &a, +[](Hctx*, const V2CountArgs& x) {
-        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(x.totalRecv));
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(x.outIdx));
       });
   return op ? LocalExpertCount(c, op, a.outIdx, a.totalRecv, a.count) : 1;
 }
@@ -775,6 +796,7 @@ void Register(const OpSpec& s) {
   const std::string key = "mori_ep_sim." + s.group;
   op->group = rt.a2a_open(key.c_str(), s.world, s.rank, NodeOf(s), ints * 4);
   if (!op->group) throw std::runtime_error("EP sim: the runtime refused all-to-all group " + key);
+  rt.a2a_info(op->group, nullptr, nullptr, nullptr, &op->nslot);
   op->AddOutput(&op->vals, sizeof(op->vals));
   std::lock_guard<std::mutex> g(gMu);
   if (rt.value_register) {
@@ -820,13 +842,13 @@ std::string Stats() {
     }
   }
   o << "]";
-  const mori_sim_runtime_t& rt = Rt();
-  if (rt.a2a_stats && rt.a2a_stat_name) {  // the runtime's side, e.g. the ops' device time
-    std::vector<uint64_t> v(std::max(rt.a2a_stats(nullptr, 0), 0));
-    rt.a2a_stats(v.data(), static_cast<int>(v.size()));
+  const mori_sim_runtime_t* rt = FindRuntime();
+  if (rt && rt->a2a_stats && rt->a2a_stat_name) {  // e.g. the device time of the ops
+    std::vector<uint64_t> v(std::max(rt->a2a_stats(nullptr, 0), 0));
+    rt->a2a_stats(v.data(), static_cast<int>(v.size()));
     o << ",\"runtime_a2a\":{";
     for (size_t i = 0; i < v.size(); ++i)
-      o << (i ? "," : "") << "\"" << rt.a2a_stat_name(i) << "\":" << v[i];
+      o << (i ? "," : "") << "\"" << rt->a2a_stat_name(i) << "\":" << v[i];
     o << "}";
   }
   o << "}";
