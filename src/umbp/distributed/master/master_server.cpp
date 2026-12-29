@@ -294,6 +294,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   // After a node unregistered or was expired.
   void NodeLeft(const std::string& node_id) {
     peer_watch_->Remove(node_id);
+    l1_.NodeLeft(node_id);
     NotePeerDriven(node_id, false);
     UpdateClientCountMetric();
     // They would go on showing what it last had. A node that restarts comes back

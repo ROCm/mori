@@ -317,7 +317,10 @@ and whatever the master has for this server:
   called for 5 s, as if every key of it had been dropped: it looks on a
   server's call, every 1.25 s at most, and from its reaper when no server
   calls any more. A server that
-  stops says so (an empty new session), so its peers do not wait 5 s.
+  stops says so (an empty new session), so its peers do not wait 5 s. Nor do
+  they when its process ends: the master notices that within seconds, and the
+  session ends with the node. A server that starts again is a new node, with a
+  session of its own (`design-master-control-plane.md`).
 
 Cost: an event is a key (the space is sent once per run), a batch at most
 16,384 keys or 2 MiB. A server that publishes and evicts 10,000 keys a
@@ -575,7 +578,7 @@ fields 54 to 57.
 | B's engine reopens its pool, B detaches it | Every key of the pool queues `DROP`. For each key left to A the master takes the grant back; the key is A's own from then on, written ahead or when its copy goes. A copy A had already evicted is gone with B's: the price of not storing a block twice, bounded by what B held unwritten. |
 | B clears a pool | The same, then B starts a new session in its new key space; nothing of B's counts for A any more. |
 | B stops | It says so, and every grant on its account is taken back at once. |
-| B crashes or hangs | B's session ends after 5 s and every grant made on its account is taken back. What A evicted in between, and before, is lost with B's HBM. |
+| B crashes or hangs | B's session ends once the master has noticed that its process is gone, or after 5 s, and every grant made on its account is taken back. What A evicted in between, and before, is lost with B's HBM. |
 | B's eviction cannot write (the store refuses) | B counts it in `lost_slots` as today and queues `DROP`; A's grant is taken back. A server that does not write at eviction at all (`UMBP_L1_DRAM_WRITE_AT_EVICTION=0`) does not take keys to begin with. |
 | B skips a queued save (#1258 `drop_queued`) | As the line above (`dropped_queued_slots`). |
 | A's own load and remove (#1192) frees the store copy B relied on | A takes the key back at once. The node that held the copy reports the `REMOVE`; the master tells both `STORE_DROPPED`; B's mark is cleared; A asks again 200 ms later. It is left the key if B has called since, and writes the block itself if not. |

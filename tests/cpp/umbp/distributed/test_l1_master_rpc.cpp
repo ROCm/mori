@@ -306,6 +306,26 @@ TEST_F(L1MasterRpcTest, AServerThatStopsTellsTheMasterAtOnce) {
   EXPECT_EQ(Stats(d).written_ahead_slots, 1u);
 }
 
+// The master hears of a crash before the server has been silent for long: its node goes, and
+// so does the session.
+TEST_F(L1MasterRpcTest, WhatWasLeftToANodeIsTakenBackWhenTheNodeLeaves) {
+  StartMaster();
+  Server& d = Bring("d", {"p"});
+  Server& p = Bring("p", {"d"});
+  StoreNode node = BringStoreNode("d");
+  Publish(d, {"a"});
+  ASSERT_TRUE(Synced(d));
+  Cache(p, {"a"});
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  ::umbp::UnregisterClientRequest request;
+  request.set_node_id("d");
+  ::umbp::UnregisterClientResponse response;
+  grpc::ClientContext context;
+  ASSERT_TRUE(node.stub->UnregisterClient(&context, request, &response).ok());
+  ASSERT_TRUE(Eventually([&] { return store->Has("a"); }));
+  EXPECT_EQ(Stats(p).taken_back_slots, 1u);
+}
+
 TEST_F(L1MasterRpcTest, WhileTheMasterIsAwayEveryLastCopyIsWrittenAndItIsToldAgainWhenBack) {
   StartMaster();
   Server& d = Bring("d", {"p"});
