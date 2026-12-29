@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-IO Introduction &mdash; MORI development (150de3df3) documentation</title>
+  <title>MORI-IO Introduction &mdash; MORI development (20ab2fbaa) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=15be7ed5"></script>
+      <script src="_static/documentation_options.js?v=a0215aef"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -349,10 +349,13 @@
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">batch_read(...)</span></code> / <code class="docutils literal notranslate"><span class="pre">batch_write(...)</span></code></p></td>
 <td><p>Batched transfers</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">create_session(local_mem,</span> <span class="pre">remote_mem)</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">batch_read_strided(local_mems,</span> <span class="pre">local_offsets,</span> <span class="pre">remote_mems,</span> <span class="pre">remote_offsets,</span> <span class="pre">sizes,</span> <span class="pre">rows,</span> <span class="pre">local_pitches,</span> <span class="pre">remote_pitches,</span> <span class="pre">uids)</span></code></p></td>
+<td><p>Batched reads of strided blocks (remote → local). Entry <code class="docutils literal notranslate"><span class="pre">i</span></code> is <code class="docutils literal notranslate"><span class="pre">rows[i]</span></code> rows of <code class="docutils literal notranslate"><span class="pre">sizes[i]</span></code> bytes, <code class="docutils literal notranslate"><span class="pre">local_pitches[i]</span></code> bytes apart in the local buffer and <code class="docutils literal notranslate"><span class="pre">remote_pitches[i]</span></code> bytes apart in the remote one, for example half of every row of a matrix. The arguments are lists per <code class="docutils literal notranslate"><span class="pre">(local_mem,</span> <span class="pre">remote_mem)</span></code> pair, as for <code class="docutils literal notranslate"><span class="pre">batch_read</span></code>, and the per-entry lists of one pair must have the same length (else <code class="docutils literal notranslate"><span class="pre">ERR_INVALID_ARGS</span></code>). An entry whose last row ends past the registered length of either buffer, <code class="docutils literal notranslate"><span class="pre">offset</span> <span class="pre">+</span> <span class="pre">(rows</span> <span class="pre">-</span> <span class="pre">1)</span> <span class="pre">*</span> <span class="pre">pitch</span> <span class="pre">+</span> <span class="pre">size</span></code>, fails the pair with <code class="docutils literal notranslate"><span class="pre">ERR_INVALID_ARGS</span></code>, as does a pitch of 0 for an entry of more than one row. Over XGMI the strided entries of a batch are issued as one <code class="docutils literal notranslate"><span class="pre">hipMemcpy3DBatchAsync</span></code>, which needs ROCm 10.3 (HIP 7.18) to run on the SDMA engine of each link; earlier runtimes copy correctly but slower, and MORI built with HIP headers older than 7.1 copies row by row. RDMA, TCP, Fabric and OFI split each entry into one read per row.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">create_session(local_mem,</span> <span class="pre">remote_mem)</span></code></p></td>
 <td><p>Create reusable session</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">pop_inbound_transfer_status(key,</span> <span class="pre">uid)</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">pop_inbound_transfer_status(key,</span> <span class="pre">uid)</span></code></p></td>
 <td><p>Check inbound transfer status</p></td>
 </tr>
 </tbody>
@@ -464,58 +467,61 @@ buffers alive while the transfer is pending. A persistent GPU fault can block
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">set_log_level(level)</span></code></p></td>
 <td><p>Set MORI-IO log verbosity level</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.qp_per_transfer</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_XGMI_SDMA_RECT</span></code></p></td>
+<td><p>Set to <code class="docutils literal notranslate"><span class="pre">0</span></code> to copy the strided entries of <code class="docutils literal notranslate"><span class="pre">batch_read_strided</span></code> over XGMI row by row, instead of as one batch of 2D copies. Read once per process.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.qp_per_transfer</span></code></p></td>
 <td><p>Queue pairs per transfer (default 1, increase for higher bandwidth; with multi-NIC these QPs are spread across NICs, so aim for ≥2 QP per NIC). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_PER_TRANSFER</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.poll_cq_mode</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.poll_cq_mode</span></code></p></td>
 <td><p>CQ polling mode: <code class="docutils literal notranslate"><span class="pre">POLLING</span></code> (busy-wait, lower latency) or <code class="docutils literal notranslate"><span class="pre">EVENT</span></code> (interrupt-driven). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_POLL_CQ_MODE</span></code> (<code class="docutils literal notranslate"><span class="pre">0</span></code>/<code class="docutils literal notranslate"><span class="pre">polling</span></code>, <code class="docutils literal notranslate"><span class="pre">1</span></code>/<code class="docutils literal notranslate"><span class="pre">event</span></code>)</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.post_batch_size</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.post_batch_size</span></code></p></td>
 <td><p>WRs per <code class="docutils literal notranslate"><span class="pre">ibv_post_send</span></code> chain (default <code class="docutils literal notranslate"><span class="pre">-1</span></code> = auto). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_POST_BATCH_SIZE</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.num_worker_threads</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.num_worker_threads</span></code></p></td>
 <td><p>Worker threads for batch posting (default <code class="docutils literal notranslate"><span class="pre">1</span></code>; ignored when multi-NIC forces inline posting, and for chunked transfers from host memory). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_NUM_WORKER_THREADS</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.enable_notification</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.enable_notification</span></code></p></td>
 <td><p>Enable target-side completion notifications (default <code class="docutils literal notranslate"><span class="pre">True</span></code>). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_ENABLE_NOTIFICATION</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.enable_transfer_chunking</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.enable_transfer_chunking</span></code></p></td>
 <td><p>Split a large single transfer into <code class="docutils literal notranslate"><span class="pre">chunk_bytes</span></code> chunks pipelined across QPs (default <code class="docutils literal notranslate"><span class="pre">False</span></code>). Lifts single-transfer bandwidth from single-outstanding (~28 GB/s) to NIC line rate. With <code class="docutils literal notranslate"><span class="pre">num_worker_threads</span></code> &gt; 1 and GPU memory on the initiator, the worker threads post the chunks and segments are not merged; otherwise posting is inline. Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_ENABLE_CHUNKING</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.chunk_bytes</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.chunk_bytes</span></code></p></td>
 <td><p>Chunk size when chunking is on (default <code class="docutils literal notranslate"><span class="pre">65536</span></code> = 64 KB). Messages ≤ this are unchanged. Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_CHUNK_BYTES</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.max_chunks_per_transfer</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.max_chunks_per_transfer</span></code></p></td>
 <td><p>Cap on chunks per transfer to bound WR/SQ usage (default <code class="docutils literal notranslate"><span class="pre">64</span></code>). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_MAX_CHUNKS</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.num_nics_per_transfer</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.num_nics_per_transfer</span></code></p></td>
 <td><p>Stripe a transfer across this many NICs (default <code class="docutils literal notranslate"><span class="pre">1</span></code>). Adaptive by memory type: GPU memory stays single-NIC (PCIe-bound); host memory stripes across NUMA-local NICs. Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_NUM_NICS_PER_TRANSFER</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_IO_SL</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_IO_SL</span></code></p></td>
 <td><p>Traffic class (the IP TOS byte, DSCP × 4) and service level of the QPs on MORI’s ibverbs path: MORI-IO’s, and EP / shmem / CCO’s when they run over it. Each falls back to <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_SL</span></code> (EP’s) when unset, so by default IO shares EP’s class; with neither set, the device default class and SL <code class="docutils literal notranslate"><span class="pre">0</span></code>. Each side sends with its own QPs’ values: set them in the processes on both sides. Invalid values are ignored without a warning. <code class="docutils literal notranslate"><span class="pre">MORI_IO_TC_DISABLE=1</span></code> leaves the traffic class to the device default. See <a class="reference internal" href="#sharing-nics-with-mori-ep">Sharing NICs with MoRI EP</a>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_MAX_SEND_WR</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_MAX_SEND_WR</span></code></p></td>
 <td><p>SQ depth of each IO QP in WRs (default <code class="docutils literal notranslate"><span class="pre">8192</span></code>, capped by the device; 32767 on ionic). A QP keeps at most this many WRs posted, and the transfers to one peer share its QPs: a post that finds the SQ full waits for completions, up to <code class="docutils literal notranslate"><span class="pre">MORI_IO_SQ_BACKOFF_TIMEOUT_US</span></code> (default 5 s), then fails the transfer. The post batch (<code class="docutils literal notranslate"><span class="pre">post_batch_size</span></code>) is clamped to it. It bounds the bytes in flight per peer: QPs per transfer × depth × WR size.</p></td>
 </tr>
-<tr class="row-even"><td><p>RC retry budget</p></td>
+<tr class="row-odd"><td><p>RC retry budget</p></td>
 <td><p>The RC QP retry attributes applied at RTS, bounded so an out-of-range value is ignored rather than failing QP setup. <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_TIMEOUT</span></code> (0–31, default <code class="docutils literal notranslate"><span class="pre">14</span></code>; local ACK timeout = <code class="docutils literal notranslate"><span class="pre">4.096us</span> <span class="pre">*</span> <span class="pre">2^timeout</span></code>; <code class="docutils literal notranslate"><span class="pre">0</span></code> disables it and lets an unresponsive peer stall indefinitely), <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_RETRY_CNT</span></code> (0–7, default <code class="docutils literal notranslate"><span class="pre">7</span></code>), <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_RNR_RETRY</span></code> (0–7, default <code class="docutils literal notranslate"><span class="pre">7</span></code>; <code class="docutils literal notranslate"><span class="pre">7</span></code> = retry RNR NAKs forever), <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_MIN_RNR_TIMER</span></code> (0–31, default <code class="docutils literal notranslate"><span class="pre">12</span></code>; IB-spec RNR NAK backoff). Each also honors a transport-wide <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_QP_*</span></code> fallback (e.g. <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_QP_TIMEOUT</span></code>) that tunes the shmem/CCO QPs sharing this path. The <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_*</span></code> name wins whenever it is set, including when its value is out of range — an invalid IO-specific value falls back to the built-in default, never to the <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_QP_*</span></code> value.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_MAX_RD_ATOMIC</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_MAX_RD_ATOMIC</span></code></p></td>
 <td><p>RDMA READs (and atomics) each QP keeps in flight, applied as <code class="docutils literal notranslate"><span class="pre">max_rd_atomic</span></code> at RTS. Unset (the default) keeps the device limit; a value of <code class="docutils literal notranslate"><span class="pre">0</span></code>, or at or above the device limit, is ignored. The ionic driver rounds the value down to <code class="docutils literal notranslate"><span class="pre">2^k</span> <span class="pre">-</span> <span class="pre">1</span></code> (1, 3, 7, 15). Set it to <code class="docutils literal notranslate"><span class="pre">1</span></code> on AINIC firmware that mishandles retransmitted READs (see <a class="reference internal" href="#known-issues">Known Issues</a>). Also honors the transport-wide <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_QP_MAX_RD_ATOMIC</span></code> fallback, like the RC retry attributes.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_FAIL_ON_ASYNC_EVENT</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_FAIL_ON_ASYNC_EVENT</span></code></p></td>
 <td><p>When enabled, a fatal verbs async event (QP/CQ/device fatal) fails every in-flight transfer on the affected endpoints and marks them degraded so later submissions fail fast instead of hanging on a dead QP. Default on; set <code class="docutils literal notranslate"><span class="pre">0</span></code> to disable and restore the previous hang-until-timeout behavior.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_PORT_DOWN_FAIL_FAST</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_PORT_DOWN_FAIL_FAST</span></code></p></td>
 <td><p>Default on. After local PORT_ERR, new transfers using that port fail synchronously until PORT_ACTIVE or a one-second port recheck confirms ACTIVE. Already admitted transfers and their notification SENDs keep their normal retry behavior. Set <code class="docutils literal notranslate"><span class="pre">0</span></code> to disable admission rejection; peer failure reporting remains enabled. Port recovery does not rebuild QPs that exhausted their retry budget.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_FENCE_RELEASE_DELAY_MS</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_FENCE_RELEASE_DELAY_MS</span></code></p></td>
 <td><p>The connections a fence cut (QPs, CQs, notification buffers) and the sessions it evicted are kept while the peer is fenced, so their QP numbers cannot go to new QPs, and destroyed this long after the peer is unfenced (default <code class="docutils literal notranslate"><span class="pre">10000</span></code>). <code class="docutils literal notranslate"><span class="pre">deregister_remote_engine</span></code> releases the QPs it cuts the same way. The fence already stops every new use of them; the delay covers a notification send that passed admission just before the fence, the poll loop’s last pass, a caller returning from a session it took before the fence, and a write of the peer still retrying on its side of a cut QP, so keep it above the peer’s transport retry budget (<code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_TIMEOUT</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_RETRY_CNT</span></code>).</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">IOEngineConfig.port</span> <span class="pre">=</span> <span class="pre">0</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">IOEngineConfig.port</span> <span class="pre">=</span> <span class="pre">0</span></code></p></td>
 <td><p>Auto-bind to a free port</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">LD_LIBRARY_PATH</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">LD_LIBRARY_PATH</span></code></p></td>
 <td><p>MORI-IO loads libibverbs dynamically at runtime (<code class="docutils literal notranslate"><span class="pre">dlopen</span></code> of <code class="docutils literal notranslate"><span class="pre">libibverbs.so</span></code> / <code class="docutils literal notranslate"><span class="pre">libibverbs.so.1</span></code>) rather than linking it. To use an out-of-tree libibverbs, put its directory on <code class="docutils literal notranslate"><span class="pre">LD_LIBRARY_PATH</span></code>.</p></td>
 </tr>
 </tbody>
