@@ -66,6 +66,11 @@ class PoolPlatform {
                                               double* copy_seconds = nullptr) {
     return std::nullopt;
   }
+  // This node's GPUs, and memory on one of them that the fabric can export
+  // (null when there is none): the buffers of FabricReadStage.
+  virtual int GpuCount() const { return 0; }
+  virtual void* AllocateExportable(size_t, int /*device*/) { return nullptr; }
+  virtual void FreeExportable(void*) {}
 };
 
 std::shared_ptr<PoolPlatform> MakePoolPlatform(const UMBPSimConfig& sim);

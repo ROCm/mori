@@ -115,6 +115,13 @@ struct UMBPSsdConfig {
   std::string storage_dir = "/tmp/umbp_ssd";
   size_t capacity_bytes = 32ULL * 1024 * 1024 * 1024;
   UMBPSsdLayoutMode layout_mode = UMBPSsdLayoutMode::SegmentedLog;
+  // offset_allocator layout, records written in place (demotions): write the
+  // record's 4 KiB header block once, at commit and on the committing thread,
+  // instead of at reserve and again at commit through the drive's one write
+  // ring, whose lock makes concurrent demotions take turns.  The reserve-time
+  // header is for the segment log's scanner; this layout is never scanned.
+  // Ignored with strict durability.  (UMBP_SSD_PREFIX_ONCE)
+  bool prefix_once = false;
   // The unit disk is reclaimed in: evicted records keep their bytes until every
   // record in their segment is gone and the file is deleted.  Each live segment
   // also holds an fd: at 4 GiB a 1.5 TB tier needs ~350, under the usual soft
@@ -346,6 +353,34 @@ struct UMBPIoEngineConfig {
       if (*end != ',' && *end != '\0') break;
     }
     return devices;
+  }();
+  // Exportable HBM a node keeps on each of its GPUs to read another node's
+  // host-resident tiers through (UMBP_FABRIC_READ_STAGE_MB; FabricReadStage).
+  // The owner pushes whole objects into it and this node's GPU scatters them,
+  // instead of the owner writing every small piece across the fabric. 0, the
+  // default: off. fabric_strict only.
+  uint64_t fabric_read_stage_bytes = [] {
+    const char* value = std::getenv("UMBP_FABRIC_READ_STAGE_MB");
+    return value && *value ? std::strtoull(value, nullptr, 10) << 20 : 0ULL;
+  }();
+  // Windows each buffer is cut into: how many pushes and scatters may run at
+  // once for one GPU (UMBP_FABRIC_READ_STAGE_WINDOWS).
+  uint32_t fabric_read_stage_windows = [] {
+    const char* value = std::getenv("UMBP_FABRIC_READ_STAGE_WINDOWS");
+    return value && *value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 4u;
+  }();
+  // The owner's GPUs that push for one GPU of this node, when the owner has
+  // several for host memory (UMBP_FABRIC_READ_STAGE_PUSHERS).
+  uint32_t fabric_read_stage_pushers = [] {
+    const char* value = std::getenv("UMBP_FABRIC_READ_STAGE_PUSHERS");
+    return value && *value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 1u;
+  }();
+  // Scatter with the SDMA batch copy (UMBP_HBM_COPY_HSA must be on) instead of
+  // the gather kernel: slower, and takes no compute units
+  // (UMBP_FABRIC_READ_STAGE_SCATTER=sdma).
+  bool fabric_read_stage_sdma = [] {
+    const char* value = std::getenv("UMBP_FABRIC_READ_STAGE_SCATTER");
+    return value != nullptr && std::string(value) == "sdma";
   }();
 };
 
@@ -867,6 +902,7 @@ struct UMBPConfig {
                                     ": use 'segmented_log' or 'offset_allocator'");
       }
     }
+    cfg.ssd.prefix_once = getenv_int("UMBP_SSD_PREFIX_ONCE", cfg.ssd.prefix_once ? 1 : 0) != 0;
     cfg.ssd.shard_io_threads = getenv_int("UMBP_SSD_SHARD_IO_THREADS", cfg.ssd.shard_io_threads);
     cfg.ssd.tier_io_threads = getenv_int("UMBP_SSD_TIER_IO_THREADS", cfg.ssd.tier_io_threads);
     cfg.ssd.io.read_rings = getenv_size("UMBP_SSD_READ_RINGS", cfg.ssd.io.read_rings);

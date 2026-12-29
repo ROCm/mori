@@ -53,6 +53,20 @@ namespace mori::umbp {
 
 namespace {
 
+// A write on the calling thread, sharing no ring and no lock with other writes.
+// Over when it returns, whatever it returns.
+IoStatus PwriteAll(int fd, const char* data, size_t size, uint64_t offset) {
+  while (size > 0) {
+    const ssize_t n = ::pwrite(fd, data, size, static_cast<off_t>(offset));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return IoStatus::IoError("pwrite failed", n < 0 ? errno : ENOSPC);
+    data += n;
+    size -= static_cast<size_t>(n);
+    offset += static_cast<uint64_t>(n);
+  }
+  return IoStatus::Ok();
+}
+
 // Disk comes back a whole segment at a time, so a segment must be a small
 // slice of the tier: one as large as the tier could never be emptied by
 // evicting part of it.  Eight keeps a pass between the default watermarks
@@ -373,8 +387,8 @@ void SSDTier::InstallOffsetAllocatorFileLocked(int fd, const std::string& path) 
   }
   records_ = std::make_unique<offset::RecordAllocator>(dir_, capacity_, grace);
   MORI_UMBP_INFO(
-      "[SSDTier] {}: layout=offset_allocator file={} size={}B direct_io={} (starts empty)", dir_,
-      path, capacity_, direct_io_);
+      "[SSDTier] {}: layout=offset_allocator file={} size={}B direct_io={} (starts empty){}", dir_,
+      path, capacity_, direct_io_, PrefixOnce() ? ", record headers written once" : "");
 }
 
 bool SSDTier::ReserveLocked(const std::string& key, size_t size, segment::Meta* seg,
@@ -1552,7 +1566,8 @@ std::optional<RecordReservation> SSDTier::ReserveRecord(const std::string& key, 
   DisposeSegments(&doomed);
   if (pending.pinned.empty()) return std::nullopt;
 
-  IoStatus status = WritePrepared(pending.fd, pending.prefix, /*sync=*/false);
+  IoStatus status = IoStatus::Ok();
+  if (!PrefixOnce()) status = WritePrepared(pending.fd, pending.prefix, /*sync=*/false);
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (status.ok()) {
@@ -1586,7 +1601,10 @@ bool SSDTier::CommitRecord(const std::string& /*key*/, const RecordReservation& 
   const uint16_t flags = segment::kFlagCommitted | segment::kFlagNoCrc;
   std::memcpy(pending.prefix.record.data() + offsetof(segment::RecordHeader, flags), &flags,
               sizeof(flags));
-  IoStatus status = WritePrepared(pending.fd, pending.prefix, ShouldSyncOnWrite());
+  IoStatus status = PrefixOnce() ? PwriteAll(pending.fd, pending.prefix.record.data(),
+                                             pending.prefix.record.padded_size(),
+                                             pending.prefix.reservation.record_offset)
+                                 : WritePrepared(pending.fd, pending.prefix, ShouldSyncOnWrite());
   const bool ok = status.ok();
   std::vector<segment::Meta> doomed;
   {

@@ -22,6 +22,8 @@
 #include "umbp/distributed/pool/peer_pool.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <numeric>
@@ -49,6 +51,16 @@ std::chrono::milliseconds EvictDemotionRetryBudget() {
 }
 // Pause before a lone retry, so waiting out pressure does not spin the worker.
 constexpr std::chrono::milliseconds kEvictRetryIdlePause{20};
+
+// Threads that carry out demotions (UMBP_DEMOTION_WORKERS).  Each moves one
+// object at a time, so this is the number of objects being written to the
+// lower tier at once.
+constexpr uint32_t kMaxDemotionWorkers = 64;
+size_t DemotionWorkers() {
+  return std::min(GetEnvUint32("UMBP_DEMOTION_WORKERS", 1, /*min_allowed=*/1), kMaxDemotionWorkers);
+}
+// How often a helper with work queued but not wanted yet looks at the fill again.
+constexpr auto kDemotionHelperPoll = std::chrono::milliseconds(5);
 
 // A lookup lease past this would only keep keys from eviction for nothing (and
 // overflow the deadline arithmetic for absurd values).
@@ -193,7 +205,16 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       }
     }
     evict_demotion_retry_budget_ = EvictDemotionRetryBudget();
-    transition_worker_ = std::thread(&PeerPool::TransitionWorkerLoop, this);
+    demotion_workers_ = DemotionWorkers();
+    if (demotion_workers_ > 1) {
+      MORI_UMBP_INFO(
+          "[PeerPool] demotion workers: {} (UMBP_DEMOTION_WORKERS), one always, the others as the "
+          "source tier fills beyond its high watermark",
+          demotion_workers_);
+    }
+    for (size_t i = 0; i < demotion_workers_; ++i) {
+      transition_workers_.emplace_back(&PeerPool::TransitionWorkerLoop, this, i);
+    }
   }
 }
 
@@ -214,6 +235,9 @@ bool PeerPool::EnqueueTransition(TransitionJob job) {
   if (job.source_tier < queued_by_tier_.size()) ++queued_by_tier_[job.source_tier];
   transition_queue_.push_back(std::move(job));
   transition_cv_.notify_one();
+  // Helpers wait apart: a wake of one that is not wanted yet must not be the
+  // only one the queue gives.
+  if (demotion_workers_ > 1 && transition_queue_.size() == 1) helper_cv_.notify_all();
   return true;
 }
 
@@ -259,7 +283,48 @@ void PeerPool::StopTransitionWorker() {
     std::fill(queued_by_tier_.begin(), queued_by_tier_.end(), 0);
   }
   transition_cv_.notify_all();
-  if (transition_worker_.joinable()) transition_worker_.join();
+  helper_cv_.notify_all();
+  for (auto& worker : transition_workers_) {
+    if (worker.joinable()) worker.join();
+  }
+  transition_workers_.clear();
+}
+
+// Helper `index` (1..N-1) of N workers joins in at its own fill, spread evenly
+// from the tier's high watermark to half way from there to full.  Only as many
+// objects are written at once as it takes to keep up, so reads of the lower
+// tier meet no more writes than that.
+bool PeerPool::HelperWanted(size_t index, LogicalTierGraph::TierIndex source_tier) const {
+  if (tier_graph_ == nullptr || source_tier >= tier_watermarks_.size()) return true;
+  const double high = tier_watermarks_[source_tier].high;
+  const double at = high + (1.0 - high) * 0.5 * static_cast<double>(index) /
+                               static_cast<double>(demotion_workers_ - 1);
+  return tier_graph_->AtOrAbove(source_tier, at);
+}
+
+bool PeerPool::NextTransition(size_t index, TransitionJob* job) {
+  std::unique_lock<std::mutex> lock(transition_mutex_);
+  auto& cv = index == 0 ? transition_cv_ : helper_cv_;
+  for (;;) {
+    cv.wait(lock, [&] { return stop_transition_worker_ || !transition_queue_.empty(); });
+    if (stop_transition_worker_ && transition_queue_.empty()) return false;
+    if (index != 0) {
+      if (stop_transition_worker_) return false;  // worker 0 drains what is left
+      const auto source_tier = transition_queue_.front().source_tier;
+      lock.unlock();
+      const bool wanted = HelperWanted(index, source_tier);  // reads the tier's capacity
+      lock.lock();
+      if (!wanted) {
+        cv.wait_for(lock, kDemotionHelperPoll, [&] { return stop_transition_worker_; });
+        continue;
+      }
+      if (transition_queue_.empty()) continue;
+    }
+    *job = std::move(transition_queue_.front());
+    transition_queue_.pop_front();
+    ++transition_running_;
+    return true;
+  }
 }
 
 void PeerPool::TouchLocked(const std::string& key) {
@@ -647,18 +712,10 @@ TierTransitionResult PeerPool::RunTransition(std::unique_lock<std::mutex>& lock,
   return result;
 }
 
-void PeerPool::TransitionWorkerLoop() {
+void PeerPool::TransitionWorkerLoop(size_t index) {
   for (;;) {
     TransitionJob job;
-    {
-      std::unique_lock<std::mutex> lock(transition_mutex_);
-      transition_cv_.wait(lock,
-                          [&] { return stop_transition_worker_ || !transition_queue_.empty(); });
-      if (stop_transition_worker_ && transition_queue_.empty()) return;
-      job = std::move(transition_queue_.front());
-      transition_queue_.pop_front();
-      transition_running_ = true;
-    }
+    if (!NextTransition(index, &job)) return;
     bool retry = false;
     bool evict_retry = false;
     bool dropped_key = false;  // a demotion that could not be carried out dropped the copy
@@ -731,7 +788,7 @@ void PeerPool::TransitionWorkerLoop() {
     }
     {
       std::lock_guard<std::mutex> lock(transition_mutex_);
-      transition_running_ = false;
+      --transition_running_;
       // The key may have changed hands during retry backoff.
       const auto bound = queued_transition_keys_.find(job.key);
       const bool current =
@@ -740,6 +797,7 @@ void PeerPool::TransitionWorkerLoop() {
         if (job.attempts < UINT8_MAX) ++job.attempts;
         transition_queue_.push_back(std::move(job));  // still bound, still counted
         transition_cv_.notify_one();
+        if (demotion_workers_ > 1 && transition_queue_.size() == 1) helper_cv_.notify_all();
       } else if (current) {
         EndBindingLocked(bound);
       }

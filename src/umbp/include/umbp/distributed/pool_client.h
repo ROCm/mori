@@ -41,6 +41,7 @@
 
 #include "mori/io/engine.hpp"
 #include "umbp/distributed/config.h"
+#include "umbp/distributed/fabric_read_stage.h"
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/metrics/activity_summary.h"
 #include "umbp/distributed/metrics/client_lookup_metrics.h"
@@ -122,6 +123,10 @@ class PoolClient {
   // it (owner push). Neither passes through this node's transfer engine.
   uint64_t OwnerPullBytes() const { return owner_pull_bytes_.load(std::memory_order_relaxed); }
   uint64_t OwnerPushBytes() const { return owner_push_bytes_.load(std::memory_order_relaxed); }
+  // What went through this node's read stage; zeros without one.
+  FabricReadStage::Stats ReadStageStats() const {
+    return read_stage_ ? read_stage_->GetStats() : FabricReadStage::Stats{};
+  }
 
   bool RegisterMemory(void* ptr, size_t size,
                       mori::io::MemoryLocationType loc = mori::io::MemoryLocationType::CPU,
@@ -471,6 +476,8 @@ class PoolClient {
   bool RangeIsExportable(const void* ptr, size_t size) const;
   std::atomic<uint64_t> owner_pull_bytes_{0};
   std::atomic<uint64_t> owner_push_bytes_{0};
+  // Off (null) unless UMBP_FABRIC_READ_STAGE_MB is set.
+  std::unique_ptr<FabricReadStage> read_stage_;
   mutable std::shared_mutex registered_mem_mutex_;
   std::vector<RegisteredRegion> registered_regions_;
 
@@ -1162,6 +1169,38 @@ class PoolClient {
   // resolve and pull as usual.
   bool TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnection& peer,
                     std::vector<bool>* results);
+  // Sends `request` with this node's identity and waits for the owner's copies.
+  // `pushed`: per key, whether all of its bytes landed. False when the owner
+  // refused the request before it started a copy. Throws
+  // TransferCompletionUnknown when the owner may still be writing.
+  bool SendOwnerPush(::umbp::BatchPushKeysRequest* request, ::umbp::UMBPPeer::Stub* stub,
+                     std::vector<char>* pushed);
+  // Allocates and registers the read stage's buffers when the configuration
+  // asks for one (UMBP_FABRIC_READ_STAGE_MB). False when it cannot be had.
+  bool InitReadStage();
+  void ShutdownReadStage();
+  // Remote ranged reads of whole objects that land in many small pieces: the
+  // owner pushes the objects into the read stage, this node's GPU scatters
+  // them. Returns the subset of `missed` it did not take, for GetRangesDirect.
+  struct StagedRead;
+  std::vector<size_t> GetRangesStaged(const std::vector<std::string>& keys,
+                                      const std::vector<std::vector<void*>>& dsts,
+                                      const std::vector<std::vector<size_t>>& sizes,
+                                      const std::vector<std::vector<size_t>>& src_offsets,
+                                      const std::vector<size_t>& missed,
+                                      const std::vector<std::optional<RouteGetResult>>& preroutes,
+                                      std::vector<bool>* results, double* remote_bytes);
+  // One owner's keys for one GPU, a window at a time. `group` names entries of
+  // `read.keys`.
+  void PushAndScatter(const StagedRead& read, const std::vector<size_t>& group,
+                      ::umbp::UMBPPeer::Stub* stub, std::vector<bool>* results,
+                      std::vector<size_t>* left, double* remote_bytes);
+  // Copies the objects of one window to their places; `ok` per key of the
+  // chunk. Returns when nothing of it is in flight, or throws
+  // TransferCompletionUnknown.
+  struct StagedChunk;
+  void ScatterChunk(const StagedRead& read, const StagedChunk& chunk, FabricReadStage::Lease* lease,
+                    std::vector<char>* ok);
   // Remote ranged reads that land straight in the caller's ranges. Returns the
   // subset of `missed` it did not take, for the arena path.
   std::vector<size_t> GetRangesDirect(const std::vector<std::string>& keys,

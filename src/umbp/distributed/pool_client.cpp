@@ -47,8 +47,10 @@
 #include "mori/application/utils/cpu_affinity.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
+#include "umbp/common/device_gather.h"
 #include "umbp/common/env_time.h"
 #include "umbp/common/grpc_limits.h"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/common/parallel_for.h"
 #include "umbp/common/range_utils.h"
 #include "umbp/distributed/benchmark/workload_trace_recorder.h"
@@ -61,6 +63,7 @@
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/range_map.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp_peer.grpc.pb.h"
 
 namespace mori::umbp {
@@ -959,6 +962,10 @@ bool PoolClient::Init() {
       !config_.sim.enabled) {
     default_pool_->EnableFabricDirect(peer_directory_);
   }
+  if (!InitReadStage()) {
+    Shutdown();
+    return false;
+  }
 
   // Pool rules given at start-up; they can be replaced later (SetPoolRules).
   // A file that was asked for and cannot be used stops the start: running
@@ -1290,6 +1297,7 @@ void PoolClient::Shutdown() {
   }
   default_pool_.reset();
   registry_ = BackendRegistry{};
+  ShutdownReadStage();
 
   if (transfer_engine_) {
     std::unique_lock<std::shared_mutex> lock(registered_mem_mutex_);
@@ -3980,7 +3988,14 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   // read into it in one copy, and a host-resident tier is pushed into it by
   // its owner. Strict mode only, where the arena's remote leg has no other
   // transport to ride. What does not qualify keeps the arena path below.
+  // Whole objects in many small pieces go through the read stage first, when
+  // this node has one.
   if (FabricStrict()) {
+    if (read_stage_ != nullptr) {
+      missed = GetRangesStaged(keys, dsts, sizes, src_offsets, missed, preroutes, &results,
+                               &remote_bytes);
+      if (missed.empty()) return results;
+    }
     missed =
         GetRangesDirect(keys, dsts, sizes, src_offsets, missed, preroutes, &results, &remote_bytes);
     if (missed.empty()) return results;
@@ -5109,6 +5124,28 @@ void PoolClient::NoteRangedInstallFailure(size_t count) {
               static_cast<double>(count));
 }
 
+bool PoolClient::SendOwnerPush(::umbp::BatchPushKeysRequest* request, ::umbp::UMBPPeer::Stub* stub,
+                               std::vector<char>* pushed) {
+  request->set_reader_id(config_.master_config.node_id);
+  const auto engine_desc = peer_directory_->PackedLocalEngineDesc();
+  request->set_engine_desc(engine_desc.data(), engine_desc.size());
+
+  // No deadline: the owner's GPU writes this node's memory until it replies.
+  ::umbp::BatchPushKeysResponse response;
+  grpc::ClientContext context;
+  const auto status = stub->BatchPushKeys(&context, *request, &response);
+  if (!status.ok() || response.success_size() != request->keys_size()) {
+    // These rejections occur before submission. A broken connection, malformed
+    // reply or other RPC error cannot prove that the owner stopped writing.
+    if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED ||
+        status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
+      return false;
+    throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
+  }
+  pushed->assign(response.success().begin(), response.success().end());
+  return true;
+}
+
 bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnection& peer,
                               std::vector<bool>* results) {
   if (config_.io_engine.mode == UMBPTransferMode::kRdma || config_.sim.enabled) return false;
@@ -5156,9 +5193,10 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
       return false;
     throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
   }
+  const std::vector<char> pushed(response.success().begin(), response.success().end());
   std::vector<BatchGetItem> unpushed;
   for (size_t i = 0; i < items.size(); ++i) {
-    if (!response.success(static_cast<int>(i))) {
+    if (pushed[i] == 0) {
       unpushed.push_back(items[i]);
       continue;
     }
@@ -5180,6 +5218,469 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
   if (!FabricStrict()) return false;
   for (const auto& item : unpushed) (*results)[item.index] = false;
   return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Remote reads through the read stage (FabricReadStage)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// An object in fewer pieces is pushed straight to them: that is one hop, and
+// what the owner pays per piece does not show yet.
+constexpr size_t kMinStagedPieces = 8;
+// Objects start on a page inside a window.
+constexpr uint64_t kStagedObjectAlignment = 4096;
+
+}  // namespace
+
+// The keys of one ranged call that go through the stage, and their pieces: the
+// registered region and the offset in it that each caller range names.
+struct PoolClient::StagedRead {
+  struct Key {
+    size_t original = 0;  // the caller's index
+    uint64_t bytes = 0;   // the whole object: its ranges tile it
+    int device = -1;
+    size_t first_piece = 0;
+    size_t pieces = 0;
+  };
+  struct Piece {
+    uint64_t offset = 0;
+    uint32_t region = 0;
+  };
+  const std::vector<std::string>* names = nullptr;
+  const std::vector<std::vector<size_t>>* sizes = nullptr;
+  const std::vector<std::vector<size_t>>* src_offsets = nullptr;
+  std::vector<Key> keys;
+  std::vector<Piece> pieces;
+  std::vector<TransferRef> regions;
+};
+
+// What one window carries: entries of StagedRead::keys, and where in the
+// window each object starts.
+struct PoolClient::StagedChunk {
+  std::vector<size_t> keys;
+  std::vector<uint64_t> at;
+};
+
+bool PoolClient::InitReadStage() {
+  const auto& io = config_.io_engine;
+  if (io.fabric_read_stage_bytes == 0) return true;
+  if (!FabricStrict() || peer_directory_ == nullptr) {
+    MORI_UMBP_WARN("[PoolClient] UMBP_FABRIC_READ_STAGE_MB needs fabric_strict: no read stage");
+    return true;
+  }
+  if (!DeviceGatherEnabled() && !(io.fabric_read_stage_sdma && HsaBatchCopyEnabled())) {
+    MORI_UMBP_WARN(
+        "[PoolClient] UMBP_FABRIC_READ_STAGE_MB: the gather kernel is off, a scatter would be one "
+        "hipMemcpy for every piece: no read stage");
+    return true;
+  }
+  const int gpus = platform_->GpuCount();
+  FabricReadStage::Options options;
+  options.bytes_per_device = io.fabric_read_stage_bytes;
+  options.windows = io.fabric_read_stage_windows;
+  options.pushers = io.fabric_read_stage_pushers;
+  std::vector<FabricReadStage::DeviceBuffer> buffers;
+  bool ready = gpus > 0;
+  for (int device = 0; ready && device < gpus; ++device) {
+    FabricReadStage::DeviceBuffer buffer;
+    buffer.device = device;
+    buffer.base = platform_->AllocateExportable(options.bytes_per_device, device);
+    if (buffer.base != nullptr) {
+      try {
+        buffer.ref = transfer_engine_->RegisterMemory(buffer.base, options.bytes_per_device,
+                                                      mori::io::MemoryLocationType::GPU, device);
+      } catch (const std::exception& error) {
+        MORI_UMBP_ERROR("[PoolClient] read stage registration on GPU {}: {}", device, error.what());
+      }
+      const auto& handle = buffer.ref.mem.fabricHandle;
+      ready = buffer.ref.HasHostPtr() && buffer.ref.HasMemoryDesc() &&
+              !std::all_of(handle.begin(), handle.end(), [](char byte) { return byte == 0; });
+      buffers.push_back(std::move(buffer));
+    } else {
+      ready = false;
+    }
+  }
+  if (!ready) {
+    // The switch was set on purpose. Without the stage the same reads would
+    // work and be several times slower, which is easy to miss.
+    MORI_UMBP_ERROR(
+        "[PoolClient] UMBP_FABRIC_READ_STAGE_MB={}: no exportable buffer of that size on every GPU "
+        "({} of {} done)",
+        options.bytes_per_device >> 20, buffers.size(), gpus);
+    for (const auto& buffer : buffers) {
+      if (buffer.ref.Valid()) transfer_engine_->Deregister(buffer.ref);
+      platform_->FreeExportable(buffer.base);
+    }
+    return false;
+  }
+  read_stage_ = std::make_unique<FabricReadStage>(options, std::move(buffers), gpus);
+  MORI_UMBP_INFO(
+      "[PoolClient] read stage on: {} MiB on each of {} GPUs, {} windows of {} MiB, {} pushing "
+      "GPU(s) of the owner for each, scatter by {}",
+      options.bytes_per_device >> 20, gpus, options.windows, read_stage_->WindowBytes() >> 20,
+      options.pushers,
+      io.fabric_read_stage_sdma && HsaBatchCopyEnabled() ? "the SDMA batch copy"
+                                                         : "the gather kernel");
+  return true;
+}
+
+void PoolClient::ShutdownReadStage() {
+  if (read_stage_ == nullptr) return;
+  read_stage_->Close();
+  for (const auto& buffer : read_stage_->TakeIdleBuffers()) {
+    if (transfer_engine_) transfer_engine_->Deregister(buffer.ref);
+    platform_->FreeExportable(buffer.base);
+  }
+  // A call that still holds a window comes back to this object.
+  if (read_stage_->AnyOut()) {
+    (void)read_stage_.release();
+  } else {
+    read_stage_.reset();
+  }
+}
+
+std::vector<size_t> PoolClient::GetRangesStaged(
+    const std::vector<std::string>& keys, const std::vector<std::vector<void*>>& dsts,
+    const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& src_offsets, const std::vector<size_t>& missed,
+    const std::vector<std::optional<RouteGetResult>>& preroutes, std::vector<bool>* results,
+    double* remote_bytes) {
+  StagedRead read;
+  read.names = &keys;
+  read.sizes = &sizes;
+  read.src_offsets = &src_offsets;
+  std::vector<size_t> left;
+  {
+    size_t pieces = 0;
+    for (size_t index : missed) pieces += dsts[index].size();
+    read.pieces.reserve(pieces);
+    read.keys.reserve(missed.size());
+    // One lock and, as a pool is one region, one lookup for nearly all pieces.
+    std::shared_lock<std::shared_mutex> lock(registered_mem_mutex_);
+    const RegisteredRegion* region = nullptr;
+    uint32_t region_id = 0;
+    std::vector<const RegisteredRegion*> known;
+    for (size_t index : missed) {
+      const auto& places = dsts[index];
+      StagedRead::Key key;
+      key.original = index;
+      key.first_piece = read.pieces.size();
+      key.pieces = places.size();
+      bool taken = places.size() >= kMinStagedPieces;
+      bool in_order = true;
+      for (size_t r = 0; taken && r < places.size(); ++r) {
+        const size_t size = sizes[index][r];
+        const auto address = reinterpret_cast<uintptr_t>(places[r]);
+        const auto covers = [&](const RegisteredRegion* at) {
+          const auto base = reinterpret_cast<uintptr_t>(at->base);
+          return address >= base && size <= at->size && address - base <= at->size - size;
+        };
+        if (places[r] == nullptr || size == 0) {
+          taken = false;
+          break;
+        }
+        if (region == nullptr || !covers(region)) {
+          region = FindRegisteredRegionLocked(places[r], size);
+          if (region == nullptr) {
+            taken = false;
+            break;
+          }
+          region_id =
+              static_cast<uint32_t>(std::find(known.begin(), known.end(), region) - known.begin());
+          if (region_id == known.size()) {
+            known.push_back(region);
+            read.regions.push_back(region->ref);
+          }
+        }
+        if (r == 0) key.device = region->ref.device;
+        taken = region->ref.loc == mori::io::MemoryLocationType::GPU &&
+                region->ref.device == key.device && region->ref.HasHostPtr();
+        in_order = in_order && src_offsets[index][r] == key.bytes;
+        key.bytes += size;
+        read.pieces.push_back({address - reinterpret_cast<uintptr_t>(region->base), region_id});
+      }
+      // The ranges must be the whole object, each byte once: disjoint and inside
+      // [0, their sum), with the sum checked against the stored size below.
+      taken =
+          taken && read_stage_->Serves(key.device) &&
+          GatherShapeEligible(places.size(), key.bytes) &&
+          (in_order || RangesAreDisjointAndInBounds(key.bytes, sizes[index], src_offsets[index]));
+      if (taken && key.bytes > read_stage_->WindowBytes()) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+          MORI_UMBP_WARN(
+              "[PoolClient] objects of {} bytes do not fit a window of the read stage ({} bytes): "
+              "the owner pushes them piece by piece",
+              key.bytes, read_stage_->WindowBytes());
+        taken = false;
+      }
+      if (!taken) {
+        read.pieces.resize(key.first_piece);
+        left.push_back(index);
+        continue;
+      }
+      read.keys.push_back(key);
+    }
+  }
+  if (read.keys.empty()) return missed;
+
+  std::vector<std::string> route_keys;
+  std::vector<size_t> originals;
+  route_keys.reserve(read.keys.size());
+  originals.reserve(read.keys.size());
+  for (const auto& key : read.keys) {
+    route_keys.push_back(keys[key.original]);
+    originals.push_back(key.original);
+  }
+  std::vector<std::optional<RouteGetResult>> routes;
+  if (!RouteMissedRanges(route_keys, originals, preroutes, nullptr, &routes)) return missed;
+
+  // One group for each owner and GPU of this node.
+  std::map<std::pair<std::string, int>, std::vector<size_t>> groups;
+  for (size_t k = 0; k < read.keys.size(); ++k) {
+    if (!routes[k].has_value()) continue;  // genuinely nowhere in the cluster
+    // This node's GPU reads an HBM tier itself; a part of an object, and a
+    // route that makes no sense, are GetRangesDirect's too.
+    if (routes[k]->tier == TierType::HBM || routes[k]->size != read.keys[k].bytes ||
+        routes[k]->node_id == config_.master_config.node_id) {
+      left.push_back(read.keys[k].original);
+      continue;
+    }
+    groups[{routes[k]->node_id, read.keys[k].device}].push_back(k);
+  }
+  for (const auto& [where, group] : groups) {
+    const auto& route = *routes[group.front()];
+    auto& peer = GetOrConnectPeer(route.node_id, route.peer_address);
+    if (!EnsurePeerServiceConnection(peer)) {
+      MORI_UMBP_WARN("[PoolClient] staged read: no connection to node='{}' addr='{}' keys={}",
+                     route.node_id, route.peer_address, group.size());
+      continue;  // misses
+    }
+    PushAndScatter(read, group, static_cast<::umbp::UMBPPeer::Stub*>(peer.peer_stub.get()), results,
+                   &left, remote_bytes);
+  }
+  read_stage_->LogNowAndThen();
+  return left;
+}
+
+void PoolClient::PushAndScatter(const StagedRead& read, const std::vector<size_t>& group,
+                                ::umbp::UMBPPeer::Stub* stub, std::vector<bool>* results,
+                                std::vector<size_t>* left, double* remote_bytes) {
+  // Cut into windows. First how many it takes, then as many keys in each: a
+  // last window with one object in it would cost a round trip for nothing.
+  const auto cut = [&](size_t most_keys) {
+    std::vector<StagedChunk> chunks(1);
+    uint64_t used = 0;
+    for (size_t k : group) {
+      if (chunks.back().keys.size() == most_keys ||
+          used + read.keys[k].bytes > read_stage_->WindowBytes()) {
+        chunks.emplace_back();
+        used = 0;
+      }
+      chunks.back().keys.push_back(k);
+      chunks.back().at.push_back(used);
+      const uint64_t end = used + read.keys[k].bytes;
+      used = (end + kStagedObjectAlignment - 1) / kStagedObjectAlignment * kStagedObjectAlignment;
+    }
+    return chunks;
+  };
+  const size_t least = cut(group.size()).size();
+  const std::vector<StagedChunk> chunks = cut((group.size() + least - 1) / least);
+
+  // The scatter of one window runs beside the push into the next, on a thread
+  // of its own; the last one runs here. Only that thread touches these until it
+  // is joined, and it hands its window back itself, so this call never waits
+  // for a window that waits for this call.
+  FabricReadStage::Lease behind;
+  const StagedChunk* behind_chunk = nullptr;
+  std::vector<char> behind_ok;
+  std::exception_ptr behind_error;
+  std::thread behind_thread;
+  ScopeExit join{[&] {
+    if (behind_thread.joinable()) behind_thread.join();
+  }};
+  const auto scatter = [&] {
+    try {
+      ScatterChunk(read, *behind_chunk, &behind, &behind_ok);
+    } catch (...) {
+      behind_error = std::current_exception();
+    }
+    // Back to the others, or retired if the copy's end is unknown.
+    behind = FabricReadStage::Lease();
+  };
+  const auto settle = [&] {
+    if (behind_chunk == nullptr) return;
+    if (behind_thread.joinable()) behind_thread.join();
+    const StagedChunk& chunk = *std::exchange(behind_chunk, nullptr);
+    if (behind_error != nullptr) std::rethrow_exception(behind_error);
+    for (size_t i = 0; i < chunk.keys.size(); ++i) {
+      if (behind_ok[i] == 0) continue;
+      const auto& key = read.keys[chunk.keys[i]];
+      (*results)[key.original] = true;
+      *remote_bytes += static_cast<double>(key.bytes);
+    }
+  };
+
+  for (size_t c = 0; c < chunks.size(); ++c) {
+    const StagedChunk& chunk = chunks[c];
+    FabricReadStage::Lease lease = read_stage_->Acquire(read.keys[chunk.keys.front()].device);
+    if (!lease) {
+      // Every window is retired: what is left goes piece by piece, as without
+      // a stage.
+      for (; c < chunks.size(); ++c)
+        for (size_t k : chunks[c].keys) left->push_back(read.keys[k].original);
+      break;
+    }
+    ::umbp::BatchPushKeysRequest request;
+    for (size_t i = 0; i < chunk.keys.size(); ++i) {
+      const auto& key = read.keys[chunk.keys[i]];
+      auto* wanted = request.add_keys();
+      wanted->set_key((*read.names)[key.original]);
+      auto* range = wanted->add_ranges();
+      range->set_object_offset(0);
+      range->set_length(key.bytes);
+      range->set_offset(lease.window().offset + chunk.at[i]);
+      range->set_desc(*lease.window().wire_desc);
+    }
+    // If this throws, the owner may still be writing: the lease goes out of
+    // scope with its copy open and the window is never handed out again.
+    std::vector<char> pushed;
+    const auto sent = std::chrono::steady_clock::now();
+    lease.BeginCopy();
+    const bool accepted = SendOwnerPush(&request, stub, &pushed);
+    lease.EndCopy();
+    read_stage_->NotePush(std::chrono::steady_clock::now() - sent);
+    if (!accepted) {
+      for (size_t k : chunk.keys) left->push_back(read.keys[k].original);
+      continue;
+    }
+    uint64_t moved = 0;
+    for (size_t i = 0; i < chunk.keys.size(); ++i)
+      if (pushed[i] != 0) moved += read.keys[chunk.keys[i]].bytes;
+    CountMetric(MORI_UMBP_METRIC_CLIENT_OUTBOUND_GET_BYTES_TOTAL,
+                MORI_UMBP_METRIC_CLIENT_OUTBOUND_GET_BYTES_TOTAL_HELP, {{"traffic", "remote"}},
+                static_cast<double>(moved));
+    CountMetric(MORI_UMBP_METRIC_CLIENT_INBOUND_GET_BYTES_TOTAL,
+                MORI_UMBP_METRIC_CLIENT_INBOUND_GET_BYTES_TOTAL_HELP, {{"traffic", "remote"}},
+                static_cast<double>(moved));
+    owner_push_bytes_.fetch_add(moved, std::memory_order_relaxed);
+
+    settle();
+    behind = std::move(lease);
+    behind_ok = std::move(pushed);
+    behind_chunk = &chunk;
+    if (c + 1 == chunks.size()) {
+      scatter();
+      continue;
+    }
+    try {
+      behind_thread = std::thread(scatter);
+    } catch (const std::system_error&) {
+      scatter();  // no thread to be had: one after the other
+    }
+  }
+  settle();
+}
+
+void PoolClient::ScatterChunk(const StagedRead& read, const StagedChunk& chunk,
+                              FabricReadStage::Lease* lease, std::vector<char>* ok) {
+  const auto started = std::chrono::steady_clock::now();
+  const int device = read.keys[chunk.keys.front()].device;
+  const TransferRef& stage = read_stage_->Ref(device);
+
+  // One plan for each region the pieces are in, built by hand from the engine's
+  // own plan for the first piece: a TransferItem carries two descriptors, and
+  // one for each of 100,000 pieces costs more than the copy.
+  constexpr size_t kNone = std::numeric_limits<size_t>::max();
+  std::vector<TransferPlan> plans;
+  std::vector<size_t> plan_of(read.regions.size(), kNone);
+  uint64_t objects = 0, pieces = 0, bytes = 0;
+  for (size_t i = 0; i < chunk.keys.size(); ++i) {
+    if ((*ok)[i] == 0) continue;  // the owner had it no more: a miss
+    const auto& key = read.keys[chunk.keys[i]];
+    const auto& sizes = (*read.sizes)[key.original];
+    const auto& offsets = (*read.src_offsets)[key.original];
+    const uint64_t object_at = lease->window().offset + chunk.at[i];
+    for (size_t r = 0; r < key.pieces; ++r) {
+      const auto& piece = read.pieces[key.first_piece + r];
+      const size_t from = object_at + offsets[r];
+      size_t& at = plan_of[piece.region];
+      if (at == kNone) {
+        auto builder = transfer_engine_->CreatePlanBuilder(1);
+        builder->Add(TransferItem{stage, from, read.regions[piece.region], piece.offset, sizes[r],
+                                  /*tag=*/i});
+        auto planned = builder->Finish();
+        if (planned.plans.size() != 1) {
+          // Both ends are memory of one local GPU: some engine always takes it.
+          MORI_UMBP_ERROR("[PoolClient] staged read: no engine copies inside GPU {}", device);
+          ok->assign(ok->size(), 0);
+          return;
+        }
+        at = plans.size();
+        plans.push_back(std::move(planned.plans.front()));
+        plans.back().src_offsets.clear();
+        plans.back().dst_offsets.clear();
+        plans.back().sizes.clear();
+        plans.back().tags.clear();
+        const size_t expected = (chunk.keys.size() - i) * key.pieces;
+        plans.back().src_offsets.reserve(expected);
+        plans.back().dst_offsets.reserve(expected);
+        plans.back().sizes.reserve(expected);
+      }
+      AppendSegment(&plans[at], from, piece.offset, sizes[r], /*tag=*/i);
+    }
+    ++objects;
+    pieces += key.pieces;
+    bytes += key.bytes;
+  }
+  if (plans.empty()) return;
+
+  bool copied = false;
+  lease->BeginCopy();
+  if (config_.io_engine.fabric_read_stage_sdma && HsaBatchCopyEnabled()) {
+    std::vector<HsaCopyFragment> fragments;
+    fragments.reserve(pieces);
+    for (const TransferPlan& plan : plans)
+      for (size_t s = 0; s < plan.sizes.size(); ++s)
+        fragments.push_back({static_cast<const char*>(plan.src.host_ptr) + plan.src_offsets[s],
+                             static_cast<char*>(plan.dst.host_ptr) + plan.dst_offsets[s],
+                             plan.sizes[s]});
+    std::string error;
+    switch (HsaBatchCopy(device, device, fragments.data(), fragments.size(), &error)) {
+      case HsaCopyStatus::kDone:
+        copied = true;
+        break;
+      case HsaCopyStatus::kNotTaken: {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+          MORI_UMBP_WARN("[PoolClient] staged read: no SDMA scatter ({}), using the gather kernel",
+                         error);
+        break;
+      }
+      case HsaCopyStatus::kFailed:
+        throw TransferCompletionUnknown("staged read: SDMA scatter completion unknown: " + error);
+    }
+  }
+  if (!copied) {
+    std::vector<TransferFailure> failures;
+    auto handle = transfer_engine_->Submit(std::move(plans));
+    if (handle != nullptr) {
+      handle->Wait(&failures);
+    } else {
+      ok->assign(ok->size(), 0);
+    }
+    // Reported once nothing of the plan is in flight (TransferHandle::Wait).
+    for (const auto& failure : failures) {
+      MORI_UMBP_ERROR("[PoolClient] staged read: scatter failed: code={} msg='{}' {} keys",
+                      failure.code, failure.message, failure.tags.size());
+      for (size_t tag : failure.tags)
+        if (tag < ok->size()) (*ok)[tag] = 0;
+    }
+  }
+  lease->EndCopy();
+  read_stage_->NoteScatter(objects, pieces, bytes, std::chrono::steady_clock::now() - started);
 }
 
 std::vector<size_t> PoolClient::GetRangesDirect(

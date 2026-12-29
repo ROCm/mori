@@ -309,7 +309,7 @@ class PeerPool {
   // Test seam includes stale jobs waiting for the worker to discard them.
   bool TransitionsIdleForTest() {
     std::lock_guard<std::mutex> lock(transition_mutex_);
-    return queued_transition_keys_.empty() && transition_queue_.empty() && !transition_running_;
+    return queued_transition_keys_.empty() && transition_queue_.empty() && transition_running_ == 0;
   }
   // Test seam: how many keys the watermark scans have looked at so far.
   uint64_t WatermarkScannedForTest() const {
@@ -463,7 +463,6 @@ class PeerPool {
   bool TransitionCurrent(const TransitionJob& job);
   // Invalidate pending work before removing a key. Requires operation_mutex_.
   void UnbindTransitionLocked(const std::string& key);
-  void TransitionWorkerLoop();
   void StopTransitionWorker();
   void DropEvictedCopyLocked(const TransitionJob& job);
 
@@ -620,7 +619,8 @@ class PeerPool {
   uint64_t clear_epoch_ = 0;
 
   std::mutex transition_mutex_;
-  std::condition_variable transition_cv_;
+  std::condition_variable transition_cv_;  // worker 0
+  std::condition_variable helper_cv_;      // the other workers (UMBP_DEMOTION_WORKERS)
   std::deque<TransitionJob> transition_queue_;
   // A key can be reused while its previous transition is queued or running.
   // Only the job whose token matches the current binding may act on that placement.
@@ -630,16 +630,26 @@ class PeerPool {
   };
   using TransitionBindings = std::unordered_map<std::string, TransitionBinding>;
   TransitionBindings queued_transition_keys_;
-  uint64_t transition_tokens_ = 0;   // the last token given out; guarded by transition_mutex_
-  bool transition_running_ = false;  // the worker has a job off the queue
+  uint64_t transition_tokens_ = 0;  // the last token given out; guarded by transition_mutex_
+  size_t transition_running_ = 0;   // jobs the workers have off the queue
   // Count live bindings per source tier to avoid redundant scans. A stale job
   // can remain queued after its binding and count have been removed.
   std::vector<size_t> queued_by_tier_;
   // The binding at `bound` ends; transition_mutex_ is held.
   void EndBindingLocked(TransitionBindings::iterator bound);
   bool stop_transition_worker_ = false;
-  std::thread transition_worker_;
-  std::chrono::milliseconds evict_demotion_retry_budget_{30000};  // transition worker only
+  // UMBP_DEMOTION_WORKERS: threads that carry out transitions, one object each
+  // at a time.  Worker 0 runs always; the others join in as the source tier
+  // fills beyond its high watermark (HelperWanted).  Two workers never hold the
+  // same key: a key has one binding at a time (queued_transition_keys_), and
+  // migrating_keys_ guards the copy.
+  size_t demotion_workers_ = 1;
+  std::vector<std::thread> transition_workers_;
+  void TransitionWorkerLoop(size_t index);
+  // The next job for worker `index`; false once the pool is stopping.
+  bool NextTransition(size_t index, TransitionJob* job);
+  bool HelperWanted(size_t index, LogicalTierGraph::TierIndex source_tier) const;
+  std::chrono::milliseconds evict_demotion_retry_budget_{30000};  // transition workers only
 
   // Local watermark eviction.  local_evict_mutex_ guards local_evict_,
   // stop_local_evict_ and the worker's start.

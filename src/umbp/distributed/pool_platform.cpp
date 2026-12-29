@@ -21,6 +21,8 @@
 // SOFTWARE.
 #include "umbp/distributed/pool_platform.h"
 
+#include <hip/hip_runtime_api.h>
+
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/env_time.h"
@@ -35,6 +37,12 @@
 #ifdef UMBP_ENABLE_GDS
 #include "umbp/distributed/transfer/gds_engine.h"
 #endif
+
+namespace mori::io {
+// The fabric allocator (src/io/fabric/backend_impl.cpp).
+void* FabricMalloc(size_t size, int device);
+void FabricFree(void* ptr);
+}  // namespace mori::io
 
 namespace mori::umbp {
 
@@ -204,6 +212,16 @@ class RealPoolPlatform final : public PoolPlatform {
     return hbm_engine_->CopyPagedRanges(backend, candidates, resolved, dsts, sizes, offsets, device,
                                         copy_seconds);
   }
+  int GpuCount() const override {
+    int count = 0;
+    if (hipGetDeviceCount(&count) == hipSuccess) return count;
+    (void)hipGetLastError();
+    return 0;
+  }
+  void* AllocateExportable(size_t size, int device) override {
+    return mori::io::FabricMalloc(size, device);
+  }
+  void FreeExportable(void* ptr) override { mori::io::FabricFree(ptr); }
   void ClearHostGatherRegions() override {
     if (io_engine_) io_engine_->DropHostViews();
     io_engine_ = nullptr;

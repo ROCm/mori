@@ -564,3 +564,23 @@ set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0"
 add_test(NAME umbp_sim_fused COMMAND test_umbp_sim
          --gtest_filter=SimClusterTest.FusedRetryStillFetchesEarlierRemoteMiss)
 set_tests_properties(umbp_sim_fused PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1")
+
+# test_parallel_demotion — several demotion workers over the file tier, against
+# puts, reads, evictions, discards and clears of the same keys.
+add_executable(test_parallel_demotion test_parallel_demotion.cpp)
+target_link_libraries(test_parallel_demotion PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_parallel_demotion PRIVATE cxx_std_17)
+add_test(NAME umbp_parallel_demotion COMMAND test_parallel_demotion)
+
+# test_fabric_read_stage — the read stage (UMBP_FABRIC_READ_STAGE_MB) without a
+# GPU: its windows, and ranged reads between two PoolClients over the real peer
+# RPC with memcpy for the copies.
+add_executable(test_fabric_read_stage test_fabric_read_stage.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_fabric_read_stage PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_fabric_read_stage PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
+                                 GTest::gtest_main)
+target_compile_features(test_fabric_read_stage PRIVATE cxx_std_17)
+add_test(NAME umbp_fabric_read_stage COMMAND test_fabric_read_stage)
