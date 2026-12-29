@@ -64,6 +64,7 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   dram_ownership.numa_strict = config.dram.numa_strict;
   dram_ownership.prefault_threads = config.dram.prefault_threads;
   dram_ownership.max_mr_bytes = config.dram.max_mr_bytes;
+  dram_ownership.use_hip_host_malloc = config.dram.use_hip_host_malloc;
 
   // Use dc.medium to opt into SSD because config.ssd.enabled defaults to true.
   PeerSsdConfig ssd_ownership;
@@ -133,7 +134,8 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
       medium_desc = "DRAM pool=" + mb(config_.dram.capacity_bytes) +
                     "MB hugepages=" + (config_.dram.use_hugepages ? "true" : "false") +
                     " hugepage_size=" + mb(config_.dram.hugepage_size) +
-                    "MB numa_nodes=" + FormatNumaNodes(config_.dram.numa_nodes);
+                    "MB hip_host_malloc=" + (config_.dram.use_hip_host_malloc ? "true" : "false") +
+                    " numa_nodes=" + FormatNumaNodes(config_.dram.numa_nodes);
       break;
     case UMBPMedium::HBM:
       medium_desc =

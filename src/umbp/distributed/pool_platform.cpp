@@ -138,6 +138,7 @@ class RealPoolPlatform final : public PoolPlatform {
         ownership.numa_strict = config.dram.numa_strict;
         ownership.prefault_threads = config.dram.prefault_threads;
         ownership.max_mr_bytes = config.dram.max_mr_bytes;
+        ownership.use_hip_host_malloc = config.dram.use_hip_host_malloc;
         return MakePageBackend(TierType::DRAM, page_size, std::move(ownership),
                                /*pending_ttl=*/std::chrono::milliseconds{30000},
                                /*read_lease_ttl=*/DramReadLeaseTtl());

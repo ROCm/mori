@@ -22,6 +22,7 @@
 #include "umbp/local/host_mem_allocator.h"
 
 #include <fcntl.h>
+#include <hip/hip_runtime_api.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -33,6 +34,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -342,6 +344,72 @@ HostBufferHandle AllocAnonymous(size_t size, const HostBufferOptions& opts) {
   return handle;
 }
 
+std::mutex& HipHostMutex() {
+  static std::mutex* mutex = new std::mutex;
+  return *mutex;
+}
+
+// Base address -> bytes of the live kHipHostMalloc allocations.
+std::map<uintptr_t, size_t>& HipHostAllocations() {
+  static auto* allocations = new std::map<uintptr_t, size_t>;
+  return *allocations;
+}
+
+// ROCr reads this once, when the process first uses HIP; only "0" turns its
+// userptr backing off.
+bool RuntimeHostMemoryIsUserptr() {
+  const char* value = std::getenv("HSA_USERPTR_FOR_PAGED_MEM");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+HostBufferHandle AllocHipHostMalloc(size_t size, const HostBufferOptions& opts) {
+  HostBufferHandle handle;
+  if (size == 0) return handle;
+  if (opts.numa_node >= 0) {
+    // The driver places the pages; mbind has no effect on them.
+    if (opts.require_numa_binding) {
+      MORI_UMBP_ERROR("HostMemAllocator: hipHostMalloc memory cannot be bound to node {}",
+                      opts.numa_node);
+      return handle;
+    }
+    MORI_UMBP_WARN("HostMemAllocator: hipHostMalloc memory ignores the requested NUMA node {}",
+                   opts.numa_node);
+  }
+
+  const size_t page_size = GetPageSize();
+  const std::optional<size_t> mapped_size = AlignUpChecked(size, page_size);
+  if (!mapped_size.has_value()) return handle;
+
+  void* ptr = nullptr;
+  const hipError_t status =
+      hipHostMalloc(&ptr, *mapped_size, hipHostMallocMapped | hipHostMallocPortable);
+  if (status != hipSuccess || ptr == nullptr) {
+    (void)hipGetLastError();
+    MORI_UMBP_ERROR(
+        "HostMemAllocator: hipHostMalloc({} MiB) failed: {}; falling back to anonymous 4 KiB "
+        "pages, which kernel compaction can migrate",
+        *mapped_size >> 20, hipGetErrorString(status));
+    HostBufferOptions fallback = opts;
+    fallback.backing = HostBufferBacking::kAnonymous;
+    return AllocAnonymous(size, fallback);
+  }
+  if (RuntimeHostMemoryIsUserptr()) {
+    MORI_UMBP_WARN(
+        "HostMemAllocator: hipHostMalloc memory is itself a userptr registration in this "
+        "process, so kernel compaction can still migrate it and stop the GPU queues. Start the "
+        "process with HSA_USERPTR_FOR_PAGED_MEM=0 to have the driver own the pages");
+  }
+
+  handle.ptr = ptr;
+  handle.requested_size = size;
+  handle.mapped_size = *mapped_size;
+  handle.actual_backing = HostBufferBacking::kHipHostMalloc;
+  handle.actual_alignment = page_size;
+  std::lock_guard<std::mutex> lock(HipHostMutex());
+  HipHostAllocations()[reinterpret_cast<uintptr_t>(ptr)] = *mapped_size;
+  return handle;
+}
+
 HostBufferHandle AllocAnonymousShm(size_t size, const HostBufferOptions& opts) {
   HostBufferHandle handle;
   if (size == 0) return handle;
@@ -539,6 +607,8 @@ HostBufferHandle HostMemAllocator::Alloc(size_t size, const HostBufferOptions& o
       return AllocAnonymousShm(size, opts);
     case HostBufferBacking::kAnonymousShmHugetlb:
       return AllocAnonymousShmHugetlb(size, opts);
+    case HostBufferBacking::kHipHostMalloc:
+      return AllocHipHostMalloc(size, opts);
     default:
       return {};
   }
@@ -546,6 +616,22 @@ HostBufferHandle HostMemAllocator::Alloc(size_t size, const HostBufferOptions& o
 
 void HostMemAllocator::Free(HostBufferHandle& handle) {
   if (!handle.valid()) return;
+
+  if (handle.actual_backing == HostBufferBacking::kHipHostMalloc) {
+    {
+      std::lock_guard<std::mutex> lock(HipHostMutex());
+      HipHostAllocations().erase(reinterpret_cast<uintptr_t>(handle.ptr));
+    }
+    const hipError_t status = hipHostFree(handle.ptr);
+    if (status != hipSuccess) {
+      (void)hipGetLastError();
+      MORI_UMBP_WARN("HostMemAllocator: hipHostFree failed: {}", hipGetErrorString(status));
+    }
+    handle.ptr = nullptr;
+    handle.requested_size = 0;
+    handle.mapped_size = 0;
+    return;
+  }
 
   void* ptr_to_unmap = handle.ptr;
   size_t size_to_unmap = handle.mapped_size;
@@ -585,6 +671,17 @@ void HostMemAllocator::Free(HostBufferHandle& handle) {
   }
 
   if (fd_to_close >= 0) close(fd_to_close);
+}
+
+bool HostMemAllocator::IsHipHostMalloc(const void* ptr, size_t size) {
+  const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+  std::lock_guard<std::mutex> lock(HipHostMutex());
+  const auto& allocations = HipHostAllocations();
+  auto it = allocations.upper_bound(address);
+  if (it == allocations.begin()) return false;
+  --it;
+  const uintptr_t offset = address - it->first;
+  return offset <= it->second && size <= it->second - offset;
 }
 
 std::optional<HostMemAllocator::ShmAllocation> HostMemAllocator::LookupShmAllocation(uintptr_t ptr,

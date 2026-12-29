@@ -85,7 +85,8 @@ class PageMemorySource {
   PageMemorySource() = default;
 };
 
-// HostMemAllocator supplies DRAM with optional huge pages, NUMA binding and prefaulting.
+// HostMemAllocator supplies DRAM with optional huge pages, NUMA binding and prefaulting, or from
+// hipHostMalloc.
 class HostPageMemorySource final : public PageMemorySource {
  public:
   struct Options {
@@ -95,6 +96,7 @@ class HostPageMemorySource final : public PageMemorySource {
     bool prefault = true;
     bool numa_strict = false;
     int prefault_threads = 0;
+    bool use_hip_host_malloc = false;  // see UMBPDramConfig
   };
 
   explicit HostPageMemorySource(Options opts) : opts_(opts) {}
@@ -143,6 +145,7 @@ class PageBackend : public MediumBackend {
     bool prefault = true;
     bool numa_strict = false;
     int prefault_threads = 0;
+    bool use_hip_host_malloc = false;  // see UMBPDramConfig
     // Largest region of a buffer registered with the NIC as one memory region
     // (UMBP_DRAM_MAX_MR_BYTES); a bigger buffer is registered in several,
     // each its own allocator buffer on the same NUMA node.  0 = no limit.

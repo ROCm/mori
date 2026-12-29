@@ -19,8 +19,10 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <hip/hip_runtime_api.h>
 #include <unistd.h>
 
+#include "umbp/common/host_registration.h"
 #include "umbp/local/host_mem_allocator.h"
 
 #ifdef __linux__
@@ -473,6 +475,67 @@ void TestNumaFailureAndParallelPrefault() {
   std::printf("    NUMA failure policy / parallel prefault PASS\n");
 }
 
+void TestHipHostMalloc() {
+  std::printf("  HipHostMalloc...\n");
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kHipHostMalloc;
+  constexpr size_t bytes = (64ULL << 20) + 1;
+
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
+    // No driver to ask: the pool still comes up, on anonymous pages.
+    auto fallback = allocator.Alloc(bytes, opts);
+    assert(fallback.valid());
+    assert(fallback.actual_backing == HostBufferBacking::kAnonymous);
+    assert(!HostMemAllocator::IsHipHostMalloc(fallback.ptr, 1));
+    allocator.Free(fallback);
+    std::printf("    PASS (no GPU: fell back to anonymous pages)\n");
+    return;
+  }
+
+  // The driver places the pages, so a binding that must hold cannot be given.
+  opts.numa_node = 0;
+  opts.require_numa_binding = true;
+  assert(!allocator.Alloc(bytes, opts).valid());
+  opts.numa_node = -1;
+  opts.require_numa_binding = false;
+
+  auto handle = allocator.Alloc(bytes, opts);
+  assert(handle.valid());
+  assert(handle.actual_backing == HostBufferBacking::kHipHostMalloc);
+  assert(handle.mapped_size == AlignUp(bytes, GetPageSize()));
+  auto* data = static_cast<unsigned char*>(handle.ptr);
+  assert(HostMemAllocator::IsHipHostMalloc(data, handle.mapped_size));
+  assert(HostMemAllocator::IsHipHostMalloc(data + 4096, 4096));
+  assert(!HostMemAllocator::IsHipHostMalloc(data + 4096, handle.mapped_size));
+  assert(!HostMemAllocator::IsHipHostMalloc(data - 1, 1));
+
+  // Usable by copies and by kernels without a registration of its own, at any
+  // offset, and still usable once the lookup object is gone.
+  void* device = nullptr;
+  assert(hipMalloc(&device, 8192) == hipSuccess);
+  {
+    HostTierRegistration region(data, handle.mapped_size);
+    for (int i = 0; i < 1000 && region.DeviceAddress(data, 1, 0) == nullptr; ++i) usleep(1000);
+    assert(region.DeviceAddress(data, 1, 0) != nullptr);
+    const size_t inside = (48ULL << 20) + 12345;
+    assert(region.DeviceAddress(data + inside, 4096, 0) != nullptr);
+  }
+  for (size_t i = 0; i < 8192; ++i) data[(48ULL << 20) + i] = static_cast<unsigned char>(i * 7);
+  assert(hipMemcpy(device, data + (48ULL << 20), 8192, hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(data, device, 8192, hipMemcpyDeviceToHost) == hipSuccess);
+  assert(std::memcmp(data, data + (48ULL << 20), 8192) == 0);
+  hipFree(device);
+
+  void* const base = handle.ptr;
+  allocator.Free(handle);
+  assert(!handle.valid());
+  assert(!HostMemAllocator::IsHipHostMalloc(base, 1));
+  allocator.Free(handle);
+  std::printf("    PASS\n");
+}
+
 int main() {
   std::printf("=== test_host_mem_allocator ===\n");
   TestAnonymousAllocFreeRoundTrip();
@@ -486,6 +549,7 @@ int main() {
   TestDoubleFreeIsSafe();
   TestFreeInvalidatesEvenOnMunmapFailure();
   TestFreeInvalidatesHandle();
+  TestHipHostMalloc();
   std::printf("=== ALL PASSED ===\n");
   return 0;
 }

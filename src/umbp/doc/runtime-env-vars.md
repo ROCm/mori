@@ -214,9 +214,24 @@ and the gather kernel is never pointed at it.
 
 | Env var | Default | Description |
 |---|---|---|
+| `UMBP_DRAM_USE_HIP_HOST_MALLOC` | `0` | `1`: take the DRAM pool from `hipHostMalloc` instead of registering anonymous pages. For a host whose hugepages cannot be reserved: see below. The process must **start** with `HSA_USERPTR_FOR_PAGED_MEM=0`; without it the store logs a warning and the pool is no better protected than before. Excludes `UMBP_DRAM_USE_HUGEPAGES` and `UMBP_DRAM_NUMA_NODE`: the driver chooses the pages and their node. Without a GPU, or if the driver cannot supply the size, the pool falls back to anonymous pages with an error in the log. |
 | `UMBP_DRAM_HOST_REGISTER` | on | `0` / `off` / `false`: register nothing. |
 | `UMBP_DRAM_HOST_REGISTER_CHUNK_MB` | `1024` | Size of the pieces a region is registered in (a power of two of at least 2 MiB; `0`: each region whole). Pieces are cut at absolute multiples of it. |
 | `UMBP_DRAM_HOST_REGISTER_MAX_MB` | unset: no limit | The most host memory the process registers, over every region. Regions take their share in the order they are declared -- the medium's buffers in index order, then the scratch arenas -- each from its lowest address up in whole pieces: the first regions are registered whole, one region up to the last piece that fits, and the rest not at all. For a store larger than the host can register next to an engine that registers host memory of its own. The page allocator fills the lowest buffer that has room first, so the registered part is what the store uses first and reuses first; the unregistered tail takes what does not fit there. Each region still logs its `host memory registered for GPU access` line, with `N MiB left unregistered (UMBP_DRAM_HOST_REGISTER_MAX_MB)` when the limit cut it short. `0` is no limit. |
+
+---
+
+**Kernel compaction and the GPU queues.** The driver mirrors registered
+anonymous memory, it does not pin it. When the kernel migrates one of those
+pages (compaction, on a host with fragmented free memory), the driver stops
+every GPU queue of the process until it has re-validated the registration. For
+an embedded client that process is the inference engine. Two ways to keep the
+pool out of it: reserve hugetlbfs pages and set `UMBP_DRAM_USE_HUGEPAGES=1`
+(needs root), or `UMBP_DRAM_USE_HIP_HOST_MALLOC=1` with
+`HSA_USERPTR_FOR_PAGED_MEM=0` (does not). The second variable also moves HIP's
+own host allocations in the process off userptr, which have the same exposure.
+Driver-owned memory is not charged to the container's memory cgroup: a
+`docker run --memory` limit does not see the pool, so size it by hand.
 
 ---
 

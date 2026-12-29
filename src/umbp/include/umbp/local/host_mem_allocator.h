@@ -35,6 +35,11 @@ enum class HostBufferBacking : int {
   // backed (MFD_HUGETLB+MAP_HUGETLB): some RDMA NICs have a small MTT table
   // and cannot register a large 4 KiB-paged region.
   kAnonymousShmHugetlb = 3,
+  // hipHostMalloc.  In a process started with HSA_USERPTR_FOR_PAGED_MEM=0 the
+  // GPU driver owns these pages, so kernel compaction cannot migrate them and
+  // stop the process's GPU queues (see umbp/common/host_registration.h).  No
+  // reserved hugepages and no root needed.
+  kHipHostMalloc = 4,
 };
 
 enum class NumaBindMode { kBind, kPreferred };
@@ -76,7 +81,8 @@ class HostMemAllocator {
   // Allocates a host buffer per `opts`. Returns an invalid handle
   // (`!handle.valid()`) on failure; never throws. On `kAnonymousHugetlb`
   // failure (e.g. nr_hugepages == 0), retries with `kAnonymous` and
-  // returns a valid handle whose `actual_backing == kAnonymous`.
+  // returns a valid handle whose `actual_backing == kAnonymous`.  So does
+  // `kHipHostMalloc` when there is no GPU or the driver cannot supply the size.
   HostBufferHandle Alloc(size_t size, const HostBufferOptions& opts);
 
   // Releases the mapping described by `handle` and invalidates the handle in
@@ -86,6 +92,10 @@ class HostMemAllocator {
   // fails (a WARN is logged), to prevent a subsequent Free from munmap'ing
   // an address the kernel may have reused for a later mmap().
   void Free(HostBufferHandle& handle);
+
+  // Whether [ptr, ptr + size) lies in one live kHipHostMalloc allocation, i.e.
+  // is mapped for the GPUs without a hipHostRegister of its own.
+  static bool IsHipHostMalloc(const void* ptr, size_t size);
 
   // Look up a live shared mapping containing the requested range, including hugetlb mappings. Its
   // fd may be passed via SCM_RIGHTS but remains owned by the registry.

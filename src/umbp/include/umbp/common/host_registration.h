@@ -104,7 +104,10 @@ class HostRegistrationBudget {
 // moved page, so the process gets no GPU work done at all; over one piece it
 // takes a fraction of a second, though a burst of compaction can still touch
 // many pieces at once. A pool on hugetlbfs pages avoids all of it: compaction
-// never moves them.
+// never moves them. So does one from hipHostMalloc in a process started with
+// HSA_USERPTR_FOR_PAGED_MEM=0 (HostBufferBacking::kHipHostMalloc): the driver
+// owns those pages. Such a region is mapped already, so it is not registered
+// here, only looked up.
 //
 // Registration does not parallelize -- splitting it across threads measured
 // slower, because it serializes inside the driver -- so anything larger than
@@ -169,6 +172,8 @@ class HostTierRegistration {
 
   char* base_{nullptr};
   size_t bytes_{0};
+  // From hipHostMalloc, hence mapped before this object and after it.
+  bool allocated_mapped_{false};
   size_t piece_bytes_{0};
   // Laid out by the constructor, before any reader or the worker exists.
   std::vector<Piece> pieces_;
