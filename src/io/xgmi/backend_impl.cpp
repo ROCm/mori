@@ -42,6 +42,7 @@
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/host_utils.hpp"
 
 namespace mori {
@@ -467,7 +468,7 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
   // reporting the failure: the caller may then free or reuse the buffers.
   const bool strided = !rects.empty();
   auto drainStrided = [&]() {
-    if (strided) (void)hipStreamSynchronize(stream);
+    if (strided) WaitForHipStreamDrain(stream, -1, "XGMI failed strided transfer");
   };
 
   if (segments.empty()) {
@@ -576,7 +577,8 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
       err = hipEventRecord(event, stream);
       if (err != hipSuccess) {
         // The kernel was submitted. Drain its accesses before reporting failure.
-        if (buffer || strided) (void)hipStreamSynchronize(stream);
+        drainStrided();
+        if (buffer && !strided) (void)hipStreamSynchronize(stream);
         status->Update(StatusCode::ERR_GPU_OP,
                        std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
         if (!buffer) (void)hipFree(dMeta);
