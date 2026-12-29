@@ -1189,6 +1189,7 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
         std::lock_guard<std::mutex> gate(fabric_direct_gate_);
       }  // behind a waiting abort
       std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_);
+      if (cancelled && cancelled()) break;  // by that abort, say
       size_t expected = 0;
       for (const size_t i : at) expected += ranges[i].size();
       DirectPlan plan(transfer_engine_, /*to_remote=*/true, expected);
