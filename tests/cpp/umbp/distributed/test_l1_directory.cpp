@@ -69,6 +69,7 @@ struct Server {
     request.peers = peers;
     request.takes_keys = takes_keys;
     request.complete = complete;
+    request.unnamed = unnamed;
     request.runs = std::move(runs);
     last = request;
     return directory->Sync(request);
@@ -92,6 +93,7 @@ struct Server {
   std::string address = node + ":1";
   bool takes_keys;
   bool complete = true;
+  bool unnamed = false;
   std::vector<std::string> peers;
   uint64_t session = 7;
   uint64_t seq = 0;
@@ -1141,12 +1143,17 @@ TEST_F(L1DirectoryTest, TheEndOfASessionTakesTheEntriesItsServerStandsInAndNoOth
     for (const auto& each : holds) held.insert(each.begin(), each.end());
     ASSERT_EQ(directory.GetStats().entries, held.size()) << "step " << step;
     if (step % 50 != 0) continue;
-    for (const std::string& each : keys) {
-      Keys holders;
-      for (size_t i = 0; i < servers.size(); ++i) {
-        if (holds[i].count(each) != 0) holders.push_back(servers[i]->node);
+    for (size_t asker = 0; asker < servers.size(); ++asker) {
+      servers[asker]->Call();  // finds the servers it reads from
+      const auto located = directory.Locate(servers[asker]->node, kSpace, keys);
+      ASSERT_EQ(located.servers.size(), servers.size() - 1);
+      for (size_t i = 0; i < located.servers.size(); ++i) {
+        const size_t other = static_cast<size_t>(located.servers[i][0] - 'a');
+        for (size_t k = 0; k < keys.size(); ++k) {
+          ASSERT_EQ((located.holders[k] >> i) & 1, holds[other].count(keys[k]))
+              << "step " << step << ", " << keys[k] << " at " << located.servers[i];
+        }
       }
-      ASSERT_EQ(directory.HeldBy(kSpace, each), holders) << "step " << step << ", " << each;
     }
   }
 }
@@ -1370,6 +1377,85 @@ TEST_F(L1DirectoryTest, AReplyCarriesSoManyNoticesAndSaysThereAreMore) {
   }
   EXPECT_EQ(told, keys.size());
   EXPECT_EQ(calls, 3);
+}
+
+TEST_F(L1DirectoryTest, LocateNamesTheServersItAnswersForAndWhatTheyHold) {
+  Server a(&directory, "a"), b(&directory, "b"), c(&directory, "c");
+  a.Hold({"k0", "k1"});
+  b.Hold({"k1", "k2"});
+  c.Hold({"k2"});
+  // b was left "k1": its copy is still there to be read.
+  ASSERT_EQ(b.Ask({"k1"}), (std::vector<bool>{true}));
+  const auto located = directory.Locate("c", kSpace, {"k0", "k1", "k2", "k3"});
+  ASSERT_EQ(located.holders.size(), 4u);
+  Keys servers = located.servers;
+  std::sort(servers.begin(), servers.end());
+  EXPECT_EQ(servers, (Keys{"a:1", "b:1"}));  // not the asker itself
+  const auto holders = [&](const L1Directory::Located& found, size_t key) {
+    Keys out;
+    for (size_t bit = 0; bit < found.servers.size(); ++bit) {
+      if ((found.holders[key] >> bit) & 1) out.push_back(found.servers[bit]);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  EXPECT_EQ(holders(located, 0), Keys{"a:1"});
+  EXPECT_EQ(holders(located, 1), (Keys{"a:1", "b:1"}));
+  EXPECT_EQ(holders(located, 2), Keys{"b:1"});
+  EXPECT_EQ(holders(located, 3), Keys{});
+  // A space nobody named: no server is answered for.
+  EXPECT_TRUE(directory.Locate("c", "other/x/0", {"k0"}).servers.empty());
+  // Only servers the asker reads from are answered for, however many there
+  // are besides: what the others hold is of no use to it.
+  Server narrow(&directory, "n0", true, /*settled=*/false);
+  narrow.peers = {"b:1"};
+  narrow.Call();
+  const auto for_narrow = directory.Locate("n0", kSpace, {"k0", "k2"});
+  EXPECT_EQ(for_narrow.servers, Keys{"b:1"});
+  EXPECT_EQ(for_narrow.holders, (std::vector<uint32_t>{0, 1}));
+  // And a server without a session is answered for nobody.
+  EXPECT_TRUE(directory.Locate("stranger", kSpace, {"k0"}).servers.empty());
+  // A server that is gone is not answered for.
+  for (int i = 0; i < 2; ++i) {
+    ms += 3000;
+    a.Call();
+    c.Call();
+  }
+  const auto later = directory.Locate("c", kSpace, {"k1", "k2"});
+  EXPECT_EQ(later.servers, Keys{"a:1"});
+  EXPECT_EQ(later.holders, (std::vector<uint32_t>{1, 0}));
+}
+
+TEST_F(L1DirectoryTest, LocateDoesNotAnswerForAServerItCannotVouchFor) {
+  Server a(&directory, "a"), b(&directory, "b", true, /*settled=*/false);
+  a.Hold({"k"});
+  // b is still saying what it held: it may hold a key the directory does
+  // not know of yet.
+  b.complete = false;
+  b.Hold({"other"});
+  Server c(&directory, "c");
+  EXPECT_EQ(directory.Locate("c", kSpace, {"k"}).servers, Keys{"a:1"});
+  b.complete = true;
+  b.Call();
+  EXPECT_EQ(directory.Locate("c", kSpace, {"k"}).servers.size(), 2u);
+  // b holds blocks of a group it cannot name: what it has of those the
+  // directory was not told.
+  b.unnamed = true;
+  b.Call();
+  EXPECT_EQ(directory.Locate("c", kSpace, {"k"}).servers, Keys{"a:1"});
+  b.unnamed = false;
+  b.Call();
+  EXPECT_EQ(directory.Locate("c", kSpace, {"k"}).servers.size(), 2u);
+  // a clears a pool: its group moves to a key space of its own, where a probe
+  // of a still finds what the directory no longer names under this one.
+  a.NewSession();
+  a.Hold({"k"}, "g/named-v1-0123456789abcdef/1766400000000000000");
+  const auto located = directory.Locate("c", kSpace, {"k"});
+  EXPECT_EQ(located.servers, Keys{"b:1"});
+  EXPECT_EQ(located.holders, (std::vector<uint32_t>{0}));
+  // Another group's spaces do not matter.
+  b.Hold({"z"}, "h/named-v1-0123456789abcdef/5");
+  EXPECT_EQ(directory.Locate("c", kSpace, {"k"}).servers, Keys{"b:1"});
 }
 
 }  // namespace
