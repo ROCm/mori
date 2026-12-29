@@ -58,7 +58,7 @@ Inside MORI-IO, there are 5 components:
 from mori.io import (
     IOEngine, IOEngineSession, IOEngineConfig,
     BackendType, MemoryLocationType, StatusCode, PollCqMode,
-    RdmaBackendConfig, XgmiBackendConfig,
+    RdmaBackendConfig, XgmiBackendConfig, FabricBackendConfig,
     EngineDesc, MemoryDesc,
     set_log_level,
 )
@@ -73,6 +73,7 @@ from mori.io import (
 | `IOEngineConfig` | Engine configuration: `host` (str), `port` (int) |
 | `RdmaBackendConfig` | RDMA backend config: `qp_per_transfer`, `post_batch_size`, `num_worker_threads`, `poll_cq_mode`, `enable_notification`, `enable_transfer_chunking`, `chunk_bytes`, `max_chunks_per_transfer`, `num_nics_per_transfer` |
 | `XgmiBackendConfig` | XGMI backend config: `num_streams` (default 64), `num_events` (default 64) |
+| `FabricBackendConfig` | FABRIC backend config: `num_streams` (default 64), `num_events` (default 64) |
 
 **Enums:**
 
@@ -119,8 +120,12 @@ change.
 | `Message()` | Get status message |
 | `Wait()` | Block until transfer completes |
 
-For FABRIC transfers, `TransferStatus.Message()` reports routing rejection reasons and the
-specific HIP call and error when a remote memory import fails. Registration failures appear
+For FABRIC transfers, `MemoryDesc` exposes `fabric_handle` (the 64-byte fabric token, or `b""`
+when none was exported), `vpod_id`, `vpod_ppod_id`, `fabric_offset`, `fabric_alloc_size`, and
+`fabric_reason` (why no handle was exported; `""` on success). `create_backend(BackendType.FABRIC)`
+raises and removes the backend if the `fabric_copy` kernel fails to compile or load.
+`TransferStatus.Message()` reports routing rejection reasons and the
+specific HIP call and error when a remote memory import fails. Registration failures also appear
 in logs; when another backend is selected, an INFO log gives the Fabric reason and the fallback.
 
 If a FABRIC event query fails after submission, `Message()` reports the error while

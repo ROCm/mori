@@ -40,6 +40,7 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "src/io/fabric/copy_plan.hpp"
+#include "src/io/fabric/hsa_agents.hpp"
 #include "umbp/common/env_time.h"
 #include "umbp/common/fd_limit.h"
 #include "umbp/common/hsa_batch_copy.h"
@@ -329,9 +330,11 @@ int main(int argc, char** argv) {
         "[StandaloneServer] UMBP_L1_HSA_BATCH requires UMBP_L1_GATHER_COPY=0; "
         "L1 fetches currently use the gather engine");
   }
-  if (mori::umbp::HsaBatchCopyRequested() || (mori::umbp::L1HsaBatchCopyRequested() && direct_l1) ||
-      mori::io::fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA") ||
-      mori::io::fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA")) {
+  if (mori::io::fabric::RocrHasBatchCopy() &&
+      (mori::umbp::HsaBatchCopyRequested() ||
+       (mori::umbp::L1HsaBatchCopyRequested() && direct_l1) ||
+       mori::io::fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA") ||
+       mori::io::fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA"))) {
     ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), /*overwrite=*/0);
   }
 
