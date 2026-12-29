@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Native L1 sharing across trays &mdash; MORI development (79c1019b2) documentation</title>
+  <title>Native L1 sharing across trays &mdash; MORI development (06bfcfcb2) documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
 
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=7136a606"></script>
+      <script src="../_static/documentation_options.js?v=f8ea5c09"></script>
       <script src="../_static/doctools.js?v=9bcbadda"></script>
       <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/js/theme.js"></script>
@@ -156,15 +156,20 @@ owner’s FABRIC HBM and copies directly into its held KV slots. gRPC carries
 metadata. The peer copy uses no staging buffer or persistent mapping cache.
 An <a class="reference internal" href="multipart-fabric-dram.html"><span class="std std-doc">optional backing store</span></a> can restore missing blocks
 after the source pool detaches.
-Local sharing runs first; peers extend the prefix in windows of up to 128 keys.
-Each window selects one peer and is pinned, copied and released before the next
-window. Peer discovery stops at the first valid full-window hit. Fetch stops at
-an incomplete window, an unrecovered read/copy failure, or an unconfirmed release,
-returning the confirmed prefix unless completion is unknown.
+Local sharing runs first; peers extend the prefix a window at a time, of up to
+1,024 keys. Each window selects one peer and is pinned, copied and released
+before the next window: one grant, one mapping of the owner’s memory and one
+copy per destination GPU, side by side, for all its keys. The owner answers with
+where the regions of its pools lie, once per pool, and a slot per key. Peer
+discovery stops at the first valid full-window hit. Fetch stops at an incomplete
+window, an unrecovered read/copy failure, or an unconfirmed release, returning
+the confirmed prefix unless completion is unknown.
 Probe-only Fetch counts the same windowed prefix without acquiring read pins.
-Limits are eight peers, 4,096 layout regions, and 8,192 region entries per
-read window, with serialized mapping/copy operations. A 380-region layout
-therefore uses at most 21 keys per window.</p>
+Limits are eight peers, 4,096 layout regions and 1,024 keys per window. A peer
+from before this limit is asked for at most 128 keys and 8,192 region entries at
+a time, 21 keys of a 380-region layout. Copies on the SDMA engines
+(<code class="docutils literal notranslate"><span class="pre">UMBP_L1_FABRIC_COPY_SDMA=1</span></code>) of different fetches run side by side as well; the
+copy kernel makes one at a time.</p>
 <p>Probe-only Fetch saves one first-remote-window hint per destination pool. Fetch
 consumes it only when its current window fits the proved key prefix; AcquireRead
 still resolves and pins current data. A stale or rejected hint can retry discovery
