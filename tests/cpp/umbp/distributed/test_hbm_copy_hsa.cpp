@@ -412,6 +412,19 @@ TEST(FabricSdmaByDefault, FollowsTheHostAndTheEnvironment) {
   EXPECT_FALSE(FabricSdmaByDefault());
 }
 
+// What the server says it has turned on is what nobody else has said anything about.
+TEST(FabricSdmaByDefault, NamesTheSwitchesThatAreNotSet) {
+  RestoreEnv io("MORI_IO_FABRIC_COPY_SDMA");
+  RestoreEnv l1("UMBP_L1_FABRIC_COPY_SDMA");
+  ::unsetenv("MORI_IO_FABRIC_COPY_SDMA");
+  ::unsetenv("UMBP_L1_FABRIC_COPY_SDMA");
+  EXPECT_EQ(UnsetFabricSdmaSwitches(), "MORI_IO_FABRIC_COPY_SDMA and UMBP_L1_FABRIC_COPY_SDMA");
+  ::setenv("MORI_IO_FABRIC_COPY_SDMA", "0", 1);
+  EXPECT_EQ(UnsetFabricSdmaSwitches(), "UMBP_L1_FABRIC_COPY_SDMA");
+  ::setenv("UMBP_L1_FABRIC_COPY_SDMA", "1", 1);
+  EXPECT_EQ(UnsetFabricSdmaSwitches(), "");
+}
+
 TransferItem Item(const TransferRef& src, const TransferRef& dst, uint64_t offset, size_t tag,
                   size_t size = kFragment) {
   TransferItem item;

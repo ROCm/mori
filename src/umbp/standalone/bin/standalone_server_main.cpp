@@ -333,6 +333,12 @@ int main(int argc, char** argv) {
   // On gfx1250 the fabric copies go to the SDMA engines unless the environment says otherwise:
   // they then use none of the compute units with which these GPUs serve requests.
   if (mori::umbp::FabricSdmaByDefault()) {
+    if (const std::string unset = mori::umbp::UnsetFabricSdmaSwitches(); !unset.empty()) {
+      MORI_UMBP_INFO(
+          "[StandaloneServer] copies over the fabric run on the SDMA engines by default on "
+          "gfx1250: {} set to 1 (0 keeps the copy kernel)",
+          unset);
+    }
     ::setenv("MORI_IO_FABRIC_COPY_SDMA", "1", /*overwrite=*/0);
     ::setenv("UMBP_L1_FABRIC_COPY_SDMA", "1", /*overwrite=*/0);
   }

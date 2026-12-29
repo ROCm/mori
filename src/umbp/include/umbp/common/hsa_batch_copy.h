@@ -94,6 +94,8 @@ bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
 // The same for this host and this process's environment.  Can be called before the first HIP
 // call, as HsaSdmaLinearB2bValue().  False when ROCr has no batch copy.
 bool FabricSdmaByDefault();
+// Those of the two switches the environment does not have, by name, for a log line: "A and B".
+std::string UnsetFabricSdmaSwitches();
 
 // Fragments in one op of the batch copy: 4096.  Exposed for tests.
 size_t HsaBatchCopyEntriesPerOp();

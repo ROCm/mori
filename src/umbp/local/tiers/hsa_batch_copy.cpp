@@ -32,6 +32,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <vector>
 
@@ -43,14 +44,19 @@ namespace mori::umbp {
 
 namespace {
 
-// Whether every GPU of this host is a gfx12.5 (gfx1250).  Read from KFD's topology and not
-// from HIP, so that it can be asked before the process makes its first HIP call, which is
-// when ROCr reads HSA_SDMA_LINEAR_B2B.  The same test as AnvilLib::isGfx1250 in
-// mori_application (src/application/transport/sdma/anvil.cpp), which umbp_core does not
-// link and which is private to AnvilLib.
-bool HostGpusAreGfx125() {
-  static const bool result = [] {
+// What every GPU of this host is: a gfx12.5, and among those a gfx1250.  Read from KFD's
+// topology and not from HIP, so that it can be asked before the process makes its first HIP
+// call, which is when ROCr reads HSA_SDMA_LINEAR_B2B.  The same test for gfx12.5 as
+// AnvilLib::isGfx1250 in mori_application (src/application/transport/sdma/anvil.cpp), which
+// umbp_core does not link and which is private to AnvilLib.
+struct HostGpus {
+  bool gfx125 = false;
+  bool gfx1250 = false;
+};
+const HostGpus& EveryHostGpu() {
+  static const HostGpus result = [] {
     bool any_gpu = false;
+    bool gfx1250 = true;
     for (int node = 0;; ++node) {
       std::ifstream properties("/sys/class/kfd/kfd/topology/nodes/" + std::to_string(node) +
                                "/properties");
@@ -63,11 +69,13 @@ bool HostGpusAreGfx125() {
         long version = 0;
         if (!(fields >> key >> version) || key != "gfx_target_version" || version == 0) continue;
         any_gpu = true;  // version 0 is a CPU node
-        // libhsakmt's EngineId: major = v / 10000 % 100, minor = v / 100 % 100.
-        if (version / 10000 % 100 != 12 || version / 100 % 100 != 5) return false;
+        // libhsakmt's EngineId: major = v / 10000 % 100, minor = v / 100 % 100,
+        // stepping = v % 100.
+        if (version / 10000 % 100 != 12 || version / 100 % 100 != 5) return HostGpus{};
+        gfx1250 = gfx1250 && version % 100 == 0;
       }
     }
-    return any_gpu;
+    return HostGpus{any_gpu, any_gpu && gfx1250};
   }();
   return result;
 }
@@ -82,7 +90,7 @@ void MarkNotTaken(HsaCopyBatch* batches, size_t count, const char* why) {
 
 }  // namespace
 
-const char* HsaSdmaLinearB2bValue() { return HostGpusAreGfx125() ? "0" : "1"; }
+const char* HsaSdmaLinearB2bValue() { return EveryHostGpu().gfx125 ? "0" : "1"; }
 
 bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
                          const char* linear_b2b) {
@@ -92,21 +100,30 @@ bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
 
 bool FabricSdmaByDefault() {
   if (!io::fabric::RocrHasBatchCopy()) return false;
-  const bool gfx1250 = HostGpusAreGfx125();
+  const bool gfx1250 = EveryHostGpu().gfx1250;
   const char* kernel_path = std::getenv("UMBP_FABRIC_KERNEL_PATH");
   const char* linear_b2b = std::getenv("HSA_SDMA_LINEAR_B2B");
   if (FabricSdmaByDefault(gfx1250, kernel_path, linear_b2b)) return true;
-  // Said once, for a start script that has set the mode since before there was a better one.
-  const bool said = std::getenv("MORI_IO_FABRIC_COPY_SDMA") != nullptr &&
-                    std::getenv("UMBP_L1_FABRIC_COPY_SDMA") != nullptr;
-  if (!said && FabricSdmaByDefault(gfx1250, kernel_path, nullptr)) {
-    MORI_UMBP_WARN(
-        "[HsaBatchCopy] HSA_SDMA_LINEAR_B2B={}: MORI_IO_FABRIC_COPY_SDMA and "
-        "UMBP_L1_FABRIC_COPY_SDMA stay off where they are not set; with 0, or unset, they would "
-        "be on, and copies over the fabric would run on the SDMA engines",
-        linear_b2b);
+  // For a start script that has set the mode since before there was a better one.
+  const std::string unset = UnsetFabricSdmaSwitches();
+  if (!unset.empty() && FabricSdmaByDefault(gfx1250, kernel_path, nullptr)) {
+    static std::once_flag said;
+    std::call_once(said, [&] {
+      MORI_UMBP_WARN(
+          "[HsaBatchCopy] HSA_SDMA_LINEAR_B2B={} keeps {} off; with 0, or with the mode unset, "
+          "copies over the fabric would run on the SDMA engines by default",
+          linear_b2b, unset);
+    });
   }
   return false;
+}
+
+std::string UnsetFabricSdmaSwitches() {
+  std::string names;
+  for (const char* name : {"MORI_IO_FABRIC_COPY_SDMA", "UMBP_L1_FABRIC_COPY_SDMA"}) {
+    if (std::getenv(name) == nullptr) names += (names.empty() ? "" : " and ") + std::string(name);
+  }
+  return names;
 }
 
 // 4096 entries to an op.  Every op is a reservation in the engines' queues and a completion
