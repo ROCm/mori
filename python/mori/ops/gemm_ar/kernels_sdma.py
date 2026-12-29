@@ -87,10 +87,9 @@ from flydsl.expr.typing import Int64
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
+from mori.cco.device.flydsl.signals import KICK_TICKS, spin_reach
 
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm as _llvm_d
-from flydsl._mlir.dialects import scf
 
 from ._compat import (
     CM_CACHED,
@@ -104,7 +103,6 @@ from ._compat import (
     i32_type,
     local_load_u32,
     local_store_u32,
-    signal_load_u32,
     signal_ptr,
     signal_store_u32,
     wave_uniform_i64,
@@ -215,70 +213,6 @@ def _wave_amax(value, lane):
 PUSH_THREADS = 64
 
 
-#: How long reduce_pipe's block 0 sees its peers' signals stand still before it
-#: kicks one of this rank's own queues, and then between kicks:
-#: CCO_SDMA_KICK_TICKS, 1 ms of the 100 MHz steady counter, the drain's
-#: threshold (``ccoSdmaDrainQueue``).
-PIPE_KICK_TICKS = 100_000
-
-
-def _steady_clock():
-    """The 100 MHz steady counter (``s_memrealtime`` on gfx9), as the drain reads it."""
-    i64 = ir.IntegerType.get_signless(64)
-    return fx.Int64(_llvm_d.call_intrinsic(i64, "llvm.readsteadycounter", [], [], []))
-
-
-def _spin_reach(rsrcs, flags, *, kick, kicker, kick_ticks):
-    """Block until the u32 at every ``rsrcs[i]`` has reached ``flags[i]``.
-
-    For the pipe's signal totals, which run on: compared as
-    ``(int32)(cur - flag) < 0``, so it holds across the wrap at 2^32, where a
-    plain unsigned ``cur < flag`` passes at once while ``flag`` has wrapped and
-    ``cur`` has not, or waits for good once ``cur`` has wrapped past it.
-    ``>=`` rather than ``==`` so an increment can never be missed. One loop polls
-    them all, so it has one place to kick from.
-
-    Where ``kicker`` holds, once none of the values has moved for
-    ``kick_ticks``, and every ``kick_ticks`` after that, ``kick(nth)`` emits the
-    kick (``nth`` counts them from 0), as ``ccoSdmaDrainQueue`` re-rings a queue
-    that stops draining. Values already there read no clock; each poll after
-    that reads it once.
-    """
-    if not rsrcs:
-        return
-    i32, i64 = i32_type(), ir.IntegerType.get_signless(64)
-    # Carried: the values' sum at the last poll, when it last moved (0 before
-    # the first poll, which starts the clock) and the kicks so far.
-    loop = scf.WhileOp(
-        [i32, i32, i64, i32],
-        [fx.Int32(0).ir_value(), fx.Int64(0).ir_value(), fx.Int32(0).ir_value()],
-    )
-    cond = ir.Block.create_at_start(loop.before, [i32, i64, i32])
-    body = ir.Block.create_at_start(loop.after, [i32, i32, i64, i32])
-    with ir.InsertionPoint(cond):
-        behind, total = None, None
-        for rsrc, flag in zip(rsrcs, flags):
-            cur = fx.Int32(signal_load_u32(rsrc))
-            late = (cur - fx.Int32(flag)) < fx.Int32(0)
-            behind = late if behind is None else behind | late
-            total = cur if total is None else total + cur
-        scf.ConditionOp(behind.ir_value(), [total.ir_value(), *list(cond.arguments)])
-    with ir.InsertionPoint(body):
-        total, seen = fx.Int32(body.arguments[0]), fx.Int32(body.arguments[1])
-        since, nth = fx.Int64(body.arguments[2]), fx.Int32(body.arguments[3])
-        now = _steady_clock()
-        moved = (total != seen) | (since == fx.Int64(0))
-        since = moved.select(now, since)
-        stalled = ((now - since) > fx.Int64(kick_ticks)) & kicker
-        kick_if = scf.IfOp(stalled.ir_value())
-        with ir.InsertionPoint(kick_if.then_block):
-            kick(nth)
-            scf.YieldOp([])
-        since = stalled.select(now, since)
-        nth = stalled.select(nth + fx.Int32(1), nth)
-        scf.YieldOp([total.ir_value(), since.ir_value(), nth.ir_value()])
-
-
 def build_sdma_phases(
     cfg,
     rank: int,
@@ -292,7 +226,7 @@ def build_sdma_phases(
     fuse_reduce_push: bool = False,
     publish: str = "writethrough",
     pipe_groups: int = 0,
-    pipe_kick_ticks: int = PIPE_KICK_TICKS,
+    pipe_kick_ticks: int = KICK_TICKS,
 ):
     """Compile the phases separately, so the fused GEMM can reuse the tail.
 
@@ -325,7 +259,7 @@ def build_sdma_phases(
     disprove by measurement rather than by reading.
 
     ``pipe_kick_ticks`` is how long ``reduce_pipe`` waits on a signal that does
-    not move before it rings this rank's queues again (``PIPE_KICK_TICKS``); a
+    not move before it rings this rank's queues again (``KICK_TICKS``); a
     test sets 0 to ring one on every poll that finds nothing has moved.
     """
     cfg.validate()
@@ -1300,7 +1234,7 @@ def build_sdma_phases(
     # totals are kept in ``consumed[src]`` (row 1 of the ``start`` array, which the
     # push kernels leave alone) and advanced by the block that completes the last
     # group. Both run on, since the copy engine writes the signal, so the wait
-    # compares them as a signed difference (``_spin_reach``); the group tickets go
+    # compares them as a signed difference (``spin_reach``); the group tickets go
     # back to zero. The end barrier (quiet, fence, flags) follows as its own kernel.
     #
     # Nothing here drains a queue before it waits, and a remote signal behind a
@@ -1318,13 +1252,6 @@ def build_sdma_phases(
         pg_bytes = pg_packs * PACK_BYTES
         pg_ctr_off = cfg.gather_counter_off
         consumed_off = start_off + 1 * MAX_WORLD * 4
-
-        def _kick_own_queue(sdma, nth):
-            # Kick nth goes to peer rank + 1 + nth mod (ws - 1), so successive kicks
-            # walk every peer, on the queue its scatter and gather use.
-            step = (nth & fx.Int32(0x7FFFFFFF)) % fx.Int32(ws - 1)
-            dest = (fx.Int32(rank + 1) + step) % fx.Int32(ws)
-            sdma.kick_queue(dest, dest % fx.Int32(queues))
 
         @flyc.kernel(
             name=f"mori_sdma_reduce_pipe_{specialization}",
@@ -1369,13 +1296,16 @@ def build_sdma_phases(
             gtid = bid * threads + tid
             for g in range_constexpr(pipe_groups):
                 if tid == fx.Int32(0):
-                    _spin_reach(
+                    spin_reach(
                         [signal_ptr(sig_addrs[j]) for j in range(ws - 1)],
                         [
                             fx.Int32(local_load_u32(cons_ptrs[j])) + fx.Int32(g + 1)
                             for j in range(ws - 1)
                         ],
-                        kick=lambda nth: _kick_own_queue(sdma, nth),
+                        # On the queue its scatter and gather use.
+                        kick=lambda to: sdma.kick_queue(to, to % fx.Int32(queues)),
+                        rank=rank,
+                        world_size=ws,
                         kicker=kicker,
                         kick_ticks=pipe_kick_ticks,
                     )
