@@ -287,6 +287,85 @@ TEST_F(SsdBackendTest, ExecutorDemotesAndPromotesWithoutStaging) {
   ssd->Shutdown();
 }
 
+TEST_F(SsdBackendTest, BatchPromotionTransfersStagedAndFileValuesOnce) {
+  // One record cannot hand out a file range. Another reads past EOF.
+  class MixedSsd final : public SsdBackend {
+   public:
+    using SsdBackend::SsdBackend;
+    bool AcquireMigrationRead(const std::string& key, ResolvedEntry* entry,
+                              bool allow_file_ref) override {
+      if (!SsdBackend::AcquireMigrationRead(key, entry, allow_file_ref && key != "staged")) {
+        return false;
+      }
+      if (key == "bad") entry->file_ref.file_offset += 1ULL << 32;
+      return true;
+    }
+  };
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 2;
+  cfg.ssd.enabled = cfg.ssd.ssd.enabled = true;
+  cfg.ssd.ssd.storage_dir = dir_.string();
+  cfg.ssd.ssd.capacity_bytes = 64ULL * 1024 * 1024;
+  cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+  auto source = std::make_unique<MixedSsd>(cfg);
+  ASSERT_TRUE(source->Init(&registrar_));
+  const auto staged = Payload(123, 3);
+  const auto file = Payload(2 * kPageSize, 5);
+  ASSERT_TRUE(Put(source.get(), "staged", staged));
+  ASSERT_TRUE(Put(source.get(), "bad", Payload(kPageSize, 4)));
+  ASSERT_TRUE(Put(source.get(), "file", file));
+
+  PageBackend::OwnershipConfig ownership;
+  ownership.buffer_sizes = {4 * kPageSize};
+  auto target = MakePageBackend(TierType::DRAM, kPageSize, ownership, std::chrono::seconds{30},
+                                std::chrono::seconds{30});
+  ASSERT_TRUE(target->Init(&engine_));
+  auto* ssd = source.get();
+  auto* dram = target.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram", std::move(target)));
+  ASSERT_TRUE(registry.Register("ssd", std::move(source)));
+  TierTransitionExecutor executor(&registry, &engine_);
+  const auto results = executor.ExecuteBatch({"absent", "staged", "bad", "file"},
+                                             registry.BackendId(ssd), registry.BackendId(dram),
+                                             /*remove_source=*/false, {});
+  ASSERT_EQ(results.size(), 4u);
+  EXPECT_FALSE(results[0].success);
+  EXPECT_TRUE(results[1].success);
+  EXPECT_FALSE(results[2].success);
+  EXPECT_TRUE(results[2].retryable);
+  EXPECT_TRUE(results[3].success);
+  EXPECT_FALSE(dram->Contains("bad"));
+  EXPECT_EQ(Samples(*ssd, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL)["migration_staged"], 1u);
+  // The composite charges both file plans, including the failed one.
+  uint64_t file_bytes = 0;
+  for (const auto& metric : engine_.SampleMetrics()) {
+    if (std::string(metric.name) == MORI_UMBP_METRIC_TRANSFER_BYTES_TOTAL &&
+        metric.labels == MetricLabels{{"engine", "PosixEngine"}, {"direction", "local"}}) {
+      file_bytes += metric.value;
+    }
+  }
+  EXPECT_EQ(file_bytes, file.size() + kPageSize);
+  const auto entries = dram->BatchResolve({"staged", "file"}, false);
+  ASSERT_EQ(entries.size(), 2u);
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& expected = i == 0 ? staged : file;
+    const auto& entry = entries[i];
+    ASSERT_TRUE(entry.found);
+    ASSERT_EQ(entry.size, expected.size());
+    size_t offset = 0;
+    for (const auto& page : entry.pages) {
+      const auto* ptr = static_cast<const char*>(dram->BufferRef(page.buffer_index).host_ptr);
+      const size_t n = std::min<size_t>(kPageSize, expected.size() - offset);
+      EXPECT_EQ(0, std::memcmp(ptr + page.page_index * kPageSize, expected.data() + offset, n));
+      offset += n;
+    }
+    EXPECT_EQ(offset, expected.size());
+  }
+  ssd->Shutdown();
+}
+
 // What the staged path publishes is ordinary registered HOST memory, so a
 // remote peer reads and writes it with no SSD awareness.
 TEST_F(SsdBackendTest, PublishesPlainHostMemorySoNoNewEngineIsNeeded) {

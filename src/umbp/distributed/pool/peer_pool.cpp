@@ -100,6 +100,7 @@ constexpr size_t kLocalEvictBatch = 64;
 // The least a weighted eviction round is started for while keys are on their
 // way: one part in this many of the band between the watermarks.
 constexpr double kWeightedRoundShare = 8.0;
+constexpr int kPromoteThreads = 8;
 // Wakes are the main signal; the poll catches growth no wake reported.
 constexpr auto kLocalEvictPollInterval = std::chrono::milliseconds(100);
 constexpr auto kLocalEvictMinGap = std::chrono::milliseconds(1);  // between passes
@@ -138,7 +139,7 @@ bool NeedsOwnerPull(const PoolPlacementRequest& request, const AllocateResult& a
 }  // namespace
 
 PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy,
-                   TransferEngine* transfer_engine)
+                   TransferEngine* transfer_engine, uint32_t transition_workers)
     : backends_(backends),
       policy_(std::move(policy)),
       transfer_engine_(transfer_engine),
@@ -174,6 +175,12 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
     for (size_t tier = 0; tier < tier_graph_->TierCount(); ++tier) {
       const auto& node = tier_graph_->NodeAt(tier);
       tier_watermarks_.push_back({node.high_watermark, node.low_watermark});
+      // Clean promotion retries need the target's cold order even if it has
+      // no background watermark eviction pass.
+      if (node.promote_trigger != PoolPromoteTrigger::kNever) {
+        const auto targets = tier_graph_->PromoteTargetOrder(tier, {});
+        if (targets.size() == 1) backends_->Get(targets.front())->TrackEvictionOrder();
+      }
     }
     for (size_t tier = 0; tier < tier_graph_->TierCount(); ++tier) {
       const auto& node = tier_graph_->NodeAt(tier);
@@ -183,7 +190,21 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       }
     }
     evict_demotion_retry_budget_ = EvictDemotionRetryBudget();
-    transition_worker_ = std::thread(&PeerPool::TransitionWorkerLoop, this);
+    // Each job copies one key synchronously, so one worker caps demotion (the
+    // DRAM tier's write-back to SSD) at one device write at a time.
+    if (transition_workers == 0) {
+      transition_workers = GetEnvUint32("UMBP_TRANSITION_WORKERS", 1, 1);
+    }
+    transition_workers = std::min(transition_workers, 16u);
+    transition_workers_.reserve(transition_workers);
+    try {
+      for (uint32_t w = 0; w < transition_workers; ++w) {
+        transition_workers_.emplace_back(&PeerPool::TransitionWorkerLoop, this);
+      }
+    } catch (...) {
+      StopTransitionWorker();
+      throw;
+    }
   }
 }
 
@@ -249,7 +270,10 @@ void PeerPool::StopTransitionWorker() {
     std::fill(queued_by_tier_.begin(), queued_by_tier_.end(), 0);
   }
   transition_cv_.notify_all();
-  if (transition_worker_.joinable()) transition_worker_.join();
+  for (auto& worker : transition_workers_) {
+    if (worker.joinable()) worker.join();
+  }
+  transition_workers_.clear();
 }
 
 void PeerPool::TouchLocked(const std::string& key) {
@@ -487,12 +511,41 @@ void PeerPool::PromoteForRead(const std::vector<std::string>& keys,
   }
   if (jobs.empty()) return;
 
-  // Several at once, so a batch keeps more than one device read in flight.
-  constexpr int kPromoteThreads = 8;
+  // Each single-target group gets one allocation and commit. Independent
+  // groups and multi-target fallbacks share the same parallelism limit.
   std::vector<TierTransitionResult> results(jobs.size());
-  ParallelFor(jobs.size(), kPromoteThreads, [&](size_t j) {
-    results[j] = transition_executor_.Execute(jobs[j].key, jobs[j].source_backend_id,
-                                              plans[j].targets, plans[j].remove_source);
+  std::map<std::tuple<uint32_t, uint32_t, bool>, size_t> batch_index;
+  std::vector<std::vector<size_t>> batches;
+  for (size_t j = 0; j < jobs.size(); ++j) {
+    if (plans[j].targets.size() != 1) {
+      batches.push_back({j});
+      continue;
+    }
+    const auto shape = std::make_tuple(jobs[j].source_backend_id, plans[j].targets.front(),
+                                       plans[j].remove_source);
+    const auto [where, inserted] = batch_index.emplace(shape, batches.size());
+    if (inserted) batches.emplace_back();
+    batches[where->second].push_back(j);
+  }
+  const auto make_room = [this](uint32_t backend_id, uint64_t bytes) {
+    return bytes != 0 && ReclaimBackend(backend_id, {}, /*clean_bytes=*/bytes) != 0;
+  };
+  ParallelFor(batches.size(), kPromoteThreads, [&](size_t b) {
+    const auto& members = batches[b];
+    const size_t first = members.front();
+    const auto& job = jobs[first];
+    const auto& plan = plans[first];
+    if (plan.targets.size() != 1) {
+      results[first] = transition_executor_.Execute(job.key, job.source_backend_id, plan.targets,
+                                                    plan.remove_source);
+      return;
+    }
+    std::vector<std::string> batch_keys;
+    batch_keys.reserve(members.size());
+    for (size_t j : members) batch_keys.push_back(jobs[j].key);
+    auto batch_results = transition_executor_.ExecuteBatch(
+        batch_keys, job.source_backend_id, plan.targets.front(), plan.remove_source, make_room);
+    for (size_t k = 0; k < members.size(); ++k) results[members[k]] = std::move(batch_results[k]);
   });
 
   std::lock_guard<std::mutex> lock(operation_mutex_);
@@ -540,9 +593,8 @@ size_t PeerPool::Prefetch(const std::vector<std::string>& keys, uint64_t budget_
     if (jobs.empty()) return 0;
 
     // Several at once, so one request's keys keep every drive busy.
-    constexpr int kPrefetchThreads = 8;
     std::vector<TierTransitionResult> results(jobs.size());
-    ParallelFor(jobs.size(), kPrefetchThreads, [&](size_t j) {
+    ParallelFor(jobs.size(), kPromoteThreads, [&](size_t j) {
       results[j] = transition_executor_.Execute(jobs[j].key, jobs[j].source_backend_id, targets[j],
                                                 /*remove_source=*/false);
     });
@@ -610,16 +662,25 @@ TierTransitionResult PeerPool::RunTransition(std::unique_lock<std::mutex>& lock,
 }
 
 void PeerPool::TransitionWorkerLoop() {
+  const auto ordered_job = [](const TransitionJob& job) {
+    return !job.evict && job.kind == TierTransitionKind::kOffload;
+  };
   for (;;) {
     TransitionJob job;
     {
+      // Only one watermark move may test the low watermark and copy at a
+      // time. Wait on queue state alone, never with a second lock held.
       std::unique_lock<std::mutex> lock(transition_mutex_);
-      transition_cv_.wait(lock,
-                          [&] { return stop_transition_worker_ || !transition_queue_.empty(); });
-      if (stop_transition_worker_ && transition_queue_.empty()) return;
+      transition_cv_.wait(lock, [&] {
+        return stop_transition_worker_ ||
+               (!transition_queue_.empty() &&
+                (!watermark_running_ || !ordered_job(transition_queue_.front())));
+      });
+      if (stop_transition_worker_) return;
       job = std::move(transition_queue_.front());
       transition_queue_.pop_front();
-      transition_running_ = true;
+      ++transition_running_;
+      if (ordered_job(job)) watermark_running_ = true;
     }
     bool retry = false;
     bool evict_retry = false;
@@ -693,7 +754,12 @@ void PeerPool::TransitionWorkerLoop() {
     }
     {
       std::lock_guard<std::mutex> lock(transition_mutex_);
-      transition_running_ = false;
+      --transition_running_;
+      if (ordered_job(job)) {
+        watermark_running_ = false;
+        // The blocked front may be followed by several independent demotions.
+        if (!transition_queue_.empty()) transition_cv_.notify_all();
+      }
       // The key may have changed hands during retry backoff.
       const auto bound = queued_transition_keys_.find(job.key);
       const bool current =
@@ -1930,6 +1996,20 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
                                              PoolEvictMode mode) {
   // Drops run without operation_mutex_; this keeps ClearLocal out meanwhile.
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+  return EvictHeld(requests, mode);
+}
+
+uint32_t PeerPool::CopyBelowLocked(const std::string& key,
+                                   LogicalTierGraph::TierIndex tier_index) const {
+  for (uint32_t below : tier_graph_->TransitionTargetOrder(tier_index, key)) {
+    auto* backend = backends_->Get(below);
+    if (backend != nullptr && backend->Contains(key)) return below;
+  }
+  return BackendRegistry::kMaxBackends;
+}
+
+std::vector<PoolEvictResult> PeerPool::EvictHeld(const std::vector<PoolEvictRequest>& requests,
+                                                 PoolEvictMode mode, bool clean_only) {
   std::vector<PoolEvictResult> out;
   out.reserve(requests.size());
   for (const auto& request : requests) out.push_back(PoolEvictResult{request.key});
@@ -1938,6 +2018,8 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
   // (request index, backend), decided under the pool lock.
   std::vector<std::pair<size_t, uint32_t>> drops;
   std::vector<std::pair<size_t, uint32_t>> demotions;
+  // (request index, source, the backend below that holds the same bytes).
+  std::vector<std::tuple<size_t, uint32_t, uint32_t>> clean;
 
   std::unique_lock<std::mutex> operation_lock(operation_mutex_);
   for (size_t i = 0; i < requests.size(); ++i) {
@@ -1974,9 +2056,10 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     // Demote the placement copy if its tier has an offload target, whatever
     // the trigger.
     bool demote = false;
+    std::optional<LogicalTierGraph::TierIndex> tier_index;
     if (tier_graph_ != nullptr) {
       auto placement = placements_.find(request.key);
-      const auto tier_index = tier_graph_->TierIndexForBackendId(source_id);
+      tier_index = tier_graph_->TierIndexForBackendId(source_id);
       demote = placement != placements_.end() && placement->second.backend_id == source_id &&
                tier_index.has_value() && !tier_graph_->NodeAt(*tier_index).offload_to.empty();
       // Move decision: the key's pool rule may say its class is dropped, not
@@ -1984,8 +2067,15 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
       if (demote && !rules_.ShouldDemote(*placement)) demote = false;
     }
     if (demote) {
-      demotions.emplace_back(i, source_id);
-    } else {
+      // A copy-mode promotion left the same bytes below: drop this copy on the
+      // spot instead of queueing a demotion that would only find them there.
+      const uint32_t below = CopyBelowLocked(request.key, *tier_index);
+      if (below != BackendRegistry::kMaxBackends) {
+        clean.emplace_back(i, source_id, below);
+      } else if (!clean_only) {
+        demotions.emplace_back(i, source_id);
+      }
+    } else if (!clean_only) {
       drops.emplace_back(i, source_id);
     }
   }
@@ -2024,10 +2114,28 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
       out[index].outcome = PoolEvictOutcome::kInFlight;
     }
   }
-  if (drops.empty()) return out;
+  if (drops.empty() && clean.empty()) return out;
 
   // Unlocked: an SSD delete is device IO.  One Evict call per backend.
   operation_lock.unlock();
+  // The copy below is pinned across the drop, so it cannot be evicted in
+  // between and take the key's last copy with it; one it cannot pin is left
+  // for a later pass to demote.
+  std::vector<std::pair<size_t, uint32_t>> pinned_below;
+  for (const auto& [index, source_id, below] : clean) {
+    auto* lower = backends_->Get(below);
+    ResolvedEntry pin;
+    if (lower == nullptr ||
+        !lower->AcquireMigrationRead(requests[index].key, &pin, /*allow_file_ref=*/true)) {
+      continue;
+    }
+    if (!pin.found) {
+      lower->ReleaseMigrationRead(requests[index].key);
+      continue;
+    }
+    pinned_below.emplace_back(index, below);
+    drops.emplace_back(index, source_id);
+  }
   // An observer hears of the keys before any of them goes, and afterwards
   // what became of each: between the two it counts none of them as stored.
   const auto observer = DropObserverNow();
@@ -2058,6 +2166,9 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
   std::unordered_set<std::string> repaired;
   for (const auto& [index, backend_id] : drops) {
     if (repaired.insert(requests[index].key).second) RepairAfterDropLocked(requests[index].key);
+  }
+  for (const auto& [index, below] : pinned_below) {
+    backends_->Get(below)->ReleaseMigrationRead(requests[index].key);
   }
   if (observer != nullptr && observer->dropped) {
     std::vector<bool> gone(observed.size(), false);
@@ -2257,7 +2368,11 @@ size_t PeerPool::LocalEvictionPass() {
   return freed;
 }
 
-size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermarks& watermarks) {
+size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermarks& watermarks,
+                                uint64_t clean_bytes) {
+  // A foreground promotion already holds lifecycle_mutex_ and can only
+  // count space made available immediately by dropping backed copies.
+  const bool clean_only = clean_bytes != 0;
   auto* backend = backends_->Get(backend_id);
   if (backend == nullptr) return 0;
   const TierCapacity capacity = backend->Capacity();
@@ -2268,7 +2383,8 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // A backend that needs a free range for a refused write gets one pass, also
   // under its watermarks (see TierCapacity::contiguous_need_bytes).
   const bool need = capacity.contiguous_need_bytes != 0;
-  if (!need && (static_cast<double>(used) < watermarks.high * total || used <= low_bytes)) {
+  if (!clean_only && !need &&
+      (static_cast<double>(used) < watermarks.high * total || used <= low_bytes)) {
     return 0;
   }
 
@@ -2277,7 +2393,9 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // pass for a need gets the band from full to the low watermark.  It stops
   // when the need clears and usage is at the low watermark.
   const uint64_t budget =
-      need ? capacity.total_bytes - std::min(low_bytes, capacity.total_bytes) : used - low_bytes;
+      clean_only ? clean_bytes
+                 : (need ? capacity.total_bytes - std::min(low_bytes, capacity.total_bytes)
+                         : used - low_bytes);
   const TierType tier = backend->Tier();
   // Under weighted rules the keys whose demotion is queued are not offered
   // again (PoolRules::ApplyWeights): their bytes are covered from the start.
@@ -2286,7 +2404,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // demotions it was waiting for waited for that lock.
   const bool own_order = backend->OwnsEvictionOrder();
   const bool weighted = !own_order && rules_.Weighted();
-  uint64_t covered = weighted ? rules_.LeavingBytes(backend_id) : 0;
+  uint64_t covered = weighted && !clean_only ? rules_.LeavingBytes(backend_id) : 0;
   // All of it is on its way already: nothing to look for, and no round to count
   // (the worker wakes this pass with every key it lands).
   if (covered >= budget) return 0;
@@ -2301,15 +2419,17 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   const auto round_bytes =
       static_cast<uint64_t>((watermarks.high - watermarks.low) * total / kWeightedRoundShare);
   if (covered > 0 && budget - covered < round_bytes) return 0;
-  local_evict_rounds_.fetch_add(1, std::memory_order_relaxed);
+  if (!clean_only) local_evict_rounds_.fetch_add(1, std::memory_order_relaxed);
   size_t evicted_keys = 0;
   // The medium keeps offering settled keys until they leave; look past them.
   std::unordered_set<std::string> settled;
-  const auto stopping = [this] {
+  const auto stopping = [this, clean_only] {
+    if (clean_only) return false;
     std::lock_guard<std::mutex> lock(local_evict_mutex_);
     return stop_local_evict_;
   };
   const auto drained = [&] {
+    if (clean_only) return false;
     const TierCapacity now = backend->Capacity();
     return UsedBytes(now) <= low_bytes && now.contiguous_need_bytes == 0;
   };
@@ -2336,7 +2456,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     // Recheck weighted demand each batch to account for concurrent reclaim.
     // The last whole key can exceed the remaining byte target.
     const uint64_t owed = covered < budget ? budget - covered : 0;
-    const uint64_t allowed = weighted ? std::min(owed, room_now()) : owed;
+    const uint64_t allowed = weighted && !clean_only ? std::min(owed, room_now()) : owed;
     if (allowed == 0) {
       nothing_left = true;
       return false;
@@ -2364,7 +2484,9 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       taken += bytes;
       requests.push_back(PoolEvictRequest{offer.key, tier, backend_id, bytes});
     }
-    const auto results = Evict(requests, PoolEvictMode::kReclaim);  // in request order
+    const auto results = clean_only
+                             ? EvictHeld(requests, PoolEvictMode::kReclaim, /*clean_only=*/true)
+                             : Evict(requests, PoolEvictMode::kReclaim);
     bool progressed = false;
     for (size_t i = 0; i < results.size(); ++i) {
       settled.insert(results[i].key);
@@ -2376,6 +2498,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
           progressed = true;
           break;
         case PoolEvictOutcome::kInFlight:
+          if (clean_only) break;
           // Weighted passes already account for queued bytes in room_now().
           if (!weighted) covered += requests[i].bytes;
           progressed = true;
@@ -2395,7 +2518,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // master: its per-key recency would leave every segment partly live.
   using Ranking = std::optional<std::vector<EvictionOffer>>;
   const auto ranked_for = [&](uint64_t bytes, std::chrono::milliseconds wait) -> Ranking {
-    if (own_order) return std::nullopt;
+    if (own_order || clean_only) return std::nullopt;
     return RankedCandidates(backend_id, tier, bytes, wait);
   };
   auto ranked = ranked_for(budget, kRankedCandidatesWait);
@@ -2406,7 +2529,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // tried: it repeats itself (a master names the keys in flight for as long
   // as they are).  One that goes on to other keys (the L1 pools) is asked
   // again, whatever its last answer freed.
-  bool ranking_spent = false;
+  bool ranking_spent = clean_only;
   size_t tried_at_answer = settled.size();
   PoolRules::WeighCursor resume;
   while (covered < budget && !nothing_left && !drained()) {
@@ -2424,7 +2547,10 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       continue;
     }
     auto offers = backend->EvictionCandidates(window);
-    const bool exhausted = offers.size() < window;
+    // A promoting read falls back to the source rather than scanning a
+    // whole tier of dirty keys on the request path.
+    const bool exhausted =
+        offers.size() < window || (clean_only && window >= PoolRules::kWeighedKeysPerHold);
     // Eviction decision: with weighted pool rules in force the order is idle
     // time x weight, not the medium's plain recency.  A medium that owns its
     // order (segments) keeps it.
@@ -2452,7 +2578,7 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
         window *= 2;
         continue;
       }
-      if (settled.empty()) {
+      if (!clean_only && settled.empty()) {
         local_evict_no_candidate_.fetch_add(1, std::memory_order_relaxed);
         MORI_UMBP_DEBUG(
             "[PeerPool] local eviction: backend {} over its watermark but offers no "
@@ -2480,10 +2606,11 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
         continue;
       }
       // The whole medium was ranked; retry on the next wake.
-      local_evict_stalled_.fetch_add(1, std::memory_order_relaxed);
+      if (!clean_only) local_evict_stalled_.fetch_add(1, std::memory_order_relaxed);
       break;
     }
   }
+  if (clean_only) return evicted_keys;
   local_evict_master_keys_.fetch_add(master_keys, std::memory_order_relaxed);
   local_evict_keys_.fetch_add(evicted_keys, std::memory_order_relaxed);
   return evicted_keys;

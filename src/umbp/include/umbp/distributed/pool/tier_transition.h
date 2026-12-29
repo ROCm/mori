@@ -21,7 +21,9 @@
 // SOFTWARE.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,10 +61,21 @@ class TierTransitionExecutor {
                                const std::vector<uint32_t>& target_backend_ids,
                                bool remove_source) const;
 
+  // Asked when the target has no room for part of a batch: free about `bytes`
+  // of it now.  True if anything was freed (the allocation is then retried once).
+  using MakeRoomFn = std::function<bool(uint32_t target_backend_id, uint64_t bytes)>;
+
+  // One allocation (with one make_room retry), transfer and commit per batch.
+  // Each key keeps its index as the transfer tag, including staged reads.
+  std::vector<TierTransitionResult> ExecuteBatch(const std::vector<std::string>& keys,
+                                                 uint32_t source_backend_id,
+                                                 uint32_t target_backend_id, bool remove_source,
+                                                 const MakeRoomFn& make_room) const;
+
  private:
   static bool BuildTransfers(MediumBackend* source, const ResolvedEntry& resolved,
                              MediumBackend* target, const AllocateResult& allocation,
-                             std::vector<TransferItem>* items);
+                             std::vector<TransferItem>* items, size_t tag = 0);
   bool FileReachable(MediumBackend* backend) const;
 
   BackendRegistry* backends_;

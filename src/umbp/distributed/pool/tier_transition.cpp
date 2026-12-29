@@ -22,6 +22,7 @@
 #include "umbp/distributed/pool/tier_transition.h"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace mori::umbp {
@@ -51,13 +52,13 @@ bool Locate(MediumBackend* backend, const std::vector<PageLocation>& pages, uint
 
 bool TierTransitionExecutor::BuildTransfers(MediumBackend* source, const ResolvedEntry& resolved,
                                             MediumBackend* target, const AllocateResult& allocation,
-                                            std::vector<TransferItem>* items) {
+                                            std::vector<TransferItem>* items, size_t tag) {
   if (source == nullptr || target == nullptr || items == nullptr || resolved.size == 0 ||
       allocation.size != resolved.size) {
     return false;
   }
 
-  items->clear();
+  const size_t start = items->size();
   for (uint64_t copied = 0; copied < resolved.size;) {
     TransferItem item;
     uint64_t src_run = 0;
@@ -66,9 +67,10 @@ bool TierTransitionExecutor::BuildTransfers(MediumBackend* source, const Resolve
                 &item.src_offset, &src_run) ||
         !Locate(target, allocation.pages, allocation.page_size, allocation.file_ref, copied,
                 &item.dst, &item.dst_offset, &dst_run)) {
+      items->resize(start);
       return false;
     }
-    item.tag = items->size();
+    item.tag = tag;
     item.size = std::min({resolved.size - copied, src_run, dst_run});
     copied += item.size;
     items->push_back(std::move(item));
@@ -176,6 +178,145 @@ TierTransitionResult TierTransitionExecutor::Execute(
 
   source->ReleaseMigrationRead(key);
   return result;
+}
+
+std::vector<TierTransitionResult> TierTransitionExecutor::ExecuteBatch(
+    const std::vector<std::string>& keys, uint32_t source_backend_id, uint32_t target_backend_id,
+    bool remove_source, const MakeRoomFn& make_room) const {
+  std::vector<TierTransitionResult> results(keys.size());
+  if (keys.empty() || backends_ == nullptr || transfer_engine_ == nullptr) return results;
+  MediumBackend* source = backends_->Get(source_backend_id);
+  MediumBackend* target = backends_->Get(target_backend_id);
+  if (source == nullptr || target == nullptr || source == target) return results;
+
+  // A staged read already fetched the bytes. Keep its pages pinned alongside
+  // the file ranges so the transfer engine can route both in one submission.
+  const bool allow_file_ref = FileReachable(target);
+  std::vector<ResolvedEntry> resolved(keys.size());
+  std::vector<size_t> held;
+  held.reserve(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (!source->AcquireMigrationRead(keys[i], &resolved[i], allow_file_ref)) continue;
+    if (!resolved[i].found || resolved[i].size == 0) {
+      source->ReleaseMigrationRead(keys[i]);
+      continue;
+    }
+    held.push_back(i);
+  }
+  if (held.empty()) return results;
+
+  // One allocation for the batch; what found no room asks for it once.
+  const bool source_reaches_files = FileReachable(source);
+  const auto allocate = [&](const std::vector<size_t>& which) {
+    std::vector<AllocateRequest> requests;
+    requests.reserve(which.size());
+    for (size_t i : which) {
+      requests.push_back(AllocateRequest{keys[i], resolved[i].size, -1, source_reaches_files});
+    }
+    auto out = target->BatchAllocate(requests);
+    out.resize(which.size());  // a short answer reads as kFailed
+    return out;
+  };
+  std::vector<AllocateResult> allocations = allocate(held);
+  if (make_room) {
+    std::vector<size_t> no_room;  // positions in held
+    uint64_t short_bytes = 0;
+    for (size_t h = 0; h < held.size(); ++h) {
+      if (allocations[h].outcome != AllocateOutcome::kFailedNoSpace) continue;
+      no_room.push_back(h);
+      const size_t i = held[h];
+      short_bytes += target->ChargedBytes(keys[i], resolved[i].size);
+    }
+    if (!no_room.empty() && make_room(target_backend_id, short_bytes)) {
+      std::vector<size_t> again;
+      again.reserve(no_room.size());
+      for (size_t h : no_room) again.push_back(held[h]);
+      auto retried = allocate(again);
+      for (size_t r = 0; r < no_room.size(); ++r) allocations[no_room[r]] = std::move(retried[r]);
+    }
+  }
+
+  std::vector<TransferItem> transfers;
+  std::vector<size_t> failed;
+  for (size_t h = 0; h < held.size(); ++h) {
+    if (allocations[h].outcome != AllocateOutcome::kSuccessAllocated) continue;
+    const size_t i = held[h];
+    if (!BuildTransfers(source, resolved[i], target, allocations[h], &transfers, i)) {
+      failed.push_back(i);
+    }
+  }
+  transfer_engine_->Transfer(transfers, &failed);
+  std::vector<bool> read_failed(keys.size());
+  for (size_t i : failed) read_failed[i] = true;
+
+  // Existing copies need only a pin; freshly allocated slots must first
+  // finish every segment, then commit successfully.
+  std::vector<bool> pin(held.size());
+  std::vector<CommitRequest> commits;
+  std::vector<size_t> committing;
+  for (size_t h = 0; h < held.size(); ++h) {
+    const size_t i = held[h];
+    const AllocateResult& allocation = allocations[h];
+    if (allocation.outcome == AllocateOutcome::kSuccessAlreadyExists) {
+      pin[h] = true;
+    } else if (allocation.outcome == AllocateOutcome::kSuccessAllocated && !read_failed[i]) {
+      results[i].bytes_read = resolved[i].size;
+      commits.push_back(CommitRequest{allocation.slot_id, keys[i]});
+      committing.push_back(h);
+    } else {
+      if (read_failed[i]) target->BatchAbort({allocation.slot_id});
+      results[i].retryable =
+          read_failed[i] || allocation.outcome == AllocateOutcome::kFailedNoSpace;
+      source->ReleaseMigrationRead(keys[i]);
+    }
+  }
+  if (!commits.empty()) {
+    auto committed = target->BatchCommit(commits);
+    for (size_t c = 0; c < committing.size(); ++c) {
+      const size_t h = committing[c];
+      const size_t i = held[h];
+      if (c >= committed.size() || !committed[c].success) {
+        target->BatchAbort({allocations[h].slot_id});
+        results[i].retryable = true;
+        source->ReleaseMigrationRead(keys[i]);
+        continue;
+      }
+      results[i].bytes_written.emplace_back(target->Tier(), committed[c].bytes_committed);
+      pin[h] = true;
+    }
+  }
+
+  // Confirm the target before releasing the source.
+  for (size_t h = 0; h < held.size(); ++h) {
+    if (!pin[h]) continue;
+    const size_t i = held[h];
+    const std::string& key = keys[i];
+    TierTransitionResult& result = results[i];
+    const bool allocated = allocations[h].outcome == AllocateOutcome::kSuccessAllocated;
+    ResolvedEntry target_read;
+    if (!target->AcquireMigrationRead(key, &target_read, /*allow_file_ref=*/true) ||
+        target_read.size != resolved[i].size) {
+      if (target_read.found) target->ReleaseMigrationRead(key);
+      if (allocated) target->Evict({key});
+      result.retryable = true;
+      source->ReleaseMigrationRead(key);
+      continue;
+    }
+    result.success = true;
+    result.retryable = false;
+    result.target_backend_id = target_backend_id;
+    result.bytes_moved = resolved[i].size;
+    source->ReleaseMigrationRead(key);
+    if (remove_source) {
+      auto evicted = source->Evict({key});
+      const uint64_t freed = evicted.empty() ? 0 : evicted.front().bytes_freed;
+      result.source_draining = freed == 0 && source->Contains(key);
+      result.bytes_freed = freed;
+    }
+    target->ReleaseMigrationRead(key);
+  }
+
+  return results;
 }
 
 }  // namespace mori::umbp

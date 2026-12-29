@@ -25,6 +25,7 @@
 #include <unordered_set>
 
 #include "storage_io_driver_impl.h"
+#include "umbp/storage/io/vectored_io.h"
 
 namespace mori::umbp {
 
@@ -45,6 +46,17 @@ IoStatus StorageIoDriver::ReadBatch(const std::vector<IoReadOp>& ops) {
     if (!status.ok()) return status;
   }
   return IoStatus::Ok();
+}
+
+bool StorageIoDriver::ReadvSync(const IoReadvOp& op) {
+  auto iov = op.iov;  // PreadvFull advances the array.
+  return PreadvFull(op.fd, iov.data(), iov.size(), op.offset).ok();
+}
+
+void StorageIoDriver::ReadvEach(const std::vector<IoReadvOp>& ops, size_t /*max_inflight*/,
+                                std::vector<bool>* ok) {
+  ok->resize(ops.size());
+  for (size_t i = 0; i < ops.size(); ++i) (*ok)[i] = ReadvSync(ops[i]);
 }
 
 IoStatus StorageIoDriver::SyncMany(const std::vector<int>& fds) {
