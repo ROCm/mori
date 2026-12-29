@@ -45,12 +45,14 @@ histogram with one add per expert per block: 2.7 us.
 -4..-42% across six shapes over the defaults they replaced; a table tuned on
 MI355X does not transfer to MI300X or MI308X (different CU counts).
 
+**Required, not a lever: one system release per block before the dispatch grid
+barrier.** `s_waitcnt 0` only completes the block's stores into its own XCD's
+L2. On a cached cco window (`CCO_UNCACHED_WINDOW=0`, or ROCm before 7.14) a peer
+can then read stale rows (ROCm/mori#1315). Cost per dispatch: +0.3 to +13 us on
+MI355X (FlyDSL, cached window), +11.6 us at T32 on MI300X.
+
 ## Levers that did not pay, or cost
 
-- **A system fence per block before the dispatch grid barrier.**
-  `__threadfence_system()` writes back L2 per block: +11.6 us at T32 on
-  MI300X. Draining the block's own stores (`s_waitcnt 0`) closes the same
-  ordering hole at no measurable cost (within 0.6 us at T32-T4096, both archs).
 - **The unquantized scatter as a speedup.** It moves the same bf16 bytes as
   the gather and adds a local reduction pass: T4096 MI300X 1092 vs 929 us,
   MI355X 774 vs 742 us. It exists for config parity with FlyDSL.

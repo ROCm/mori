@@ -382,8 +382,9 @@ replacing the file (or `LD_PRELOAD`) and restarting the process; it only works o
 ## Issue 3 — ROCm 7.2.x: uncached VMM allocations land in the coarse-grained pool (cco combine slow)
 
 **Affects:** `mori-cco` (EPv2) **combine latency** on ROCm **7.2.x** (fixed on clr
-`develop`, not in 7.2.x release; 7.14+ is fine). Correctness is unaffected — this is a
-pure perf issue, and it usually rides along with Issue 2 on the same 7.2.x box.
+`develop`, not in 7.2.x release; 7.14+ is fine). It usually rides along with Issue 2 on
+the same 7.2.x box. Before ROCm/mori#1315 the FlyDSL intranode dispatch could also return
+stale rows or expert ids, because cco's window stays cached.
 
 **Symptom:** cco combine is ~10–15 µs slower than on ROCm 7.14 for the same shape, and
 requesting uncached memory (the default) is **no faster than forcing cached**
