@@ -367,7 +367,7 @@ nothing it cannot name (4.6), and has no key of the group under another
 generation.
 
 With the master on, every read asks it: `FetchPeers` calls it once for each
-4,096 keys its own pools lack, and then reads window by window (128 keys)
+8,192 keys its own pools lack, and then reads window by window (128 keys)
 from the peer that holds the longest run of the window. That peer is not
 probed. It is asked for the whole window, not for the run the master knows
 of, and `AcquireRead` answers with what it has: so a key published there
@@ -390,7 +390,7 @@ Probed as before are: the peers the master does not answer for (no session
 there, an older server, a session still being told, a peer that cleared), for
 what the others do not hold; and every peer when the master cannot be asked
 (200 ms deadline, then left alone for 5 s) and after a `Clear` of the asker's
-group. One question is about 4,096 keys at most: a longer read asks again each
+group. One question is about 8,192 keys at most: a longer read asks again each
 time it gets to the end of them. Peers are matched by the address they are
 listed under in `UMBP_L1_PEERS`.
 

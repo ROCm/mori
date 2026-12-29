@@ -2767,22 +2767,22 @@ TEST_F(L1MasterReadTest, AReadOfManyBlocksAsksTheMasterOnce) {
   EXPECT_EQ(Locates(), 2);
 }
 
-// One question is about 4,096 blocks at most: a longer prompt takes one more.
+// One question is about 8,192 blocks at most: a longer prompt takes one more.
 TEST_F(L1MasterReadTest, APromptLongerThanOneQuestionIsFoundToItsEnd) {
   BringThree();
-  const Layout wide{5000, {{0, 16}, {80000, 4}}};
-  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 100000);
+  const Layout wide{9000, {{0, 16}, {144000, 4}}};
+  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 180000);
   std::vector<std::string> keys;
-  for (int i = 0; i < 5000; ++i) keys.push_back("w" + std::to_string(i));
+  for (int i = 0; i < 9000; ++i) keys.push_back("w" + std::to_string(i));
   // The end of the first question is then in the middle of a window.
   Hold(*s1, {keys.begin(), keys.begin() + 1000}, "s1+");
   Hold(*s2, {keys.begin() + 1000, keys.end()}, "s2+");
   PumpAll();
   FetchOptions probe;
   probe.probe_only = true;
-  EXPECT_EQ(dst->pools->Fetch("dst+", keys, probe).available, 5000u);
+  EXPECT_EQ(dst->pools->Fetch("dst+", keys, probe).available, 9000u);
   EXPECT_EQ(Locates(), 2);
-  EXPECT_EQ(Read(keys, "dst+"), 5000u);
+  EXPECT_EQ(Read(keys, "dst+"), 9000u);
   EXPECT_EQ(Locates(), 2);
   EXPECT_EQ(Calls(0).first, 1);  // to learn who it is
   EXPECT_EQ(Calls(1).first, 1);
@@ -2798,17 +2798,17 @@ TEST_F(L1MasterReadTest, WhenALaterQuestionFailsTheRestIsReadAsWithoutTheMaster)
   ServerOptions reader;
   reader.peers = {s1, s2};
   dst = &Bring("dst", reader);
-  const Layout wide{4500, {{0, 16}, {72000, 4}}};
-  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 90000);
+  const Layout wide{8600, {{0, 16}, {137600, 4}}};
+  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 172000);
   std::vector<std::string> keys;
-  for (int i = 0; i < 4500; ++i) keys.push_back("w" + std::to_string(i));
-  Hold(*s2, {keys.begin(), keys.begin() + 4200}, "s2+");
+  for (int i = 0; i < 8600; ++i) keys.push_back("w" + std::to_string(i));
+  Hold(*s2, {keys.begin(), keys.begin() + 8300}, "s2+");
   PumpAll();
   dst->master->answers = 1;
-  EXPECT_EQ(Read(keys, "dst+"), 4200u);
+  EXPECT_EQ(Read(keys, "dst+"), 8300u);
   EXPECT_EQ(Locates(), 2);
   // Both once at the start, until s2 is known, and once for the window after
-  // the first 4,096 keys, which comes short.
+  // the first 8,192 keys, which comes short.
   EXPECT_EQ(Calls(0).first, 2);
   EXPECT_EQ(Calls(1).first, 2);
 }

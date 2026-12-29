@@ -557,10 +557,12 @@ constexpr auto kPeerHoldsRetry = std::chrono::seconds(30);
 // The L1 master: events that may wait for it before the session is given up
 // (a server that cannot hand them over starts again from what it holds),
 // slots one batch looks at while a new session says what the pools hold, and
-// keys one Locate asks about.
+// keys one Locate asks about: a prompt of a million tokens in blocks of 128. A
+// longer read asks again, so this decides how many questions it takes and not
+// what it finds.
 constexpr size_t kMasterOutboxMax = size_t{1} << 22;
 constexpr size_t kMasterWalkSlots = size_t{1} << 16;
-constexpr size_t kMasterLocateKeys = 4096;
+constexpr size_t kMasterLocateKeys = 8192;
 // Bytes of keys one batch for the master carries at most, whatever the number
 // of keys asked for: a batch is one message.
 constexpr size_t kMasterBatchBytes = size_t{2} << 20;
