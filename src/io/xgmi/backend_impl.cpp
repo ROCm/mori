@@ -150,6 +150,10 @@ struct TransferCompletion {
       if (err != hipSuccess) (void)hipGetLastError();
       if (err == hipErrorNotReady) return;
       queryError = err;
+      if (err != hipSuccess) {
+        status->SetMessage(std::string("XGMI: hipEventQuery failed: ") + hipGetErrorString(err) +
+                           ". Retain buffers until stream completion.");
+      }
     }
     // A later event query cannot clear the first error. Poll the stream until it drains.
     if (queryError != hipSuccess) {

@@ -825,6 +825,11 @@ std::shared_ptr<void> FabricBackend::GetImportedAddress(const MemoryDesc& desc, 
   // Share concurrent imports of the same allocation. Replacing a mapping
   // leaves existing sessions and pending GPU copies holding the old one.
   std::unique_lock<std::shared_mutex> wlock(importMutex);
+  {
+    // Deregistration unlists the engine before it drops the cached imports.
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    if (remoteEngines.count(desc.engineKey) == 0) return region.Address(desc.fabricOffset);
+  }
   auto& cached = importedRegions[cacheKey];
   if (cached.token != desc.fabricHandle) std::swap(cached, region);
   return cached.Address(desc.fabricOffset);
