@@ -62,13 +62,29 @@ struct PoolAllocateResult {
   bool owner_pull = false;
 };
 
+// A remote node's registered memory, as the ranges that lie in it name it. An
+// L1 block is hundreds of ranges in a handful of registrations: the ranges
+// share one descriptor instead of carrying a copy each.
+class FabricDirectMemory {
+ public:
+  FabricDirectMemory() = default;
+  FabricDirectMemory(TransferRef ref)  // NOLINT(google-explicit-constructor)
+      : ref_(std::make_shared<const TransferRef>(std::move(ref))) {}
+  // Null for a range that names no memory. Ranges of one registration that
+  // came in one request return the same address.
+  const TransferRef* Get() const { return ref_.get(); }
+
+ private:
+  std::shared_ptr<const TransferRef> ref_;
+};
+
 // One byte range of an object and where it lives in a remote node's
 // exportable HBM: the source of an owner-pull write, or the destination of an
 // owner-push read.
 struct FabricDirectRange {
   uint64_t object_offset = 0;
   uint64_t size = 0;
-  TransferRef remote;
+  FabricDirectMemory remote;
   uint64_t remote_offset = 0;
 };
 
@@ -373,13 +389,14 @@ class PeerPool {
     // The class the put carried, applied when the slot commits.
     PoolRules::ClassId cls;
   };
-  // Adds to `items`, under `tag`, the copies that read the writer's ranges
+  class DirectPlan;
+  // Adds to `plan`, under `tag`, the copies that read the writer's ranges
   // into `slot`'s tier pages. False, with nothing added, when the ranges do
   // not account for the whole object or do not fit the pages; nothing of the
   // object is then published.
   bool AppendPullItems(uint32_t backend_id, const PullSlot& slot,
                        const std::vector<FabricDirectRange>& ranges, size_t tag,
-                       std::vector<TransferItem>* items) const;
+                       DirectPlan* plan) const;
   // Makes the other node's mori-io engine known to this one, under a name of
   // its own so it never collides with that node's entry as a storage peer.
   bool KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const;

@@ -2246,7 +2246,8 @@ class FabricShapedEngine final : public TransferEngine {
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
     return src.HasHostPtr() && dst.HasHostPtr();
   }
-  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t) const override {
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t expected) const override {
+    expected_items = expected;
     return MakePairPlanBuilder(*this, [](TransferPlan* plan, const TransferItem& item) {
       AppendSegment(plan, item.src_offset, item.dst_offset, item.size, item.tag);
     });
@@ -2282,6 +2283,7 @@ class FabricShapedEngine final : public TransferEngine {
     };
     return std::make_unique<Handle>(std::move(plans), this);
   }
+  mutable size_t expected_items = 0;  // what the last plan was told to expect
   bool fail = false;
   uint32_t failure_code = 0;
   std::function<void()> before_copy;
@@ -2747,6 +2749,7 @@ TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
                                                {node.Range(90, 10, 50)}},
                                               node.other);
   EXPECT_EQ(pushed, (std::vector<bool>{true, false, true}));
+  EXPECT_EQ(node.engine.expected_items, 4u) << "the ranges of the whole request";
   EXPECT_EQ(node.peers.ensured, (std::vector<std::string>{"push:tray-b"}));
   for (size_t i = 0; i < node.remote_bytes_.size(); ++i) {
     char want = 0x5A;
