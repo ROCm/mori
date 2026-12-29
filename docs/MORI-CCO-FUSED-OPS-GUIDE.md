@@ -30,10 +30,27 @@ shape is refused). Its
 [README](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_decode/README.md)
 has the design and the measurements.
 
-This page covers what the seven have in common and the headline numbers. Each
-operator has its own page in this section, with how to call it and its
-measurements; its README, next to its code, has the full design, every
-measurement table and the negative results.
+This page covers what the seven gfx950 operators in the table have in common and
+the headline numbers. Each operator has its own page in this section, with how to
+call it and its measurements; its README, next to its code, has the full design,
+every measurement table and the negative results.
+
+On **gfx1250**, `mori.ops.gemm_ar_gfx1250` has the GEMM + all-reduce for mxfp8
+operands: `GemmAllReduceGfx1250Op` for prefill, `GemmAllReduceDecodeGfx1250Op` for
+decode-sized M, and `GemmAllReduceAutoGfx1250Op`, which routes each call by its M to
+one of the two. The prefill op does not use the copy engines: the GEMM's epilogue
+stores each C tile straight into the window of the rank that reduces it, and one
+tail kernel reduces and all-gathers. How to call them and how they work are in the
+[README](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_gfx1250/README.md).
+The other gfx1250 operators take the same mxfp8 operands and run the same vendored
+GEMM, each with an epilogue or an A-side mode of its own:
+[`GemmA2AGfx1250Op`](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_a2a_gfx1250/README.md),
+[`GemmAgGfx1250Op`](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ag_gfx1250/README.md),
+[`A2aGemmGfx1250Op`](https://github.com/ROCm/mori/blob/main/python/mori/ops/a2a_gemm_gfx1250/README.md)
+and
+[`AgGemmGfx1250Op`](https://github.com/ROCm/mori/blob/main/python/mori/ops/ag_gemm_gfx1250/README.md),
+each linked to its README. This page's numbers are gfx950's; each gfx1250
+operator's README has its own, against the unfused split.
 
 ## Table of Contents
 
@@ -141,7 +158,7 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=vm
 | `GemmAgOp` | `(world, n=, m_max=, out_dtype=, max_chunks=)` |
 | `AgGemmOp` | `(world, k=, m_max=)` |
 | `A2aGemmOp` | `(world, k=, m_max=, quant=, chunks=)` |
-| `MegaMoeOp` | `(world, experts=, topk=, hidden=, m_max=, send_slack=)`; `vmm_bytes_for(...)` gives the whole `per_rank_vmm` |
+| `MegaMoeOp` | `(world, experts=, topk=, hidden=, inter=, m_max=, comb_rows=, small=, send_slack=)`; `vmm_bytes_for(...)` gives the whole `per_rank_vmm` |
 
 **Padding.** M has to be a multiple of a tile granule, and the same on every
 rank. `op.padded_m(m)` gives the padded count. `op.pad_rows(x, m_pad)`

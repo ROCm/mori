@@ -34,6 +34,7 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("flydsl")
 from mori.ops.gemm_ar import GemmAllReduceOp  # noqa: E402
+from mori.ops.gemm_ar.layout import GATHER_BANDS, pipe_counter_slots  # noqa: E402
 from mori.ops.gemm_ar.op import padded_m, supports  # noqa: E402
 
 
@@ -216,7 +217,7 @@ def test_pipe_groups_per_plan(make_op, schedule, expect):
         (4, dict(pipe_groups=1), r"0 \(off\) or 2-4, got 1 \(one group pipelines"),
         (4, dict(pipe_groups=2, gather_dtype="fp8"), "BF16 on both"),
         (4, dict(pipe_groups=2, scatter_dtype="fp8"), "BF16 on both"),
-        (8, dict(pipe_groups=2), "world_size <= 4"),
+        (8, dict(pipe_groups=2, gather_dtype="fp8"), "BF16 on both"),
         (4, dict(pipe_groups=2, quant="bf16", schedule="default"), "fp8 quantisation"),
     ],
 )
@@ -228,9 +229,10 @@ def test_pipe_groups_constraints_fail_before_allocation(make_op, world, kwargs, 
     rest = {k: v for k, v in kwargs.items() if k != "quant"}
     assert not supports(16384, n, 2048, world, quant=quant, **rest)
     assert supports(16384, 5120, 2048, 4, quant="mxfp8", pipe_groups=2)
+    assert supports(16384, 7168, 2048, 8, quant="blockscale", pipe_groups=2)
 
 
-def test_pipe_groups_does_not_change_the_window(make_op):
+def test_pipe_groups_does_not_change_the_window_up_to_four_ranks(make_op):
     op = make_op(4, pipe_groups=2)
     sizing = dict(n=op.n, k=op.k, m_max=16384, quant=op.quant, schedule="wo_b")
     assert (
@@ -238,8 +240,35 @@ def test_pipe_groups_does_not_change_the_window(make_op):
         == GemmAllReduceOp.window_bytes_for(4, **sizing)
         == GemmAllReduceOp.window_bytes_for(4, pipe_groups=2, **sizing)
     )
-    with pytest.raises(ValueError, match="world_size <= 4"):
-        GemmAllReduceOp.window_bytes_for(8, n=7168, k=2048, m_max=16384, pipe_groups=2)
+    assert op._make_cfg(16384, 16384).gather_bands == GATHER_BANDS
+
+
+@pytest.mark.parametrize("schedule", ["wo_b", "default"])
+def test_pipe_groups_widens_the_counters_above_four_ranks(make_op, schedule):
+    """At 8 ranks the pipe's counters (4 tickets, 8 posted counts) outgrow the
+    default 8 band counters: a pipelined op takes 12 per shape, every M of it
+    alike, and the window grows by exactly those bytes, as sized ahead."""
+    op = make_op(8, pipe_groups=2, schedule=schedule)
+    plain = make_op(8, schedule=schedule)
+    sizing = dict(n=op.n, k=op.k, m_max=16384, quant=op.quant, schedule=schedule)
+    assert op.window_bytes == GemmAllReduceOp.window_bytes_for(
+        8, pipe_groups=2, **sizing
+    )
+    assert plain.window_bytes == GemmAllReduceOp.window_bytes_for(8, **sizing)
+    cfg, base = op._make_cfg(16384, 16384), plain._make_cfg(16384, 16384)
+    assert cfg.gather_bands == pipe_counter_slots(8) == 12
+    assert base.gather_bands == GATHER_BANDS
+    assert op.window_bytes - plain.window_bytes == (
+        cfg.gather_counter_bytes - base.gather_counter_bytes
+    )
+    # Only the counters move the payload: the same regions, shifted alike.
+    assert cfg.output_off - cfg.input_off == base.output_off - base.input_off
+    # Every M plans as at 4 ranks: 2 or more chunks that 2 divides pipeline.
+    for m, groups in {2048: 2, 4096: 2, 8192: 2, 16384: 2}.items():
+        mp = op.padded_m(m)
+        if op._row_plan(mp, m) != (mp, 0, False):
+            continue  # a fitted wo_b plan: the per-plan test's business
+        assert op._pipe_groups_for(op._make_cfg(mp, m), op._row_plan(mp, m)) == groups
 
 
 def test_sizing_requires_target_k_and_positive_slots():
@@ -317,6 +346,23 @@ _WORKER = Path(__file__).resolve().parent / "gemm_ar_schedule_worker.py"
             ],
             id="tp4-mxfp8-pipe-default",
             marks=pytest.mark.gpu_group,
+        ),
+        # pipe_groups at 8 ranks, whose counters outgrow the gather's default 8 band
+        # counters (12): every M pipelined, at 2-8 chunks. Not gpu_group, whose
+        # launches get 4 GPUs: a pull request runs it with the 8-rank cases.
+        pytest.param(
+            8,
+            [
+                "--quant",
+                "blockscale",
+                "--schedule",
+                "default",
+                "--pipe-groups",
+                "2",
+                "--ms",
+                "2048,4096,8192,16384",
+            ],
+            id="tp8-blockscale-pipe-default",
         ),
         # More than one queue per peer: a peer's signals land in its queue's slot.
         pytest.param(

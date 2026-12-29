@@ -85,25 +85,27 @@ GROUPS = (
     "cco",
     "epv2",
     "fused",
+    "mega_moe",
     "build",
 )
 ALL = frozenset(GROUPS)
 # The groups each lane's jobs test. KIWI runs only on MI300X (build_ops_kiwi); cco
-# on MI300X is the internode job's ccoProxy step.
+# on MI300X is the internode job's ccoProxy step. mega_moe is the 2-node MegaMoE op;
+# the fused job has the one-node op.
 MI300X_INTRANODE = {"ep", "kiwi", "ccl", "io", "ras", "shmem"}
 LANE_GROUPS = {
     "mori": {"ep", "ccl", "io", "ras", "shmem"},
     "mi300x": MI300X_INTRANODE | {"cco"},
     "umbp": {"umbp"},
-    "cco": {"cco", "epv2"},
+    "cco": {"cco", "epv2", "mega_moe"},
     "fused": {"fused"},
 }
 # Who uses each shared library, from a scan of the build graph, the Python imports
 # and the JIT sources behind every group's tests.
-CCO_USERS = {"cco", "epv2", "fused"}
+CCO_USERS = {"cco", "epv2", "fused", "mega_moe"}
 IO_USERS = {"io", "ccl", "ras", "umbp"}
 SHMEM_USERS = {"shmem", "ep", "kiwi", "ccl", "cco", "epv2", "io"}
-OPS_USERS = {"ep", "kiwi", "epv2", "fused"}
+OPS_USERS = {"ep", "kiwi", "epv2", "fused", "mega_moe"}
 FUSED_OPS = r"(gemm_ar|gemm_ag|gemm_a2a|ag_gemm|a2a_gemm)"
 
 # (area, groups, pattern): first match wins; a path that matches nothing is core and
@@ -158,6 +160,13 @@ AREAS = [
     ("cco_tests", {"cco", "epv2"}, r"^examples/cco/python/cco_example_common\.py$"),
     # The fused GEMM tests and test_sdma_allgather_op import it.
     ("cco_tests", {"cco", "fused"}, r"^tests/python/cco/kfd_settle\.py$"),
+    # mega_moe builds its GEMMs from gemm_ar's modules.
+    (
+        "mega_moe",
+        {"fused", "mega_moe"},
+        r"^python/mori/ops/(mega_moe|gemm_ar)/|^tests/python/cco/(test_)?mega_moe"
+        r"|^tools/run_mega_moe_internode\.sh$",
+    ),
     (
         "fused",
         {"fused"},
@@ -404,7 +413,7 @@ def lanes_for_files(files, labels):
     found = [area_of(f) for f in files]
     groups = set().union(*(g for _, g in found)) if found else set()
     lanes = {lane: bool(groups & want) for lane, want in LANE_GROUPS.items()}
-    lanes["build"] = bool(groups - {"fused"})
+    lanes["build"] = bool(groups - {"fused", "mega_moe"})
     mi300x_hit = any(MI300X_PATHS.search(f) for f in files)
     lanes["mi300x"] = "ci:mi300x" in labels or (lanes["mi300x"] and mi300x_hit)
     if lanes["mi300x"] and not groups & LANE_GROUPS["mi300x"]:
@@ -590,7 +599,7 @@ JOBS = {
     "cco": (
         ("CCO unit test", {"cco", "epv2"}),
         ("CCO EPv2 single-node test", {"epv2"}),
-        ("CCO internode", {"epv2"}),
+        ("CCO internode", {"epv2", "mega_moe"}),
     ),
     "fused": (("CCO fused GEMM test", {"fused"}),),
     "build": (("MoRI build (compile check)", ALL),),

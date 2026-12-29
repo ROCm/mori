@@ -22,6 +22,7 @@
 #include "src/io/sim/backend_impl.hpp"
 
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -120,6 +121,12 @@ class SimFencedByPeer : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Nagle would hold a message back until the peer acknowledges the one before, up to 40 ms.
+void SendAtOnce(int fd) {
+  const int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
 template <typename T>
 void WriteSimMsg(int fd, SimMsgType type, const T& body) {
   msgpack::sbuffer buf;
@@ -205,7 +212,7 @@ namespace {
 
 const std::set<std::string> kCatalogKeys = {"backend", "gpu", "nic", "bandwidth_gbps", "latency_us",
                                             "per_segment_ns", "per_op_us", "qp_per_transfer",
-                                            "num_worker_threads",
+                                            "num_worker_threads", "post_on_host",
                                             // Free text.
                                             "hardware", "measured", "notes"};
 
@@ -213,6 +220,7 @@ struct ProfileEntry {
   double gbps, latencyUs, segmentNs, opUs;
   int qpPerTransfer, numWorkerThreads;
   std::string source;
+  bool postOnHost{false};
 };
 
 // XGMI timing belongs to a GPU, RDMA and TCP timing to a NIC.
@@ -253,6 +261,7 @@ void AddToCatalog(Catalog& catalog, const std::vector<yaml::FlatMap>& entries,
                    static_cast<int>(yaml::GetInt(e, "qp_per_transfer", -1, where)),
                    static_cast<int>(yaml::GetInt(e, "num_worker_threads", -1, where)),
                    source};
+    p.postOnHost = yaml::GetInt(e, "post_on_host", 0, where) != 0;
     if (!(p.gbps > 0) || p.latencyUs < 0 || p.segmentNs < 0 || p.opUs < 0) {
       throw std::runtime_error(where + ": bandwidth must be positive and costs non-negative");
     }
@@ -324,15 +333,20 @@ LinkProfile LoadLinkProfile(BackendType type) {
   }
 
   const std::string prefix = "MORI_IO_SIM_" + BackendTypeName(type);
-  env::Override((prefix + "_BW_GBPS").c_str(), p.gbps, ParsePositiveDouble);
+  std::optional<double> gbps;
+  env::Override((prefix + "_BW_GBPS").c_str(), gbps, ParsePositiveDouble);
+  out.bandwidthGiven = out.calibrated || gbps.has_value();
+  p.gbps = gbps.value_or(p.gbps);
   env::Override((prefix + "_LATENCY_US").c_str(), p.latencyUs, ParseNonNegativeDouble);
   env::Override((prefix + "_SEGMENT_NS").c_str(), p.segmentNs, ParseNonNegativeDouble);
   env::Override((prefix + "_OP_US").c_str(), p.opUs, ParseNonNegativeDouble);
+  env::Override((prefix + "_POST_ON_HOST").c_str(), p.postOnHost, mori::env::detail::ParseBool);
 
   out.bytesPerNs = p.gbps;
   out.latency = ToNs(p.latencyUs * 1000.0);
   out.perSegment = ToNs(p.segmentNs);
   out.perOp = ToNs(p.opUs * 1000.0);
+  out.postOnHost = p.postOnHost;
   out.measuredQpPerTransfer = p.qpPerTransfer;
   out.measuredNumWorkerThreads = p.numWorkerThreads;
   return out;
@@ -343,7 +357,59 @@ std::map<std::string, double> ProfileValues(BackendType type) {
   return {{"bw_gbps", p.bytesPerNs},
           {"latency_us", p.latency.count() / 1e3},
           {"per_segment_ns", static_cast<double>(p.perSegment.count())},
-          {"per_op_us", p.perOp.count() / 1e3}};
+          {"per_op_us", p.perOp.count() / 1e3},
+          {"post_on_host", p.postOnHost ? 1.0 : 0.0}};
+}
+
+namespace {
+
+// backendDescs key of the place, which belongs to no backend.
+constexpr BackendType kPlace = BackendType::Unknown;
+
+uint64_t PlaceOf(const MemoryDesc& desc) {
+  uint64_t place = 0;
+  auto it = desc.backendDescs.find(kPlace);
+  if (it != desc.backendDescs.end() && it->second.size() == sizeof(place)) {
+    std::memcpy(&place, it->second.data(), sizeof(place));
+  }
+  return place;
+}
+
+// The posting time that the calling thread has not slept off yet.
+struct PostClock {
+  std::chrono::steady_clock::time_point until{};  // posted by then, on hardware
+  std::chrono::nanoseconds late{0};               // how much too long the last sleep took
+};
+thread_local PostClock tPost;
+
+}  // namespace
+
+void PlaceMemory(MemoryDesc& desc) {
+  const auto links = SimLinks::Get();
+  if (!links) return;
+  const bool gpu = desc.loc == MemoryLocationType::GPU;
+  const uint64_t place =
+      links->Place(gpu ? MORI_SIM_GPU : MORI_SIM_HOST, gpu ? desc.deviceId : desc.numaNode,
+                   reinterpret_cast<const void*>(desc.data));
+  if (place == 0) return;
+  DescBlob blob(sizeof(place));
+  std::memcpy(blob.data(), &place, sizeof(place));
+  desc.backendDescs[kPlace] = std::move(blob);
+}
+
+PostTimeScope::~PostTimeScope() {
+  // Short calls return at once: the time adds up until it is worth a system call.
+  constexpr std::chrono::nanoseconds kSleepMin = std::chrono::microseconds(200);
+  if (tPost.until == std::chrono::steady_clock::time_point{} ||
+      tPost.until - std::chrono::steady_clock::now() <= kSleepMin) {
+    return;
+  }
+  const int slack = prctl(PR_GET_TIMERSLACK);
+  prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+  std::this_thread::sleep_until(tPost.until);
+  if (slack > 0) prctl(PR_SET_TIMERSLACK, static_cast<unsigned long>(slack), 0UL, 0UL, 0UL);
+  tPost.late = std::clamp<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tPost.until,
+                                                    std::chrono::nanoseconds(0), kSleepMin);
 }
 
 }  // namespace sim
@@ -353,12 +419,14 @@ std::map<std::string, double> ProfileValues(BackendType type) {
 /* ---------------------------------------------------------------------------------------------- */
 void SimBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size_t size,
                                   TransferStatus* status, TransferUniqueId id, bool isRead) {
+  sim::PostTimeScope postTime;
   backend_->Submit(local_, {localOffset}, remote_, {remoteOffset}, {size}, status, id, isRead);
 }
 
 void SimBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeVec& remoteOffsets,
                                        const SizeVec& sizes, TransferStatus* status,
                                        TransferUniqueId id, bool isRead) {
+  sim::PostTimeScope postTime;
   backend_->Submit(local_, localOffsets, remote_, remoteOffsets, sizes, status, id, isRead);
 }
 
@@ -374,8 +442,9 @@ SimBackend::SimBackend(BackendType type, const EngineDesc& self, const IOEngineC
       // XGMI never notifies the remote side, matching XgmiBackend.
       enableNotification_(enableNotification && type != BackendType::XGMI),
       profile_(sim::LoadLinkProfile(type)) {
-  // Same meaning as the GPU-free sglang simulator's VGPU_TIME_SCALE: run S times faster.
+  // Runs this many times faster.
   env::Override("MORI_IO_SIM_TIME_SCALE", timeScale_, ParsePositiveDouble);
+  links_ = SimLinks::Get();
 
   if (HasControlPlane()) {
     ctx_ = std::make_unique<application::TCPContext>(engConfig.host, engConfig.port);
@@ -395,12 +464,18 @@ SimBackend::SimBackend(BackendType type, const EngineDesc& self, const IOEngineC
 
   MORI_IO_INFO(
       "SimBackend({}) created for engine {}: profile {}, bw {} GB/s latency {} ns segment {} ns "
-      "op {} ns time_scale {} notification {} port {}",
+      "op {} ns post_on_host {} time_scale {} notification {} port {}",
       sim::BackendTypeName(type_), self_.key, profile_.source, profile_.bytesPerNs,
-      profile_.latency.count(), profile_.perSegment.count(), profile_.perOp.count(), timeScale_,
-      enableNotification_, ctx_ ? static_cast<int>(ctx_->GetPort()) : -1);
+      profile_.latency.count(), profile_.perSegment.count(), profile_.perOp.count(),
+      profile_.postOnHost, timeScale_, enableNotification_,
+      ctx_ ? static_cast<int>(ctx_->GetPort()) : -1);
   if (!profile_.calibrated) {
     MORI_IO_WARN("SimBackend({}) uses {}", sim::BackendTypeName(type_), profile_.source);
+  }
+  if (links_) {
+    MORI_IO_INFO("SimBackend({}) takes the links from {}{}", sim::BackendTypeName(type_),
+                 links_->Path(),
+                 profile_.bandwidthGiven ? ", at most the profile's bandwidth" : "");
   }
 }
 
@@ -658,6 +733,7 @@ void SimBackend::EnsurePeerReady(const std::shared_ptr<Peer>& peer, const Memory
     if (!reused) {
       try {
         peer->ep = ctx_->Connect(peer->desc.host, peer->desc.port);
+        SendAtOnce(peer->ep->fd);
       } catch (const std::exception& e) {
         // Nothing listens there any more: the peer is gone. The caller fails the transfer.
         MarkPeerDead(*peer, e.what());
@@ -815,7 +891,19 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
   }
 
   status->SetCode(StatusCode::IN_PROGRESS);
-  auto deadline = ReserveLink(isRead, bytes, sizes.size());
+  auto deadline = ReserveLink(local, remote, isRead, bytes, sizes.size());
+  if (profile_.postOnHost) {
+    // The caller builds and posts the work requests, while the link reserved above moves the bytes.
+    // PostTimeScope makes it wait; a call after a wait of its own starts from now again.
+    auto& post = sim::tPost;
+    const auto start = std::chrono::steady_clock::now() - post.late;
+    post.late = std::chrono::nanoseconds(0);
+    post.until = std::max(post.until, start) +
+                 ToNs((static_cast<double>(sizes.size()) * profile_.perSegment.count() +
+                       profile_.perOp.count()) /
+                      timeScale_);
+    deadline = std::max(deadline, post.until + ToNs(profile_.latency.count() / timeScale_));
+  }
   {
     std::lock_guard<std::mutex> lock(timerMu_);
     // A fence that ran since the check above bumped the epoch before draining the queue, so
@@ -835,15 +923,59 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
                 remote.engineKey);
 }
 
-std::chrono::steady_clock::time_point SimBackend::ReserveLink(bool isRead, size_t bytes,
-                                                              size_t segments) {
+double SimBackend::Bandwidth(const MemoryDesc& local, const MemoryDesc& remote, bool isRead) {
+  if (!links_) return profile_.bytesPerNs;
+  const uint64_t here = sim::PlaceOf(local), there = sim::PlaceOf(remote);
+  const int transport = type_ == BackendType::XGMI  ? MORI_SIM_XGMI
+                        : type_ == BackendType::TCP ? MORI_SIM_TCP
+                                                    : MORI_SIM_RDMA;
+  std::optional<double> rate;
+  if (here != 0 && there != 0) {
+    rate = links_->Rate(isRead ? there : here, isRead ? here : there, transport);
+  }
+  if (rate) return profile_.bandwidthGiven ? std::min(profile_.bytesPerNs, *rate) : *rate;
+  const auto warn = [&](unsigned reason, const std::string& what) {
+    if (warnedMisses_.fetch_or(reason) & reason) return;
+    MORI_IO_WARN("SimBackend({}): {}: the profile's bandwidth", sim::BackendTypeName(type_), what);
+  };
+  if (here == 0) warn(1, "the link model does not place memory of " + self_.key);
+  if (there == 0) {
+    warn(2, "memory of " + remote.engineKey +
+                " has no place: no MORI_SIM_LINK_LIB in its process, or a library that does not "
+                "place it");
+  }
+  if (here != 0 && there != 0) {
+    warn(4, "the link model has no path between " + self_.key + " and " + remote.engineKey);
+  }
+  return profile_.bytesPerNs;
+}
+
+SimBackend::Link SimBackend::LinkOf(const MemoryDesc& local, const MemoryDesc& remote,
+                                    bool isRead) const {
+  if (type_ == BackendType::TCP) return {isRead, "", ""};
+  if (type_ == BackendType::XGMI) {
+    return {false, isRead ? remote.deviceBusId : local.deviceBusId,
+            isRead ? local.deviceBusId : remote.deviceBusId};
+  }
+  return {isRead,
+          local.loc == MemoryLocationType::GPU ? local.deviceBusId
+                                               : "numa" + std::to_string(local.numaNode),
+          ""};
+}
+
+std::chrono::steady_clock::time_point SimBackend::ReserveLink(const MemoryDesc& local,
+                                                              const MemoryDesc& remote, bool isRead,
+                                                              size_t bytes, size_t segments) {
+  // postOnHost: the per-segment / per-op costs are paid by the caller (Submit), not the link.
+  const double postNs =
+      profile_.postOnHost
+          ? 0.0
+          : static_cast<double>(segments) * profile_.perSegment.count() + profile_.perOp.count();
   auto busy =
-      ToNs((static_cast<double>(bytes) / profile_.bytesPerNs +
-            static_cast<double>(segments) * profile_.perSegment.count() + profile_.perOp.count()) /
-           timeScale_);
+      ToNs((static_cast<double>(bytes) / Bandwidth(local, remote, isRead) + postNs) / timeScale_);
   auto latency = ToNs(profile_.latency.count() / timeScale_);
   std::lock_guard<std::mutex> lock(linkMu_);
-  auto& freeAt = isRead ? rxFreeAt_ : txFreeAt_;
+  auto& freeAt = linkFreeAt_[LinkOf(local, remote, isRead)];
   freeAt = std::max(std::chrono::steady_clock::now(), freeAt) + busy;
   return freeAt + latency;
 }
@@ -925,6 +1057,7 @@ void SimBackend::ServerLoop() {
             ctx_->CloseEndpointNoThrow(ep);
             continue;
           }
+          SendAtOnce(ep.fd);
           serverConns_[ep.fd] = ep;
         }
         continue;

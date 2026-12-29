@@ -33,6 +33,19 @@
 
 namespace mori::umbp {
 
+// Client lookup batches: op=<exists|contains>, phase=<total|local>.
+#define MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL "mori_umbp_client_lookup_calls_total"
+#define MORI_UMBP_METRIC_CLIENT_LOOKUP_CALLS_TOTAL_HELP                           \
+  "Client lookup batch calls by op and phase. Total counts each initialized, "    \
+  "nonempty logical query once, including misses and RPC failures; local counts " \
+  "only executed PeerPool Lookup or BatchContains calls, regardless of key count"
+
+#define MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL "mori_umbp_client_lookup_seconds_total"
+#define MORI_UMBP_METRIC_CLIENT_LOOKUP_SECONDS_TOTAL_HELP                            \
+  "Cumulative client lookup seconds by op and phase. Total includes local lookup, "  \
+  "key classification, optional Master RPC and result merging; local measures only " \
+  "the PeerPool call and is part of total, not an additive phase"
+
 // --- Generic storage-backend metrics (emitted by InstrumentedBackend) -------
 // Labels on all of them: tier=<HBM|DRAM|SSD|...>, backend=<MediumBackend::Name>
 

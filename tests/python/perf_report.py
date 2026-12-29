@@ -38,7 +38,7 @@ Environment variables (all optional except ``MORI_PERF_OUT``):
 Each emitted record is one JSON object per line with the shape::
 
     {
-      "category": "intra_ep" | "internode_ep" | "io",
+      "category": "intra_ep" | "internode_ep" | "io" | "mega_moe",
       "params":  { ... run configuration ... },
       "metrics": { ... measured numbers ... },
       "run_id": str, "commit": str, "platform": str,

@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,6 +65,14 @@ std::string L1StoreKey(const std::string& space, const std::string& key);
 // user's, or one of a key space a Clear left behind.
 bool SplitL1StoreKey(const std::string& store_key, const std::vector<std::string>& spaces,
                      size_t* space, std::string* key);
+// The same for more spaces than can be gone through for every key: `is_space`
+// says whether a name is one. Both a space and a key may have slashes: the
+// longest space there is.
+bool SplitL1StoreKey(const std::string& store_key,
+                     const std::function<bool(const std::string& space)>& is_space,
+                     std::string* space, std::string* key);
+// Whether a store key is of the pools at all, in whatever space.
+bool IsL1StoreKey(const std::string& store_key);
 
 // Wire the eviction of the store behind `client` to the pools: the store tells
 // them what it is about to drop and what it dropped (`PoolManager::StoreWillDrop`

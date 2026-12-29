@@ -19,20 +19,29 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-#
-# This file is vendored from aiter, where it carries the notice below. It is
-# reproduced here unchanged as the upstream attribution; the MIT grant above is
-# mori's, and does not restate or replace it.
-#
-#     SPDX-License-Identifier: MIT
-#     Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""A failed fabric_alloc must not leave its HIP error for the next torch launch.
 
-"""Vendored from aiter ``aiter/ops/flydsl/kernels/mega_moe/quant.py`` at bc55ab2cc: only the definitions the
-MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
-copied rather than imported."""
+HIP keeps a failed call's error until hipGetLastError() reads it, and torch reads it
+after each kernel launch, so a stale one fails that launch.
+"""
+
+import pytest
+import torch
+
+from mori.io import fabric_alloc
+from mori.jit.hip_driver import _get_hip_lib
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
 
-GROUP = 32
-
-
-_FP8_E4M3_INV_MAX_POS_BITS = 0x3B124925
+def test_failed_fabric_alloc_leaves_no_hip_error():
+    torch.cuda.set_device(0)
+    x = torch.ones(1024, device="cuda")
+    hip = _get_hip_lib()
+    hip.hipGetLastError()
+    try:
+        assert fabric_alloc(1 << 50, 0) == 0
+        assert hip.hipPeekAtLastError() == 0
+        assert (x + 1).sum().item() == 2 * x.numel()
+    finally:
+        hip.hipGetLastError()  # a failure here must not fail the tests after it

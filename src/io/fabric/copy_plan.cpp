@@ -22,6 +22,8 @@
 #include "src/io/fabric/copy_plan.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -136,5 +138,39 @@ CopyPlan PlanCopy(std::vector<CopySegment> segments, uint32_t maxBlocks, bool ke
     begin = end;
   }
   return plan;
+}
+
+std::vector<SdmaOp> PlanSdmaOps(const std::vector<CopySegment>& segments, size_t entriesPerOp,
+                                uint64_t maxEntryBytes) {
+  if (entriesPerOp == 0 || maxEntryBytes == 0)
+    throw std::invalid_argument("SDMA op limits must be positive");
+  std::vector<SdmaOp> ops;
+  for (const auto& s : segments) {
+    for (uint64_t done = 0; done < s.size;) {
+      const uint64_t bytes = std::min(s.size - done, maxEntryBytes);
+      if (ops.empty() || ops.back().size.size() == entriesPerOp) ops.emplace_back();
+      SdmaOp& op = ops.back();
+      op.src.push_back(reinterpret_cast<void*>(s.src + done));
+      op.dst.push_back(reinterpret_cast<void*>(s.dst + done));
+      op.size.push_back(static_cast<size_t>(bytes));
+      done += bytes;
+    }
+  }
+  return ops;
+}
+
+bool EnvAsks(const char* name) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) return false;
+  const std::string text(value);
+  return !text.empty() && text != "0" && text != "off" && text != "false";
+}
+
+std::string SdmaModeAdvice(const char* mode, const char* arch) {
+  if (arch == nullptr || std::strncmp(arch, "gfx125", 6) != 0) return {};
+  if (mode != nullptr && std::strcmp(mode, "0") == 0) return {};
+  return std::string("HSA_SDMA_LINEAR_B2B is ") + (mode != nullptr ? mode : "not set") +
+         " on gfx1250: an SDMA copy of many small segments reaches about 40 % of the copy "
+         "kernel's rate. Start the process with HSA_SDMA_LINEAR_B2B=0";
 }
 }  // namespace mori::io::fabric

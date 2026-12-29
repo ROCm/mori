@@ -35,7 +35,9 @@ rank's output hash (``--print-hash``). The GEMM decides the arithmetic, so the
 tile order and the transport must not change a bit:
 
 * A producer (gemm_ar, gemm_ag, gemm_a2a) runs split and fused; the fused
-  output has to be the split one's on every rank.
+  output has to be the split one's on every rank. gemm_a2a's fused run goes
+  twice, with each publication of the staged C: the default (write-through
+  with no fence on gfx942 and gfx950) and cached with the leader fence.
 * A consumer (ag_gemm, a2a_gemm) runs gemm-only, split and fused, and every
   output has to be gemm-only's. Then ``--back-to-back`` calls, a different rank
   held before each, have to validate, and the negative control, ``--no-gate``
@@ -224,6 +226,10 @@ PRODUCERS = {
 }
 
 
+#: A producer's fused runs past the first: gemm_a2a's cached publication.
+MORE_FUSED = {"gemm_a2a": ["--no-peer-uncached"]}
+
+
 def _producer(op, *formats, full=False):
     marks = [pytest.mark.ci_full] if full else []
     return pytest.param(op, formats, id="-".join([op, *formats]), marks=marks)
@@ -244,17 +250,216 @@ def test_a_fused_producer_lands_its_split_runs_bytes(op, formats):
     """Split and fused validate, each format at its shape, and the fused output
     is the split one's on every rank, byte for byte."""
     bench, fused_args, shapes = PRODUCERS[op]
+    more = MORE_FUSED.get(op, [])
     runs = []
     for fmt in formats:
         shape = [*TRITON, *shapes[fmt].split()]
         runs.append([*shape, "--mode", "split-sdma"])
-        runs.append([*shape, "--mode", "fused-sdma", *fused_args.split()])
+        for extra in ["", *more]:
+            fused = [*shape, "--mode", "fused-sdma", *fused_args.split()]
+            runs.append([*fused, *extra.split()])
     records = _launch(bench, runs)
-    for fmt, split, fused in zip(formats, records[0::2], records[1::2]):
+    if op == "gemm_a2a":
+        # Write-through with no fence where Triton compiles ".wt" to sc0 sc1.
+        default = (True, "none") if _write_through_default() else (False, "leader")
+    per = 2 + len(more)
+    for i, fmt in enumerate(formats):
+        split, *fused = records[i * per : (i + 1) * per]
         _validated(split)
-        _validated(fused)
         assert sorted(split["outhash"]) == list(range(WORLD)), (fmt, split)
-        assert fused["outhash"] == split["outhash"], (fmt, split, fused)
+        for record in fused:
+            _validated(record)
+            assert record["outhash"] == split["outhash"], (fmt, split, record)
+        if op == "gemm_a2a":
+            publication = [(r["peer_uncached"], r["fence"]) for r in fused]
+            assert publication == [default, (False, "leader")], publication
+
+
+def _write_through_default():
+    """``write_through_default()`` on this machine's GPU, asked in a process of
+    its own so that this one opens no GPU."""
+    probe = kfd_settle.run(
+        [
+            sys.executable,
+            "-c",
+            "from mori.ops.gemm_a2a.kernels_triton import write_through_default; "
+            "print('WRITE_THROUGH', write_through_default())",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    found = re.search(r"^WRITE_THROUGH (True|False)$", probe.stdout, re.M)
+    if probe.returncode or not found:
+        pytest.fail(f"the write-through probe failed:\n{probe.stdout}{probe.stderr}")
+    return found.group(1) == "True"
+
+
+#: The fused kernel's C store in its TTGIR, as a buffer store and as a global one.
+TTGIR_BUFFER_STORE = (
+    "amdg.buffer_store %c, %c_ptr[%c_ptrs_76], %c_mask_82 cacheModifier = wt "
+    "{contiguity = 4 : i32} : tensor<128x128xbf16, #mma>"
+)
+TTGIR_GLOBAL_STORE = (
+    "tt.store %c_ptrs_82, %c, %c_mask_88 cacheModifier = wt : "
+    "tensor<128x128x!tt.ptr<bf16>, #mma>"
+)
+
+
+def test_the_triton_gemm_a2a_checks_its_write_through_stores():
+    """With no fence the C stores alone publish C. The kernel's own stores are
+    its C stores, the tail's global and flat: a compiled kernel with a global
+    store left in its TTGIR (a C store the AMDGCN cannot tell from the tail's),
+    or whose buffer stores lack sc0 sc1, or that has none, does not store C
+    write-through."""
+    pytest.importorskip("triton")
+    from types import SimpleNamespace
+
+    from mori.ops.gemm_a2a.kernels_triton import _stores_write_through
+
+    c_wt = "buffer_store_dwordx2 v[14:15], v22, s[12:15], 0 offen sc0 sc1"
+    c_cached = "buffer_store_dwordx2 v[14:15], v22, s[12:15], 0 offen"
+    tail = "global_store_dwordx2 v[24:25], v[0:1], off sc1"
+
+    def kernel(*stores, ttgir=TTGIR_BUFFER_STORE):
+        amdgcn = "".join(f"\t{s}\n" for s in stores)
+        return SimpleNamespace(asm={"ttgir": ttgir, "amdgcn": amdgcn})
+
+    assert _stores_write_through(kernel(c_wt, tail, c_wt))
+    assert not _stores_write_through(kernel(c_wt, c_cached, tail))
+    assert not _stores_write_through(kernel(tail))
+    # Lowered in part to global stores: the buffer ones are not all of C.
+    mixed = f"{TTGIR_BUFFER_STORE}\n{TTGIR_GLOBAL_STORE}"
+    assert not _stores_write_through(kernel(c_wt, tail, ttgir=mixed))
+    # With no TTGIR to read, nothing shows C is only buffer stores.
+    assert not _stores_write_through(SimpleNamespace(asm={"amdgcn": f"\t{c_wt}\n"}))
+
+
+def _compile_gemm_a2a(monkeypatch, **kw):
+    """compile_triton_gemm_a2a for ptpc at M=1024 N=8192 K=1024 on 8 ranks, on the
+    CPU: the cco bitcode and the XCD count, which need a GPU, stubbed."""
+    from mori.ops.gemm_a2a import kernels_triton
+    from mori.ops.gemm_a2a.layout import a2a_config
+
+    monkeypatch.setattr(kernels_triton.cco, "get_extern_libs", lambda *a, **k: {})
+    monkeypatch.setattr(kernels_triton, "_num_xcds", lambda: 8)
+    cfg = a2a_config(
+        world_size=8, m=1024, n=8192, block_m=128, block_n=256, staged=True,
+        counter_chunks=1,
+    )  # fmt: skip
+    config = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128)
+    return kernels_triton.compile_triton_gemm_a2a(
+        cfg, 0, K=1024, quant="ptpc", config=config, **kw
+    )
+
+
+def test_the_triton_gemm_a2a_publication_defaults(monkeypatch):
+    """Fused, write-through and no fence where Triton compiles ".wt" to sc0 sc1,
+    else cached stores and the leader fence; cached stores default to the leader
+    fence wherever they are asked for."""
+    pytest.importorskip("triton")
+    from mori.ops.gemm_a2a import kernels_triton
+
+    def publication(**kw):
+        return _compile_gemm_a2a(monkeypatch, **kw).publication
+
+    for wt, want in ((True, (True, "none")), (False, (False, "leader"))):
+        monkeypatch.setattr(kernels_triton, "write_through_default", lambda wt=wt: wt)
+        assert publication() == want
+        assert publication(fence="all") == (wt, "all")
+        assert publication(peer_uncached=False) == (False, "leader")
+        assert publication(peer_uncached=True, fence="all") == (True, "all")
+        assert publication(fuse=False) is None
+
+
+def test_the_triton_gemm_a2a_checks_each_kernel_before_it_runs(monkeypatch):
+    """Write-through, each compiled kernel's C stores are checked before it first
+    runs, once per set of operands. Where they are not write-through, a
+    defaulted peer_uncached falls back to cached stores with the given fence, or
+    the leader fence, with a warning, and the launch lists the publications that
+    ran; peer_uncached=True, or fence="none", which needs write-through, raises.
+    On the CPU, with a stand-in for the jitted kernel."""
+    pytest.importorskip("triton")
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from mori.cco.device.fusion import PRODUCER_FENCES
+    from mori.ops.gemm_a2a import kernels_triton
+
+    class Kernel:
+        """warmup gives the compiled kernels in ``compiled``, one per call; a
+        launch records its C_CACHE and FENCE."""
+
+        def __init__(self, *compiled):
+            self.compiled = list(compiled)
+            self.warmups, self.runs = 0, []
+
+        def warmup(self, *args, grid, **kwargs):
+            self.warmups += 1
+            return self.compiled.pop(0)
+
+        def __getitem__(self, grid):
+            return lambda *a, **kw: self.runs.append((kw["C_CACHE"], kw["FENCE"]))
+
+    def compiled(store):
+        return SimpleNamespace(
+            asm={"ttgir": TTGIR_BUFFER_STORE, "amdgcn": f"\t{store}\n"}
+        )
+
+    wt = compiled("buffer_store_dwordx4 v[0:3], v4, s[0:3], 0 offen sc0 sc1")
+    cached = compiled("buffer_store_dwordx4 v[0:3], v4, s[0:3], 0 offen")
+    M, N, K = 1024, 8192, 1024
+    operands = (
+        torch.zeros(M * K, dtype=torch.int8), torch.zeros(N * K, dtype=torch.int8),
+        torch.zeros(M * N, dtype=torch.bfloat16), torch.zeros(M), torch.zeros(N),
+        M, N, 0, 0,
+    )  # fmt: skip
+    write_through = (".wt", PRODUCER_FENCES["none"])
+    leader = ("", PRODUCER_FENCES["leader"])
+    monkeypatch.setattr(kernels_triton, "write_through_default", lambda: True)
+
+    # Calls on the same operands check their kernel once. Other operands (another
+    # C) run a new kernel, here not write-through: from it on, the default runs
+    # cached stores with the leader fence, and the launch lists both.
+    kernel = Kernel(wt, cached)
+    monkeypatch.setattr(kernels_triton, "_gemm_a8w8_kernel", kernel)
+    launch = _compile_gemm_a2a(monkeypatch)
+    assert launch.publications == []
+    launch(*operands)
+    launch(*operands)
+    assert kernel.runs == [write_through, write_through]
+    assert kernel.warmups == 1
+    assert launch.publications == [(True, "none")]
+    other = list(operands)
+    other[2] = torch.zeros(M * N, dtype=torch.bfloat16)
+    with pytest.warns(UserWarning, match="cached stores and fence 'leader'"):
+        launch(*other)
+    launch(*operands)
+    assert kernel.runs[2:] == [leader, leader]
+    assert kernel.warmups == 2
+    assert launch.publication == (False, "leader")
+    assert launch.publications == [(True, "none"), (False, "leader")]
+
+    # A fence given keeps: only the stores fall back.
+    kernel = Kernel(cached)
+    monkeypatch.setattr(kernels_triton, "_gemm_a8w8_kernel", kernel)
+    launch = _compile_gemm_a2a(monkeypatch, fence="all")
+    assert launch.publication == (True, "all")
+    with pytest.warns(UserWarning, match="cached stores and fence 'all'"):
+        launch(*operands)
+    assert kernel.runs == [("", PRODUCER_FENCES["all"])]
+    assert launch.publications == [(False, "all")]
+
+    # Write-through asked for, or fence="none", which needs it: raised before
+    # the kernel runs.
+    for kw in (dict(peer_uncached=True), dict(fence="none")):
+        kernel = Kernel(cached)
+        monkeypatch.setattr(kernels_triton, "_gemm_a8w8_kernel", kernel)
+        launch = _compile_gemm_a2a(monkeypatch, **kw)
+        with pytest.raises(RuntimeError, match="peer_uncached=False and a fence"):
+            launch(*operands)
+        assert kernel.runs == [] and launch.publications == []
 
 
 #: ag_gemm's runs: 512 rows a rank, so the GEMM's M is 4096.

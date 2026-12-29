@@ -36,7 +36,13 @@ from ._gemm_a16w16_8wave import BLOCK_K as BF16_BLOCK_K
 from .kernels_fused import BLOCK_K, compile_fused_gemm_scatter
 from .kernels_fused_bf16 import compile_fused_gemm_scatter_bf16
 from .kernels_sdma import build_sdma_phases
-from .layout import GATHER_TRANSPORTS, WIRE_DTYPES, ArConfig
+from .layout import (
+    GATHER_TRANSPORTS,
+    PIPE_TICKETS,
+    WIRE_DTYPES,
+    ArConfig,
+    gather_bands_for,
+)
 
 # A destination's row band is BLOCK_M rows, so M has to divide into whole bands
 # per destination. Both are also the tile the kernel is compiled for: 128x256 is
@@ -352,20 +358,22 @@ def _option_constraint(
 
 def _pipe_constraint(
     pipe_groups: int,
-    world_size: int,
     quant: str,
     scatter_dtype: str,
     gather_dtype: str,
 ) -> str | None:
-    """Why the op cannot run ``pipe_groups``, or None (always None when it is 0)."""
+    """Why the op cannot run ``pipe_groups``, or None (always None when it is 0).
+
+    Any world size: the counters it needs grow with it (``gather_bands_for``).
+    """
     if not pipe_groups:
         return None
-    if not isinstance(pipe_groups, int) or not 2 <= pipe_groups <= 4:
+    if not isinstance(pipe_groups, int) or not 2 <= pipe_groups <= PIPE_TICKETS:
         # One group is not a pipe: its reduce waits for the whole scatter, as the
         # default schedule's does, while it still pays for the pipe's in-order
         # posts and remote signals.
         return (
-            f"pipe_groups must be 0 (off) or 2-4, got {pipe_groups!r} "
+            f"pipe_groups must be 0 (off) or 2-{PIPE_TICKETS}, got {pipe_groups!r} "
             "(one group pipelines nothing)"
         )
     if quant == BF16_QUANT:
@@ -374,10 +382,6 @@ def _pipe_constraint(
         )
     if scatter_dtype != "bf16" or gather_dtype != "bf16":
         return "pipe_groups is for BF16 on both wire legs"
-    if world_size > 4:
-        # Its counters live in the gather's band counters: 4 group tickets and one
-        # posted-chunk count per destination.
-        return f"pipe_groups is for world_size <= 4, got {world_size}"
     return None
 
 
@@ -426,12 +430,14 @@ def _build_cfg(
     capacity_m: int = 0,
     scatter_dtype: str = "bf16",
     chunk_bands: int = 0,
+    pipe_groups: int = 0,
 ) -> ArConfig:
     """The one place an ``ArConfig`` is built, so every caller agrees.
 
     ``supports``, ``window_bytes_for`` and the op itself all come through here,
     which is what keeps the support predicate from drifting away from what
-    execution actually accepts.
+    execution actually accepts. ``pipe_groups`` is the op's, not this M's: it
+    sizes the counters, which every M of an instance shares the layout of.
     """
     cfg = ArConfig(
         world_size=world_size,
@@ -450,6 +456,7 @@ def _build_cfg(
         gather_dtype=gather_dtype,
         gather_transport=gather_transport,
         scatter_dtype=scatter_dtype,
+        gather_bands=gather_bands_for(pipe_groups, world_size),
     )
     cfg.validate()
     return cfg
@@ -497,7 +504,7 @@ def supports(
         return False
     if m <= 0 or _gemm_constraints(n, k, block_n, quant) is not None:
         return False
-    if _pipe_constraint(pipe_groups, world_size, quant, scatter_dtype, gather_dtype):
+    if _pipe_constraint(pipe_groups, quant, scatter_dtype, gather_dtype):
         return False
     try:
         planner = _Schedule(
@@ -527,6 +534,7 @@ def supports(
                 padded_m(m, world_size, block_m), world_size, block_m
             ),
             shape_index=0,
+            pipe_groups=pipe_groups,
         )
     except ValueError:
         return False
@@ -683,15 +691,16 @@ class GemmAllReduceOp:
     The window cannot grow once allocated, so size ``m_max`` for the largest M
     the deployment will see, not for the first one it does.
 
-    ``pipe_groups`` (off by default; 2-4, BF16 on both wire legs, world_size <= 4)
-    pipelines the reduce and the gather behind the scatter. The GEMM posts every
-    destination's chunks in order and signals each of ``pipe_groups`` groups; one
-    kernel then reduces each group as it lands and posts its gather on the scatter's
-    own queue, with no drain kernel and no barrier between the legs. An M whose plan
-    cannot pipeline (relaxed rows, chunk bands that do not divide, or a chunk count
-    with no divisor from 2 to ``pipe_groups``, such as 3, 5 or 7 chunks at 2 groups)
-    keeps the default schedule. Measured on DeepSeek-V4.1-Flash ``wo_b`` at TP4: see
-    the README's "Pipelined reduce and gather".
+    ``pipe_groups`` (off by default; 2-4, BF16 on both wire legs; above world_size 4
+    its counters take a slightly bigger window) pipelines the reduce and the gather
+    behind the scatter. The GEMM posts every destination's chunks in order and
+    signals each of ``pipe_groups`` groups; one kernel then reduces each group as it
+    lands and posts its gather on the scatter's own queue, with no drain kernel and
+    no barrier between the legs. An M whose plan cannot pipeline (relaxed rows,
+    chunk bands that do not divide, or a chunk count with no divisor from 2 to
+    ``pipe_groups``, such as 3, 5 or 7 chunks at 2 groups) keeps the default
+    schedule. Measured on DeepSeek-V4.1-Flash ``wo_b`` at TP4 and DeepSeek-V4-Pro's
+    at TP8: see the README's "Pipelined reduce and gather".
     """
 
     #: Which of ``build_sdma_phases``' sequences this op runs: the split one is
@@ -745,9 +754,7 @@ class GemmAllReduceOp:
                 f"m_max and sdma_queues must both be >= 1; got m_max={m_max} "
                 f"sdma_queues={sdma_queues}"
             )
-        why = _pipe_constraint(
-            pipe_groups, comm.nranks, quant, scatter_dtype, gather_dtype
-        )
+        why = _pipe_constraint(pipe_groups, quant, scatter_dtype, gather_dtype)
         if why is not None:
             raise ValueError(why)
         if comm.nranks < 1:
@@ -855,10 +862,9 @@ class GemmAllReduceOp:
             raise ValueError(f"unknown quant={quant!r}")
         if schedule != "default" and k is None:
             raise ValueError("k is required for a non-default schedule")
-        # pipe_groups uses counters the window already has: checked, not sized.
-        why = _pipe_constraint(
-            pipe_groups, world_size, quant, scatter_dtype, gather_dtype
-        )
+        # pipe_groups keeps its counters in the gather's band counters, which it
+        # widens above world_size 4 (gather_bands_for): checked, and sized below.
+        why = _pipe_constraint(pipe_groups, quant, scatter_dtype, gather_dtype)
         if why is not None:
             raise ValueError(why)
         block_m = _default_block_m(quant) if block_m is None else block_m
@@ -898,6 +904,7 @@ class GemmAllReduceOp:
             ),
             shape_index=0,
             capacity_m=capacity,
+            pipe_groups=pipe_groups,
         ).window_bytes
 
     def padded_m(self, m: int) -> int:
@@ -954,6 +961,9 @@ class GemmAllReduceOp:
             # regions of two shapes overlap and a call reads the previous
             # shape's leftovers -- see ArConfig.capacity_m.
             capacity_m=self.m_max,
+            # The instance's, so an M that keeps the default schedule has the
+            # same counter layout as the pipelined ones.
+            pipe_groups=self.pipe_groups,
         )
 
     def _compiled(self, m: int, logical_m: int | None = None):

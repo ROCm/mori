@@ -20,18 +20,31 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-# The MegaMoE layer (EP dispatch, GEMM1 + SiLU, GEMM2, combine) in one persistent kernel over cco
-# SDMA, gfx950. See README.md. `weights` is plain torch and stays eagerly importable; the op needs
+# The MegaMoE layer (EP dispatch, GEMM1 + activation, GEMM2, combine) in one kernel launch over cco,
+# gfx950. See README.md. `weights` is plain torch and stays eagerly importable; the op needs
 # FlyDSL and resolves on first access, as in mori.ops.gemm_ar.
 import importlib
 
-from .weights import MegaMoeWeights, preshuffle_weights
+from .weights import (
+    MegaMoeSharedWeights,
+    MegaMoeWeights,
+    preshuffle_shared_weights,
+    preshuffle_weights,
+)
 
 _LAZY = {
     "MegaMoeOp": "op",
+    "MegaMoeInternodeOp": "internode.op",
 }
 
-__all__ = ["MegaMoeOp", "MegaMoeWeights", "preshuffle_weights"]
+__all__ = [
+    "MegaMoeInternodeOp",
+    "MegaMoeOp",
+    "MegaMoeSharedWeights",
+    "MegaMoeWeights",
+    "preshuffle_shared_weights",
+    "preshuffle_weights",
+]
 
 
 def __getattr__(name: str):
