@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 
 #include "umbp/distributed/pool/tier_graph.h"
 
@@ -124,8 +121,9 @@ LogicalTierGraph::CompileResult LogicalTierGraph::Compile(
     node.members = tiers[i].members;
     node.offload_to = index.offload_to[i];
     node.trigger = tiers[i].trigger;
-    node.high_watermark = tiers[i].high_watermark;
-    node.low_watermark = tiers[i].low_watermark;
+    node.high_watermark = tiers[i].high_watermark.value_or(kDefaultTierHighWatermark);
+    node.low_watermark = tiers[i].low_watermark.value_or(kDefaultTierLowWatermark);
+    node.watermarks_set = tiers[i].high_watermark || tiers[i].low_watermark;
     node.promote_trigger = tiers[i].promote_trigger;
     node.promote_hits = tiers[i].promote_hits;
     node.promote_mode = tiers[i].promote_mode;
@@ -177,6 +175,8 @@ std::map<std::string, LogicalTierCapacity> LogicalTierGraph::CapacitySnapshot() 
                                        : std::min(cap.available_bytes, cap.max_allocatable_bytes);
       logical.capacity.max_allocatable_bytes =
           std::max(logical.capacity.max_allocatable_bytes, allocatable);
+      logical.capacity.object_limit_bytes =
+          std::max(logical.capacity.object_limit_bytes, cap.object_limit_bytes);
     }
     logical.peak_member_utilization = PeakMemberUtilization(tier);
     // The lowest floor among the members a put into this tier can land on.
@@ -198,6 +198,8 @@ std::map<std::string, LogicalTierCapacity> LogicalTierGraph::CapacitySnapshot() 
         SaturatingAdd(entry_pool.available_bytes, capacity.available_bytes);
     entry_pool.max_allocatable_bytes =
         std::max(entry_pool.max_allocatable_bytes, capacity.max_allocatable_bytes);
+    entry_pool.object_limit_bytes =
+        std::max(entry_pool.object_limit_bytes, capacity.object_limit_bytes);
   }
   snapshot.at(NodeAt(entry_tier_).name).capacity = entry_pool;
   return snapshot;

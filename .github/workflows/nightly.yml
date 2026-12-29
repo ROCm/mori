@@ -14,6 +14,27 @@ env:
   CONTAINER: mori_nightly_${{ github.run_id }}
 
 jobs:
+  ras-scope:
+    name: Detect nightly RAS changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run_checks: ${{ steps.scope.outputs.run_checks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether to run RAS checks
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ras_nightly_scope.py
+
   # ── Stage 1: Build wheels ──────────────────────────────────────────────────
   build-wheel:
     name: wheel (py${{ matrix.python }})
@@ -24,13 +45,18 @@ jobs:
     env:
       IMAGE: rocm/mori:manylinux-rocm${{ matrix.rocm }}
       MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64
-      # docker/Dockerfile.manylinux arguments for ROCm 7.2.4: the py3.10 lane's
-      # image, and the one both lanes build the cco device bitcode in.
+      # docker/Dockerfile.manylinux arguments for ROCm 7.2.4: the image both
+      # lanes build the cco device bitcode in.
       ROCM_7_2_4_ARGS: >-
         --build-arg ROCM_VERSION=7.2.4
         --build-arg ROCM_REPO=https://repo.radeon.com/rocm/rhel8/7.2.4/main
         --build-arg ROCM_GPG=https://repo.radeon.com/rocm/rocm.gpg.key
         --build-arg "ROCM_PACKAGES=rocm-hip-runtime-devel rocm-smi-lib"
+      # ... and for ROCm 7.14, the py3.11 lane's image.
+      ROCM_7_14_ARGS: >-
+        --build-arg ROCM_VERSION=7.14
+        --build-arg ROCM_REPO=https://repo.amd.com/rocm/packages-multi-arch/rhel8/x86_64
+        --build-arg ROCM_GPG=https://repo.amd.com/rocm/packages-multi-arch/gpg/rocm.gpg
     strategy:
       fail-fast: false
       matrix:
@@ -38,10 +64,12 @@ jobs:
           # Built in docker/Dockerfile.manylinux, so a wheel needs nothing newer
           # than glibc 2.28 instead of the glibc/libstdc++ of the Ubuntu image that
           # ships its Python. Each lane builds against the ROCm its test image
-          # below runs: 7.2.4 for py3.10, so a 7.x wheel is still built and tested
-          # every night, and 10.1, the Dockerfile's default, for py3.12.
-          - python: "3.10"
-            rocm: "7.2.4"
+          # below runs: 7.14 for py3.11, so a 7.x wheel is still built and tested
+          # every night, and 10.1, the Dockerfile's default, for py3.12. The 7.x
+          # lane is py3.11 because ROCm ships no ubuntu24.04 py3.10 image, and the
+          # MI355X-AINIC hosts' RDMA libraries need ubuntu24.04's glibc.
+          - python: "3.11"
+            rocm: "7.14"
           - python: "3.12"
             rocm: "10.1"
     steps:
@@ -74,15 +102,15 @@ jobs:
             rm -rf /runner_temp/dist /runner_temp/dist-pypi || true
 
       - name: Build manylinux image
-        run: $CT build --network=host ${{ matrix.rocm == '7.2.4' && env.ROCM_7_2_4_ARGS || '' }} -t $IMAGE -f docker/Dockerfile.manylinux .
+        run: $CT build --network=host ${{ matrix.rocm == '7.14' && env.ROCM_7_14_ARGS || '' }} -t $IMAGE -f docker/Dockerfile.manylinux .
 
       # The wheels carry the cco device bitcode, so a machine without hipcc can
       # still compile FlyDSL and Triton kernels. A bitcode can be read only by an
       # LLVM at least as new as the one that wrote it, and both frameworks bundle
       # their own (LLVM 23 and 24). So both lanes take it from the oldest ROCm,
-      # 7.2.4 (LLVM 22), not from the ROCm they build the wheel against; for the
-      # py3.10 lane this image is the one just built. setup.py keeps a build it
-      # finds in python/mori/cco/device/aot (MORI_CCO_AOT_ARCHS below).
+      # 7.2.4 (LLVM 22), not from the ROCm they build the wheel against.
+      # setup.py keeps a build it finds in python/mori/cco/device/aot
+      # (MORI_CCO_AOT_ARCHS below).
       - name: Build cco device bitcode (ROCm 7.2.4)
         env:
           BITCODE_IMAGE: rocm/mori:manylinux-rocm7.2.4
@@ -160,20 +188,28 @@ jobs:
               done
             "
 
-      - name: Load wheel on glibc 2.28
+      - name: Load wheel on glibc 2.28, also with ROCm 7.2.4
         # The only glibc 2.28 the wheels meet in this workflow: the test jobs run on
         # Ubuntu, and auditwheel's check is static and skips the excluded
         # ROCm/libdrm/libnuma. This resolves every packaged library against EL8's
-        # glibc and libstdc++ for real. mori.io/ops/ccl import torch, so they stay out.
+        # glibc and libstdc++ for real.
+        # The bitcode image is the only ROCm 7.2 here: a wheel built against a newer
+        # ROCm must not need a symbol that 7.2 lacks.
         run: |
           PYTAG=cp$(echo "${{ matrix.python }}" | tr -d .)
-          $CT run --rm -v ${{ runner.temp }}/dist-pypi:/tmp/dist-pypi $IMAGE bash -c "
-            set -e
-            PY=/opt/python/${PYTAG}-${PYTAG}/bin/python
-            \$PY -m pip install -q /tmp/dist-pypi/*.whl
-            cd /tmp
-            \$PY -c 'import ctypes, glob, os, mori.cpp, mori.cco.cco, mori.jit, mori.shmem, mori.umbp; [ctypes.CDLL(p, os.RTLD_NOW) for p in glob.glob(os.path.dirname(mori.__file__) + \"/lib*.so\")]'
-          "
+          check() {  # check <image> <whether its ROCr has the batch copy>
+            echo "=== $1 ==="
+            $CT run --rm -v ${{ runner.temp }}/dist-pypi:/tmp/dist-pypi \
+              -v $GITHUB_WORKSPACE/tools:/tmp/tools:ro $1 bash -c "
+              set -e
+              PY=/opt/python/${PYTAG}-${PYTAG}/bin/python
+              \$PY -m pip install -q /tmp/dist-pypi/*.whl
+              cd /tmp
+              \$PY tools/check_wheel_load.py --batch-copy $2
+            "
+          }
+          check $IMAGE on
+          check rocm/mori:manylinux-rocm7.2.4 off
 
       - name: Upload CI test wheel (amd_mori)
         uses: actions/upload-artifact@v4
@@ -215,16 +251,24 @@ jobs:
           # TCP connections from the host itself, so rank 1 spins in "retrying
           # connection to root" for 1500 attempts instead of failing.
           - platform: MI355X_AINIC
-            python: "3.10"
+            python: "3.11"
             runner: [self-hosted, MI355X-AINIC-PIT-G17]
-            base_image: rocm/pytorch:rocm7.2.4_ubuntu22.04_py3.10_pytorch_release_2.8.0
+            base_image: rocm/pytorch:rocm7.14.1_ubuntu24.04_py3.11_pytorch_release_2.11.0
+            # ROCm 7.14's dev packages live in their own apt repo, as in ci.yml's
+            # intranode-test-rocm714. Single-quoted so the value also survives the
+            # double-quoted ssh command that builds node2's image.
+            build_args: &rocm714-build-args >-
+              --build-arg ROCM_APT_VERSION=7.14
+              --build-arg ROCM_APT_GPG=https://repo.amd.com/rocm/packages-multi-arch/gpg/rocm.gpg
+              --build-arg 'ROCM_APT_LIST=https://repo.amd.com/rocm/packages-multi-arch/ubuntu{ubuntu} stable main'
             rdma_devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
             rdma_sl: 3
             rdma_tc: 104
             socket_ifname: eno0
             timeout_minutes: 45
 
-          - platform: MI355X_AINIC
+          - &mi355x-py312
+            platform: MI355X_AINIC
             python: "3.12"
             runner: [self-hosted, MI355X-AINIC-PIT-G17]
             base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
@@ -244,6 +288,8 @@ jobs:
             base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
             rdma_devices: mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
             socket_ifname: ens14np0
+            # Match ci.yml: mlx5 rejects 8192 send WRs with 64-byte notification inline data.
+            qp_max_send_wr: 4096
             timeout_minutes: 90
           # Runner 325_bnxt_108 is decommissioned.
           # - platform: MI325X_BNXT
@@ -261,6 +307,7 @@ jobs:
       MORI_RDMA_TC: ${{ matrix.rdma_tc }}
       MORI_SOCKET_IFNAME: ${{ matrix.socket_ifname }}
       NCCL_SOCKET_IFNAME: ${{ matrix.socket_ifname }}
+      MORI_IO_QP_MAX_SEND_WR: ${{ matrix.qp_max_send_wr }}
       # Perf dashboard capture (MI355X_AINIC only for now). Empty MORI_PERF_OUT
       # makes tests/python/perf_report.record_perf a no-op, so other platforms
       # are unaffected.
@@ -272,7 +319,8 @@ jobs:
     timeout-minutes: ${{ matrix.timeout_minutes }}
     steps:
       # Must precede Checkout: see the matching step in the build-wheel job.
-      - name: Reset workspace ownership
+      - &reset-intranode-workspace
+        name: Reset workspace ownership
         run: |
           mkdir -p $GITHUB_WORKSPACE
           for IMG in $IMAGE ${{ matrix.base_image }}; do
@@ -282,7 +330,8 @@ jobs:
           done
           exit 0
 
-      - name: Checkout
+      - &checkout-intranode
+        name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: true
@@ -294,9 +343,10 @@ jobs:
           path: ${{ github.workspace }}/_wheels
 
       - name: Build CI image
-        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
+        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev .
 
-      - name: Start container
+      - &wheel-start
+        name: Start container
         run: |
           $CT rm -f $CONTAINER 2>/dev/null || true
           CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
@@ -305,6 +355,7 @@ jobs:
             -e MORI_RDMA_TC=$MORI_RDMA_TC \
             ${MORI_SOCKET_IFNAME:+-e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME} \
             ${NCCL_SOCKET_IFNAME:+-e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME} \
+            ${MORI_IO_QP_MAX_SEND_WR:+-e MORI_IO_QP_MAX_SEND_WR=$MORI_IO_QP_MAX_SEND_WR} \
             -e MORI_PERF_OUT=$MORI_PERF_OUT \
             -e MORI_PERF_RUN_ID=$MORI_PERF_RUN_ID \
             -e MORI_PERF_COMMIT=$MORI_PERF_COMMIT \
@@ -317,7 +368,9 @@ jobs:
           $CT exec $CONTAINER \
             git config --global --add safe.directory $GITHUB_WORKSPACE
 
-      - name: Install wheel (from artifact)
+      - &wheel-install
+        name: Install wheel (from artifact)
+        id: install
         run: |
           $CT exec $CONTAINER bash -c "
             pip install $GITHUB_WORKSPACE/_wheels/amd_mori-*.whl
@@ -369,9 +422,12 @@ jobs:
 
       - name: MORI-IO
         run: |
+          # set -e: a suite that fails, crashes (exit 139) or is killed by its timeout (exit 124)
+          # fails the step. Without it only the last command's exit code counts.
           $CT exec -e PYTHONPATH=$GITHUB_WORKSPACE $CONTAINER bash -c "
+            set -e
             cd $GITHUB_WORKSPACE
-            timeout 60 pytest tests/python/io/ -v
+            timeout 180 pytest tests/python/io/ -v
             MORI_IO_XGMI_SCATTER_GATHER_THRESHOLD=4 \
               timeout 120 pytest tests/python/io/test_discrete_buffer.py -v -k 'not performance'
           "
@@ -426,7 +482,8 @@ jobs:
             timeout 300 pytest tests/python/umbp/ -v
           "
 
-      - name: Fix perf data ownership
+      - &wheel-perf-owner
+        name: Fix perf data ownership
         if: always() && matrix.platform == 'MI355X_AINIC'
         run: |
           $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
@@ -442,7 +499,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 45
 
-      - name: Cleanup
+      - &wheel-cleanup
+        name: Cleanup
         if: always()
         run: |
           $CT run --rm \
@@ -451,6 +509,121 @@ jobs:
                 chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null
               " || true
           $CT rm -f $CONTAINER || true
+
+  # RAS failures fail Nightly independently of wheel testing and publication.
+  ras-checks:
+    name: RAS sanitizers and fuzzing (${{ matrix.platform }}, py${{ matrix.python }})
+    needs: ras-scope
+    if: needs.ras-scope.outputs.run_checks == 'true'
+    strategy:
+      matrix:
+        include:
+          - *mi355x-py312
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    env:
+      IMAGE: rocm/mori:ras-ci-py${{ matrix.python }}
+      CONTAINER: mori_ras_${{ github.run_id }}
+    outputs:
+      tsan_ready: ${{ steps.upload-tsan.outcome == 'success' }}
+      msan_ready: ${{ steps.upload-msan.outcome == 'success' }}
+    steps:
+      - *reset-intranode-workspace
+      - *checkout-intranode
+
+      - name: Build CI image
+        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
+
+      - name: Start container
+        id: container
+        run: |
+          $CT rm -f "$CONTAINER" 2>/dev/null || true
+          CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name "$CONTAINER" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            "$IMAGE" sleep infinity
+          $CT exec "$CONTAINER" git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # Run each check if setup succeeded, even if a sibling check failed.
+      - name: Build MORI-RAS TSan for hosted execution
+        id: build-tsan
+        run: |
+          $CT exec -e MORI_RAS_BUILD_ONLY=1 -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            bash tests/cpp/ras/run_sanitizer.sh thread
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            python3 tests/cpp/ras/package_sanitizer.py build_ras_thread _ras_host/tsan
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            tar -C _ras_host/tsan -czf _ras_host_tsan.tar.gz .
+
+      - name: Upload MORI-RAS TSan host tests
+        id: upload-tsan
+        if: ${{ !cancelled() && steps.build-tsan.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ras-tsan-host
+          path: _ras_host_tsan.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+      - name: Build MORI-RAS MSan for hosted execution
+        id: build-msan
+        if: ${{ !cancelled() && steps.container.outcome == 'success' }}
+        run: |
+          $CT exec -e MORI_RAS_BUILD_ONLY=1 -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            bash tests/cpp/ras/run_msan.sh
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            python3 tests/cpp/ras/package_sanitizer.py build_ras_msan _ras_host/msan
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            tar -C _ras_host/msan -czf _ras_host_msan.tar.gz .
+
+      - name: Upload MORI-RAS MSan host tests
+        id: upload-msan
+        if: ${{ !cancelled() && steps.build-msan.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ras-msan-host
+          path: _ras_host_msan.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+      - name: MORI-RAS protocol ASan
+        if: ${{ !cancelled() && steps.container.outcome == 'success' }}
+        run: |
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash -ec '
+            cmake -S . -B build_ras_asan \
+              -DBUILD_RAS=ON -DBUILD_TESTS=ON -DMORI_RAS_FUZZ=ON \
+              -DBUILD_IO=OFF -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF \
+              -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF
+            cmake --build build_ras_asan -j --target fuzz_ras_protocol write_ras_fuzz_corpus
+            cd build_ras_asan/tests/cpp/ras
+            mkdir -p corpus
+            ./write_ras_fuzz_corpus corpus
+            timeout 90 ./fuzz_ras_protocol -max_total_time=30 corpus
+          '
+
+      - name: MORI-RAS ASan and UBSan
+        if: ${{ !cancelled() && steps.container.outcome == 'success' }}
+        run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh address,undefined --repeat until-fail:3
+
+      - *wheel-cleanup
+
+  ras-tsan:
+    name: RAS TSan
+    needs: ras-checks
+    if: ${{ !cancelled() && needs.ras-checks.outputs.tsan_ready == 'true' }}
+    uses: ./.github/workflows/ras-sanitizer.yml
+    with:
+      sanitizer: tsan
+      repeat: 3
+
+  ras-msan:
+    name: RAS MSan
+    needs: ras-checks
+    if: ${{ !cancelled() && needs.ras-checks.outputs.msan_ready == 'true' }}
+    uses: ./.github/workflows/ras-sanitizer.yml
+    with:
+      sanitizer: msan
 
   # ── Stage 2b: Internode tests (install from build artifact) ────────────────
   test-wheel-internode:
@@ -461,44 +634,45 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Runner MI355X-AINIC is down.
-          # - platform: MI355X_AINIC
-          #   python: "3.10"
-          #   runner: [self-hosted, MI355X-AINIC]
-          #   base_image: rocm/pytorch:rocm7.2.4_ubuntu22.04_py3.10_pytorch_release_2.8.0
-          #   node1_host: 10.2.80.20
-          #   node2_host: 10.2.80.10
-          #   node2_port: 22
-          #   node1_ifname: enp193s0f1np1
-          #   node2_ifname: enp193s0f1np1
-          #   rdma_devices: rocep105s0,rocep121s0,rocep137s0,rocep153s0,rocep233s0,rocep249s0,rocep25s0,rocep9s0
-          #   rdma_sl: 3
-          #   rdma_tc: 104
-          #   ct: podman
-          #   timeout_minutes: 45
-          #   # These hosts' amdgpu-dkms lacks 93aa919 ("drm/amdkfd: fix vram
-          #   # allocation failure for a special case"): hipMemCreate (VRAM with no VA
-          #   # yet) fails with EADDRINUSE, reported as out of memory, while any SVM
-          #   # range sits below its size, and libhsakmt registers every pageable
-          #   # buffer HIP pins for a copy as one. HSA_USE_SVM=0 registers them as
-          #   # userptr instead. Not in the image: with SVM off every pageable copy is
-          #   # pinned again. Drop it once the hosts' amdgpu-dkms carries the fix.
-          #   hsa_use_svm: 0
-          # - platform: MI355X_AINIC
-          #   python: "3.12"
-          #   runner: [self-hosted, MI355X-AINIC]
-          #   base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
-          #   node1_host: 10.2.80.20
-          #   node2_host: 10.2.80.10
-          #   node2_port: 22
-          #   node1_ifname: enp193s0f1np1
-          #   node2_ifname: enp193s0f1np1
-          #   rdma_devices: rocep105s0,rocep121s0,rocep137s0,rocep153s0,rocep233s0,rocep249s0,rocep25s0,rocep9s0
-          #   rdma_sl: 3
-          #   rdma_tc: 104
-          #   ct: podman
-          #   timeout_minutes: 45
-          #   hsa_use_svm: 0  # as the py3.10 entry
+          # node1 is the runner itself (mi355-gpu-49); node2 is mi355-gpu-50.
+          - platform: MI355X_AINIC
+            python: "3.11"
+            runner: [self-hosted, MI355X-AINIC]
+            base_image: rocm/pytorch:rocm7.14.1_ubuntu24.04_py3.11_pytorch_release_2.11.0
+            build_args: *rocm714-build-args
+            node1_host: 10.2.228.18
+            node2_host: 10.2.228.19
+            node2_port: 22
+            node1_ifname: enp193s0f1np1
+            node2_ifname: enp193s0f1np1
+            rdma_devices: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+            rdma_sl: 3
+            rdma_tc: 104
+            ct: podman
+            timeout_minutes: 45
+            # These hosts' amdgpu-dkms lacks 93aa919 ("drm/amdkfd: fix vram
+            # allocation failure for a special case"): hipMemCreate (VRAM with no VA
+            # yet) fails with EADDRINUSE, reported as out of memory, while any SVM
+            # range sits below its size, and libhsakmt registers every pageable
+            # buffer HIP pins for a copy as one. HSA_USE_SVM=0 registers them as
+            # userptr instead. Not in the image: with SVM off every pageable copy is
+            # pinned again. Drop it once the hosts' amdgpu-dkms carries the fix.
+            hsa_use_svm: 0
+          - platform: MI355X_AINIC
+            python: "3.12"
+            runner: [self-hosted, MI355X-AINIC]
+            base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
+            node1_host: 10.2.228.18
+            node2_host: 10.2.228.19
+            node2_port: 22
+            node1_ifname: enp193s0f1np1
+            node2_ifname: enp193s0f1np1
+            rdma_devices: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+            rdma_sl: 3
+            rdma_tc: 104
+            ct: podman
+            timeout_minutes: 45
+            hsa_use_svm: 0  # as the py3.11 entry
           # 8x ConnectX-7 NDR on InfiniBand, so no rdma_sl/rdma_tc: mlx5 applies
           # both only on the RoCE path. mlx5_8 is deliberately not in
           # rdma_devices -- it is the 100GbE port behind ens14np0 (the TCP
@@ -532,7 +706,7 @@ jobs:
           #   rdma_sl: 3
           #   rdma_tc: 104
           #   ct: docker
-    env:
+    env: &internode-env
       CT: ${{ matrix.ct }}
       IMAGE: rocm/mori:ci-py${{ matrix.python }}
       # Multiplexed for the same reason as ci.yml's internode-env: node2's sshd can
@@ -557,8 +731,18 @@ jobs:
     timeout-minutes: ${{ matrix.timeout_minutes }}
     steps:
       # Must precede Checkout: see the matching step in the build-wheel job.
-      - name: Reset workspace ownership
+      - &reset-wheel-workspace
+        name: Reset workspace ownership
         run: |
+          # Rootless podman maps the runner user to uid 0 in the container, so
+          # chown -R $(id -u):$(id -g) there would hand the workspace to a subuid.
+          # Map it back instead: that also repairs a workspace that an earlier
+          # run without this guard left behind. Podman is rootless exactly when
+          # the invoking uid is not 0.
+          if [ "$CT" = podman ] && [ "$(id -u)" != 0 ]; then
+            [ -d "$GITHUB_WORKSPACE" ] && podman unshare chown -R 0:0 "$GITHUB_WORKSPACE" || true
+            exit 0
+          fi
           mkdir -p $GITHUB_WORKSPACE
           for IMG in $IMAGE ${{ matrix.base_image }}; do
             $CT image inspect "$IMG" >/dev/null 2>&1 || continue
@@ -567,21 +751,25 @@ jobs:
           done
           exit 0
 
-      - name: Checkout
+      - &internode-checkout
+        name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Download wheel artifact
+      - &internode-download-wheel
+        name: Download wheel artifact
         uses: actions/download-artifact@v4
         with:
           name: wheel-cp${{ matrix.python }}
           path: ${{ github.workspace }}/_wheels
 
-      - name: Build CI image
-        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
+      - &internode-build-image
+        name: Build CI image
+        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev .
 
-      - name: Start container on node1
+      - &internode-start-node1
+        name: Start container on node1
         run: |
           $CT rm -f $CONTAINER 2>/dev/null || true
           CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
@@ -605,7 +793,8 @@ jobs:
           $CT exec $CONTAINER \
             git config --global --add safe.directory $GITHUB_WORKSPACE
 
-      - name: Open SSH connection to node2
+      - &internode-ssh-node2
+        name: Open SSH connection to node2
         run: |
           for i in 1 2 3 4 5; do
             ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST true && exit 0
@@ -614,17 +803,25 @@ jobs:
           done
           exit 1
 
-      - name: Start container on node2
+      - &internode-start-node2
+        name: Start container on node2
         run: |
           # node2 gets no checkout, and "Cleanup node2" only drops the container,
           # so nothing there ever resets ownership. The CI container runs as root,
           # so a previous run leaves root-owned build output in the workspace and
           # the rsync below dies on EPERM before anything installs.
+          # Under rootless podman that chown would hand the workspace to a subuid
+          # instead (see "Reset workspace ownership"), so map it back there.
+          [ "$CT" = podman ] && [ "$(id -u)" != 0 ] && ROOTLESS=1 || ROOTLESS=
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "
             $CT rm -f $CONTAINER 2>/dev/null || true
             mkdir -p $GITHUB_WORKSPACE
-            $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE ${{ matrix.base_image }} \
-              chown -R \$(id -u):\$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
+            if [ -n '$ROOTLESS' ]; then
+              podman unshare chown -R 0:0 $GITHUB_WORKSPACE || true
+            else
+              $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE ${{ matrix.base_image }} \
+                chown -R \$(id -u):\$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
+            fi
           "
           # --delete: node2 gets no checkout, so without it the workspace only ever
           # accumulates. A second run left two amd_mori-*.whl in _wheels, the glob
@@ -636,7 +833,7 @@ jobs:
             $(whoami)@$NODE2_HOST:$GITHUB_WORKSPACE/
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "
             cd $GITHUB_WORKSPACE &&
-            $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev . &&
+            $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev . &&
             CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
               -e MORI_RDMA_DEVICES=$MORI_RDMA_DEVICES \
               -e MORI_RDMA_SL=$MORI_RDMA_SL \
@@ -658,7 +855,8 @@ jobs:
       # that followed it. The step went green with no mori installed and the
       # benchmark below then hung until its 600s timeout instead of reporting the
       # ModuleNotFoundError.
-      - name: Install wheel (node1)
+      - &internode-install-node1
+        name: Install wheel (node1)
         run: |
           $CT exec $CONTAINER bash -c "
             set -e
@@ -667,7 +865,8 @@ jobs:
             python3 $GITHUB_WORKSPACE/tools/verify_install.py
           "
 
-      - name: Install wheel (node2)
+      - &internode-install-node2
+        name: Install wheel (node2)
         run: |
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST \
             "$CT exec $CONTAINER bash -c '
@@ -940,7 +1139,10 @@ jobs:
       - name: Fix perf data ownership (node1)
         if: always() && matrix.platform == 'MI355X_AINIC'
         run: |
-          if $CT image inspect $IMAGE &>/dev/null; then
+          # Rootless podman already maps container root to the runner user, so the
+          # chown -R below would hand _perf to a subuid there.
+          [ "$CT" = podman ] && [ "$(id -u)" != 0 ] && ROOTLESS=1 || ROOTLESS=
+          if [ -z "$ROOTLESS" ] && $CT image inspect $IMAGE &>/dev/null; then
             $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
               chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE/_perf 2>/dev/null || true
           fi
@@ -955,16 +1157,21 @@ jobs:
           if-no-files-found: warn
           retention-days: 45
 
-      - name: Cleanup node1
+      - &internode-cleanup-node1
+        name: Cleanup node1
         if: always()
         run: |
+          # Rootless podman already maps container root to the runner user, so the
+          # chown -R below would hand the workspace to a subuid there.
+          [ "$CT" = podman ] && [ "$(id -u)" != 0 ] && ROOTLESS=1 || ROOTLESS=
           $CT rm -f $CONTAINER || true
-          if $CT image inspect $IMAGE &>/dev/null; then
+          if [ -z "$ROOTLESS" ] && $CT image inspect $IMAGE &>/dev/null; then
             $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
                 chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           fi
 
-      - name: Cleanup node2
+      - &internode-cleanup-node2
+        name: Cleanup node2
         if: always()
         run: |
           # Best effort: the remote command already swallows its own failures, so
@@ -975,6 +1182,147 @@ jobs:
             -p $NODE2_PORT $(whoami)@$NODE2_HOST \
             "$CT rm -f $CONTAINER || true" || true
 
+  # ── Stage 2b': MegaMoE ─────────────────────────────────────────────────────
+  # The wheel's MegaMoE ops, which need FlyDSL. ci_cco.yml runs them when their code
+  # changes; these two run every night, at more token counts, and record the times.
+  # Publishing does not wait for them, so each starts after the wheel's own tests on
+  # its runner.
+  mega-moe-internode:
+    name: MegaMoE internode test (${{ matrix.platform }}, py${{ matrix.python }})
+    needs: [build-wheel, test-wheel-internode]
+    if: ${{ !cancelled() && needs.build-wheel.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - platform: MI355X_AINIC
+            python: "3.12"
+            runner: [self-hosted, MI355X-AINIC]
+            base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
+            build_args: --build-arg WITH_FLYDSL=1
+            node1_host: 10.2.228.18
+            node2_host: 10.2.228.19
+            node2_port: 22
+            node1_ifname: enp193s0f1np1
+            node2_ifname: enp193s0f1np1
+            rdma_devices: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+            rdma_sl: 3
+            rdma_tc: 104
+            ct: podman
+            hsa_use_svm: 0  # as test-wheel-internode
+    env: *internode-env
+    timeout-minutes: 130  # twelve launches of up to 10
+    steps:
+      - *reset-wheel-workspace
+      - *internode-checkout
+      - *internode-download-wheel
+      - *internode-build-image
+      - *internode-start-node1
+      - *internode-ssh-node2
+      - *internode-start-node2
+      - *internode-install-node1
+      - *internode-install-node2
+
+      - name: MegaMoeInternodeOp (2 x 8 ranks)
+        run: |
+          # A network at a time, for the kernels the first launch leaves in the FlyDSL
+          # cache: 16 token counts up to 16384 and 12 drawn ones against a torch
+          # reference, then every case; 4000 graph replays of fixed and drawn token
+          # counts; the times. The date seeds the draws: a failure's log has the
+          # arguments that repeat it. A failure ends its launch, not the night. The
+          # longest launch takes 5 to 6 minutes.
+          DRAW="--draw 12 --seed $(date -u +%Y%m%d)"
+          RC=0
+          for NET in flash:fp8 v4_pro:fp8 m3:fp4 k3:bf16; do
+            for RUN in "$DRAW" "--stress 4000 $DRAW" "--bench --t 1,16,64,256,1024,4096,16384"; do
+              MEGA_MOE_TIMEOUT=600 bash tools/run_mega_moe_internode.sh --net ${NET%:*} --shared ${NET#*:} $RUN || RC=1
+              sleep 1
+            done
+          done
+          exit $RC
+
+      - name: Upload perf data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-data-mega-moe-internode
+          path: ${{ github.workspace }}/_perf/*.jsonl
+          if-no-files-found: warn
+          retention-days: 45
+
+      - *internode-cleanup-node1
+      - *internode-cleanup-node2
+
+  mega-moe:
+    name: MegaMoE test (${{ matrix.platform }}, py${{ matrix.python }})
+    needs: [build-wheel, test-wheel]
+    if: ${{ !cancelled() && needs.build-wheel.result == 'success' }}
+    # One host of the two MI355X-1N ones, so that the times compare.
+    runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
+    strategy:
+      matrix:
+        include:
+          - platform: MI355X_AINIC
+            python: "3.12"
+            base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
+            build_args: --build-arg WITH_FLYDSL=1
+    env:
+      IMAGE: rocm/mori:ci-py${{ matrix.python }}
+      MORI_SOCKET_IFNAME: lo
+      MORI_RDMA_DEVICES: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
+      MORI_RDMA_SL: 3
+      MORI_RDMA_TC: 104
+      MORI_PERF_OUT: ${{ github.workspace }}/_perf/perf.jsonl
+      MORI_PERF_RUN_ID: ${{ github.run_id }}
+      MORI_PERF_COMMIT: ${{ github.sha }}
+      MORI_PERF_PLATFORM: ${{ matrix.platform }}
+      MORI_PERF_PYTHON: ${{ matrix.python }}
+    timeout-minutes: 150
+    steps:
+      - *reset-wheel-workspace
+      - *internode-checkout
+      - *internode-download-wheel
+      - *internode-build-image
+      - *wheel-start
+      - *wheel-install
+
+      - name: MegaMoeOp, every case (up to 8 ranks)
+        run: |
+          # From /tmp, so that the installed wheel is what runs. MORI_CI_FULL is unset:
+          # the ci_full cases run (tests/python/cco/conftest.py).
+          $CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER bash -c "\
+            cd /tmp && timeout 5400 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_small_layout.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
+
+      - name: MegaMoeOp times
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          RC=0
+          for RUN in "8 flash" "4 flash" "8 v4_pro" "4 v4_pro" "8 m3" "4 m3" "8 k3"; do
+            set -- $RUN
+            echo "=== mega_moe_bench net=$2 ranks=$1 ==="
+            $CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER bash -c "\
+              cd /tmp && timeout 300 torchrun --standalone --nproc-per-node $1 \
+                $GITHUB_WORKSPACE/tests/python/cco/mega_moe_bench.py --net $2 --shared \
+                --tokens 1,16,64,256,1024,4096,16384" || RC=1
+            sleep 5
+          done
+          exit $RC
+
+      - *wheel-perf-owner
+
+      - name: Upload perf data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-data-mega-moe
+          path: ${{ github.workspace }}/_perf/*.jsonl
+          if-no-files-found: warn
+          retention-days: 45
+
+      - *wheel-cleanup
+
   # ── Stage 2c: Performance report ───────────────────────────────────────────
   # Aggregates the perf JSON emitted by the intra/internode/IO benchmarks into a
   # Markdown report rendered directly in the run's job summary. Everything lives
@@ -983,7 +1331,7 @@ jobs:
   # report can show a short per-metric trend across runs.
   perf-report:
     name: perf report
-    needs: [test-wheel, test-wheel-internode]
+    needs: [test-wheel, test-wheel-internode, mega-moe-internode, mega-moe]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -1027,7 +1375,8 @@ jobs:
         run: |
           python3 tools/perf/build_report.py \
             --input-dir perf_in \
-            --output-dir perf_report
+            --output-dir perf_report \
+            --run-id "$GITHUB_RUN_ID"
           cat perf_report/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload perf report
@@ -1042,18 +1391,42 @@ jobs:
     name: test pypi wheel (py${{ matrix.python }})
     needs: [test-wheel, test-wheel-internode]
     if: github.event_name != 'pull_request'
-    runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
+    # Package and import checks do not depend on the builder's NIC firmware.
+    runs-on: [self-hosted, MI355X-1N]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - python: "3.10"
-            base_image: rocm/pytorch:rocm7.2.4_ubuntu22.04_py3.10_pytorch_release_2.8.0
+          - python: "3.11"
+            base_image: rocm/pytorch:rocm7.14.1_ubuntu24.04_py3.11_pytorch_release_2.11.0
+            build_args: *rocm714-build-args
           - python: "3.12"
             base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
     env:
       IMAGE: rocm/mori:ci-py${{ matrix.python }}
     steps:
+      # Same two hosts as ci_cco.yml. Select the runtime before touching the workspace.
+      - &mi355x-1n-host
+        name: Host settings
+        run: |
+          case "$RUNNER_NAME" in
+            pit2-p03-g17)
+              # Auto-detection picks eno1, which does not accept local TCP.
+              printf 'CT=docker\nMORI_SOCKET_IFNAME=eno0\nNCCL_SOCKET_IFNAME=eno0\n' >> "$GITHUB_ENV"
+              ;;
+            mi355-gpu-49)
+              # Rootless podman, interface auto-detection works, and HSA_USE_SVM=0
+              # for the reason given in ci_cco.yml's cco-v2-test.
+              printf 'CT=podman\nHSA_USE_SVM=0\n' >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "::error::no host settings for runner $RUNNER_NAME"
+              exit 1
+              ;;
+          esac
+
+      - *reset-wheel-workspace
+
       # This job used to run off whatever an earlier job left in the workspace
       # -- enough for `docker build -f docker/Dockerfile.dev .`, but not for
       # tools/verify_install.py below, which a stale checkout would not have.
@@ -1067,14 +1440,15 @@ jobs:
           path: ${{ runner.temp }}/pypi-wheel
 
       - name: Build CI image
-        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
+        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev .
 
       - name: Test PyPI wheel
         run: |
           $CT run --rm --network=host \
             --device=/dev/kfd --device=/dev/dri \
+            ${HSA_USE_SVM:+-e HSA_USE_SVM=$HSA_USE_SVM} \
             -v ${{ runner.temp }}/pypi-wheel:/tmp/wheel:ro \
-            -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE \
+            -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE:ro \
             $IMAGE bash -c "
               set -e
               for whl in /tmp/wheel/*.whl; do
@@ -1112,35 +1486,37 @@ jobs:
 
   flydsl-compat:
     # CI proper runs the FlyDSL that aiter pins (docker/Dockerfile.dev). mori's
-    # FlyDSL shims (mori.cco.device.flydsl.buffer and
-    # ops/dispatch_combine_v2/flydsl_compat.py) still carry 0.2.x and 0.3.x paths
-    # for environments pinned to an older one; this runs the FlyDSL-backed tests
-    # on those so the paths stay exercised: 0.2.4 is flydsl.expr.buffer_ops, and
-    # 0.3.0 still takes `aux` on the raw buffer ops positionally (0.3.1 made it the
-    # keyword attribute that CI's 0.4.0 covers).
+    # FlyDSL shims (mori.cco.device.flydsl.{buffer,launch} and
+    # ops/dispatch_combine_v2/flydsl_compat.py) carry paths for other versions
+    # too; this runs the FlyDSL-backed tests on those so the paths stay
+    # exercised: 0.2.4 is flydsl.expr.buffer_ops, 0.3.0 still takes `aux` on the
+    # raw buffer ops positionally (0.3.1 made it the keyword attribute), and
+    # 0.4.0 is where PinnedLaunch pins the launcher's CallState.
     name: FlyDSL ${{ matrix.flydsl }} compat (MI355X_AINIC)
-    runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
+    # Single node and no NIC, so either MI355X-1N host (see ci_cco.yml).
+    runs-on: [self-hosted, MI355X-1N]
     strategy:
       fail-fast: false
       max-parallel: 1  # each leg uses all 8 GPUs; never share a host
       matrix:
-        flydsl: ["0.2.4", "0.3.0"]
+        flydsl: ["0.2.4", "0.3.0", "0.4.0"]
     env:
       MORI_RDMA_DEVICES: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7  # as ci_cco.yml
       MORI_RDMA_SL: 3
       MORI_RDMA_TC: 104
-      # Pinned for the same reason as test-wheel's socket_ifname: on this host
-      # auto-detection picks eno1, which does not accept local TCP.
-      MORI_SOCKET_IFNAME: eno0
-      NCCL_SOCKET_IFNAME: eno0
       IMAGE: rocm/mori:ci-flydsl-${{ matrix.flydsl }}
       BASE_IMAGE: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
       CONTAINER: mori_flydsl_compat_${{ github.run_id }}_${{ strategy.job-index }}
     timeout-minutes: 90
     steps:
+      - *mi355x-1n-host
+
       # Must precede Checkout: see the matching step in the build-wheel job.
+      # Rootless podman already maps container root to the runner user, so it
+      # needs no chown (one to the runner's uid would map to a subordinate uid).
       - name: Reset workspace ownership
         run: |
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && exit 0
           mkdir -p $GITHUB_WORKSPACE
           for IMG in $IMAGE $BASE_IMAGE; do
             $CT image inspect "$IMG" >/dev/null 2>&1 || continue
@@ -1163,13 +1539,16 @@ jobs:
 
       - name: Start container
         run: |
+          # An interface and HSA_USE_SVM only when the host sets one: cco reads an
+          # empty MORI_SOCKET_IFNAME as an interface named "".
           $CT rm -f $CONTAINER 2>/dev/null || true
           CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
             -e MORI_RDMA_DEVICES=$MORI_RDMA_DEVICES \
             -e MORI_RDMA_SL=$MORI_RDMA_SL \
             -e MORI_RDMA_TC=$MORI_RDMA_TC \
-            -e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME \
-            -e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME \
+            ${MORI_SOCKET_IFNAME:+-e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME} \
+            ${NCCL_SOCKET_IFNAME:+-e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME} \
+            ${HSA_USE_SVM:+-e HSA_USE_SVM=$HSA_USE_SVM} \
             -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE \
             -w $GITHUB_WORKSPACE \
             $IMAGE sleep infinity
@@ -1187,11 +1566,13 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             timeout 300 pytest tests/python/cco/test_sdma_api.py -v"
 
-      - name: FlyDSL buffer cache-policy check
+      - name: FlyDSL buffer cache-policy and pinned-launch checks
         run: |
           $CT exec $CONTAINER bash -c "\
             cd /tmp && \
-            timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py"
+            timeout 600 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_launch.py"
 
       - name: GEMM+AR numerics
         run: |
@@ -1221,7 +1602,9 @@ jobs:
       - name: Cleanup
         if: always()
         run: |
-          $CT exec $CONTAINER chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
+          # No chown under rootless podman (see Reset workspace ownership).
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && ROOTLESS=1 || ROOTLESS=
+          [ -n "$ROOTLESS" ] || $CT exec $CONTAINER chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           CONTAINER_RUNTIME=$CT bash docker/ci_stop.sh $CONTAINER || true
           # Only this leg's FlyDSL layer is unique; the rest is shared with ci-cco.
           $CT rmi -f $IMAGE 2>/dev/null || true

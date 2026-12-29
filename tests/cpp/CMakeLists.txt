@@ -8,6 +8,11 @@ FetchContent_Declare(
   GIT_TAG v1.14.0
   GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(googletest)
+if(MORI_RAS_SANITIZE STREQUAL "memory")
+  get_target_property(_ras_msan_options mori_ras_sanitizer INTERFACE_COMPILE_OPTIONS)
+  target_compile_options(gtest PRIVATE ${_ras_msan_options})
+  target_compile_options(gtest_main PRIVATE ${_ras_msan_options})
+endif()
 
 add_library(test_sdma_allreduce_public_header_compile OBJECT
             collective/test_sdma_allreduce_public_header.hip)
@@ -20,6 +25,47 @@ if(DEFINED GPU_TARGETS)
   set_target_properties(
     test_sdma_allreduce_public_header_compile
     PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
+endif()
+
+# WarpAccum / WarpAccumLF correctness sweep + micro-benchmark on a single GPU
+# (header-only, no MPI/shmem). Needs a GPU, so it is not registered with ctest.
+add_executable(test_warp_accum ops/test_warp_accum.cpp)
+set_source_files_properties(ops/test_warp_accum.cpp PROPERTIES LANGUAGE HIP)
+target_include_directories(test_warp_accum PRIVATE ${CMAKE_SOURCE_DIR}/include
+                                                   ${CMAKE_SOURCE_DIR})
+target_link_libraries(test_warp_accum hip::host hip::device)
+# Match the kernel hipcc line (src/ops/CMakeLists.txt) so line tables in the
+# disassembly point at device_primitives.hpp and assert() stays compiled out.
+target_compile_options(test_warp_accum PRIVATE -gline-tables-only -DNDEBUG)
+if(DEFINED GPU_TARGETS)
+  set_target_properties(test_warp_accum PROPERTIES HIP_ARCHITECTURES
+                                                   "${GPU_TARGETS}")
+  # Same as the JIT build: HW fp4/fp8 converts on gfx950. The define cannot be
+  # set per arch, so only add it when gfx950 is the sole target.
+  if(GPU_TARGETS STREQUAL "gfx950")
+    target_compile_definitions(test_warp_accum
+                               PRIVATE HIP_ENABLE_GFX950_OCP_BUILTINS=1)
+  endif()
+endif()
+
+# Two-GPU BlockCopy alignment sweep (P2P via shmem). Needs MPI and two GPUs,
+# so it is not registered with ctest.
+if(BUILD_SHMEM AND WITH_MPI)
+  find_package(MPI REQUIRED)
+  add_executable(test_block_copy_alignment ops/test_block_copy_alignment.cpp)
+  set_source_files_properties(ops/test_block_copy_alignment.cpp PROPERTIES LANGUAGE HIP)
+  target_include_directories(
+    test_block_copy_alignment PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}
+                            ${MPI_CXX_INCLUDE_DIRS})
+  target_link_libraries(test_block_copy_alignment mori_shmem hip::host hip::device
+                        ${MPI_CXX_LIBRARIES})
+  if(MORI_DEVICE_NIC_DEFINE)
+    target_compile_definitions(test_block_copy_alignment PRIVATE ${MORI_DEVICE_NIC_DEFINE})
+  endif()
+  if(DEFINED GPU_TARGETS)
+    set_target_properties(test_block_copy_alignment PROPERTIES HIP_ARCHITECTURES
+                                                     "${GPU_TARGETS}")
+  endif()
 endif()
 
 # Core logging is header-only (spdlog); test its thread-safety independently of
@@ -47,6 +93,12 @@ add_executable(test_sdma_doorbell application/test_sdma_doorbell.cpp)
 target_include_directories(test_sdma_doorbell PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(test_sdma_doorbell PRIVATE gtest_main)
 add_test(NAME sdma_doorbell COMMAND test_sdma_doorbell)
+
+# Host-only cco LSA-team grouping rule (src/cco/cco_lsa_grouping.hpp).
+add_executable(test_cco_lsa_grouping cco/lsa_grouping_test.cpp)
+target_include_directories(test_cco_lsa_grouping PUBLIC ${CMAKE_SOURCE_DIR}/src/cco)
+target_link_libraries(test_cco_lsa_grouping PRIVATE gtest_main)
+add_test(NAME cco_lsa_grouping COMMAND test_cco_lsa_grouping)
 
 # PCI topology over a sysfs tree built on disk; needs no hardware.
 add_executable(test_topology_pci application/test_topology_pci.cpp)
@@ -85,6 +137,14 @@ add_executable(test_fabric_copy_plan io/test_fabric_copy_plan.cpp
                ${CMAKE_SOURCE_DIR}/src/io/fabric/copy_plan.cpp)
 target_include_directories(test_fabric_copy_plan PRIVATE ${CMAKE_SOURCE_DIR})
 add_test(NAME fabric_copy_plan COMMAND test_fabric_copy_plan)
+
+# Pure host: the completion of a transfer on the SDMA engines, against a
+# stand-in for the copy.
+find_package(Threads REQUIRED)
+add_executable(test_fabric_sdma_completion io/test_fabric_sdma_completion.cpp)
+target_include_directories(test_fabric_sdma_completion PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(test_fabric_sdma_completion PRIVATE Threads::Threads)
+add_test(NAME fabric_sdma_completion COMMAND test_fabric_sdma_completion)
 
 if(BUILD_IO)
   add_executable(test_fabric_batch_copy io/test_fabric_batch_copy.cpp)
@@ -196,6 +256,16 @@ if(BUILD_IO)
     target_link_libraries(ofi_slingshot_test mori_application mori_io
                           ${MPI_CXX_LIBRARIES})
   endif()
+endif()
+
+# The host side of the GPU-free EP ops, on a runtime made of the test itself.
+if(BUILD_OPS)
+  add_executable(test_ep_sim ops/test_ep_sim.cpp)
+  target_include_directories(test_ep_sim PRIVATE ${CMAKE_SOURCE_DIR}/include
+                                                 ${CMAKE_SOURCE_DIR})
+  target_link_libraries(test_ep_sim PRIVATE mori_ops gtest_main)
+  set_target_properties(test_ep_sim PROPERTIES ENABLE_EXPORTS ON)
+  add_test(NAME ep_sim COMMAND test_ep_sim)
 endif()
 
 if(BUILD_OPS_DEVICE AND WITH_MPI)

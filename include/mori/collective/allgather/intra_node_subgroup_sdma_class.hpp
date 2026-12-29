@@ -48,6 +48,7 @@ class IntraNodeSubGroupAllgatherSdma {
  private:
   int myPe_;
   int npes_;
+  uint64_t session_ = shmem::ShmemSessionId();  // frees only in this session
 
   // Arithmetic sub-group over global PEs {peBase_ + k*peStride_ : k in
   // [0,groupSize_)}; this PE is at groupPos_. Flat whole-world gather is the
@@ -177,11 +178,12 @@ class IntraNodeSubGroupAllgatherSdma {
   ~IntraNodeSubGroupAllgatherSdma() {
     // TEARDOWN-ORDERING GUARD: Python GC may destroy this handle AFTER
     // shmem_finalize(); once finalized every ShmemFree asserts -> SIGABRT. Skipping
-    // the free is safe (heap already reclaimed; at worst a benign leak on exit).
+    // the free is safe (heap already reclaimed; at worst a benign leak on exit). A
+    // later session may have reused the addresses, so it must not free them either.
     if (copy_ev_) (void)hipEventDestroy(copy_ev_);
     if (gather_ev_) (void)hipEventDestroy(gather_ev_);
     if (copy_stream_) (void)hipStreamDestroy(copy_stream_);
-    if (!shmem::ShmemIsInitialized()) return;
+    if (!shmem::ShmemSessionLive(session_)) return;
     if (out_) shmem::ShmemFree(out_);
     if (flags_) shmem::ShmemFree(flags_);
   }

@@ -17,7 +17,7 @@ examples/cco/
 | `python/03_flydsl_put` | py | FlyDSL GDA put + signal/wait |
 | `python/04_flydsl_lsa_put` | py | FlyDSL LSA: direct peer-pointer store in the kernel |
 | `python/05_flydsl_lsa_allreduce` | py | FlyDSL LSA custom all-reduce (peer pointers + device signal barrier) |
-| `python/06_flydsl_gda_modes` | py | FlyDSL GDA template matrix: (thread_mode, coop) × signal, plus DEFERRED / CALLER_ORDERED handles with flush_async + wait |
+| `python/06_flydsl_gda_modes` | py | FlyDSL GDA template matrix: (thread_mode, coop) × signal (inc / add / window add), DEFERRED / CALLER_ORDERED handles with flush_async + wait, then narrow `put_value`, counters and team queries |
 | `python/07_flydsl_sdma` | py | FlyDSL SDMA put/get over the copy engine |
 | `python/08_torch_symm_import` | py | import a `torch.symm_mem` tensor into the flat LSA space, no copy |
 | `python/09_torch_symm_lsa_all2all` | py | mori's own torch symm-mem backend + Triton `lsa_ptr` all-to-all |
@@ -53,12 +53,12 @@ Then install the two extra runtime deps the examples need (not pulled in by
 `pip install .`):
 
 ```bash
-pip install mpi4py "flydsl==0.4.0"
+pip install mpi4py "flydsl==0.5.5"
 ```
 
 - `mpi4py` — every example bootstraps the cco `UniqueId` over MPI.
-- `flydsl` — required by the Python **FlyDSL** examples (03–08). 0.4.0 is what CI
-  and aiter use; 0.2.x and 0.3.x work too. (Also available as the optional extra
+- `flydsl` — required by the Python **FlyDSL** examples (03–08). 0.5.5 is what CI
+  and aiter use; 0.2.x through 0.4.x work too. (Also available as the optional extra
   `pip install amd_mori[flydsl]`.) Not needed for `01`, `02`, `09`, or the C++
   examples.
 

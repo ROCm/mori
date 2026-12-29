@@ -41,6 +41,8 @@
 //   initialization of any `static const` wrapper must happen on a normal
 //   thread, not inside a signal handler.
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -134,6 +136,15 @@ inline std::chrono::microseconds GetEnvMicroseconds(const char* name, std::chron
   return std::chrono::microseconds(v);
 }
 
+// UMBP_RESOLVE_BUSY_TIMEOUT_MS: how long a reader keeps asking for keys a
+// medium reports busy (an SSD read waiting for staging pages).  30 s unless
+// set to 1..300000 ms.  Read per use, on paths taken only under pressure.
+inline std::chrono::milliseconds ResolveBusyRetryTimeout() {
+  return std::min(GetEnvMilliseconds("UMBP_RESOLVE_BUSY_TIMEOUT_MS",
+                                     std::chrono::milliseconds(30000), /*min_allowed=*/1),
+                  std::chrono::milliseconds(300000));
+}
+
 inline uint32_t GetEnvUint32(const char* name, uint32_t def, uint32_t min_allowed = 0) {
   const int64_t v = env_time_detail::ResolveEnvInt(name, static_cast<int64_t>(def),
                                                    static_cast<int64_t>(min_allowed));
@@ -178,6 +189,26 @@ inline std::string GetEnvEnum(const char* name, const char* def,
     if (value == candidate) return value;
   }
   env_time_detail::WarnOnce(name, "unknown value", raw);
+  return def;
+}
+
+// Resolve a boolean env var.
+//   - Unset / empty -> return `def` silently.
+//   - 1/true/yes/on or 0/false/no/off, case-insensitive, surrounding
+//     whitespace ignored -> that value.
+//   - Anything else -> return `def` and WARN once per name.
+inline bool GetEnvBool(const char* name, bool def) {
+  const char* raw = std::getenv(name);
+  if (raw == nullptr || *raw == '\0') return def;
+  std::string value(raw);
+  const char* ws = " \t\n\r\f\v";
+  const size_t begin = value.find_first_not_of(ws);
+  if (begin == std::string::npos) return def;
+  value = value.substr(begin, value.find_last_not_of(ws) - begin + 1);
+  for (char& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (value == "1" || value == "true" || value == "yes" || value == "on") return true;
+  if (value == "0" || value == "false" || value == "no" || value == "off") return false;
+  env_time_detail::WarnOnce(name, "not a boolean (1/0, true/false, yes/no, on/off)", raw);
   return def;
 }
 

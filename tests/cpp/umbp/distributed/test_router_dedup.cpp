@@ -57,11 +57,7 @@ ClientRegistration MakeRegistration(const std::string& node_id, const std::strin
   return reg;
 }
 
-// Register `node_id` ALIVE and apply one ADD event for `key` so it has a block
-// location in the store. Under the merged store a location can only be created
-// through an ApplyHeartbeat from a registered (alive) node — locations no
-// longer exist independently of a client record the way the old
-// GlobalBlockIndex allowed.
+// Register the node before adding a location through its heartbeat.
 void RegisterWithKey(InMemoryMasterMetadataStore& store, const std::string& node_id,
                      const std::string& key, std::chrono::system_clock::time_point now) {
   ASSERT_TRUE(store.RegisterClient(MakeRegistration(node_id, node_id + ":1", node_id + ":peer"),
@@ -74,7 +70,6 @@ void RegisterWithKey(InMemoryMasterMetadataStore& store, const std::string& node
 
 }  // namespace
 
-// Indexed keys are marked already_exists; unknown keys still routed.
 TEST(RouterDedup, BatchRoutePutMarksAlreadyExistsForIndexedKey) {
   const auto now = std::chrono::system_clock::now();
   InMemoryMasterMetadataStore store;
@@ -98,12 +93,7 @@ TEST(RouterDedup, BatchRoutePutMarksAlreadyExistsForIndexedKey) {
   EXPECT_EQ(results[1]->node_id, "node-a");
 }
 
-// already_exists wins over an unroutable Put: an existing key is marked
-// kAlreadyExists even when no node can accept the write.  In the old design
-// "no node" meant an empty registry while a foreign node owned the key; under
-// the merged store a location can't outlive its alive owner, so the
-// unroutable condition is expressed by excluding the only candidate node.  The
-// property under test is unchanged: dedup wins over node selection.
+// Exclude the sole owner so a dedup hit can succeed even when no write can be routed.
 TEST(RouterDedup, BatchRoutePutAlreadyExistsBypassesUnroutablePut) {
   const auto now = std::chrono::system_clock::now();
   InMemoryMasterMetadataStore store;
@@ -123,9 +113,6 @@ TEST(RouterDedup, BatchRoutePutAlreadyExistsBypassesUnroutablePut) {
   EXPECT_FALSE(results[1].has_value());  // distinct from kAlreadyExists
 }
 
-// Single-key RoutePut delegates to the batch path, so master-side dedup applies:
-// an indexed key returns kAlreadyExists while an unknown key still routes.  This
-// locks in the delegation; without it RoutePut would silently skip dedup.
 TEST(RouterDedup, RoutePutMarksAlreadyExistsForIndexedKey) {
   const auto now = std::chrono::system_clock::now();
   InMemoryMasterMetadataStore store;
@@ -146,16 +133,12 @@ TEST(RouterDedup, RoutePutMarksAlreadyExistsForIndexedKey) {
   EXPECT_EQ(routed->node_id, "node-a");
 }
 
-// Dedup hits never enter the planner, so they consume no projected capacity.
-// node-a fits exactly one 6GB block on DRAM.  key-X is an indexed dedup hit
-// sized 6GB; if dedup had deducted capacity, node-a would have 0 left and the
-// new key-Y could not route.  Since dedup does not deduct, key-Y still routes.
+// The one advertised slot must remain available for key-Y after the hit on key-X.
 TEST(RouterDedup, BatchRoutePutDedupDoesNotConsumeCapacity) {
   const auto now = std::chrono::system_clock::now();
   InMemoryMasterMetadataStore store;
   Router router(store);
 
-  // node-a holds exactly one 6GB slot on DRAM, already occupied by key-X.
   std::map<TierType, TierCapacity> caps;
   caps[TierType::DRAM] = {6 * kGB, 6 * kGB};
   ClientRegistration reg = MakeRegistration("node-a", "node-a:1", "node-a:peer");
@@ -182,8 +165,6 @@ TEST(RouterDedup, BatchRoutePutDedupDoesNotConsumeCapacity) {
   EXPECT_EQ(results[1]->tier, TierType::DRAM);
 }
 
-// Projected capacity is batch-local: BatchRoutePut must not write the
-// deductions back to the store's real client capacity.
 TEST(RouterDedup, BatchRoutePutDoesNotWriteBackProjectedCapacity) {
   const auto now = std::chrono::system_clock::now();
   InMemoryMasterMetadataStore store;

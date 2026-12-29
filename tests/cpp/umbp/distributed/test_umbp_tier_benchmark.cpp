@@ -19,7 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 
 #include <gtest/gtest.h>
@@ -98,11 +97,6 @@ bool WaitForAdvertisedDram(MasterServer* master, const std::string& node_id,
   return false;
 }
 
-bool WaitForAdvertisedDramTotal(MasterServer* master, const std::string& node_id,
-                                uint64_t expected) {
-  return WaitForAdvertisedDram(master, node_id, expected);
-}
-
 class VectorSource final : public bench::WorkloadSource {
  public:
   explicit VectorSource(std::vector<Event> events, uint64_t seed)
@@ -156,10 +150,6 @@ std::vector<Event> MakeReplay() {
   return events;
 }
 
-// Every case here needs the same thing before it can say anything about
-// placement: one in-process master on an ephemeral port, and PoolClients that
-// really register with it. Only the routing affinity, the capacity contract, and
-// the backend shapes differ, so those are the parameters.
 class InProcessClusterTest : public ::testing::Test {
  protected:
   using Affinity = ConfigurableRoutePutStrategy::NodeAffinity;
@@ -412,9 +402,7 @@ TEST_F(TinyWeightedPoolTest, FallsBackThenFailsWithoutLeakingSlots) {
   EXPECT_EQ(fallback->Capacity().available_bytes, kTinyCapacity);
 }
 
-// Two DRAM backends of very different sizes: the aggregate is three times the
-// largest single allocation the pool can serve, which is exactly where a master
-// that only understands totals overcommits the node.
+// A pooled capacity of 16 pages exceeds the largest single backend of 12 pages.
 class UnequalDramWeightedPoolTest : public InProcessClusterTest {
  protected:
   static constexpr size_t kPrimaryPages = 4;

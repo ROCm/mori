@@ -20,15 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// PoolClientConfig::local_first — resolve on this node's own media before
-// asking the master, and skip the master entirely when the whole batch is here.
-//
-// The claim under test is not "fewer RPCs" but "NO RPC", so the assertions do
-// not count calls: they STOP THE MASTER and then read.  A read that still
-// succeeds against a dead master provably never needed it, which is exactly the
-// single-node case the flag exists for.  The `local_first=false` twin is what
-// keeps that honest -- it must fail on the same data, or the test is passing
-// for some reason other than the flag.
+// Stop the master before local reads and verify the same reads fail with local_first disabled.
 
 #include <gtest/gtest.h>
 #include <unistd.h>

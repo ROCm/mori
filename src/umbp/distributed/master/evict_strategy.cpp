@@ -35,9 +35,7 @@ std::unordered_map<std::string, std::vector<EvictionVictim>> LruMasterEvictStrat
               return a.last_accessed_at < b.last_accessed_at;
             });
 
-  // Walk oldest-first, taking a candidate while its (node, tier) has budget
-  // left.  Group by node so each peer gets a single EvictKey.  The victim keeps
-  // the tier it was charged to: that is the medium the peer must free.
+  // Keep the victim's tier so the peer frees the copy charged to this budget.
   std::unordered_map<std::string, std::vector<EvictionVictim>> per_node_victims;
   for (const auto& c : candidates) {
     auto& tier_budget = bytes_to_free[c.location.node_id];

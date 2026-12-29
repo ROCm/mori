@@ -378,7 +378,6 @@ void test_uneven_shards_place_by_free_space() {
     assert(tier.Write(key, payload.data(), payload.size()));
     ++per_shard[tier.ShardOf(key)];
   }
-  // The 32MB drive must have absorbed strictly more than the 8MB one.
   assert(per_shard[1] > per_shard[0]);
   std::cout << "PASSED" << std::endl;
 }

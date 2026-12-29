@@ -187,6 +187,7 @@ EpCfg MakeEpCfg(const std::string& arch, const EpRequest& req, EpKernelKind kind
     c.ll128Dedup = true;
   }
   c.combineBf16Push = !isDispatch && req.combineBf16Push && !c.ll128 && !c.ll128CombineOnly;
+  c.combineExitBarrier = !isDispatch && req.combineExitBarrier && !EpIsWideEp(c);
   if (c.combineBf16Push && c.dtype != EpDType::Bf16) {
     throw std::runtime_error(
         "mori v2 ep: combineBf16Push sums bf16 rows, so it needs a bf16 combine");

@@ -20,13 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// What the periodic INFO summary says, tested without a pool.
-//
-// The summary replaced per-key DEBUG lines, so the thing worth pinning down is
-// not that it prints, but that a reader can tell the same things from it that
-// the DEBUG lines told them: that work happened, how much, and -- the part a
-// counter makes easy and a log line never did -- that a window in which nothing
-// happened is itself reported.
+// An idle window must still appear in the activity summary so a stalled node stays visible.
 
 #include <gtest/gtest.h>
 

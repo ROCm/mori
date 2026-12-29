@@ -20,10 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// What each cache_remote_range_fetches mode leaves on the reading node after a remote
-// ranged read, for both read shapes: a read whose ranges tile the object in
-// order (vLLM's), and one that takes part of it (sglang's layer-wise reader).
-//
 // Its own binary rather than more cases in test_pool_client_ranges: every case
 // here stands up extra RDMA clients, and that suite already opens about as many
 // RDMA device contexts as one process is given on some NICs.

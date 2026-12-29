@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #pragma once
 
 #include <cstdint>
@@ -40,9 +37,6 @@ enum class PoolOffloadTrigger {
   kWatermark,
 };
 
-// Mirrors PoolOffloadTrigger so a tier states when to promote the same way it
-// states when to offload, and a new rule is a new enumerator rather than
-// another boolean beside the last one.
 enum class PoolPromoteTrigger {
   kNever,
   kOnRead,
@@ -73,12 +67,19 @@ struct LogicalTierBackendConfig {
   uint64_t min_object_bytes = 0;
 };
 
+// A tier band that the policy does not set.
+inline constexpr double kDefaultTierHighWatermark = 0.9;
+inline constexpr double kDefaultTierLowWatermark = 0.7;
+
 struct LogicalTierConfig {
   std::vector<LogicalTierBackendConfig> members;
   std::vector<std::string> offload_to;
   PoolOffloadTrigger trigger = PoolOffloadTrigger::kOnEvict;
-  double high_watermark = 0.9;
-  double low_watermark = 0.7;
+  // Unset: kDefaultTierHighWatermark / kDefaultTierLowWatermark.  If the
+  // policy sets neither, an SSD member evicts at its own band
+  // (UMBPSsdConfig::EffectiveWatermarks), which follows its layout.
+  std::optional<double> high_watermark;
+  std::optional<double> low_watermark;
   std::string name;
   bool entry = false;
   PoolPromoteTrigger promote_trigger = PoolPromoteTrigger::kNever;
@@ -107,11 +108,7 @@ struct LogicalTierIndex {
   bool entry_flagged = false;
 };
 
-// The single statement of what makes a tier list well formed, shared by the
-// JSON front end, ApplyBackendPolicy, and LogicalTierGraph::Compile so a rule
-// is written once and every entry point holds configs to the same bar. Returns
-// an empty string and fills the index when the list is well formed, otherwise
-// the reason it is not and an index no caller may read.
+// The index is valid only when the returned error string is empty.
 std::string IndexLogicalTiers(const std::vector<LogicalTierConfig>& tiers, LogicalTierIndex* index);
 
 struct BackendPolicyLoadResult {

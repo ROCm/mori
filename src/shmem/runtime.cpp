@@ -113,15 +113,16 @@ void CopyGpuStatesToDevice(ShmemStates* states) {
                    gpuStates->rank, gpuStates->worldSize);
 }
 
-void FinalizeRuntime(ShmemStates* states) {
+void FinalizeRuntime(ShmemStates* states) { states->gpuStates = {}; }
+
+// The caller loads the module before init, so a failed init keeps it for the retry.
+void UnloadShmemModule(ShmemStates* states) {
   ModuleStates& ms = states->moduleStates;
-  if (ms.module != nullptr) {
-    (void)hipModuleUnload(ms.module);
-    ms.module = nullptr;
-    ms.gpuStatesPtr = nullptr;
-    ms.barrierFunc = nullptr;
-  }
-  states->gpuStates = {};
+  if (ms.module == nullptr) return;
+  (void)hipModuleUnload(ms.module);
+  ms.module = nullptr;
+  ms.gpuStatesPtr = nullptr;
+  ms.barrierFunc = nullptr;
 }
 
 /* ---------------------------------------------------------------------------------------------- */

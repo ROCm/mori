@@ -107,8 +107,6 @@ TEST(RangeMapTest, RangeSpansEveryPage) {
   }
 }
 
-// tier_offset is an offset into the BUFFER, so a slot that does not start at
-// page 0 must be reported relative to the buffer, not to the object.
 TEST(RangeMapTest, TierOffsetIsBufferRelative) {
   bool ok = false;
   const auto frags = Collect(PageRun(2, /*first_page=*/7), kPage, 2 * kPage, 64, 128, &ok);
@@ -117,8 +115,6 @@ TEST(RangeMapTest, TierOffsetIsBufferRelative) {
   EXPECT_EQ(frags[0], (Fragment{0, 7 * kPage + 64, 128, 0}));
 }
 
-// The last page of an object is short whenever the object is not a page
-// multiple, and the range must be clamped to the part the object owns.
 TEST(RangeMapTest, ShortLastPageIsClamped) {
   constexpr uint64_t kStored = kPage + 1000;
   bool ok = false;
@@ -189,7 +185,6 @@ TEST(RangeMapTest, EmptyPagesOrZeroPageSizeIsRejected) {
   EXPECT_FALSE(ok);
 }
 
-// The walk stops at the first refusal instead of running the range to its end.
 TEST(RangeMapTest, EmitRefusalAbortsTheWalk) {
   size_t calls = 0;
   const bool ok = ForEachRangePageFragment(PageRun(4), kPage, 4 * kPage, 0, 4 * kPage,

@@ -25,15 +25,20 @@
 // HSA_SDMA_LINEAR_B2B once, when it initialises, so main() sets both variables
 // before anything touches HIP.  Needs a GPU and ROCr's batch copy; skips without.
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "src/io/fabric/hsa_agents.hpp"
 #include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
 
@@ -42,7 +47,8 @@ namespace {
 
 constexpr size_t kFragment = 8448;         // an indexer row of the KV pool
 constexpr size_t kStride = 2 * kFragment;  // gaps keep neighbouring fragments apart
-constexpr int kFragments = 3000;           // three ops: 1024 + 1024 + 952
+// Two ops: 4096 + 904.
+constexpr int kFragments = 5000;
 
 // Why these tests cannot run here, or null.
 const char* Unavailable(int devices_needed = 1) {
@@ -233,6 +239,17 @@ TEST(HsaBatchCopy, OneLargeFragmentAcrossHostAndTwoGpus) {
   (void)hipFree(b);
 }
 
+// The ROCr mode follows the GPU: back-to-back on gfx9, fan-out on gfx1250.  Ops are 4096
+// entries on both.
+TEST(HsaBatchCopy, B2bModeFollowsTheGpu) {
+  SKIP_UNLESS_READY()
+  hipDeviceProp_t properties{};
+  ASSERT_EQ(hipGetDeviceProperties(&properties, 0), hipSuccess);
+  const bool gfx125 = std::string(properties.gcnArchName).find("gfx125") != std::string::npos;
+  EXPECT_STREQ(HsaSdmaLinearB2bValue(), gfx125 ? "0" : "1") << properties.gcnArchName;
+  EXPECT_EQ(HsaBatchCopyEntriesPerOp(), size_t{4096});
+}
+
 TEST(HsaBatchCopy, UnknownDeviceIsNotTaken) {
   SKIP_UNLESS_READY()
   char byte = 0;
@@ -240,6 +257,64 @@ TEST(HsaBatchCopy, UnknownDeviceIsNotTaken) {
   std::string error;
   EXPECT_EQ(HsaBatchCopy(-1, 9999, &fragment, 1, &error), HsaCopyStatus::kNotTaken);
   EXPECT_FALSE(error.empty());
+}
+
+// Several batches in one call: host to every GPU (up to four), with a batch to
+// an unknown device among them.  Each batch gets its own answer, and the bad one
+// does not stop the others.
+TEST(HsaBatchCopy, ManyBatchesToSeveralGpusEachLandOrAnswer) {
+  SKIP_UNLESS_READY(2)
+  int devices = 0;
+  ASSERT_EQ(hipGetDeviceCount(&devices), hipSuccess);
+  const int gpus = std::min(devices, 4);
+  const size_t span = kStride * kFragments;
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  ASSERT_TRUE(host.Register());
+  char* const host_gpu = host.GpuAddress();
+  ASSERT_NE(host_gpu, nullptr);
+  FillPattern(host.data(), span, 8);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  std::vector<void*> device(gpus, nullptr);
+  std::vector<std::vector<HsaCopyFragment>> fragments(gpus);
+  for (int g = 0; g < gpus; ++g) {
+    ASSERT_EQ(hipSetDevice(g), hipSuccess);
+    ASSERT_EQ(hipMalloc(&device[g], span), hipSuccess);
+    ASSERT_EQ(hipMemset(device[g], 0, span), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
+    fragments[g] = Fragments(host_gpu, static_cast<char*>(device[g]));
+  }
+  char byte = 0;
+  HsaCopyFragment stray{&byte, &byte, 1};
+
+  // GPU 0, the unknown device, then the other GPUs.
+  std::vector<HsaCopyBatch> batches;
+  auto add = [&batches](int dst, const HsaCopyFragment* first, size_t count) {
+    HsaCopyBatch& batch = batches.emplace_back();
+    batch.src_device = -1;
+    batch.dst_device = dst;
+    batch.fragments = first;
+    batch.count = count;
+  };
+  add(0, fragments[0].data(), fragments[0].size());
+  add(9999, &stray, 1);
+  for (int g = 1; g < gpus; ++g) add(g, fragments[g].data(), fragments[g].size());
+
+  const uint64_t before = HsaBatchCopyCount();
+  HsaBatchCopyMany(batches.data(), batches.size());
+  EXPECT_EQ(HsaBatchCopyCount(), before + gpus);
+  EXPECT_EQ(batches[1].status, HsaCopyStatus::kNotTaken);
+  EXPECT_FALSE(batches[1].error.empty());
+  std::vector<char> on_device(span);
+  for (int g = 0; g < gpus; ++g) {
+    const HsaCopyBatch& batch = batches[g == 0 ? 0 : g + 1];
+    ASSERT_EQ(batch.status, HsaCopyStatus::kDone) << "GPU " << g << ": " << batch.error;
+    EXPECT_GT(batch.seconds, 0.0);
+    ASSERT_EQ(hipMemcpy(on_device.data(), device[g], span, hipMemcpyDeviceToHost), hipSuccess);
+    ExpectFragments(on_device.data(), original.data(), 0, ("GPU " + std::to_string(g)).c_str());
+  }
+  for (void* d : device) (void)hipFree(d);
 }
 
 // Puts UMBP_HBM_COPY_HSA back as it was.
@@ -272,6 +347,16 @@ TEST(HsaBatchCopy, SizeRuleIsAFloorOfEightKiBAndNoCap) {
   EXPECT_TRUE(HsaShapeEligible(2, 2 * kHsaMinMeanFragmentBytes));
   EXPECT_TRUE(HsaShapeEligible(793, 793 * 8448));  // an indexer row of the KV pool
   EXPECT_TRUE(HsaShapeEligible(72, 72 * 786432));  // over the gather kernel's 128 KiB cap
+}
+
+// Asked of ROCr itself: when RocrHasBatchCopy() is wrong, the other tests only skip.
+TEST(HsaBatchCopy, RocrHasBatchCopyAgreesWithRocr) {
+#ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
+  EXPECT_EQ(mori::io::fabric::RocrHasBatchCopy(),
+            ::dlsym(RTLD_DEFAULT, "hsa_amd_memory_async_batch_copy") != nullptr);
+#else
+  EXPECT_FALSE(mori::io::fabric::RocrHasBatchCopy());
+#endif
 }
 
 // The standalone server decides by this test whether to put
@@ -541,12 +626,12 @@ TEST(HbmCopyEngineHsa, FragmentsAboveTheGatherCapTakeTheBatchCopy) {
 
 // A Submit has one plan for each pair of buffers it touches, a load from several
 // pool regions for one.  The plans of one (source, destination) pair of devices
-// are one batch, so the counter moves once for all of them.  1200 fragments are
-// more than the 1024 an op carries.
+// are one batch, so the counter moves once for all of them.  4400 fragments are
+// more than the 4096 an op carries.
 TEST(HbmCopyEngineHsa, PlansOfOnePairShareOneBatchCopy) {
   SKIP_UNLESS_READY()
   constexpr int kPlans = 4;
-  constexpr int kPerPlan = 300;
+  constexpr int kPerPlan = 1100;
   const size_t span = kStride * kPerPlan;
   HostBuffer host(span);
   ASSERT_NE(host.data(), nullptr);
@@ -640,6 +725,56 @@ TEST(HbmCopyEngineHsa, PlansOfDifferentPairsAreSeparateBatches) {
   EXPECT_EQ(batches, 2u) << "host to GPU and GPU to host are two pairs of devices";
 }
 
+// A block spread over several GPUs: host to GPU 0..n-1 (up to four) in one
+// Submit is one batch per GPU, and every GPU gets its own slice.
+TEST(HbmCopyEngineHsa, PlansToSeveralGpusAreOneBatchEach) {
+  SKIP_UNLESS_READY(2)
+  int devices = 0;
+  ASSERT_EQ(hipGetDeviceCount(&devices), hipSuccess);
+  const int gpus = std::min(devices, 4);
+  constexpr int kPerPlan = 300;
+  const size_t span = kStride * kPerPlan;
+  HostBuffer host(span * gpus);
+  ASSERT_NE(host.data(), nullptr);
+  FillPattern(host.data(), span * gpus, 9);
+  const std::vector<char> original(host.data(), host.data() + span * gpus);
+
+  HbmCopyEngine engine;
+  engine.AddHostGatherRegion(host.data(), span * gpus);
+  const auto host_ref = TransferRef::HostBytes(host.data(), span * gpus);
+  std::vector<void*> device(gpus, nullptr);
+  std::vector<TransferItem> items;
+  for (int g = 0; g < gpus; ++g) {
+    ASSERT_EQ(hipSetDevice(g), hipSuccess);
+    ASSERT_EQ(hipMalloc(&device[g], span), hipSuccess);
+    ASSERT_EQ(hipMemset(device[g], 0, span), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
+    const auto gpu_ref =
+        TransferRef::HostBytes(device[g], span, mori::io::MemoryLocationType::GPU, g);
+    for (int i = 0; i < kPerPlan; ++i) {
+      TransferItem item = Item(host_ref, gpu_ref, i * kStride, g * kPerPlan + i);
+      item.src_offset = g * span + i * kStride;  // GPU g gets slice g of the host buffer
+      items.push_back(item);
+    }
+  }
+  auto planned = engine.Plan(items);
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  ASSERT_EQ(planned.plans.size(), static_cast<size_t>(gpus));
+
+  const uint64_t before = HsaBatchCopyCount();
+  SubmitAll(engine, std::move(planned.plans));
+  const uint64_t batches = HsaBatchCopyCount() - before;
+  std::vector<char> on_device(span);
+  for (int g = 0; g < gpus; ++g) {
+    ASSERT_EQ(hipMemcpy(on_device.data(), device[g], span, hipMemcpyDeviceToHost), hipSuccess);
+    ExpectFragments(on_device.data(), original.data() + g * span, 0,
+                    ("GPU " + std::to_string(g)).c_str(), kPerPlan);
+    (void)hipFree(device[g]);
+  }
+  if (batches == 0) GTEST_SKIP() << "host region not registered on these devices";
+  EXPECT_EQ(batches, static_cast<uint64_t>(gpus)) << "one batch per destination GPU";
+}
+
 // The same between two GPUs: two plans, one batch.
 TEST(HbmCopyEngineHsa, GpuToGpuPlansShareOneBatchCopy) {
   SKIP_UNLESS_READY(2)
@@ -693,7 +828,7 @@ TEST(HbmCopyEngineHsa, GpuToGpuPlansShareOneBatchCopy) {
 
 int main(int argc, char** argv) {
   ::setenv("UMBP_HBM_COPY_HSA", "1", 1);
-  ::setenv("HSA_SDMA_LINEAR_B2B", "1", 1);
+  ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), 1);
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

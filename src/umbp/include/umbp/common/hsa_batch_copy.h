@@ -44,13 +44,14 @@ enum class HsaCopyStatus {
 // fragments of one batch go to the engine back to back instead of one runtime
 // submission each.  Host <-> GPU, or GPU -> GPU between two devices.
 //
-// Off unless UMBP_HBM_COPY_HSA is set, and it also needs ROCr's linear
-// back-to-back mode, HSA_SDMA_LINEAR_B2B=1.  ROCr reads that once, when it
-// initialises, so it has to be in the environment before the process makes its
-// first HIP call; setting it later changes nothing.  Without it a batch is
-// slower than a hipMemcpy per fragment, so a process that did not set it never
-// enables this path.  The check can only see the variable, not whether ROCr
-// already read it.
+// Off unless UMBP_HBM_COPY_HSA is set, and it also needs the ROCr mode that
+// HsaSdmaLinearB2bValue() names in HSA_SDMA_LINEAR_B2B: back-to-back, 1, on gfx9;
+// 0, which fans the fragments out over the engines, on gfx1250.  ROCr reads it
+// once, when it initialises, so it has to be in the environment before the
+// process makes its first HIP call; setting it later changes nothing.  Without it
+// a batch is slower than a hipMemcpy per fragment, so a process that did not set
+// it never enables this path (on gfx1250 1 is also taken, slower).  The check can
+// only see the variable, not whether ROCr already read it.
 //
 // A host side must be page-locked (hipHostRegister) and given as the GPU's own
 // address of it (hipHostGetDevicePointer), as for the gather kernel.  That is
@@ -60,6 +61,10 @@ enum class HsaCopyStatus {
 // The copy has the gather kernel's ordering contract: it does not wait for work
 // in any stream, and the caller makes the source ready beforehand.
 bool HsaBatchCopyEnabled();
+// Runtime availability independent of the HbmCopyEngine policy switch. L1 has
+// its own opt-in so enabling peer batches need not change DRAM transfers.
+bool HsaBatchCopyAvailable();
+bool L1HsaBatchCopyRequested();
 
 // Whether UMBP_HBM_COPY_HSA asks for the batch copy: set, and not "", "0", "off"
 // or "false".  False when the installed ROCr headers have no batch copy.  Reads
@@ -67,6 +72,18 @@ bool HsaBatchCopyEnabled();
 // HIP call, to decide whether to put HSA_SDMA_LINEAR_B2B in the environment.
 // HsaBatchCopyEnabled() uses the same test.
 bool HsaBatchCopyRequested();
+
+// What HSA_SDMA_LINEAR_B2B should be for the GPUs of this host: "1", ROCr's
+// back-to-back mode, and "0" when every GPU is a gfx1250, where fanning
+// the fragments out over the SDMA engines is about twice as fast for fragments of 2 to
+// 8 KiB (2048 B x 6000: 273 us against 575 us; 8448 B x 8000: 356 against 770) and 1.9
+// times at 42 KiB (1600 fragments: 92 us against 173).
+// Reads KFD's topology and nothing else, so a program can call it before its
+// first HIP call, to put the value in the environment.
+const char* HsaSdmaLinearB2bValue();
+
+// Fragments in one op of the batch copy: 4096.  Exposed for tests.
+size_t HsaBatchCopyEntriesPerOp();
 
 // Which plans the batch copy is worth using for.  The copy engine pays a fixed
 // cost per fragment, about 150 ns to the GPU and 100 ns from it, whatever the
@@ -96,6 +113,27 @@ bool HsaBatchCopyAnyShape();
 // device ordinals, or -1 for host memory.  Fragments must not overlap.
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
                            size_t count, std::string* error);
+
+// One batch of HsaBatchCopyMany: the fragments between one pair of devices, and
+// what became of them.
+struct HsaCopyBatch {
+  int src_device = -1;
+  int dst_device = -1;
+  const HsaCopyFragment* fragments = nullptr;
+  size_t count = 0;
+  // Out: what HsaBatchCopy would have returned for this batch alone, the reason
+  // when it is not kDone, and the time from the call's start until the batch was
+  // seen to have landed.
+  HsaCopyStatus status = HsaCopyStatus::kNotTaken;
+  std::string error;
+  double seconds = 0;
+};
+
+// Several batches in one call.  Every batch is posted before any is waited for,
+// so batches that run on different GPUs' copy engines (host to GPU 0, 1, 2 and 3,
+// say) run at the same time instead of one after another.  Blocks until every
+// batch has landed or failed.  The batches must not overlap each other.
+void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count);
 
 // Batches completed so far; for tests.
 uint64_t HsaBatchCopyCount();

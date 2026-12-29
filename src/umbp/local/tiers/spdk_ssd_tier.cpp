@@ -25,7 +25,6 @@
 // Metadata management follows mooncake-store's OffsetAllocatorStorageBackend:
 //   - Sharded map with shared_mutex for concurrent reads
 //   - RefCounted allocation handles for safe concurrent access
-//   - Auto LRU eviction on allocation failure
 
 #include "umbp/local/tiers/spdk_ssd_tier.h"
 
@@ -46,9 +45,6 @@
 namespace mori {
 namespace umbp {
 
-// ---------------------------------------------------------------------------
-// Construction / destruction
-// ---------------------------------------------------------------------------
 SpdkSsdTier::DmaPool::~DmaPool() {
   if (!bufs || count <= 0) return;
   auto& env = ::umbp::SpdkEnv::Instance();
@@ -169,9 +165,6 @@ void SpdkSsdTier::RecordMiss(uint64_t count) {
   miss_count_.fetch_add(count, std::memory_order_relaxed);
 }
 
-// ---------------------------------------------------------------------------
-// Single-key wrappers
-// ---------------------------------------------------------------------------
 bool SpdkSsdTier::Write(const std::string& key, const void* data, size_t size) {
   std::vector<std::string> keys = {key};
   std::vector<const void*> ptrs = {data};
@@ -188,9 +181,6 @@ bool SpdkSsdTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t 
   return !results.empty() && results[0];
 }
 
-// ---------------------------------------------------------------------------
-// Exists / Evict / Capacity / Clear / LRU — sharded
-// ---------------------------------------------------------------------------
 bool SpdkSsdTier::Exists(const std::string& key) const {
   auto& shard = shards_[ShardForKey(key)];
   std::shared_lock<std::shared_mutex> slk(shard.mutex);
@@ -242,15 +232,8 @@ std::vector<std::string> SpdkSsdTier::GetLRUCandidates(size_t max_candidates) co
   return result;
 }
 
-// ===========================================================================
-// PrepareWriteAlloc — common Phase 1 for all BatchWrite* variants.
-//
-// 1) Checks existing keys (shard shared lock + LRU update)
-// 2) Batch allocates space for new keys
-//
-// A key that does not fit fails.  The tier never evicts on its own: its owner
-// (PeerSsdManager) tracks the keys and would keep listing ones it dropped.
-// ===========================================================================
+// An existing key only refreshes recency. Leave eviction to the owner so its index stays
+// consistent.
 std::vector<SpdkSsdTier::PendingWrite> SpdkSsdTier::PrepareWriteAlloc(
     const std::vector<std::string>& keys, const std::vector<size_t>& sizes,
     std::vector<bool>& results) {
@@ -312,11 +295,6 @@ std::vector<SpdkSsdTier::PendingWrite> SpdkSsdTier::PrepareWriteAlloc(
   return pending;
 }
 
-// ===========================================================================
-// CommitWriteEntries — common Phase 3 for all BatchWrite* variants.
-//
-// Inserts successfully-written entries into sharded map + LRU.
-// ===========================================================================
 void SpdkSsdTier::CommitWriteEntries(const std::vector<std::string>& keys,
                                      const std::vector<size_t>& sizes,
                                      std::vector<PendingWrite>& pending,
@@ -348,12 +326,7 @@ void SpdkSsdTier::CommitWriteEntries(const std::vector<std::string>& keys,
   }
 }
 
-// ===========================================================================
-// PrepareReadLookup — common Phase 1 for all BatchRead* variants.
-//
-// Looks up entries, copies AllocationPtr (keeps NVMe extent alive during DMA),
-// and updates LRU.
-// ===========================================================================
+// Retain each AllocationPtr through DMA so concurrent eviction cannot recycle the extent.
 std::vector<SpdkSsdTier::ReadInfo> SpdkSsdTier::PrepareReadLookup(
     const std::vector<std::string>& keys, const std::vector<size_t>& sizes,
     std::vector<bool>& results) {
@@ -383,13 +356,8 @@ std::vector<SpdkSsdTier::ReadInfo> SpdkSsdTier::PrepareReadLookup(
   return items;
 }
 
-// ===========================================================================
-// BatchWrite — deep-queue NVMe write pipeline
-//
-// Phase 1: PrepareWriteAlloc (check existing, allocate; no eviction)
-// Phase 2: memcpy + submit + drain pipeline on calling thread
-// Phase 3: CommitWriteEntries (update sharded map + LRU)
-// ===========================================================================
+// Large batches partition chunks and DMA buffers across workers, with the caller running the final
+// partition.
 std::vector<bool> SpdkSsdTier::BatchWrite(const std::vector<std::string>& keys,
                                           const std::vector<const void*>& data_ptrs,
                                           const std::vector<size_t>& sizes) {
@@ -404,7 +372,7 @@ std::vector<bool> SpdkSsdTier::BatchWrite(const std::vector<std::string>& keys,
   auto pending = PrepareWriteAlloc(keys, sizes, results);
   if (pending.empty()) return results;
 
-  // --- Phase 2: Chunked deep-queue I/O pipeline (no lock) ---
+  // Release metadata locks before I/O. The DMA pool mutex protects the shared buffers.
   const int pending_count = static_cast<int>(pending.size());
   const size_t chunk_sz = pool->buf_size;
 
@@ -516,7 +484,6 @@ std::vector<bool> SpdkSsdTier::BatchWrite(const std::vector<std::string>& keys,
     }
   }
 
-  // --- Phase 3: Update metadata ---
   std::vector<bool> item_ok(pending_count, true);
   for (int j = 0; j < chunk_count; ++j)
     if (!chunk_ok[j]) item_ok[chunks[j].item_idx] = false;
@@ -525,9 +492,6 @@ std::vector<bool> SpdkSsdTier::BatchWrite(const std::vector<std::string>& keys,
   return results;
 }
 
-// ===========================================================================
-// BatchWriteStreaming — byte-level streaming write from shared memory.
-// ===========================================================================
 std::vector<bool> SpdkSsdTier::BatchWriteStreaming(const std::vector<std::string>& keys,
                                                    const std::vector<const void*>& data_ptrs,
                                                    const std::vector<size_t>& sizes,
@@ -674,7 +638,6 @@ std::vector<bool> SpdkSsdTier::BatchWriteStreaming(const std::vector<std::string
 
   if (dma_lk.owns_lock()) dma_lk.unlock();
 
-  // --- Phase 3: Update metadata ---
   std::vector<bool> item_ok(pending_count, true);
   for (int j = 0; j < chunk_count; ++j)
     if (!chunk_ok[j]) item_ok[chunks[j].item_idx] = false;
@@ -683,9 +646,6 @@ std::vector<bool> SpdkSsdTier::BatchWriteStreaming(const std::vector<std::string
   return results;
 }
 
-// ===========================================================================
-// BatchReadIntoPtr — deep-queue NVMe read pipeline
-// ===========================================================================
 std::vector<bool> SpdkSsdTier::BatchReadIntoPtr(const std::vector<std::string>& keys,
                                                 const std::vector<uintptr_t>& dst_ptrs,
                                                 const std::vector<size_t>& sizes) {
@@ -700,7 +660,7 @@ std::vector<bool> SpdkSsdTier::BatchReadIntoPtr(const std::vector<std::string>& 
   auto items = PrepareReadLookup(keys, sizes, results);
   if (items.empty()) return results;
 
-  // --- Phase 2: Chunked deep-queue I/O pipeline (no lock) ---
+  // Release metadata locks before I/O. The DMA pool mutex protects the shared buffers.
   const int item_count = static_cast<int>(items.size());
   const size_t chunk_sz = pool->buf_size;
 
@@ -813,7 +773,6 @@ std::vector<bool> SpdkSsdTier::BatchReadIntoPtr(const std::vector<std::string>& 
     }
   }
 
-  // Phase 3: mark results
   std::vector<bool> item_ok(item_count, true);
   for (int j = 0; j < chunk_count; ++j)
     if (!chunk_ok[j]) item_ok[chunks[j].item_idx] = false;
@@ -823,9 +782,6 @@ std::vector<bool> SpdkSsdTier::BatchReadIntoPtr(const std::vector<std::string>& 
   return results;
 }
 
-// ===========================================================================
-// BatchReadIntoPtrStreaming — DMA-ring read with per-item progress signaling
-// ===========================================================================
 std::vector<bool> SpdkSsdTier::BatchReadIntoPtrStreaming(
     const std::vector<std::string>& keys, const std::vector<uintptr_t>& dst_ptrs,
     const std::vector<size_t>& sizes, std::atomic<uint32_t>* items_done,

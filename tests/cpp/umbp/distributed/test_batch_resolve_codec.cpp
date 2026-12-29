@@ -258,9 +258,6 @@ TEST(BatchResolveCodec, MalformedTruncatedPagesRejected) {
   EXPECT_TRUE(decoded.keys.empty());
 }
 
-// The whole point of the optimization: with descriptors shared across many
-// keys, the SoA layout that dedupes them once per batch is dramatically smaller
-// than repeating a full descriptor set under every key.
 TEST(BatchResolveCodec, OptimizedWireIsSmallerThanPerKeyDescs) {
   const int kKeys = 1000;
   const int kPagesPerKey = 8;

@@ -42,6 +42,7 @@
 #include <thread>
 #include <utility>
 
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_gather.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
@@ -228,8 +229,7 @@ class RestoreScheduler {
         const auto status = hipEventQuery(worker.complete);
         if (status == hipErrorNotReady) continue;
         if (status != hipSuccess) {
-          (void)hipStreamSynchronize(worker.stream);
-          (void)hipGetLastError();
+          WaitForHipStreamDrain(worker.stream, worker.device, "striped restore completion");
         }
         Complete(worker, status == hipSuccess);
       }
@@ -249,9 +249,8 @@ class RestoreScheduler {
           MORI_UMBP_WARN(
               "[RestoreScheduler] restore chunk failed on device {}; draining before fallback",
               worker.device);
-          (void)hipSetDevice(worker.device);
-          if (worker.stream != nullptr) (void)hipStreamSynchronize(worker.stream);
-          (void)hipGetLastError();
+          if (worker.stream != nullptr)
+            WaitForHipStreamDrain(worker.stream, worker.device, "striped restore launch");
           Complete(worker, false);
         }
       }

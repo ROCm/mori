@@ -42,18 +42,8 @@ Location PickRandomReplica(const std::vector<Location>& locations) {
 
 Location PickLocalPreferringReplica(const std::vector<Location>& locations,
                                     const std::string& node_id) {
-  // No tier ranking: every medium is equivalent, so any replica is as good as
-  // any other and the choice is made on locality and load alone (backend-
-  // agnostic refactor Phase 4 — the HBM > DRAM > SSD order is deleted, not
-  // replaced).  Re-introducing a preference means advertising it from the
-  // backend, not hardcoding a tier list here.
-  //
-  // Requester-local preference: if the asking node itself holds a replica, serve
-  // it locally instead of a random peer. This is what makes cache_remote_fetches
-  // pay off — a node that re-cached a remotely-fetched block reads its own copy
-  // on the next Get (no RDMA), matching the local-first behavior of the
-  // pre-dual-scheme UMBPClient. Non-replica requesters still spread randomly.
-  // Empty node_id (unknown caller) falls through to random.
+  // Prefer the requester's cached copy to avoid another remote read, then fall back to a random
+  // replica.
   if (!node_id.empty()) {
     for (const auto& loc : locations) {
       if (loc.node_id == node_id) {

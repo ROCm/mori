@@ -130,6 +130,11 @@ IBVerbsDeviceContext::IBVerbsDeviceContext(RdmaDevice* rdma_device, ibv_pd* inPd
 IBVerbsDeviceContext::~IBVerbsDeviceContext() {
   std::lock_guard<std::mutex> lock(poolMu);
   for (auto& it : qpPool) ibv_destroy_qp(it.second);
+  // Of the QPs destroyed just above; DestroyRdmaEndpointNoThrow frees the others'.
+  for (auto& it : atomicIbufs) {
+    ibv_dereg_mr(it.second.second);
+    free(it.second.first);
+  }
   for (auto& it : cqPool) ibv_destroy_cq(it.second);
   for (auto* compCh : compChPool) {
     if (compCh) ibv_destroy_comp_channel(compCh);
@@ -276,6 +281,8 @@ RdmaEndpoint IBVerbsDeviceContext::CreateRdmaEndpoint(const RdmaEndpointConfig& 
     endpoint.atomicIbuf.lkey = ibufMr->lkey;
     endpoint.atomicIbuf.rkey = ibufMr->rkey;
     endpoint.atomicIbuf.nslots = ibufSlots;
+    std::lock_guard<std::mutex> lock(poolMu);
+    atomicIbufs[endpoint.handle.qpn] = {ibufAddr, ibufMr};
   }
 
   {
@@ -461,6 +468,12 @@ bool IBVerbsDeviceContext::DestroyRdmaEndpointNoThrow(const RdmaEndpoint& ep) no
       if (ret == 0) {
         qpPool.erase(qpIt);
         FreeProxyRecvBufferLocked(ep.handle.qpn);  // nothing can land in it any more
+        auto ibufIt = atomicIbufs.find(ep.handle.qpn);
+        if (ibufIt != atomicIbufs.end()) {
+          ibv_dereg_mr(ibufIt->second.second);
+          free(ibufIt->second.first);
+          atomicIbufs.erase(ibufIt);
+        }
       } else {
         int err = ret > 0 ? ret : errno;
         if (err == 0) err = EIO;

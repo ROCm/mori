@@ -120,7 +120,6 @@ static void test_sync_io() {
   std::memset(wbuf, 0x42, bs);
   std::memset(rbuf, 0, bs);
 
-  // Synchronous write
   umbp::SpdkIoRequest wreq{};
   wreq.op = umbp::SpdkIoRequest::WRITE;
   wreq.buf = wbuf;
@@ -129,7 +128,6 @@ static void test_sync_io() {
   env.SubmitIo(&wreq);
   assert(wreq.success && "Sync write should succeed");
 
-  // Synchronous read
   umbp::SpdkIoRequest rreq{};
   rreq.op = umbp::SpdkIoRequest::READ;
   rreq.buf = rbuf;
@@ -176,7 +174,6 @@ static void test_async_batch() {
     assert(reqs[i].success);
   }
 
-  // Read back
   for (int i = 0; i < N; ++i) {
     std::memset(bufs[i], 0, bs);
     reqs[i].op = umbp::SpdkIoRequest::READ;

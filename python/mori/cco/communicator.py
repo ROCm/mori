@@ -146,12 +146,20 @@ class CCOResource(ABC):
 
 
 class AllocatedMemory(CCOResource):
-    """Symmetric GPU memory allocated via ``ccoMemAlloc``."""
+    """Symmetric GPU memory allocated by CCO."""
 
-    def __init__(self, comm: Communicator, size: int) -> None:
+    def __init__(
+        self, comm: Communicator, size: int, cached: bool | None = None
+    ) -> None:
+        if cached is not None and not isinstance(cached, bool):
+            raise TypeError(f"cached must be bool or None, got {type(cached).__name__}")
         super().__init__(comm)
         self._size = size
-        self._ptr = _cco.mem_alloc(comm._raw, size)
+        if cached is None:
+            self._ptr = _cco.mem_alloc(comm._raw, size)
+        else:
+            mem_type = _cco.MEM_CACHED if cached else _cco.MEM_UNCACHED
+            self._ptr = _cco.mem_alloc_ex(comm._raw, size, mem_type)
 
     def _deallocate(self) -> None:
         if self._ptr:
@@ -167,6 +175,14 @@ class AllocatedMemory(CCOResource):
     def size(self) -> int:
         return self._size
 
+    @property
+    def uncached(self) -> bool:
+        """True if this allocation is uncached, False if cached (or size == 0)."""
+        self._check_valid()
+        if not self._ptr:
+            return False
+        return _cco.mem_is_uncached(self._comm._raw, self._ptr)
+
     def __repr__(self) -> str:
         if not self.is_valid:
             return "<AllocatedMemory: closed>"
@@ -177,7 +193,7 @@ class AllocatedMemory(CCOResource):
 
 
 class RegisteredWindow(CCOResource):
-    """Window registered from a caller-allocated ``ccoMemAlloc`` pointer."""
+    """Window registered from a pointer allocated or imported by CCO."""
 
     def __init__(self, comm: Communicator, ptr: int, size: int) -> None:
         super().__init__(comm)
@@ -348,6 +364,13 @@ class DevCommHandle(CCOResource):
         self._check_valid()
         return self._dev_comm.sdma_num_queue
 
+    @property
+    def sdma_paired_engines(self) -> bool:
+        """True when, on every rank, each peer's SDMA queues q and q ^ 1 (q even)
+        sit on different engines."""
+        self._check_valid()
+        return self._dev_comm.sdma_paired_engines
+
     def __repr__(self) -> str:
         if not self.is_valid:
             return "<DevCommHandle: closed>"
@@ -370,6 +393,8 @@ class Communicator:
         self._resources: list[CCOResource] = []
         self._rank: int | None = None
         self._nranks: int | None = None
+        # The same bytes on every rank of this communicator, and on no other live one.
+        self._uid: bytes = b""
 
     @staticmethod
     def get_unique_id() -> UniqueId:
@@ -388,6 +413,7 @@ class Communicator:
         comm = cls()
         uid = unique_id.ptr if isinstance(unique_id, UniqueId) else unique_id
         comm._raw = _cco.comm_create(uid, nranks, rank, per_rank_vmm)
+        comm._uid = uid.tobytes()
         comm._rank = rank
         comm._nranks = nranks
         return comm
@@ -423,6 +449,13 @@ class Communicator:
         return self._nranks  # type: ignore[return-value]
 
     @property
+    def lsa_size(self) -> int:
+        """Ranks whose windows this rank reaches through the flat VA (its LSA team):
+        the ranks on its host, or its UALink vPOD when that spans hosts."""
+        self._check_valid("get lsa_size")
+        return _cco.comm_lsa_size(self._raw)
+
+    @property
     def ptr(self) -> int:
         self._check_valid("get ptr")
         return self._raw.ptr  # type: ignore[union-attr]
@@ -431,9 +464,16 @@ class Communicator:
         if not self.is_valid:
             raise RuntimeError(f"Cannot {op}: Communicator has been destroyed")
 
-    def alloc_mem(self, size: int) -> AllocatedMemory:
+    def alloc_mem(self, size: int, cached: bool | None = None) -> AllocatedMemory:
+        """Allocate symmetric GPU memory, using the CCO default if cached is None.
+
+        True forces cached memory; False requests uncached memory (falling back
+        to cached on ROCm < 7.14 or if HIP rejects the type — check `.uncached`
+        for the actual result). Non-bool values raise TypeError. Use the same
+        setting across ranks for symmetric memory.
+        """
         self._check_valid("alloc_mem")
-        r = AllocatedMemory(self, size)
+        r = AllocatedMemory(self, size, cached=cached)
         self._resources.append(r)
         return r
 

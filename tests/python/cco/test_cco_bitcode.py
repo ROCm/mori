@@ -67,11 +67,14 @@ _ENV = (
 
 
 @pytest.fixture
-def fresh(monkeypatch):
-    """No cached lookup and none of the settings a lookup reads."""
+def fresh(monkeypatch, tmp_path):
+    """No cached lookup, none of the settings a lookup reads, and an empty
+    package AOT dir: a wheel may ship builds there (gfx1250 among them), and
+    _aot_roots() searches it whatever MORI_CCO_AOT_DIR says."""
     monkeypatch.setattr(bitcode, "_cached_libs", {})
     for name in _ENV:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(bitcode, "default_aot_dir", lambda: tmp_path / "no-aot")
     return monkeypatch
 
 
@@ -184,7 +187,6 @@ def test_build_on_first_use_goes_to_the_jit_cache(fresh, tmp_path):
     fresh.setenv("MORI_JIT_CACHE_DIR", str(tmp_path / "jit"))
     fresh.setenv("MORI_GPU_ARCHS", "gfx942")
     fresh.setenv("MORI_CCO_NIC", "mlx5")
-    fresh.setattr(bitcode, "default_aot_dir", lambda: tmp_path / "none")
     built = []
 
     def fake_build(arch, root, **_kwargs):
@@ -204,7 +206,6 @@ def test_nothing_built_and_jit_off_is_an_error_not_an_old_file(fresh, tmp_path):
     fresh.setenv("MORI_JIT_CACHE_DIR", str(tmp_path / "jit"))
     fresh.setenv("MORI_GPU_ARCHS", "gfx950")
     fresh.setenv("MORI_DISABLE_JIT", "1")
-    fresh.setattr(bitcode, "default_aot_dir", lambda: tmp_path / "none")
     fresh.setattr(bitcode, "build_cco_bitcode", _no_compiler)
     with pytest.raises(FileNotFoundError, match="mori.cco.device.aot --arch gfx950"):
         bitcode.find_cco_link_libs()
@@ -289,16 +290,18 @@ def test_flydsl_binding_links_the_bitcode_of_the_arch_flydsl_compiles_for(monkey
     for arch in ("gfx950", "gfx1250", "gfx950"):
         monkeypatch.setenv("FLYDSL_GPU_ARCH", arch)
         extern(1)
-    # ARCH is FlyDSL's compile target when set, whatever FLYDSL_GPU_ARCH says.
+    # FlyDSL <= 0.4 compiles for ARCH when it is set, whatever FLYDSL_GPU_ARCH says;
+    # 0.5 dropped ARCH.
+    from flydsl.utils import env as flydsl_env
+
+    reads_arch = hasattr(type(flydsl_env.compile), "arch")
     monkeypatch.setenv("ARCH", "gfx942")
     extern(1)
-    calls = ("gfx950", "gfx1250", "gfx950", "gfx942")
+    calls = ("gfx950", "gfx1250", "gfx950", "gfx942" if reads_arch else "gfx950")
     assert asked == list(calls)  # every call asks: the lookup is what caches
     assert linked == [f"/{a}/libmori_cco_device.bc" for a in calls]
     # One extern per bitcode, built on its first call.
-    assert externs == [
-        f"/{a}/libmori_cco_device.bc" for a in ("gfx950", "gfx1250", "gfx942")
-    ]
+    assert externs == [f"/{a}/libmori_cco_device.bc" for a in dict.fromkeys(calls)]
 
 
 def test_flydsl_binding_links_the_nic_parameters_only_for_wrappers_that_read_them(
@@ -531,6 +534,7 @@ def test_build_leaves_nic_and_ccqe_as_link_time_parameters(tmp_path):
     defined = symbols(bc, "--defined-only")
     # SDMA is always compiled in, whatever the host library was built with.
     assert {"cco_gda_put__it__none", "cco_sdma_quiet_queue", "cco_lsa_ptr"} <= defined
+    assert {"cco_gda_put__it__wadd", "cco_gda_counter__warp", "cco_gda_rank"} <= defined
     text = subprocess.run(
         [dis, "-o", "-", str(bc)], check=True, capture_output=True, text=True
     ).stdout
@@ -566,4 +570,28 @@ def test_build_leaves_nic_and_ccqe_as_link_time_parameters(tmp_path):
         linked = tmp_path / f"{params.stem}.bc"
         subprocess.run([link, str(bc), str(params), "-o", str(linked)], check=True)
         assert symbols(linked, "--undefined-only") == set()
+    shutil.rmtree(bc.parent)
+
+
+def test_gfx1250s_bitcode_assembles(tmp_path):
+    """The bitcode is built for gfx1250 too, with -emit-llvm, which keeps inline
+    asm as text: an instruction gfx1250 lacks (gfx9's s_waitcnt in a fusion
+    hook) builds fine and fails only when a kernel links it. Assembling the
+    bitcode on its own parses every function's asm, the hooks' among them."""
+    root = get_mori_source_root()
+    rocm = os.environ.get("ROCM_PATH", "/opt/rocm")
+    if root is None or not os.path.isfile(os.path.join(rocm, "bin", "hipcc")):
+        pytest.skip("needs hipcc and the mori sources")
+    try:
+        clang = _find_tool(rocm, "clang")
+    except FileNotFoundError as e:
+        pytest.skip(f"built, but this ROCm cannot assemble it: {e}")
+    bc = bitcode.build_cco_bitcode("gfx1250", tmp_path)
+    run = subprocess.run(
+        [clang, "-target", "amdgcn-amd-amdhsa", "-mcpu=gfx1250", "-c", str(bc)]
+        + ["-o", str(tmp_path / "cco.o")],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr[-3000:]
     shutil.rmtree(bc.parent)

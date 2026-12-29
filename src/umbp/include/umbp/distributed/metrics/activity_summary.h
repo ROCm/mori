@@ -28,24 +28,8 @@
 
 #include "umbp/distributed/types.h"
 
-// ---------------------------------------------------------------------------
-//  The periodic INFO line a UMBP process writes about itself.
-//
-//  Why this exists at all: everything below is already measured and already
-//  published to Prometheus.  But the deployments that are hardest to debug are
-//  exactly the ones with no Prometheus attached — a unit test, a one-off
-//  benchmark, a customer's node, an sglang rank someone is bisecting — and in
-//  those the numbers sat in atomics that nothing ever read.  The alternative
-//  was DEBUG, which is per-key: turning it on to answer "is anything being
-//  evicted?" produced megabytes of lines per second and changed the timing of
-//  the thing under test.  One aggregated line per window answers that question
-//  at the level it is actually asked, at a volume a long run can afford.
-//
-//  RENDERING ONLY.  This class owns no thread, reads no clock, opens no file
-//  and calls no logger: it is handed a cumulative snapshot and returns the
-//  text.  That is what lets the interesting part — the deltas, the units, what
-//  an idle window says — be unit-tested without standing up a pool.
-// ---------------------------------------------------------------------------
+// Render cumulative snapshots as window summaries for deployments without Prometheus or per-key
+// logging.
 
 namespace mori::umbp {
 
@@ -153,9 +137,7 @@ class ActivitySummary {
   // itself the finding.
   std::vector<std::string> Render(const ActivitySnapshot& now, double window_seconds);
 
-  // Byte counts as a human reads them ("1.19 GiB").  Exposed for the tests, and
-  // because every other UMBP log that prints bytes prints them raw, which is
-  // how "2147483648" ends up in a bug report nobody can size at a glance.
+  // Format byte counts for display, for example 1.19 GiB.
   static std::string FormatBytes(uint64_t bytes);
 
  private:

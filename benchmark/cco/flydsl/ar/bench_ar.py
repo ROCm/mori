@@ -76,6 +76,7 @@ from mori.cco import (
     UniqueId,
 )
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 from mori.ops.gemm_ar import ArConfig
 
@@ -208,6 +209,8 @@ def run(args) -> int:
             launch, stage = build_lsa_ar(
                 cfg, rank, force_stage=args.force_stage, gather=args.gather
             )
+            # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
+            launch = PinnedLaunch(launch)
         elif args.backend == "sdma":
             from mori.ops.gemm_ar import build_sdma_phases
 
@@ -218,6 +221,8 @@ def run(args) -> int:
                 signal=args.sdma_signal,
                 reduce_blocks=args.reduce_blocks,
             )
+            for name in parts["order"]:
+                parts[name] = PinnedLaunch(parts[name])
 
             # parts["order"] rather than a literal list: the fp8 wire inserts
             # a quantise and a dequantise around the gather, and hardcoding the

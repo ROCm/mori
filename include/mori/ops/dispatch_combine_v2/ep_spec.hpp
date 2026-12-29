@@ -70,6 +70,7 @@ struct EpRequest {
   bool cardFwdMark = false;
   bool cardCombine = false;
   bool ll128Dedup = false;
+  bool combineExitBarrier = false;
 };
 
 template <typename Self, typename Visit>
@@ -103,10 +104,11 @@ inline void VisitFields(Self& r, const EpRequest& d, Visit&& v) {
   MORI_FIELD(cardFwdMark);
   MORI_FIELD(cardCombine);
   MORI_FIELD(ll128Dedup);
+  MORI_FIELD(combineExitBarrier);
 #undef MORI_FIELD
 }
 
-MORI_JIT_ASSERT_FIELD_COUNT(EpRequest, 28,
+MORI_JIT_ASSERT_FIELD_COUNT(EpRequest, 29,
                             "added an EpRequest field -- update VisitFields(EpRequest) too");
 
 std::string EpRequestSchema();

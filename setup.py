@@ -385,13 +385,13 @@ def _copy_jit_sources(root_dir: Path) -> None:
         shutil.copy2(symm_src, symm_dst / "symm_backend.cpp")
 
     # cco device-API wrapper — built into libmori_cco_device.bc ahead of time
-    # (python -m mori.cco.device.aot) or on first use (mori.cco.device.bitcode).
-    # Headers come from the include/ copy above.
-    cco_dev_src = root_dir / "src" / "cco" / "device" / "cco_device_wrapper.cpp"
-    if cco_dev_src.is_file():
-        cco_dst = jit_dir / "src" / "cco" / "device"
-        cco_dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(cco_dev_src, cco_dst / "cco_device_wrapper.cpp")
+    # (python -m mori.cco.device.aot) or on first use (mori.cco.device.bitcode) —
+    # with the fusion hooks and the header they share, which
+    # mori.cco.device.fusion also reads. Other headers come from the include/ copy
+    # above.
+    cco_dev_src = root_dir / "src" / "cco" / "device"
+    if cco_dev_src.is_dir():
+        _copytree(cco_dev_src, jit_dir / "src" / "cco" / "device")
 
     for subdir in ["spdlog/include", "msgpack-c/include"]:
         src = root_dir / "3rdparty" / subdir
@@ -780,9 +780,9 @@ class CMakeBuild(build_ext):
         build_ras = "ON" if _env_flag("BUILD_RAS", "OFF") else "OFF"
         build_netmon = "ON" if _env_flag("BUILD_NETMON", "ON") else "OFF"
         build_xgmi_netmon = "ON" if _env_flag("BUILD_XGMI_NETMON", "ON") else "OFF"
+        sysdeps_drm = "ON" if _env_flag("MORI_HSAKMT_SYSDEPS_DRM", "ON") else "OFF"
         build_umbp = "ON" if build_umbp_enabled else "OFF"
         build_umbp_spdk = "ON" if build_umbp_spdk_enabled else "OFF"
-        use_redis_backend = os.environ.get("USE_REDIS_BACKEND", "OFF")
         build_xla_ffi_ops = os.environ.get("BUILD_XLA_FFI_OPS", "OFF")
         build_cco_proxy_enabled = _env_flag("BUILD_CCO_PROXY", "ON")
         build_ops_kiwi_enabled = _env_flag("BUILD_OPS_KIWI", "OFF")
@@ -844,7 +844,6 @@ class CMakeBuild(build_ext):
             f"-DBUILD_NETMON={build_netmon}",
             f"-DBUILD_XGMI_NETMON={build_xgmi_netmon}",
             f"-DBUILD_UMBP={build_umbp}",
-            f"-DUSE_REDIS_BACKEND={use_redis_backend}",
             f"-DUSE_SPDK={build_umbp_spdk}",
             f"-DWITH_MPI={with_mpi}",
             "-DBUILD_TORCH_BOOTSTRAP=OFF",
@@ -854,6 +853,7 @@ class CMakeBuild(build_ext):
             f"-DBUILD_OPS_KIWI={'ON' if build_ops_kiwi_enabled else 'OFF'}",
             f"-DBUILD_CCO_SDMA={BUILD_CCO_SDMA}",
             f"-DMORI_MULTITHREAD_SUPPORT={multithread_support}",
+            f"-DMORI_HSAKMT_SYSDEPS_DRM={sysdeps_drm}",
             "-B",
             str(build_dir),
             "-S",
@@ -1288,6 +1288,7 @@ mori_package_data = [
     "_jit-sources/3rdparty/**/*.hpp",
     "_jit-sources/tools/**/*.py",
     "ops/tuning_configs/*.json",
+    "ops/gemm_ar_decode/*.hip",  # built at first use (GemmAllReduceDecodeOp)
     "ops/dispatch_combine_v2/tuning_configs/*.csv",
     "io/sim_catalog.yaml",  # MORI_IO_SIM_CATALOG timing for measured hardware
     "tools/*.sh",

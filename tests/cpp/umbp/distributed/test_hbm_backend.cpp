@@ -20,13 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// HbmCopyEngine + the HBM backend: the second medium, and the engine that
-// exists because no engine in tree could serve its local pairs.
-//
-// The planner/selection half needs no GPU and always runs.  The byte-moving
-// half needs a real device and SKIPS (rather than fails) without one, so the
-// suite stays runnable on a CPU-only box — matching how the integration label
-// is used for tests that need a fabric.
+// Planning tests run on CPU and byte transfers require a GPU.
 
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
@@ -96,9 +90,6 @@ class DeviceBuffer {
 //  Selection — the reason this engine exists
 // ---------------------------------------------------------------------------
 
-// The gap this engine was written to close: before it, a both-local pair with a
-// GPU endpoint was claimed by NO engine, so an HBM backend's local Put/Get
-// could not complete.  Asserted against the real composite, not by inspection.
 TEST(HbmCopyEngine, ClaimsTheLocalGpuPairNoOtherEngineWould) {
   int host = 0;
   int fake_device = 0;  // no GPU needed: selection never dereferences.
@@ -377,8 +368,6 @@ TEST(HbmBackend, RegistersItsPoolAsGpuMemoryOnItsDevice) {
   EXPECT_EQ(registrar.deregistrations, 1);
 }
 
-// The point of the whole exercise: a Put and a Get against HBM, moving real
-// bytes, with the composite choosing the engine — no tier branch anywhere.
 TEST(HbmBackend, PutsAndGetsThroughTheCompositeEngine) {
   if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
 

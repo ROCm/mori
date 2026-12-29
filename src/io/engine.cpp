@@ -26,13 +26,16 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
@@ -52,6 +55,33 @@ namespace mori {
 namespace io {
 
 namespace {
+
+uint64_t NewIncarnation() {
+  uint64_t id = 0;
+  try {
+    std::random_device rd;
+    id = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+  } catch (const std::exception&) {
+  }
+  // Without a random device, the clock and pid still differ between incarnations.
+  if (id == 0) {
+    id = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()) ^
+         (static_cast<uint64_t>(getpid()) << 40);
+  }
+  return id != 0 ? id : 1;
+}
+
+// Whether `rows` rows of `size` bytes, `pitch` bytes apart from `offset`, end within `length`
+// bytes. False on overflow too.
+bool StridedExtentFits(size_t offset, size_t rows, size_t pitch, size_t size, size_t length) {
+  size_t span = 0;
+  if (rows > 1 && __builtin_mul_overflow(rows - 1, pitch, &span)) return false;
+  size_t end = 0;
+  if (__builtin_add_overflow(offset, span, &end) || __builtin_add_overflow(end, size, &end)) {
+    return false;
+  }
+  return end <= length;
+}
 
 template <typename... Args>
 inline void LogTransferFailure(const std::shared_ptr<internal::IoCallDiagnostics>& diagnostics,
@@ -206,6 +236,7 @@ IOEngine::IOEngine(EngineKey key, IOEngineConfig config) : config(config) {
   desc.host = config.host;
   desc.port = config.port;
   desc.pid = static_cast<int>(getpid());
+  desc.incarnation = NewIncarnation();
   // RAS starts with the process's first engine. Built out, disabled, or failed to start, it
   // returns nullptr and the engine advertises no RAS endpoint.
   if (ras::RasRuntime* rt =
@@ -222,6 +253,19 @@ IOEngine::~IOEngine() {
 }
 
 void IOEngine::CreateBackend(BackendType type, const BackendConfig& beConfig) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  std::vector<BackendType> existing;
+  for (const auto& it : backends) existing.push_back(it.first);
+  CreateBackendLocked(type, beConfig);
+  // Memory registered before this call goes to the backends it added (an RDMA backend may
+  // add XGMI too), as RegisterMemory gives later memory to every backend.
+  for (auto& it : backends) {
+    if (std::find(existing.begin(), existing.end(), it.first) != existing.end()) continue;
+    for (auto& mem : mems_) it.second->RegisterMemory(mem.second);
+  }
+}
+
+void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConfig) {
   if (sim::IsEnabled()) {
     CreateSimBackend(type, beConfig);
     return;
@@ -469,9 +513,15 @@ void IOEngine::EnsureXgmiBackendCreatedIfSupported() {
 }
 
 void IOEngine::RemoveBackend(BackendType type) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   backends.erase(type);
   desc.backendDescs.erase(type);
   InvalidateRouteCache();
+}
+
+EngineDesc IOEngine::GetEngineDesc() const {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  return desc;
 }
 
 void IOEngine::CaptureBackendDesc(BackendType type) {
@@ -481,9 +531,67 @@ void IOEngine::CaptureBackendDesc(BackendType type) {
   }
 }
 
+namespace {
+
+// False when the two descriptions of a key cannot be of one process.
+bool SameProcess(const EngineDesc& a, const EngineDesc& b) {
+  if (a.incarnation != 0 && b.incarnation != 0) return a.incarnation == b.incarnation;
+  // One is from an engine older than the incarnation: what stays fixed while a process
+  // lives. Not the port, set when the RDMA backend is created, nor the backend descriptors,
+  // which grow as backends are created.
+  return a.nodeId == b.nodeId && a.hostname == b.hostname && a.host == b.host && a.pid == b.pid &&
+         a.ras == b.ras;
+}
+
+}  // namespace
+
+IOEngine::RegistrationGuard::RegistrationGuard(IOEngine* engine, const EngineKey& key)
+    : engine_(engine), key_(key) {
+  {
+    std::lock_guard<std::mutex> lock(engine_->remoteEnginesMu_);
+    std::shared_ptr<std::mutex>& mu = engine_->registrationMu_[key_];
+    if (!mu) mu = std::make_shared<std::mutex>();
+    mu_ = mu;
+  }
+  mu_->lock();
+}
+
+IOEngine::RegistrationGuard::~RegistrationGuard() {
+  mu_->unlock();
+  // Guards take and give up their copy under remoteEnginesMu_, so a count of one here means
+  // the map holds the only one: no thread holds the key's lock or waits for it.
+  std::lock_guard<std::mutex> lock(engine_->remoteEnginesMu_);
+  mu_.reset();
+  auto it = engine_->registrationMu_.find(key_);
+  if (it != engine_->registrationMu_.end() && it->second.use_count() == 1) {
+    engine_->registrationMu_.erase(it);
+  }
+}
+
 void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
+  RegistrationGuard keyGuard(this, remote.key);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  std::optional<EngineDesc> replaced;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    auto it = remoteEngines_.find(remote.key);
+    if (it != remoteEngines_.end() && !SameProcess(it->second, remote)) replaced = it->second;
+  }
+  if (replaced.has_value()) {
+    // The connections, memory regions and mappings kept for the key are the old process's.
+    MORI_IO_WARN(
+        "Remote engine {} is registered again for another process ({}:{} pid {}, was {}:{} pid "
+        "{}) without being deregistered; deregistering the old one first",
+        remote.key, remote.host, remote.port, remote.pid, replaced->host, replaced->port,
+        replaced->pid);
+    DeregisterRemoteEngineLocked(*replaced);
+  }
   for (auto& it : backends) {
     it.second->RegisterRemoteEngine(remote);
+  }
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    remoteEngines_[remote.key] = remote;
   }
   InvalidateRouteCache();
   if (ras::RasRuntime* rt = ras::RasRuntime::Get()) {
@@ -496,6 +604,30 @@ void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
 }
 
 void IOEngine::DeregisterRemoteEngine(const EngineDesc& remote) {
+  RegistrationGuard keyGuard(this, remote.key);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    auto it = remoteEngines_.find(remote.key);
+    if (it != remoteEngines_.end() && !SameProcess(it->second, remote)) {
+      // The key was registered over since: this is a late cleanup of the old process, and
+      // the backends' state for the key is the new one's.
+      MORI_IO_WARN(
+          "Not deregistering remote engine {} for {}:{} pid {}: the key is registered for "
+          "another process ({}:{} pid {})",
+          remote.key, remote.host, remote.port, remote.pid, it->second.host, it->second.port,
+          it->second.pid);
+      return;
+    }
+  }
+  DeregisterRemoteEngineLocked(remote);
+}
+
+void IOEngine::DeregisterRemoteEngineLocked(const EngineDesc& remote) {
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    remoteEngines_.erase(remote.key);
+  }
   for (auto& it : backends) {
     it.second->DeregisterRemoteEngine(remote);
   }
@@ -507,6 +639,7 @@ void IOEngine::DeregisterRemoteEngine(const EngineDesc& remote) {
 }
 
 FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   FenceResult total;
   std::string unsupported;
   for (auto& it : backends) {
@@ -539,6 +672,7 @@ FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
 }
 
 bool IOEngine::UnfenceRemoteEngine(const EngineKey& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   bool wasFenced = false;
   for (auto& it : backends) {
     wasFenced = it.second->UnfenceRemoteEngine(remote) || wasFenced;
@@ -553,8 +687,7 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   memDesc.id = nextMemUid.fetch_add(1, std::memory_order_relaxed);
   memDesc.deviceId = device;
   if (loc == MemoryLocationType::GPU) {
-    memDesc.deviceBusId =
-        sim::IsEnabled() ? "sim:" + std::to_string(device) : QueryDeviceBusId(device);
+    memDesc.deviceBusId = sim::IsEnabled() ? "sim:" + SimGpuName(device) : QueryDeviceBusId(device);
   }
   memDesc.data = reinterpret_cast<uintptr_t>(data);
   memDesc.size = size;
@@ -562,22 +695,57 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   if (loc == MemoryLocationType::CPU && data != nullptr) {
     memDesc.numaNode = DetectNumaNode(data);
   }
+  if (sim::IsEnabled()) sim::PlaceMemory(memDesc);
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     it.second->RegisterMemory(memDesc);
   }
-
-  memPool.insert({memDesc.id, memDesc});
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_[memDesc.id] = memDesc;
+  }
   MORI_IO_TRACE("Register memory address {} size {} device {} loc {} with id {}", data, size,
                 device, static_cast<uint32_t>(loc), memDesc.id);
   return memDesc;
 }
 
+MemoryDesc IOEngine::RegisterFabricMemory(void* data, size_t size, int device,
+                                          const MemoryDesc& exported) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  auto backend = backends.find(BackendType::FABRIC);
+  if (backends.size() != 1 || backend == backends.end() || data == nullptr || size == 0)
+    throw std::invalid_argument("adopted memory requires a FABRIC-only engine and valid local VA");
+  if (size > exported.size ||
+      std::all_of(exported.fabricHandle.begin(), exported.fabricHandle.end(),
+                  [](char b) { return b == 0; }))
+    throw std::invalid_argument(
+        "adopted memory requires a FABRIC token covering the requested range");
+  MemoryDesc memory = exported;
+  memory.engineKey = desc.key;
+  memory.id = nextMemUid.fetch_add(1, std::memory_order_relaxed);
+  memory.deviceId = device;
+  memory.deviceBusId = QueryDeviceBusId(device);
+  memory.data = reinterpret_cast<uintptr_t>(data);
+  memory.size = size;
+  memory.loc = MemoryLocationType::GPU;
+  backend->second->RegisterMemory(memory);
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_[memory.id] = memory;
+  }
+  return memory;
+}
+
 void IOEngine::DeregisterMemory(const MemoryDesc& desc) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     it.second->DeregisterMemory(desc);
   }
-  memPool.erase(desc.id);
+  {
+    std::lock_guard<std::mutex> lock(memsMu_);
+    mems_.erase(desc.id);
+  }
   MORI_IO_TRACE("Deregister memory {} at address {}", desc.id, desc.data);
 }
 
@@ -673,6 +841,8 @@ void IOEngine::Read(const MemoryDesc& localDest, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine read");
+  sim::PostTimeScope postTime;  // before the lock: it sleeps after the lock is released
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localDest, remoteSrc, status, backend);
   backend->Read(localDest, localOffset, remoteSrc, remoteOffset, size, status, id);
@@ -688,6 +858,8 @@ void IOEngine::Write(const MemoryDesc& localSrc, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine write");
+  sim::PostTimeScope postTime;  // before the lock: it sleeps after the lock is released
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localSrc, remoteDest, status, backend);
   backend->Write(localSrc, localOffset, remoteDest, remoteOffset, size, status, id);
@@ -710,6 +882,8 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  sim::PostTimeScope postTime;  // before the lock: it sleeps after the lock is released
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch read");
@@ -719,6 +893,74 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
                        status[i], ids[i]);
     if (status[i]->Failed()) {
       LogTransferFailure(diagnostics, "Engine batch read error {} message {}",
+                         status[i]->CodeUint32(), status[i]->Message());
+    }
+  }
+}
+
+void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec& localOffsets,
+                                const MemDescVec& remoteSrc, const BatchSizeVec& remoteOffsets,
+                                const BatchSizeVec& sizes, const BatchSizeVec& rows,
+                                const BatchSizeVec& localPitches, const BatchSizeVec& remotePitches,
+                                TransferStatusPtrVec& status, TransferUniqueIdVec& ids) {
+  MORI_IO_FUNCTION_TIMER;
+  size_t batchSize = localDest.size();
+  if (remoteSrc.size() != batchSize || localOffsets.size() != batchSize ||
+      remoteOffsets.size() != batchSize || sizes.size() != batchSize || rows.size() != batchSize ||
+      localPitches.size() != batchSize || remotePitches.size() != batchSize ||
+      status.size() != batchSize || ids.size() != batchSize) {
+    const char* msg = "Engine strided batch read: per-batch lists differ in length";
+    MORI_IO_ERROR("{}", msg);
+    for (TransferStatus* st : status) st->Update(StatusCode::ERR_INVALID_ARGS, msg);
+    return;
+  }
+
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  for (size_t i = 0; i < batchSize; i++) {
+    std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
+    internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine strided batch read");
+    const size_t n = sizes[i].size();
+    if (localOffsets[i].size() != n || remoteOffsets[i].size() != n || rows[i].size() != n ||
+        localPitches[i].size() != n || remotePitches[i].size() != n) {
+      status[i]->Update(StatusCode::ERR_INVALID_ARGS,
+                        "Engine strided batch read: per-entry lists differ in length");
+      continue;
+    }
+    // HIP reads a pitch of 0 as "rows tightly packed", not as one row repeated, so XGMI would
+    // copy other bytes than the row-by-row backends, and past the extent checked below.
+    bool zeroPitch = false;
+    for (size_t k = 0; k < n && !zeroPitch; k++) {
+      zeroPitch = sizes[i][k] != 0 && rows[i][k] > 1 &&
+                  (localPitches[i][k] == 0 || remotePitches[i][k] == 0);
+    }
+    if (zeroPitch) {
+      status[i]->Update(StatusCode::ERR_INVALID_ARGS,
+                        "Engine strided batch read: zero pitch for an entry of more than one row");
+      continue;
+    }
+    // The last row of an entry ends at off + (rows - 1) * pitch + size. Checked here, against the
+    // registered lengths, so that every backend rejects a stray entry alike (RDMA checks its
+    // regions too, but XGMI does not).
+    bool inRange = true;
+    for (size_t k = 0; k < n && inRange; k++) {
+      if (sizes[i][k] == 0 || rows[i][k] == 0) continue;
+      inRange = StridedExtentFits(localOffsets[i][k], rows[i][k], localPitches[i][k], sizes[i][k],
+                                  localDest[i].size) &&
+                StridedExtentFits(remoteOffsets[i][k], rows[i][k], remotePitches[i][k], sizes[i][k],
+                                  remoteSrc[i].size);
+    }
+    if (!inRange) {
+      status[i]->Update(StatusCode::ERR_INVALID_ARGS,
+                        "Engine strided batch read: length out of range");
+      continue;
+    }
+    Backend* backend = nullptr;
+    SELECT_BACKEND_AND_RETURN_IF_NONE(localDest[i], remoteSrc[i], status[i], backend);
+    backend->BatchReadWriteStrided(localDest[i], localOffsets[i], remoteSrc[i], remoteOffsets[i],
+                                   sizes[i], rows[i], localPitches[i], remotePitches[i], status[i],
+                                   ids[i], true);
+    if (status[i]->Failed()) {
+      LogTransferFailure(diagnostics, "Engine strided batch read error {} message {}",
                          status[i]->CodeUint32(), status[i]->Message());
     }
   }
@@ -739,6 +981,8 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  sim::PostTimeScope postTime;  // before the lock: it sleeps after the lock is released
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch write");
@@ -755,6 +999,7 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
 
 std::optional<IOEngineSession> IOEngine::CreateSession(const MemoryDesc& local,
                                                        const MemoryDesc& remote) {
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   IOEngineSession sess{};
   sess.engine = this;
 
@@ -772,6 +1017,7 @@ std::optional<IOEngineSession> IOEngine::CreateSession(const MemoryDesc& local,
 }
 
 void IOEngine::LoadScatterGatherModule(const std::string& hsacoPath) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   auto it = backends.find(BackendType::XGMI);
   if (it == backends.end()) return;
   // A simulated XGMI backend has no kernels to load.
@@ -781,6 +1027,7 @@ void IOEngine::LoadScatterGatherModule(const std::string& hsacoPath) {
 }
 
 void IOEngine::LoadFabricCopyModule(const std::string& hsacoPath) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   auto it = backends.find(BackendType::FABRIC);
   if (it == backends.end()) return;
   if (auto* fabric = dynamic_cast<FabricBackend*>(it->second.get())) {
@@ -790,7 +1037,7 @@ void IOEngine::LoadFabricCopyModule(const std::string& hsacoPath) {
 
 bool IOEngine::PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
                                         TransferStatus* status) {
-  // status->SetCode(StatusCode::SUCCESS);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     bool popped = it.second->PopInboundTransferStatus(remote, id, status);
     if (popped) return true;
@@ -800,6 +1047,7 @@ bool IOEngine::PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
 
 bool IOEngine::PopPeerFailure(PeerFailureEvent* out) {
   if (out == nullptr) return false;
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     if (it.second->PopPeerFailure(out)) return true;
   }

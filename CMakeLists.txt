@@ -48,6 +48,9 @@ option(BUILD_CCO "Whether to build cco library" ON)
 # gates that at runtime, in ccoSdmaSetupCommQueues. What OFF buys is a build
 # whose SDMA puts compile away to nothing and then silently move no bytes.
 option(BUILD_CCO_SDMA "Compile the cco SDMA intra-node copy-engine path" ON)
+# OFF keeps the distro libdrm, for binaries that must also load on ROCm without
+# rocm_sysdeps (the manylinux wheel). See src/application/CMakeLists.txt.
+option(MORI_HSAKMT_SYSDEPS_DRM "Link hsakmt against ROCm's rocm_sysdeps libdrm when ROCm has it" ON)
 if(BUILD_BENCHMARK AND NOT BUILD_CCO_SDMA)
   message(WARNING
     "BUILD_BENCHMARK=ON requires BUILD_CCO_SDMA=ON (cco benchmarks use ccoSdma); "

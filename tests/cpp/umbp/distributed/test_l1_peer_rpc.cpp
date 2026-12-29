@@ -19,7 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 // CPU-only peer RPC tests: real clients and PoolManager grants, with
 // host memory standing in for an external allocation. No HIP call is issued.
@@ -258,6 +257,53 @@ TEST_F(L1PeerRpcTest, ReleaseTimeoutDoesNotUnpinAndConfirmedRetryIsIdempotent) {
   CheckReadTimeout(ControlledPeer::Block::kReleaseRequest);
 }
 
+// A store that takes what it is given: the server over it writes its own
+// last copies, which is what Holds asks.
+class TakingStore final : public BackingStore {
+ public:
+  bool AddMemory(void*, uint64_t, int, std::string*, const ExternalMemory* = nullptr) override {
+    return true;
+  }
+  void RemoveMemory(void*) override {}
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), false);
+  }
+  std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    return std::vector<bool>(keys.size(), false);
+  }
+};
+
+TEST_F(L1PeerRpcTest, HoldsAnswersPerKeyAndAnOwnerFromBeforeTheCallHoldsNothing) {
+  auto writer = std::make_shared<PoolManager>(std::make_shared<RpcMemory>());
+  writer->SetBackingStore(std::make_shared<TakingStore>(), BackingStoreOptions{});
+  Attach(*writer, "source");
+  ASSERT_EQ(writer->Allocate("source", 1).slots, (std::vector<uint32_t>{0}));
+  ASSERT_TRUE(writer->Apply("source", {{OpKind::kPublish, 0, "a"}}).ok);
+  auto service = MakeL1PoolService(writer);
+  PeerServer current(*service);
+  const auto answer = current.peer->Holds("g", {"missing", "a"}, {16});
+  ASSERT_TRUE(answer.status.ok) << answer.status.error;
+  EXPECT_EQ(answer.held, (std::vector<bool>{false, true}));
+  EXPECT_FALSE(current.peer->Holds("g", {"a"}, {17}).status.ok);  // another shape, as PeerProbe
+  // The asker's store generation travels with the question.
+  EXPECT_EQ(current.peer->Holds("g", {"a"}, {16}, "", 7).held, (std::vector<bool>{false}));
+  // A server with no store under its pools writes nothing: it holds nothing.
+  auto bare = MakeL1PoolService(std::shared_ptr<PoolManager>(owner.get(), [](PoolManager*) {}));
+  PeerServer unbacked(*bare);
+  EXPECT_EQ(unbacked.peer->Holds("g", {"a"}, {16}).held, (std::vector<bool>{false}));
+  // ControlledPeer implements the service as it was before PeerHolds: the
+  // call comes back UNIMPLEMENTED, and nothing counts as held.
+  ControlledPeer old(owner.get());
+  PeerServer old_server(old);
+  const auto none = old_server.peer->Holds("g", {"a"}, {16});
+  EXPECT_FALSE(none.status.ok);
+  EXPECT_TRUE(none.held.empty());
+  EXPECT_TRUE(old_server.peer->Probe("g", {"a"}, {16}).status.ok);  // the peer itself is fine
+}
+
 class L1PeerWireTest : public ::testing::TestWithParam<std::tuple<uint32_t, uint32_t, uint32_t>> {};
 
 TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant) {
@@ -401,6 +447,36 @@ TEST(L1ClientPolicyTest, IPCPreservesRestartDetachAndFabricKeepsItsFence) {
   EXPECT_TRUE(unknown.Fetch("pool", {"a"}).completion_unknown);
 }
 
+// A service that answers BindLayout with a given named_layout_version: 0 is
+// what one from before named layouts leaves there.
+class LayoutReplyService final : public ControlledPeer {
+ public:
+  std::atomic<uint32_t> named_layout_version{0};
+  grpc::Status BindLayout(grpc::ServerContext*, const pb::BindLayoutRequest*,
+                          pb::StatusResponse* out) override {
+    out->set_ok(true);
+    out->set_named_layout_version(named_layout_version);
+    return grpc::Status::OK;
+  }
+};
+
+TEST(L1ClientPolicyTest, NamedLayoutNeedsAServiceThatSaysItBindsByName) {
+  LayoutReplyService service;
+  PeerServer server(service);
+  L1Client client(server.address);
+  const Layout named{1, {{0, 16, "target/K/0"}}};
+  const Layout positional{1, {{0, 16}}};
+  // An old service ignores the identities and binds by position: refused for
+  // a named layout, fine for a positional one.
+  EXPECT_FALSE(client.BindLayout("pool", named).ok);
+  EXPECT_TRUE(client.BindLayout("pool", positional).ok);
+  // The field is a flag: any value but 0 says the service bound by name.
+  for (uint32_t version : {1u, 2u, 7u}) {
+    service.named_layout_version = version;
+    EXPECT_TRUE(client.BindLayout("pool", named).ok) << version;
+  }
+}
+
 TEST(L1ClientPolicyTest, CommitOptionalDeadlineBoundsAnUnresponsiveControlRPC) {
   ClientPolicyService service;
   PeerServer server(service);
@@ -417,5 +493,41 @@ TEST(L1ClientPolicyTest, CommitOptionalDeadlineBoundsAnUnresponsiveControlRPC) {
   EXPECT_LE(service.commit_deadline_ms, 1100);
   service.Unblock();
 }
+TEST(L1NamedWire, RoundTripsSchemaAndMultipleHandles) {
+  auto owner = std::make_shared<PoolManager>(std::make_shared<RpcMemory>());
+  for (uint32_t p : {0u, 1u}) {
+    ASSERT_TRUE(
+        owner->Attach("pp", "named", p, 256, {RpcDescriptor(256 + p), 0, "hip_fabric"}, {p, 2})
+            .status.ok);
+    ASSERT_TRUE(owner->BindLayout("pp", {8, {{0, 16, p == 0 ? "K" : "V"}}}, p).ok);
+  }
+  ASSERT_EQ(owner->Allocate("pp", 1).slots.size(), 1u);
+  ASSERT_TRUE(owner->Apply("pp", {{OpKind::kPublish, 0, "key"}}).ok);
+  auto service = MakeL1PoolService(owner);
+  PeerServer server(*service);
+  const std::string schema = "named-v1:1:K:16;1:V:16;";
+  auto probe = server.peer->Probe("named", {"key"}, {16, 16}, schema);
+  ASSERT_TRUE(probe.status.ok) << probe.status.error;
+  EXPECT_EQ(probe.layout, schema);
+  EXPECT_EQ(probe.available, 1u);
+  PeerReadRequest request{std::to_string(probe.read_epoch) + ":named",
+                          owner->Incarnation(),
+                          "named",
+                          {"key"},
+                          {16, 16},
+                          schema};
+  auto read = server.peer->AcquireRead(request);
+  ASSERT_TRUE(read.status.ok) << read.status.error;
+  EXPECT_EQ(read.layout, schema);
+  ASSERT_EQ(read.handles.size(), 2u);
+  ASSERT_EQ(read.regions.size(), 2u);
+  EXPECT_EQ(read.regions[0].handle_index, 0u);
+  EXPECT_EQ(read.regions[1].handle_index, 1u);
+  request.layout += "wrong";
+  EXPECT_FALSE(server.peer->AcquireRead(request).status.ok);
+  EXPECT_TRUE(server.peer->ReleaseRead(request.operation_id, owner->Incarnation(), true).status.ok);
+  EXPECT_TRUE(owner->Detach("pp").ok);
+}
+
 }  // namespace
 }  // namespace mori::umbp::l1

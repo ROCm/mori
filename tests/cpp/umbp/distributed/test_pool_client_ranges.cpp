@@ -29,9 +29,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -44,10 +46,205 @@
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/master/master_server.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/pool_client.h"
+#include "umbp/distributed/transfer/local_copy_engine.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/umbp_client.h"
 
 namespace mori::umbp {
+
+namespace {
+
+// GPU-labelled test buffers are ordinary host memory; copies need no GPU runtime.
+class HostTestEngine : public TransferEngine {
+ public:
+  const char* Name() const override { return "HostTestEngine"; }
+  TransferRef RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return TransferRef::HostBytes(ptr, size, loc, device);
+  }
+  void Deregister(const TransferRef&) override {}
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return src.HasHostPtr() && dst.HasHostPtr();
+  }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t) const override {
+    return MakePairPlanBuilder(*this, [](TransferPlan* plan, const TransferItem& item) {
+      AppendSegment(plan, item.src_offset, item.dst_offset, item.size, item.tag);
+    });
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    return copies_.Submit(std::move(plans));
+  }
+
+ private:
+  LocalCopyEngine copies_;
+};
+
+class GatherTestPlatform : public PoolPlatform {
+ public:
+  explicit GatherTestPlatform(bool copied) : copied_(copied), inner_(MakePoolPlatform({})) {}
+  Engines CreateTransferEngine(const PoolClientConfig&,
+                               const std::vector<BackendInstanceConfig>&) override {
+    return {std::make_unique<HostTestEngine>(), nullptr};
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig& config,
+                                               uint64_t page_size,
+                                               const PoolClientConfig& pool) override {
+    return inner_->CreateBackend(config, page_size, pool);
+  }
+  TransferRef LocalUserBytes(void* ptr, size_t size, const TransferRef& registered) const override {
+    return TransferRef::HostBytes(ptr, size, registered.loc, registered.device);
+  }
+  HostBufferHandle AllocateHost(size_t size, const HostBufferOptions& options) override {
+    return inner_->AllocateHost(size, options);
+  }
+  void FreeHost(HostBufferHandle& buffer) override { inner_->FreeHost(buffer); }
+  std::optional<bool> CopyPagedRanges(const MediumBackend&, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>&,
+                                      const std::vector<std::vector<void*>>&,
+                                      const std::vector<std::vector<size_t>>&,
+                                      const std::vector<std::vector<size_t>>&, int,
+                                      double*) override {
+    candidates.resize(1);  // Only the first key is attempted by fused gather.
+    return copied_;
+  }
+
+ private:
+  bool copied_;
+  std::shared_ptr<PoolPlatform> inner_;
+};
+
+TEST(PoolClientRangesUnit, FusedCopyDoesNotSkipUnattemptedKey) {
+  for (bool copied : {false, true}) {
+    PoolClientConfig config;
+    config.dram_page_size = 4096;
+    config.dram.buffer_sizes = {4 * config.dram_page_size};
+    PoolClient client(config, std::make_shared<GatherTestPlatform>(copied));
+    ASSERT_TRUE(client.Init());
+    std::vector<char> source(32, 0x2b), fused(32, 0), fallback(32, 0);
+    ASSERT_TRUE(client.Put("fused", source.data(), source.size()));
+    ASSERT_TRUE(client.Put("fallback", source.data(), source.size()));
+    for (auto* output : {&fused, &fallback})
+      ASSERT_TRUE(client.RegisterMemory(output->data(), output->size(),
+                                        mori::io::MemoryLocationType::GPU, 0));
+    EXPECT_EQ(client.BatchGetRanges({"fused", "fallback"}, {{fused.data()}, {fallback.data()}},
+                                    {{32}, {32}}, {{0}, {0}}),
+              (std::vector<bool>{copied, true}));
+    EXPECT_EQ(fallback, source);
+  }
+}
+
+// Simulate file reads on the CPU. The file handle points to the one page
+// backing this test value. Its normal page hold keeps the bytes alive.
+struct FileRefBackend final : PageBackend {
+  using PageBackend::PageBackend;
+  std::atomic<int> busy{0}, file_refs{0}, paged{0};
+  std::atomic<bool> fail{false};
+
+  std::vector<ResolvedEntry> BatchResolve(const std::vector<std::string>& keys, bool descs,
+                                          bool files, ResolveReader reader,
+                                          const std::vector<ObjectExtent>* extents) override {
+    auto out = PageBackend::BatchResolve(keys, descs, false, reader, extents);
+    for (auto& entry : out) {
+      if (!entry.found) continue;
+      if (files) {
+        const auto page = entry.pages.at(0);
+        auto* base = static_cast<char*>(BufferRef(page.buffer_index).host_ptr);
+        entry.file_ref = TransferRef::File(STDIN_FILENO, 0, entry.size,
+                                           base + page.page_index * entry.page_size);
+        entry.pages.clear();
+        ++file_refs;
+      } else if (fail || busy > 0) {
+        entry = {};
+        entry.outcome = fail ? ResolveOutcome::kFailed : ResolveOutcome::kBusy;
+        if (!fail) --busy;
+      } else {
+        ++paged;
+      }
+    }
+    return out;
+  }
+};
+
+struct FileRefTestEngine final : HostTestEngine {
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return (src.IsFile() || src.HasHostPtr()) && dst.HasHostPtr();
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    for (auto& plan : plans) {
+      if (!plan.src.IsFile()) continue;
+      EXPECT_EQ(plan.dst.loc, mori::io::MemoryLocationType::GPU);
+      plan.src = TransferRef::HostBytes(plan.src.gds_handle, plan.src.size);
+    }
+    return HostTestEngine::Submit(std::move(plans));
+  }
+};
+
+struct FileRefPlatform final : GatherTestPlatform {
+  FileRefPlatform() : GatherTestPlatform(false) {}
+  FileRefBackend* backend = nullptr;
+  Engines CreateTransferEngine(const PoolClientConfig&,
+                               const std::vector<BackendInstanceConfig>&) override {
+    return {std::make_unique<FileRefTestEngine>(), nullptr};
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig&, uint64_t page_size,
+                                               const PoolClientConfig& pool) override {
+    PageBackend::OwnershipConfig ownership;
+    ownership.buffer_sizes.assign(pool.dram.buffer_sizes.begin(), pool.dram.buffer_sizes.end());
+    auto made =
+        std::make_unique<FileRefBackend>(TierType::DRAM, page_size, ownership,
+                                         std::chrono::seconds(30), std::chrono::milliseconds(1));
+    backend = made.get();
+    return made;
+  }
+};
+
+TEST(PoolClientRulesUnit, AFileRefItsReaderCannotReadThroughIsNotCountedAsARead) {
+  PoolClientConfig config;
+  config.dram_page_size = 4096;
+  config.dram.buffer_sizes = {8 * config.dram_page_size};
+  auto platform = std::make_shared<FileRefPlatform>();
+  PoolClient client(config, platform);
+  ASSERT_TRUE(client.Init());
+  auto* backend = platform->backend;
+  ASSERT_NE(backend, nullptr);
+  const std::vector<char> a(32, 'a'), b(32, 'b');
+  const KeyClasses classes{"kv", {4}, {}};
+  ASSERT_EQ(client.BatchPut({"a", "b"}, {a.data(), b.data()}, {32, 32}, &classes),
+            (std::vector<bool>{true, true}));
+  const auto reads = [&] {
+    const std::string state = client.GetPoolRulesState();
+    std::smatch found;
+    const std::regex field(R"("reads"\s*:\s*([0-9]+))");
+    return std::regex_search(state, found, field) ? std::stoi(found[1]) : -1;
+  };
+  ASSERT_EQ(reads(), 0);
+
+  // In one batch, only the host destination needs a second resolve for pages.
+  std::vector<char> device(32), host(32);
+  ASSERT_TRUE(client.RegisterMemory(device.data(), 32, mori::io::MemoryLocationType::GPU, 0));
+  ASSERT_EQ(client.BatchGet({"a", "b"}, {device.data(), host.data()}, {32, 32}),
+            (std::vector<bool>{true, true}));
+  EXPECT_EQ(device, a);
+  EXPECT_EQ(host, b);
+  EXPECT_EQ(backend->file_refs.load(), 2);
+  EXPECT_EQ(backend->paged.load(), 1);
+  EXPECT_EQ(reads(), 2);
+
+  backend->busy = 3;
+  std::fill(host.begin(), host.end(), 0);
+  ASSERT_TRUE(client.Get("b", host.data(), host.size()));
+  EXPECT_EQ(host, b);
+  EXPECT_EQ(backend->busy.load(), 0);
+  EXPECT_EQ(reads(), 3);
+
+  backend->fail = true;
+  EXPECT_FALSE(client.Get("b", host.data(), host.size()));
+  EXPECT_EQ(reads(), 3);
+}
+
+}  // namespace
 
 TEST(PoolClientNuma, RegisteredGpuWritesSteerAndCrossBufferReadsPreserveBytes) {
   int count = 0;
@@ -269,8 +466,6 @@ class PoolClientRangesTest : public ::testing::Test {
     // Smaller than one object: ranged remote I/O can pass only through the
     // registered arena's zero-copy descriptor, never the legacy staging path.
     cfg.staging_buffer_size = 1024;
-    // The DRAM backend self-allocates its own pool (refactor Phase 2b), so the
-    // test hands it a size rather than a buffer.
     cfg.dram.buffer_sizes = {dram_capacity};
     // Separate GET and PUT arenas so remote ranged get/put run concurrently.
     cfg.ranged_get_scratch = {{get_scratch.data(), get_scratch.size()}};
@@ -757,6 +952,81 @@ TEST_F(PoolClientRangesTest, StaleSelfLocationIsExcludedBeforeRemoteFetch) {
   EXPECT_EQ(std::memcmp(out_b.data(), remote_object.data() + 5000, out_b.size()), 0);
 }
 
+TEST_F(PoolClientRangesTest, GpuPagedRangesPreserveBytesAndFailures) {
+  if (!DeviceGatherEnabled() || !GatherPathAvailable()) GTEST_SKIP() << "gather unavailable";
+  std::vector<char> source(2 * kObjectSize);
+  for (size_t i = 0; i < source.size(); ++i)
+    source[i] = static_cast<char>(i * 43 + i / kPageSize * 11);
+  const std::vector<std::string> keys = {"paged-0", "paged-1"};
+  ASSERT_EQ(target_->BatchPut(keys, {source.data(), source.data() + kObjectSize},
+                              {kObjectSize, kObjectSize}),
+            std::vector<bool>({true, true}));
+  void* gpu = nullptr;
+  ASSERT_EQ(hipMalloc(&gpu, 512), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
+  ASSERT_TRUE(target_->RegisterMemory(gpu, 512, mori::io::MemoryLocationType::GPU, 0,
+                                      MemoryRegistration::kLocalCopyOnly));
+  auto* dst = static_cast<char*>(gpu);
+  const std::vector<std::vector<void*>> pointers = {{dst + 16, dst + 128}, {dst + 256}};
+  const std::vector<std::vector<size_t>> sizes = {{64, 31}, {79}};
+  const std::vector<std::vector<size_t>> offsets = {{kPageSize - 16, 19}, {kPageSize - 17}};
+  std::vector<char> actual(512);
+  for (bool missing : {false, true}) {
+    ASSERT_EQ(hipMemset(gpu, 0x5a, 512), hipSuccess);
+    const auto launches_before = DeviceGatherLaunchCount();
+    ASSERT_EQ(
+        target_->BatchGetRanges({keys[0], missing ? "absent" : keys[1]}, pointers, sizes, offsets),
+        std::vector<bool>({true, !missing}));
+    if (!missing) EXPECT_EQ(DeviceGatherLaunchCount(), launches_before + 1);
+    std::vector<char> expected(512, 0x5a);
+    std::memcpy(expected.data() + 16, source.data() + kPageSize - 16, 64);
+    std::memcpy(expected.data() + 128, source.data() + 19, 31);
+    if (!missing)
+      std::memcpy(expected.data() + 256, source.data() + kObjectSize + kPageSize - 17, 79);
+    ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+    EXPECT_EQ(actual, expected);
+  }
+  ASSERT_EQ(hipMemset(gpu, 0x5a, 512), hipSuccess);
+  for (const std::vector<size_t>& invalid : {std::vector<size_t>{kObjectSize - 8, 0}, {0, 4}}) {
+    const auto launches_before = DeviceGatherLaunchCount();
+    EXPECT_EQ(target_->BatchGetRanges({keys[0]}, {pointers[0]}, {{16, 16}}, {invalid}),
+              std::vector<bool>({false}));
+    EXPECT_EQ(DeviceGatherLaunchCount(), launches_before);
+  }
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, std::vector<char>(512, 0x5a));
+  EXPECT_TRUE(target_->BatchGetRanges({}, {}, {}, {}).empty());
+  EXPECT_EQ(target_->BatchGetRanges({keys[0]}, {{dst}}, {{}}, {{0}}), std::vector<bool>({false}));
+  target_->DeregisterMemory(gpu);
+}
+
+TEST_F(PoolClientRangesTest, GpuSingleRangeUsesPagedGather) {
+  if (!DeviceGatherEnabled() || !GatherPathAvailable()) GTEST_SKIP() << "gather unavailable";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  std::vector<char> source(64);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = static_cast<char>(i * 43);
+  ASSERT_TRUE(target_->Put("single-range", source.data(), source.size()));
+  void* gpu = nullptr;
+  ASSERT_EQ(hipMalloc(&gpu, 128), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
+  ASSERT_TRUE(target_->RegisterMemory(gpu, 128, mori::io::MemoryLocationType::GPU, 0,
+                                      MemoryRegistration::kLocalCopyOnly));
+  ASSERT_EQ(hipMemset(gpu, 0x5a, 128), hipSuccess);
+  const auto before = DeviceGatherLaunchCount();
+  ASSERT_EQ(target_->BatchGetRanges({"single-range"}, {{static_cast<char*>(gpu) + 16}},
+                                    {{source.size()}}, {{0}}),
+            std::vector<bool>{true});
+  // Regular gather needs multiple fragments; only paged gather can launch here.
+  const char* flag = std::getenv("UMBP_FUSED_PAGED_GATHER");
+  const bool fused = flag != nullptr && std::string(flag) == "1";
+  EXPECT_EQ(DeviceGatherLaunchCount(), before + (fused ? 1 : 0));
+  std::vector<char> actual(128), expected(128, 0x5a);
+  std::memcpy(expected.data() + 16, source.data(), source.size());
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, expected);
+  target_->DeregisterMemory(gpu);
+}
+
 TEST_F(PoolClientRangesTest, GpuRangesUseGatherKernel) {
   struct HipAllocation {
     void* ptr = nullptr;
@@ -817,15 +1087,9 @@ TEST_F(PoolClientRangesTest, GpuRangesUseGatherKernel) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Separate GET / PUT scratch arenas: a remote ranged get and put use different
-// buffers under different mutexes, so they overlap and must never clobber each
-// other.  The fixture already gives every client a separate get arena and put
-// arena (each one object); these exercise the two together.
-// ---------------------------------------------------------------------------
+// GET and PUT use separate scratch buffers and locks so concurrent requests must preserve both
+// results.
 
-// A remote ranged put (PUT arena) then a remote ranged get (GET arena) of the
-// same keys round-trips the exact bytes.
 TEST_F(PoolClientRangesTest, SplitRemotePutThenGetRoundTrips) {
   constexpr size_t kKeys = 3;
   std::vector<std::string> keys = {"split-0", "split-1", "split-2"};
@@ -935,14 +1199,8 @@ TEST_F(PoolClientRangesTest, NumaGroupedArenasStageOnTheCallersNode) {
   numa_client->Shutdown();
 }
 
-// One object too big for the WHOLE arena must not decide arena sizing for its
-// batch-mates.  Sharding sizes a call against one shard and falls back to the
-// whole arena exclusively for anything that needs more; asking that question as
-// a batch-wide maximum let the oversized key answer it -- it fails the "fits the
-// full arena" half, exclusivity is switched off for everyone, and a batch-mate
-// that needed the full arena is then rejected at shard size although it was
-// servable before sharding existed.
-//
+// One object larger than the arena must leave the full arena available to batch peers that cannot
+// fit in a shard.
 // Only bites at shards > 1 (UMBP_DISTRIBUTED_RANGED_SCRATCH_SHARDS); at the
 // default of 1 the shard IS the arena and this passes either way.
 TEST_F(PoolClientRangesTest, OversizedObjectDoesNotVetoArenaFallbackForItsBatch) {
@@ -1207,15 +1465,8 @@ TEST_F(PoolClientRangesTest, PartialReadSplitsWhenSpansExceedArena) {
   }
 }
 
-// One span bigger than the whole arena is the only remaining unservable shape,
-// and it must fail that key alone.
-// A single range bigger than the whole arena is the one shape that is still
-// unservable.  It must fail that key ALONE, and -- the part worth testing --
-// it must not leave the key half-delivered: the object here is larger than the
-// arena, so the earlier ranges have already been split into their own fetch
-// unit by the time the oversized one is seen.  Committing those units would
-// fetch part of the key and still report it whole, which the caller has no way
-// to detect.
+// An oversized span must fail only its key and leave even that key's previously split ranges
+// undelivered.
 TEST_F(PoolClientRangesTest, OversizedRangeFailsItsKeyWholeAndAlone) {
   constexpr size_t kBigObject = 5 * kPageSize;  // > kScratchSize
   static_assert(kBigObject > kScratchSize, "the split path needs an oversized object");
@@ -1352,13 +1603,8 @@ TEST_F(PoolClientRangesTest, BatchPrefetchPullsAPeersKeyIntoThisNode) {
   node->Shutdown();
 }
 
-// Eight layer groups over one cold key must schedule ONE whole-object pull, not
-// one per group: the dedup set is what keeps the duplicate traffic bounded at
-// 1x the object instead of 8x.
-// The switch buys off the SECOND fetch, not locality itself.  A whole-object
-// read already has every byte in hand, so landing it in a slot costs nothing on
-// the wire and must still happen -- gating it would silently undo what the
-// pre-ranged code did on every remote ranged read.
+// A whole-object read already has every byte, so it can populate the cache even with background
+// prefetch disabled.
 TEST_F(PoolClientRangesTest, WholeObjectReadStillInstallsWithPrefetchOff) {
   std::vector<char> quiet_get(kScratchSize), quiet_put(kScratchSize);
   auto quiet = MakeClient("ranges-quiet-whole", kCallerCapacity, quiet_get, quiet_put,
@@ -1393,15 +1639,8 @@ TEST_F(PoolClientRangesTest, WholeObjectReadStillInstallsWithPrefetchOff) {
   quiet->Shutdown();
 }
 
-// The sglang shape against a cold key: eight layer groups, each naming the same
-// key, with the object only ever arriving from the peer.  Every group must
-// return its own bytes and the key must end up local.
-//
-// This does NOT pin the in-flight dedup (prefetch_inflight_).  Dedup has no
-// external observable -- a duplicate pull is absorbed by the worker's
-// BatchResolve check and by kSuccessAlreadyExists, so removing the set changes
-// nothing a caller can see.  Naming it here would claim coverage that does not
-// exist; it is a throughput guard, and the bench is where it shows up.
+// The final contents prove residency but cannot expose repeated background pulls because duplicate
+// installs are absorbed.
 TEST_F(PoolClientRangesTest, LayerWiseGroupsOverOneColdKeyAllReturnTheirBytes) {
   const std::string key = "prefetch-dedup";
   std::vector<char> object(kObjectSize);
@@ -1421,8 +1660,6 @@ TEST_F(PoolClientRangesTest, LayerWiseGroupsOverOneColdKeyAllReturnTheirBytes) {
   EXPECT_EQ(std::memcmp(restored.data(), object.data(), kObjectSize), 0);
 
   ASSERT_TRUE(WaitLocallyResident(caller_.get(), key));
-  // A second pull would have had to allocate a second slot for the same key;
-  // the medium reports one, and the bytes are intact.
   std::vector<char> whole(kObjectSize, 0);
   std::vector<std::vector<void*>> whole_ptrs = {{whole.data()}};
   std::vector<std::vector<size_t>> whole_sizes = {{kObjectSize}};
@@ -1635,14 +1872,8 @@ TEST_F(PoolClientRangesTest, PartialFailureAttributionAcrossKeys) {
   EXPECT_EQ(bad_out, std::vector<char>(600, 0x5a)) << "failed key's buffer was written";
 }
 
-// Everything above reads one or two keys from one thread.  The paths this
-// change added only diverge under load: which keys are local when a call
-// starts, whether a slot can be had, whether the background pull lands before
-// the next group asks -- all of it decided by a race.  So drive every shape at
-// once over an overlapping key set and check the bytes afterwards.
-//
-// The caller's medium deliberately cannot hold all the keys, so slot
-// allocation fails part of the time and the arena fallback is exercised too.
+// Overlap mixed read shapes and exceed the caller's slot capacity to exercise arena fallback while
+// background pulls are in flight.
 TEST_F(PoolClientRangesTest, ConcurrentMixedShapesAllReturnCorrectBytes) {
   constexpr size_t kKeys = 12;  // > kCallerCapacity / kObjectSize, so slots run out
   constexpr size_t kThreads = 4;

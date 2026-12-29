@@ -25,71 +25,30 @@ import stat
 from pathlib import Path
 
 
-def _configure_packaged_spdk_proxy() -> None:
-    if os.environ.get("UMBP_SPDK_PROXY_BIN"):
+def _configure_packaged_binary(env_var: str, filename: str) -> None:
+    if os.environ.get(env_var):
         return
 
-    proxy_path = Path(__file__).resolve().parents[1] / "spdk_proxy"
-    if not proxy_path.is_file():
-        return
-
-    try:
-        mode = proxy_path.stat().st_mode
-        exec_bits = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-        if (mode & exec_bits) != exec_bits:
-            proxy_path.chmod(mode | exec_bits)
-    except OSError:
-        # Best effort only; if chmod fails we fall back to the existing
-        # discovery logic in LocalStorageManager.
-        pass
-
-    if os.access(proxy_path, os.X_OK):
-        os.environ["UMBP_SPDK_PROXY_BIN"] = str(proxy_path)
-
-
-def _configure_packaged_umbp_master() -> None:
-    if os.environ.get("UMBP_MASTER_BIN"):
-        return
-
-    master_path = Path(__file__).resolve().parents[1] / "umbp_master"
-    if not master_path.is_file():
+    path = Path(__file__).resolve().parents[1] / filename
+    if not path.is_file():
         return
 
     try:
-        mode = master_path.stat().st_mode
+        mode = path.stat().st_mode
         exec_bits = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         if (mode & exec_bits) != exec_bits:
-            master_path.chmod(mode | exec_bits)
+            path.chmod(mode | exec_bits)
     except OSError:
+        # A read-only installation may already allow the current user to execute it.
         pass
 
-    if os.access(master_path, os.X_OK):
-        os.environ["UMBP_MASTER_BIN"] = str(master_path)
+    if os.access(path, os.X_OK):
+        os.environ[env_var] = str(path)
 
 
-def _configure_packaged_umbp_standalone_server() -> None:
-    if os.environ.get("UMBP_STANDALONE_BIN"):
-        return
-
-    server_path = Path(__file__).resolve().parents[1] / "umbp_standalone_server"
-    if not server_path.is_file():
-        return
-
-    try:
-        mode = server_path.stat().st_mode
-        exec_bits = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-        if (mode & exec_bits) != exec_bits:
-            server_path.chmod(mode | exec_bits)
-    except OSError:
-        pass
-
-    if os.access(server_path, os.X_OK):
-        os.environ["UMBP_STANDALONE_BIN"] = str(server_path)
-
-
-_configure_packaged_spdk_proxy()
-_configure_packaged_umbp_master()
-_configure_packaged_umbp_standalone_server()
+_configure_packaged_binary("UMBP_SPDK_PROXY_BIN", "spdk_proxy")
+_configure_packaged_binary("UMBP_MASTER_BIN", "umbp_master")
+_configure_packaged_binary("UMBP_STANDALONE_BIN", "umbp_standalone_server")
 
 from mori.cpp import _load_umbp
 
@@ -100,6 +59,7 @@ from mori.cpp import (  # noqa: E402
     CacheRemoteAdmission,
     KvBlockMetadata,
     KvIndexerConfig,
+    TransferCompletionUnknown,
     UMBPClient,
     UMBPConfig,
     UMBPSimConfig,
@@ -130,6 +90,7 @@ __all__ = [
     "CacheRemoteAdmission",
     "KvBlockMetadata",
     "KvIndexerConfig",
+    "TransferCompletionUnknown",
     "UMBPClient",
     "UMBPConfig",
     "UMBPSimConfig",

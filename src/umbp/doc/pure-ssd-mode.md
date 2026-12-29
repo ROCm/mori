@@ -47,19 +47,18 @@ export UMBP_SSD_DURABILITY=strict    # ~free once direct I/O is on
 export UMBP_SSD_READ_LEASE_MS=30000
 export UMBP_DRAM_USE_HUGEPAGES=1
 export UMBP_DISTRIBUTED_SSD_STAGING_USE_HUGEPAGES=1
-
-# Only if the engine issues ranged (sub-object) I/O -- the SGLang tree
-# connector does.  Zero is the default and turns the feature off, and on a
-# pure-SSD deployment every node is SSD, so leaving it unset costs ranged I/O
-# cluster-wide.  Size it above the largest object a remote ranged batch moves.
-export UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES=268435456
 ```
 
-Ranged I/O on an SSD medium used to be refused outright regardless of this
-variable; that exclusion is gone. Note what it does and does not buy: a ranged
-**put** runs at full speed, while a ranged **get** still reads the whole object
-off the drive and saves only the final copy into the caller's buffers, because
-a resolve stages the object before the requested ranges are known. See
+For ranged I/O with a master, set `ranged_scratch_size` on the engine's
+`UMBPDistributedConfig` or `UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES` on the
+standalone server. The server splits each arena across NUMA nodes with GPUs
+by default. Each node's share must fit the largest remote put object and the
+widest single remote get span. A call that exceeds one shard can use the
+node's entire share exclusively.
+
+A local ranged get on file-backed SSD can read just the aligned extent.
+For remote reads, the owner stages the whole object and the reader can
+transfer only the requested spans. See
 [design-ssd-ranged-io.md](https://github.com/ROCm/mori/blob/main/src/umbp/doc/design-ssd-ranged-io.md).
 
 Deliberately **not** in that list: `UMBP_SSD_TIMING=1`. It is a diagnostic, not a
@@ -126,7 +125,7 @@ seems to have no effect.
 |---|---|
 | `ssd_storage_dir` | Comma-separated, **one directory per physical drive**. More than one turns on multi-drive: keys are balanced across drives and batch I/O runs on all of them at once. |
 | `ssd_capacity_bytes` | The **total** across every drive, split evenly — not per drive. |
-| `ssd_staging_buffer_slots` | Size of the staging arena, in pages (`UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS`). `0`, the default, means 4 GiB worth, capped at the tier's capacity. |
+| `ssd_staging_buffer_slots` | Size of the staging arena, in pages (`UMBP_DISTRIBUTED_SSD_STAGING_BUFFER_SLOTS`). `0`, the default, means 4 GiB worth, capped at the tier's capacity. With a backend policy file (`UMBP_BACKEND_POLICY`) an SSD backend's own `staging_slots` comes first, and this setting sizes each backend that names none: with several such SSD backends the node holds that many pages for every one of them. |
 | (writes) | Remote puts stage through the same arena; local ones do not. There is no separate write-staging region to size. |
 
 Only reads and remote writes stage. A read batch that does not fit waits for a

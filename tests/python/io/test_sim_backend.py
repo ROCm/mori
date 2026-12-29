@@ -24,9 +24,14 @@
 Memory pointers are fake and never dereferenced; control flow, timing and
 notifications are real.
 """
+import ctypes
 import os
+import shutil
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -68,9 +73,14 @@ def sim_env(monkeypatch):
         "MORI_IO_SIM_CATALOG",
         "MORI_IO_SIM_GPU",
         "MORI_IO_SIM_NIC",
+        "MORI_SIM_LINK_LIB",
+        "HIP_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
     ):
         monkeypatch.delenv(k, raising=False)
     for backend, profile in PROFILES.items():
+        monkeypatch.delenv(f"MORI_IO_SIM_{backend}_POST_ON_HOST", raising=False)
         for k, v in profile.items():
             monkeypatch.setenv(f"MORI_IO_SIM_{backend}_{k}", str(v))
     return monkeypatch
@@ -167,6 +177,192 @@ def test_link_is_shared_fifo_per_direction():
     rc, ms = timed_wait(a, [w, r], t0)
     assert rc == StatusCode.SUCCESS
     assert_close_ms(ms, model_ms(128 * MiB, 45, 5, 1, 20))
+
+
+def writes_ms(eng, pairs, size):
+    """The time of one write of `size` for each (src, dst), posted together."""
+    t0 = time.perf_counter()
+    sts = [write(eng, src, dst, [size])[1] for src, dst in pairs]
+    rc, ms = timed_wait(eng, sts, t0)
+    assert rc == StatusCode.SUCCESS
+    return ms
+
+
+def test_each_gpu_has_its_own_nic():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    src = [gpu_mem(a, 1 << 30, device=d) for d in (0, 1)]
+    src.append(a.register_memory(FAKE_PTR, 1 << 30, -1, MemoryLocationType.CPU))
+    dst = gpu_mem(b, 1 << 30)
+    one = model_ms(256 * MiB, 45, 5, 1, 20)
+    assert_close_ms(writes_ms(a, [(s, dst) for s in src], 256 * MiB), one)
+    assert_close_ms(writes_ms(a, [(src[0], dst)] * 2, 256 * MiB), 2 * one)
+
+
+def test_each_gpu_pair_has_its_own_xgmi_link():
+    a = make_engine("pf", backend=BackendType.XGMI)
+    b = make_engine("dc", backend=BackendType.XGMI)
+    connect(a, b)
+    src = gpu_mem(a, 1 << 30)
+    dst = [gpu_mem(b, 1 << 30, device=d) for d in (1, 2)]
+    one = model_ms(256 * MiB, 50, 10)
+    assert_close_ms(writes_ms(a, [(src, d) for d in dst], 256 * MiB), one)
+    assert_close_ms(writes_ms(a, [(src, dst[0])] * 2, 256 * MiB), 2 * one)
+
+
+def test_xgmi_link_is_the_one_from_gpu_to_gpu():
+    a = make_engine("pf", backend=BackendType.XGMI)
+    b, c = (make_engine("dc", backend=BackendType.XGMI) for _ in range(2))
+    connect(a, b)
+    connect(a, c)
+    size = 256 * MiB
+    one = model_ms(size, 50, 10)
+    g0, g1 = gpu_mem(a, 1 << 30), gpu_mem(a, 1 << 30, device=1)
+    # Two engines on one GPU are behind the same link.
+    pairs = [(g0, gpu_mem(e, 1 << 30, device=1)) for e in (b, c)]
+    assert_close_ms(writes_ms(a, pairs, size), 2 * one)
+
+    def write_and_read(local, remote):
+        """GPU 0 writes to GPU 1; at the same time `local` reads from `remote`."""
+        t0 = time.perf_counter()
+        w = write(a, g0, pairs[0][1], [size])[1]
+        r = a.batch_read(
+            [local], [[0]], [remote], [[0]], [[size]], [a.allocate_transfer_uid()]
+        )[0]
+        rc, ms = timed_wait(a, [w, r], t0)
+        assert rc == StatusCode.SUCCESS
+        return ms
+
+    # A read into GPU 1 from GPU 0 goes the way of the write; one into GPU 0 the other way.
+    assert_close_ms(write_and_read(g1, gpu_mem(b, 1 << 30)), 2 * one)
+    assert_close_ms(write_and_read(g0, pairs[0][1]), one)
+
+
+def test_gpus_are_named_across_processes(sim_env):
+    a = make_engine("pf")
+    assert gpu_mem(a, MiB, device=1).device_bus_id == "sim:1"
+    sim_env.setenv("HIP_VISIBLE_DEVICES", "4,5")
+    assert gpu_mem(a, MiB, device=1).device_bus_id == "sim:5"
+    sim_env.setenv("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b,2,3,6,7")
+    assert gpu_mem(a, MiB, device=1).device_bus_id == "sim:7"
+    sim_env.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert gpu_mem(a, MiB).device_bus_id == "sim:GPU-b"
+    sim_env.setenv("HIP_VISIBLE_DEVICES", "-1")  # no GPU: only the simulated ones
+    sim_env.delenv("ROCR_VISIBLE_DEVICES")
+    assert gpu_mem(a, MiB, device=3).device_bus_id == "sim:3"
+
+
+def test_tcp_shares_one_nic_between_gpus():
+    a = make_engine("pf", backend=BackendType.TCP)
+    b = make_engine("dc", backend=BackendType.TCP)
+    connect(a, b)
+    pairs = [(gpu_mem(a, 1 << 30, device=d), gpu_mem(b, 1 << 30)) for d in (0, 1)]
+    assert_close_ms(
+        writes_ms(a, pairs, 64 * MiB), model_ms(2 * 64 * MiB, 10, 30, 2, 200)
+    )
+
+
+@pytest.fixture(scope="module")
+def link_model(tmp_path_factory):
+    """tests/cpp/utils/sim_link_model.cpp: over RDMA, 10 GB/s to GPU 0, 20 to GPU 1, ..."""
+    cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("no C++ compiler")
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+    lib = str(tmp_path_factory.mktemp("links") / "liblinks.so")
+    src = os.path.join(root, "tests", "cpp", "utils", "sim_link_model.cpp")
+    inc = os.path.join(root, "include")
+    subprocess.check_call([cxx, "-shared", "-fPIC", "-I", inc, "-o", lib, src])
+    return lib
+
+
+def test_link_model_gives_the_rate_between_two_gpus(sim_env, link_model):
+    sim_env.setenv("MORI_SIM_LINK_LIB", link_model)
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    size = 128 * MiB
+    src = gpu_mem(a, 1 << 30, device=1)
+    # The slower one of the profile (45) and the links; no path to GPU 7, GPU 8 is unknown.
+    for device, gbps in ((0, 10), (2, 30), (5, 45), (7, 45), (8, 45)):
+        dst = gpu_mem(b, 1 << 30, device=device)
+        want = model_ms(size, gbps, 5, 1, 20)
+        assert_close_ms(writes_ms(a, [(src, dst)], size), want)
+    # A read into GPU 1.
+    t0 = time.perf_counter()
+    dst = gpu_mem(b, 1 << 30, device=4)
+    st = a.batch_read(
+        [src], [[0]], [dst], [[0]], [[size]], [a.allocate_transfer_uid()]
+    )[0]
+    rc, ms = timed_wait(a, [st], t0)
+    assert rc == StatusCode.SUCCESS
+    assert_close_ms(ms, model_ms(size, 20, 5, 1, 20))
+
+    # Memory registered before the backend is there has its place too.
+    late = IOEngine("dc-late", IOEngineConfig(host="127.0.0.1", port=0))
+    early = gpu_mem(late, 1 << 30)
+    late.create_backend(
+        BackendType.RDMA, RdmaBackendConfig(4, -1, 4, PollCqMode.POLLING, True)
+    )
+    connect(a, late)
+    assert_close_ms(writes_ms(a, [(src, early)], size), model_ms(size, 10, 5, 1, 20))
+
+    # Without a profile bandwidth the links alone give it: 60 GB/s to GPU 5.
+    sim_env.delenv("MORI_IO_SIM_RDMA_BW_GBPS")
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    pair = gpu_mem(a, 1 << 30), gpu_mem(b, 1 << 30, device=5)
+    assert_close_ms(writes_ms(a, [pair], 4 * size), model_ms(4 * size, 60, 5, 1, 20))
+
+
+def test_no_link_limits_a_copy_on_one_gpu(sim_env, link_model):
+    sim_env.setenv("MORI_SIM_LINK_LIB", link_model)
+    size = 1 << 30
+    for given, want in ((True, model_ms(size, 50, 10)), (False, model_ms(0, 1, 10))):
+        if not given:
+            sim_env.delenv("MORI_IO_SIM_XGMI_BW_GBPS")
+        a = make_engine("pf", backend=BackendType.XGMI)
+        b = make_engine("dc", backend=BackendType.XGMI)
+        connect(a, b)
+        assert_close_ms(
+            writes_ms(a, [(gpu_mem(a, size), gpu_mem(b, size))], size), want
+        )
+
+
+def test_place_travels_with_the_descriptor(sim_env, link_model):
+    # The owner places its memory; the peer gets the place with the packed descriptor.
+    dst = gpu_mem(make_engine("dc"), MiB)
+    assert MemoryDesc.unpack(dst.pack()) == dst
+    sim_env.setenv("MORI_SIM_LINK_LIB", link_model)
+    placed = MemoryDesc.unpack(gpu_mem(make_engine("dc"), MiB).pack())
+    assert len(placed.pack()) > len(dst.pack())
+
+
+def test_bad_link_model_is_rejected(sim_env, tmp_path):
+    lib = tmp_path / "liblinks.so"
+    lib.write_text("")
+    sim_env.setenv("MORI_SIM_LINK_LIB", str(lib))
+    with pytest.raises(RuntimeError, match="MORI_SIM_LINK_LIB"):
+        make_engine("pf")
+    sim_env.setenv("MORI_SIM_LINK_LIB", "libdl.so.2")
+    with pytest.raises(RuntimeError, match="has no link model of version 1"):
+        make_engine("pf")
+
+
+def test_messages_do_not_wait_for_an_ack():
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    src = gpu_mem(a, MiB)
+    times = []
+    for _ in range(5):
+        dst = gpu_mem(b, MiB)
+        for _ in range(3):
+            t0 = time.perf_counter()
+            uid, st = write(a, src, dst, [4096])
+            assert pop_inbound(b, a.get_engine_desc().key, uid) is not None
+            times.append((time.perf_counter() - t0) * 1e3)
+            assert a.wait_all([st]) == StatusCode.SUCCESS
+    # One stall is noise of the host, but each new memory and the first notification had one.
+    assert sorted(times)[-2] < 20, times
 
 
 def test_notification_disabled():
@@ -502,6 +698,7 @@ def test_catalog_entry_sets_timing(sim_env, tmp_path):
         "latency_us": 50,
         "per_segment_ns": 1000,
         "per_op_us": 30,
+        "post_on_host": 0,
     }
     a, b = make_engine("pf"), make_engine("dc")
     connect(a, b)
@@ -510,6 +707,90 @@ def test_catalog_entry_sets_timing(sim_env, tmp_path):
     rc, ms = timed_wait(a, [st], t0)
     assert rc == StatusCode.SUCCESS
     assert_close_ms(ms, model_ms(64 * MiB, 20, 50, 64, 1000, 30))
+
+
+def test_post_on_host_overlaps_posting_with_the_wire(sim_env, tmp_path):
+    # 16 writes of 16 MiB: 13.4 ms on the wire, 16 x 500 us = 8 ms of posting.
+    n, size, bw, lat, op = 16, 16 * MiB, 20, 50, 500
+    use_catalog(
+        sim_env,
+        tmp_path,
+        entry("rdma", "testnic", bw, lat=lat, op=op, extra="  post_on_host: 1\n"),
+    )
+    sim_env.setenv("MORI_IO_SIM_NIC", "testnic")
+    assert io_sim_profile(BackendType.RDMA)["post_on_host"] == 1
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    src, dst = gpu_mem(a, 1 << 30), gpu_mem(b, 1 << 30)
+    t0 = time.perf_counter()
+    sts = [write(a, src, dst, [size])[1] for _ in range(n)]
+    post_ms = (time.perf_counter() - t0) * 1e3
+    rc, ms = timed_wait(a, sts, t0)
+    assert rc == StatusCode.SUCCESS
+    # The caller pays the posting; the link carries the bytes meanwhile.
+    assert_close_ms(post_ms, n * op / 1e3)
+    assert_close_ms(ms, model_ms(n * size, bw, lat))
+
+    # The variable turns it off: posting holds the link again and the caller does not wait.
+    sim_env.setenv("MORI_IO_SIM_RDMA_POST_ON_HOST", "0")
+    assert io_sim_profile(BackendType.RDMA)["post_on_host"] == 0
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    src, dst = gpu_mem(a, 1 << 30), gpu_mem(b, 1 << 30)
+    t0 = time.perf_counter()
+    sts = [write(a, src, dst, [size])[1] for _ in range(n)]
+    post_ms = (time.perf_counter() - t0) * 1e3
+    rc, ms = timed_wait(a, sts, t0)
+    assert rc == StatusCode.SUCCESS
+    assert post_ms < 2
+    assert_close_ms(ms, model_ms(n * size, bw, lat, n, 0, n * op))
+
+
+def test_post_on_host_charges_each_post_once(sim_env):
+    # 100 us of posting per write, below the sleep threshold, and a wait after each one.
+    sim_env.setenv("MORI_IO_SIM_RDMA_POST_ON_HOST", "1")
+    sim_env.setenv("MORI_IO_SIM_RDMA_OP_US", "100")
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    src, dst = gpu_mem(a, MiB), gpu_mem(b, MiB)
+    assert a.wait_all([write(a, src, dst, [4096])[1]]) == StatusCode.SUCCESS
+    n = 100
+    t0 = time.perf_counter()
+    for _ in range(n):
+        assert a.wait_all([write(a, src, dst, [4096])[1]]) == StatusCode.SUCCESS
+    ms = (time.perf_counter() - t0) * 1e3
+    # Twice as long if a wait does not count as time to post.
+    assert n * 0.1 <= ms < n * 0.17, ms
+
+
+def test_post_on_host_leaves_the_caller_alone(sim_env):
+    sim_env.setenv("MORI_IO_SIM_RDMA_POST_ON_HOST", "1")
+    sim_env.setenv("MORI_IO_SIM_RDMA_OP_US", "300000")
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    src, dst = gpu_mem(a, MiB), gpu_mem(b, MiB)
+    slack = ctypes.CDLL(None).prctl
+    get_slack = 30  # PR_GET_TIMERSLACK
+    before, started, result = slack(get_slack), threading.Event(), []
+
+    def post():
+        started.set()
+        result.append(write(a, src, dst, [4096])[1])
+
+    thread = threading.Thread(target=post)
+    thread.start()
+    started.wait()
+    time.sleep(0.05)
+    # The posting time is slept off without the engine's lock.
+    t0 = time.perf_counter()
+    a.create_backend(BackendType.XGMI)
+    assert time.perf_counter() - t0 < 0.1
+    assert not result, "the caller did not wait for its posting"
+    thread.join()
+    assert a.wait_all(result) == StatusCode.SUCCESS
+
+    assert a.wait_all([write(a, src, dst, [4096])[1]]) == StatusCode.SUCCESS
+    assert slack(get_slack) == before
 
 
 def test_catalogs_layer_and_variables_win(sim_env, tmp_path):
@@ -581,6 +862,174 @@ def test_shipped_catalog(sim_env, tmp_path):
     sim_env.setenv("MORI_IO_SIM_NIC", "pollara400")
     assert io_sim_profile(BackendType.XGMI)["bw_gbps"] == 61.4
     assert io_sim_profile(BackendType.RDMA)["bw_gbps"] == 47.4
+
+
+# SimMsgType in src/io/sim/backend_impl.cpp; a frame is the type, a big-endian length, msgpack.
+SIM_ASK_MEMORY, SIM_ASK_MEMORY_REPLY = 1, 2
+# MORI_IO_CP_TIMEOUT_MS's default: a control-plane read gives up after it.
+CP_TIMEOUT_S = 5.0
+
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("peer closed")
+        buf += chunk
+    return buf
+
+
+def test_create_session_lets_other_threads_run():
+    # The peer's control plane is a Python thread here: the session is only made if
+    # create_session lets it run while waiting for the reply.
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    b_desc = b.get_engine_desc()
+    remote = gpu_mem(b, MiB)
+    b.remove_backend(BackendType.RDMA)
+    listener = socket.create_server((b_desc.host, b_desc.port))
+    listener.settimeout(2 * CP_TIMEOUT_S)
+    a.register_remote_engine(b_desc)
+    served = threading.Event()
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            _, n = struct.unpack("!BI", recv_exact(conn, 5))
+            recv_exact(conn, n)
+            # SimAskMemoryReply{id, found, size}
+            body = (
+                b"\x93\xce"
+                + struct.pack("!I", remote.id)
+                + b"\xc3\xcf"
+                + struct.pack("!Q", remote.size)
+            )
+            conn.sendall(struct.pack("!BI", SIM_ASK_MEMORY_REPLY, len(body)) + body)
+            served.set()
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    try:
+        sess = a.create_session(gpu_mem(a, MiB), remote)
+    finally:
+        server.join(timeout=CP_TIMEOUT_S)
+        listener.close()
+    assert served.is_set()
+    assert sess is not None and sess.alive()
+
+
+# Engine calls that wait for another thread's backend change.
+WAITING_CALLS = {
+    "get_engine_desc": lambda a, c: a.get_engine_desc(),
+    "create_backend": lambda a, c: a.create_backend(BackendType.XGMI),
+    "remove_backend": lambda a, c: a.remove_backend(BackendType.XGMI),
+    "register_memory": lambda a, c: gpu_mem(a, MiB),
+    "deregister_memory": lambda a, c: a.deregister_memory(c["local"]),
+    "create_session": lambda a, c: a.create_session(c["local"], c["remote"]),
+    "register_remote_engine": lambda a, c: a.register_remote_engine(c["peer"]),
+    "fence_remote_engine": lambda a, c: a.fence_remote_engine(c["peer"].key),
+    "load_module": lambda a, c: a._engine.LoadScatterGatherModule("/nonexistent"),
+    # These read the backends, so they must not run while one is destroyed.
+    "write": lambda a, c: a.write(c["local"], 0, c["remote"], 0, MiB, 0),
+    "batch_read_strided": lambda a, c: a.batch_read_strided(
+        [c["local"]],
+        [[0]],
+        [c["remote"]],
+        [[0]],
+        [[4096]],
+        [[2]],
+        [[8192]],
+        [[8192]],
+        [0],
+    ),
+    "pop_peer_failure": lambda a, c: a.pop_peer_failure(),
+    "pop_inbound_transfer_status": lambda a, c: a.pop_inbound_transfer_status(
+        c["peer"].key, 0
+    ),
+}
+
+
+HANG_UP_AFTER_S = 0.2
+
+
+def _call_during_backend_removal(call):
+    # A peer stalled mid-frame holds a's control-plane thread, and with it the removal of
+    # a's RDMA backend that joins that thread, until a Python thread hangs up.
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    peer = b.get_engine_desc()
+    a.register_remote_engine(peer)
+    ctx = {"peer": peer, "local": gpu_mem(a, MiB), "remote": gpu_mem(b, MiB)}
+    stalled = socket.create_connection(("127.0.0.1", a.get_engine_desc().port))
+    stalled.sendall(struct.pack("!BI", SIM_ASK_MEMORY, 16))
+    time.sleep(0.2)
+    removed, errors, hung_up = [], [], []
+
+    def remove():
+        try:
+            a.remove_backend(BackendType.RDMA)
+            removed.append(time.perf_counter())
+        except Exception as e:
+            errors.append(e)
+
+    def hang_up():
+        time.sleep(HANG_UP_AFTER_S)
+        hung_up.append(time.perf_counter())
+        stalled.close()
+
+    remover = threading.Thread(target=remove)
+    t_remove = time.perf_counter()
+    remover.start()
+    time.sleep(0.1)
+    hanger = threading.Thread(target=hang_up, daemon=True)
+    hanger.start()
+    t0 = time.perf_counter()
+    # Kept until the backend is gone: a write that ran first left its status to the sim timer.
+    result = WAITING_CALLS[call](a, ctx)
+    done = time.perf_counter()
+    remover.join()
+    hanger.join()
+    del result
+    if errors:
+        raise errors[0]
+    return t0, done, hung_up[0], removed[0] - t_remove
+
+
+@pytest.mark.parametrize("call", list(WAITING_CALLS))
+def test_calls_waiting_on_a_backend_change_let_other_threads_run(call):
+    # `call` waits for the removal, so it returns early only if it lets the hang-up run.
+    for _ in range(3):
+        t0, done, hung_up, remove_s = _call_during_backend_removal(call)
+        # Back well before the hang-up was due: the removal had not started, nothing waited.
+        if done - t0 >= HANG_UP_AFTER_S / 2:
+            break
+    else:
+        pytest.fail(f"{call} never waited for the backend removal")
+    assert hung_up < done, "no other thread ran while the call waited"
+    assert remove_s < CP_TIMEOUT_S / 2, "remove_backend held the GIL"
+    assert done - t0 < CP_TIMEOUT_S / 2
+
+
+def test_concurrent_registration_and_sessions():
+    a, b = make_engine("gil_a"), make_engine("gil_b")
+    connect(a, b)
+    remote = gpu_mem(b, MiB)
+    errors = []
+
+    def work():
+        try:
+            for _ in range(50):
+                local = gpu_mem(a, MiB)
+                assert a.create_session(local, remote) is not None
+                a.deregister_memory(local)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
 
 
 if __name__ == "__main__" and "--target" in sys.argv:

@@ -138,7 +138,7 @@ def _hit_counts(client: UMBPMasterClient, hashes: list[str]) -> dict[str, int]:
 
 
 @contextlib.contextmanager
-def _registered_client(master_address: str, node_id: str, caps=None):
+def _registered_client(master_address: str, node_id: str):
     """Context manager that yields a distributed UMBPClient registered with the master."""
     cfg = UMBPConfig()
     cfg.dram.capacity_bytes = 8 * 1024 * 1024
@@ -169,14 +169,10 @@ def _registered_master_client(master_address: str, node_id: str, caps=None):
 
 
 def _bind(client, hashes: list[str], tier) -> None:
-    if not hashes:
-        return
     assert client.report_external_kv_blocks(hashes, tier)
 
 
 def _unbind(client, hashes: list[str], tier) -> None:
-    if not hashes:
-        return
     assert client.revoke_external_kv_blocks(hashes, tier)
 
 
@@ -210,11 +206,6 @@ def test_master_client_construction_with_node_id():
     client = UMBPMasterClient("localhost:19999", node_id="n1", node_address="n1:8080")
     assert client is not None
     assert not client.is_registered()
-
-
-# ---------------------------------------------------------------------------
-# Registration tests
-# ---------------------------------------------------------------------------
 
 
 def test_register_self_and_is_registered(master_address):
@@ -472,14 +463,22 @@ def test_umbpclient_clear_allows_rebind_and_second_clear(master_address):
         assert all(m.node_id != node_id for m in query.match_external_kv(hashes))
 
 
-def test_bind_empty_hashes_is_noop(master_address):
-    with _registered_client(master_address, "empty-bind-node") as client:
-        _bind(client, [], UMBPTierType.DRAM)
-
-
-def test_unbind_empty_hashes_is_noop(master_address):
-    with _registered_client(master_address, "empty-unbind-node") as client:
-        _unbind(client, [], UMBPTierType.DRAM)
+def test_umbpclient_empty_external_kv_updates_are_noops(master_address):
+    node_id = "empty-update-node"
+    hashes = _make_hashes("empty-update", 3)
+    tier = UMBPTierType.DRAM
+    with _registered_client(master_address, node_id) as client:
+        _bind(client, hashes, tier)
+        for update in (
+            client.report_external_kv_blocks,
+            client.revoke_external_kv_blocks,
+        ):
+            assert update([], tier)
+            matches = client.match_external_kv(hashes)
+            assert len(matches) == 1
+            assert matches[0].node_id == node_id
+            assert set(matches[0].hashes_by_tier) == {tier}
+            assert set(matches[0].hashes_by_tier[tier]) == set(hashes)
 
 
 def test_report_and_match_external_kv_dram(master_address):
@@ -564,9 +563,8 @@ def test_get_external_kv_hit_counts_rejects_oversized_batch(master_address):
 def test_report_and_match_external_kv_hbm(master_address):
     node_id = "int-test-node-hbm"
     hashes = _make_hashes("hbm", 4)
-    caps = {UMBPTierType.HBM: (_1GB, _1GB)}
 
-    with _registered_client(master_address, node_id, caps) as client:
+    with _registered_client(master_address, node_id) as client:
         _bind(client, hashes, UMBPTierType.HBM)
 
         matches = client.match_external_kv(hashes)
@@ -657,22 +655,7 @@ def test_multiple_nodes_report_same_hashes(master_address):
         assert node_b in matched_nodes
 
 
-def test_report_overwrites_tier_for_same_node(master_address):
-    node_id = "int-test-node-overwrite"
-    hashes = _make_hashes("overwrite", 3)
-
-    with _registered_client(master_address, node_id) as client:
-        _bind(client, hashes, UMBPTierType.DRAM)
-        _bind(client, hashes, UMBPTierType.HBM)
-
-        node_matches = [
-            m for m in client.match_external_kv(hashes) if m.node_id == node_id
-        ]
-        assert len(node_matches) >= 1
-
-
 def test_revoke_nonexistent_hashes_does_not_raise(master_address):
-    # Revoking hashes that were never reported is a no-op.
     hashes = _make_hashes("nonexistent", 3)
     with _registered_client(master_address, "nonexistent-revoke-node") as client:
         _unbind(client, hashes, UMBPTierType.DRAM)
@@ -729,32 +712,31 @@ def test_large_batch_report_and_match(master_address):
         assert set(hashes).issubset(all_matched)
 
 
-def test_register_is_additive_across_tiers(master_address):
-    # Re-reporting the same hash at a new tier must keep both buckets.
-    node_id = "int-test-node-additive"
-    caps = {UMBPTierType.HBM: (_1GB, _1GB), UMBPTierType.DRAM: (_1GB, _1GB)}
+@pytest.mark.parametrize(
+    "tiers",
+    [(UMBPTierType.DRAM, UMBPTierType.HBM), (UMBPTierType.HBM, UMBPTierType.DRAM)],
+    ids=["dram-first", "hbm-first"],
+)
+def test_register_is_additive_across_tiers(master_address, tiers):
+    node_id = f"int-test-node-additive-{tiers[0].name}"
     hashes = _make_hashes("additive", 4)
 
-    with _registered_client(master_address, node_id, caps) as client:
-        _bind(client, hashes, UMBPTierType.HBM)
-        _bind(client, hashes, UMBPTierType.DRAM)
+    with _registered_client(master_address, node_id) as client:
+        for tier in tiers:
+            _bind(client, hashes, tier)
 
         matches = [m for m in client.match_external_kv(hashes) if m.node_id == node_id]
         assert len(matches) == 1
-        m = matches[0]
-        assert UMBPTierType.HBM in m.hashes_by_tier
-        assert UMBPTierType.DRAM in m.hashes_by_tier
-        assert set(m.hashes_by_tier[UMBPTierType.HBM]) == set(hashes)
-        assert set(m.hashes_by_tier[UMBPTierType.DRAM]) == set(hashes)
+        assert set(matches[0].hashes_by_tier) == set(tiers)
+        for tier in tiers:
+            assert set(matches[0].hashes_by_tier[tier]) == set(hashes)
 
 
 def test_revoke_drops_only_one_tier(master_address):
-    # Revoking from one tier must leave other tier buckets intact.
     node_id = "int-test-node-tier-revoke"
-    caps = {UMBPTierType.HBM: (_1GB, _1GB), UMBPTierType.DRAM: (_1GB, _1GB)}
     hashes = _make_hashes("tier-revoke", 3)
 
-    with _registered_client(master_address, node_id, caps) as client:
+    with _registered_client(master_address, node_id) as client:
         _bind(client, hashes, UMBPTierType.HBM)
         _bind(client, hashes, UMBPTierType.DRAM)
 
@@ -769,12 +751,10 @@ def test_revoke_drops_only_one_tier(master_address):
 
 
 def test_revoke_all_at_tier_bulk(master_address):
-    # Bulk-revoke every hash at a tier; other tiers untouched.
     node_id = "int-test-node-bulk-revoke"
-    caps = {UMBPTierType.DRAM: (_1GB, _1GB)}
     hashes = _make_hashes("bulk-revoke", 50)
 
-    with _registered_client(master_address, node_id, caps) as client:
+    with _registered_client(master_address, node_id) as client:
         _bind(client, hashes, UMBPTierType.DRAM)
         _bind(client, hashes, UMBPTierType.SSD)
         assert any(m.node_id == node_id for m in client.match_external_kv(hashes))

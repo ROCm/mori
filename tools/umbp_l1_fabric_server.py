@@ -47,10 +47,12 @@ def main():
     if not args.kernel.is_file():
         parser.error("--kernel must name an existing compiled FABRIC copy module")
 
-    import mori_umbp_l1
+    try:
+        from mori.umbp_l1 import require_native_l1_support
 
-    if getattr(mori_umbp_l1, "NATIVE_L1_FABRIC_VERSION", None) != 2:
-        parser.error("install the matching MORI native L1 FABRIC Python module")
+        mori_umbp_l1 = require_native_l1_support()
+    except (ImportError, RuntimeError) as exc:
+        parser.error(f"install the MORI native L1 FABRIC Python module: {exc}")
 
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())

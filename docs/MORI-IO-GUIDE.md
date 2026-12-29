@@ -58,7 +58,7 @@ Inside MORI-IO, there are 5 components:
 from mori.io import (
     IOEngine, IOEngineSession, IOEngineConfig,
     BackendType, MemoryLocationType, StatusCode, PollCqMode,
-    RdmaBackendConfig, XgmiBackendConfig,
+    RdmaBackendConfig, XgmiBackendConfig, FabricBackendConfig,
     EngineDesc, MemoryDesc,
     set_log_level,
 )
@@ -73,6 +73,7 @@ from mori.io import (
 | `IOEngineConfig` | Engine configuration: `host` (str), `port` (int) |
 | `RdmaBackendConfig` | RDMA backend config: `qp_per_transfer`, `post_batch_size`, `num_worker_threads`, `poll_cq_mode`, `enable_notification`, `enable_transfer_chunking`, `chunk_bytes`, `max_chunks_per_transfer`, `num_nics_per_transfer` |
 | `XgmiBackendConfig` | XGMI backend config: `num_streams` (default 64), `num_events` (default 64) |
+| `FabricBackendConfig` | FABRIC backend config: `num_streams` (default 64), `num_events` (default 64) |
 
 **Enums:**
 
@@ -90,8 +91,8 @@ from mori.io import (
 | `get_engine_desc()` | Get engine descriptor for remote registration |
 | `create_backend(type, config)` | Create an RDMA, XGMI, FABRIC or OFI backend (TCP only in simulation mode) |
 | `remove_backend(type)` | Remove a backend |
-| `register_remote_engine(desc)` | Register a remote engine |
-| `deregister_remote_engine(desc)` | Deregister a remote engine |
+| `register_remote_engine(desc)` | Register a remote engine. A key already registered for another process, e.g. a peer that restarted under its key, is deregistered first, as by `deregister_remote_engine`, with a warning. Each engine draws a random `incarnation` when it is created, so this holds even when the restarted peer has the same address, port and pid. Registering the description it has again changes nothing, nor does one of the same engine taken before it bound its port. Registrations and deregistrations of one key run one at a time. |
+| `deregister_remote_engine(desc)` | Deregister a remote engine. Over RDMA this fences it and at once unfences it: every QP to it is cut and its in-flight transfers fail, sessions to it report `alive()` False, its routes, memory regions, cached sessions and received notifications are forgotten, and its queued `pop_peer_failure()` events are dropped. The cut QPs are destroyed after `MORI_IO_FENCE_RELEASE_DELAY_MS`, and the engine is told in the background which were cut, so if it is still up it rebuilds its ends on its next transfer. To reconnect, for example after the peer restarted under the same key, register it again: new sessions get new QPs and fetch its memory regions anew. Connection builds to it already under way are waited out. An engine the application fenced stays fenced: deregistering it does not unfence it. A description of an engine the key was since registered over is ignored, with a warning, so a late cleanup of a restarted peer leaves its replacement connected. Over XGMI, sessions to it report `alive()` False and refuse transfers, its cached sessions are forgotten, and the IPC mappings of its memory are closed once the transfers already issued have finished (they complete, unlike over RDMA); a session made after registering it again maps its memory anew. |
 | `fence_remote_engine(engine_key)` | Cut a peer off from this engine's memory so buffers it was writing into can be reused. Returns a `FenceResult`; only trust it when `ok` is set (`endpoints_failed == 0`, and `peer_known`: this engine had a connection with the key or has it registered, so a mistyped key is not ok). A known key can still be another peer's; a caller that cannot rule that out should also expect `endpoints_fenced > 0`. Only RDMA connections can be cut: once XGMI, fabric or OFI could have handed a peer access to this engine's memory (a mapping, an import or a key, which outlive deregistration), the fence reports that path as a failed endpoint, so `ok` stays false. The peer stays fenced (refused in both directions) until `unfence_remote_engine` |
 | `unfence_remote_engine(engine_key)` | Let a fenced peer connect again; returns whether it was fenced. Call once nothing the peer still has in flight can reach buffers that were handed out. Does no network I/O: the peer is told in the background (best effort) and reconnects on its next transfer |
 | `register_memory(ptr, size, device_id, mem_loc)` | Register memory by raw pointer |
@@ -101,8 +102,13 @@ from mori.io import (
 | `read(local_mem, l_offset, remote_mem, r_offset, size, uid)` | One-sided read (remote → local) |
 | `write(local_mem, l_offset, remote_mem, r_offset, size, uid)` | One-sided write (local → remote) |
 | `batch_read(...)` / `batch_write(...)` | Batched transfers |
+| `batch_read_strided(local_mems, local_offsets, remote_mems, remote_offsets, sizes, rows, local_pitches, remote_pitches, uids)` | Batched reads of strided blocks (remote → local). Entry `i` is `rows[i]` rows of `sizes[i]` bytes, `local_pitches[i]` bytes apart in the local buffer and `remote_pitches[i]` bytes apart in the remote one, for example half of every row of a matrix. The arguments are lists per `(local_mem, remote_mem)` pair, as for `batch_read`, and the per-entry lists of one pair must have the same length (else `ERR_INVALID_ARGS`). An entry whose last row ends past the registered length of either buffer, `offset + (rows - 1) * pitch + size`, fails the pair with `ERR_INVALID_ARGS`, as does a pitch of 0 for an entry of more than one row. Over XGMI the strided entries of a batch are issued as one `hipMemcpy3DBatchAsync`, which needs ROCm 10.3 (HIP 7.18) to run on the SDMA engine of each link; earlier runtimes copy correctly but slower, and MORI built with HIP headers older than 7.1 copies row by row. RDMA, TCP, Fabric and OFI split each entry into one read per row. |
 | `create_session(local_mem, remote_mem)` | Create reusable session |
 | `pop_inbound_transfer_status(key, uid)` | Check inbound transfer status |
+
+The engine and session methods release the GIL while they run, so other Python threads go on
+while one of them waits on a peer, on a memory registration or on another thread's backend
+change.
 
 **TransferStatus methods:**
 
@@ -115,9 +121,19 @@ from mori.io import (
 | `Message()` | Get status message |
 | `Wait()` | Block until transfer completes |
 
-For FABRIC transfers, `TransferStatus.Message()` reports routing rejection reasons and the
-specific HIP call and error when a remote memory import fails. Registration failures appear
+For FABRIC transfers, `MemoryDesc` exposes `fabric_handle` (the 64-byte fabric token, or `b""`
+when none was exported), `vpod_id`, `vpod_ppod_id`, `fabric_offset`, `fabric_alloc_size`, and
+`fabric_reason` (why no handle was exported; `""` on success). `create_backend(BackendType.FABRIC)`
+raises and removes the backend if the `fabric_copy` kernel fails to compile or load.
+`TransferStatus.Message()` reports routing rejection reasons and the
+specific HIP call and error when a remote memory import fails. Registration failures also appear
 in logs; when another backend is selected, an INFO log gives the Fabric reason and the fallback.
+
+If a FABRIC event query fails after submission, `Message()` reports the error while
+the status stays `IN_PROGRESS` until HIP confirms that the stream has drained.
+Use C++ `WaitFor(timeoutMs)` for bounded polling. Keep the status, engine and both
+buffers alive while the transfer is pending. A persistent GPU fault can block
+`Wait()` indefinitely. A timeout alone does not make the buffers safe to reuse.
 
 ## Example: Basic Read/Write
 
@@ -176,6 +192,7 @@ See `examples/io/example.py` for more complete examples including batch transfer
 | Setting | Description |
 |---------|-------------|
 | `set_log_level(level)` | Set MORI-IO log verbosity level |
+| `MORI_IO_XGMI_SDMA_RECT` | Set to `0` to copy the strided entries of `batch_read_strided` over XGMI row by row, instead of as one batch of 2D copies. Read once per process. |
 | `RdmaBackendConfig.qp_per_transfer` | Queue pairs per transfer (default 1, increase for higher bandwidth; with multi-NIC these QPs are spread across NICs, so aim for ≥2 QP per NIC). Env: `MORI_IO_QP_PER_TRANSFER` |
 | `RdmaBackendConfig.poll_cq_mode` | CQ polling mode: `POLLING` (busy-wait, lower latency) or `EVENT` (interrupt-driven). Env: `MORI_IO_POLL_CQ_MODE` (`0`/`polling`, `1`/`event`) |
 | `RdmaBackendConfig.post_batch_size` | WRs per `ibv_post_send` chain (default `-1` = auto). Env: `MORI_IO_POST_BATCH_SIZE` |
@@ -191,7 +208,7 @@ See `examples/io/example.py` for more complete examples including batch transfer
 | `MORI_IO_QP_MAX_RD_ATOMIC` | RDMA READs (and atomics) each QP keeps in flight, applied as `max_rd_atomic` at RTS. Unset (the default) keeps the device limit; a value of `0`, or at or above the device limit, is ignored. The ionic driver rounds the value down to `2^k - 1` (1, 3, 7, 15). Set it to `1` on AINIC firmware that mishandles retransmitted READs (see [Known Issues](#known-issues)). Also honors the transport-wide `MORI_RDMA_QP_MAX_RD_ATOMIC` fallback, like the RC retry attributes. |
 | `MORI_IO_FAIL_ON_ASYNC_EVENT` | When enabled, a fatal verbs async event (QP/CQ/device fatal) fails every in-flight transfer on the affected endpoints and marks them degraded so later submissions fail fast instead of hanging on a dead QP. Default on; set `0` to disable and restore the previous hang-until-timeout behavior. |
 | `MORI_IO_PORT_DOWN_FAIL_FAST` | Default on. After local PORT_ERR, new transfers using that port fail synchronously until PORT_ACTIVE or a one-second port recheck confirms ACTIVE. Already admitted transfers and their notification SENDs keep their normal retry behavior. Set `0` to disable admission rejection; peer failure reporting remains enabled. Port recovery does not rebuild QPs that exhausted their retry budget. |
-| `MORI_IO_FENCE_RELEASE_DELAY_MS` | The connections a fence cut (QPs, CQs, notification buffers) and the sessions it evicted are kept while the peer is fenced, so their QP numbers cannot go to new QPs, and destroyed this long after the peer is unfenced (default `10000`). The fence already stops every new use of them; the delay covers a notification send that passed admission just before the fence, the poll loop's last pass, a caller returning from a session it took before the fence, and a write of the peer still retrying on its side of a cut QP, so keep it above the peer's transport retry budget (`MORI_IO_QP_TIMEOUT`, `MORI_IO_QP_RETRY_CNT`). |
+| `MORI_IO_FENCE_RELEASE_DELAY_MS` | The connections a fence cut (QPs, CQs, notification buffers) and the sessions it evicted are kept while the peer is fenced, so their QP numbers cannot go to new QPs, and destroyed this long after the peer is unfenced (default `10000`). `deregister_remote_engine` releases the QPs it cuts the same way. The fence already stops every new use of them; the delay covers a notification send that passed admission just before the fence, the poll loop's last pass, a caller returning from a session it took before the fence, and a write of the peer still retrying on its side of a cut QP, so keep it above the peer's transport retry budget (`MORI_IO_QP_TIMEOUT`, `MORI_IO_QP_RETRY_CNT`). |
 | `IOEngineConfig.port = 0` | Auto-bind to a free port |
 | `LD_LIBRARY_PATH` | MORI-IO loads libibverbs dynamically at runtime (`dlopen` of `libibverbs.so` / `libibverbs.so.1`) rather than linking it. To use an out-of-tree libibverbs, put its directory on `LD_LIBRARY_PATH`. |
 
@@ -359,8 +376,24 @@ move, and each transfer completes after a modelled delay. This lets a GPU-free s
 real inference processes, for example sglang PD disaggregation, through their MORI-IO code.
 
 A transfer of `n` segments and `b` bytes holds its link for
-`b / bandwidth + n * per_segment + per_op` and completes `latency` after that. Each engine has
-one link per direction, and transfers queue on it in order.
+`b / bandwidth + n * per_segment + per_op` and completes `latency` after that. Transfers of one
+engine queue on a link in order. The link is
+
+- over RDMA the NIC of the local memory, writes and reads on their own: one per GPU, and one per
+  NUMA node for host memory;
+- over XGMI the one from the source GPU to the destination GPU, for writes and reads alike;
+- over TCP the NIC of the host, writes and reads on their own.
+
+GPUs are told apart by their number on the node: a simulated engine maps its ordinals through
+`HIP_VISIBLE_DEVICES` (or `CUDA_VISIBLE_DEVICES`) and `ROCR_VISIBLE_DEVICES`.
+
+On hardware the per-segment and per-op costs are mostly CPU time: the calling thread builds and
+posts the work requests inside `batch_write`, while the NIC moves the bytes of earlier requests.
+An entry with `post_on_host: 1` models that. The calling thread pays `n * per_segment + per_op`
+(it sleeps once its unpaid post time passes 200 us, so short calls return at once and the time is
+exact in aggregate), the link carries only `b / bandwidth`, and the transfer completes at
+`max(post, wire) + latency`. Use it when the time between a caller's `batch_write` calls matters,
+for example a prefill engine that posts KV chunks between forward passes.
 
 | Setting | Description |
 |---------|-------------|
@@ -369,9 +402,10 @@ one link per direction, and transfers queue on it in order.
 | `MORI_IO_SIM_GPU` | The GPU whose catalog entry times XGMI, for example `mi355x`. |
 | `MORI_IO_SIM_NIC` | The NIC whose catalog entries time RDMA and TCP, for example `pollara400`. |
 | `MORI_IO_SIM_CATALOG` | Catalog file(s) to read, comma-separated. An entry replaces an earlier one for the same backend and GPU or NIC. |
-| `MORI_IO_SIM_<RDMA\|TCP\|XGMI>_{BW_GBPS,LATENCY_US,SEGMENT_NS,OP_US}` | Override one value. |
+| `MORI_IO_SIM_<RDMA\|TCP\|XGMI>_{BW_GBPS,LATENCY_US,SEGMENT_NS,OP_US,POST_ON_HOST}` | Override one value. |
 | `MORI_IO_SIM_TIME_SCALE` | Divide every delay by this factor. |
 | `MORI_NODE_ID` | Node identity for XGMI's same-node check, to simulate several nodes on one host. |
+| `MORI_SIM_LINK_LIB` | A library with the links of the simulated hardware, see [Link model](#link-model). |
 
 The timing of each backend comes from a catalog of measured hardware, a flat YAML file read
 when a simulated backend is created. The wheel ships one as `mori/io/sim_catalog.yaml`
@@ -414,6 +448,45 @@ RDMA timing depends on the config, so an engine whose `qp_per_transfer` or
 config, add an entry with its measured numbers to a catalog file of your own. The
 model does not cap a single transfer's bandwidth: without `enable_transfer_chunking`, one RDMA
 transfer alone reaches only about half the link, which the simulator does not reproduce.
+
+### Link model
+
+The catalog gives one bandwidth per backend. To make it depend on which GPU sends to which, set
+`MORI_SIM_LINK_LIB` to a shared library that exports `mori_sim_link_model()`
+([header](https://github.com/ROCm/mori/blob/main/include/mori/utils/sim_link_model.h)). It has two
+functions:
+
+- `place`: where memory of this process is, as a number of the library's choice. MORI-IO asks when
+  the memory is registered, and the answer travels with its `MemoryDesc`, so each end is placed by
+  the process that owns it.
+- `rate`: the bytes per second that one transfer between two places gets over RDMA, XGMI, TCP or
+  PCIe.
+
+```c
+#include <mori/utils/sim_link_model.h>
+#include <stdlib.h>
+
+/* Two racks with 400 Gb/s inside and 100 Gb/s between them; RACK is set per process. */
+static uint64_t place(int memory, int index, const void* addr) {
+  const char* rack = getenv("RACK");
+  return rack ? 1 + atoi(rack) : 0;
+}
+static double rate(uint64_t src, uint64_t dst, int transport) {
+  return src == dst ? 50e9 : 12.5e9;
+}
+const mori_sim_link_model_t* mori_sim_link_model(void) {
+  static const mori_sim_link_model_t model = {MORI_SIM_LINK_MODEL_VERSION, sizeof(model), place, rate};
+  return &model;
+}
+```
+
+A transfer then runs at the lower of this rate and the bandwidth from the catalog or
+`MORI_IO_SIM_<BACKEND>_BW_GBPS`, or at this rate when neither gives one. The other costs stay those
+of the profile, and so does the backend: an RDMA transfer inside a node asks for the RDMA rate. Set
+the variable on both sides; without a place for one end, or without a path between them, the
+profile's bandwidth is used and a warning names the reason. The rate is that of a transfer alone: the queues above are the only contention.
+UMBP reads the same variable for its copies between host and GPU, see
+[UMBP simulation](umbp-simulation.md).
 
 ## Profiling MORI-IO with ROCTX Markers
 
