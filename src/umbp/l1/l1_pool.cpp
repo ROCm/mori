@@ -3225,8 +3225,10 @@ Status PoolManager::WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std
   Pool* original = FindLocked(pool_id);
   const uint64_t serial = original != nullptr ? original->serial : 0;
   const bool fabric = original != nullptr && api_->SupportsFabric();
-  // All parts detach the same pool. Only the first caller unmaps it.
-  const bool join_unmap = detaching && original != nullptr && original->parts.size() > 1;
+  // All parts detach the same pool. Only the first caller unmaps it. The engine that comes
+  // after one that has died waits for the server, which is doing that as well.
+  const bool join_unmap =
+      detaching && original != nullptr && (original->parts.size() > 1 || original->unowned);
   const auto idle = [&] {
     Pool* p = FindLocked(pool_id);
     if (p == nullptr || p->serial != serial) return true;
@@ -3347,11 +3349,11 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     }
     Pool* existing = FindLocked(pool_id);
     if (existing == nullptr) break;
-    if (existing->quarantined) {
+    if (existing->quarantined && !(existing->unowned && existing->unmapping)) {
       result.status = Status::Error("pool is quarantined; retain its allocation");
       return result;
     }
-    if (existing->group == group && existing->parts.size() == spec.count) {
+    if (existing->group == group && existing->parts.size() == spec.count && !existing->unowned) {
       const Part& have = existing->parts[spec.index];
       if (!have.attached) break;
       if (have.device == device && have.bytes == bytes && have.external == adopt &&
@@ -4664,6 +4666,55 @@ Status PoolManager::Detach(const std::string& pool_id) {
   Pool* pool = FindLocked(pool_id);
   if (pool == nullptr) return Status{};
   return DestroyLocked(lock, pool);
+}
+
+std::shared_ptr<void> PoolManager::Own(const std::string& pool_id, uint32_t part,
+                                       const ExternalMemory& external) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::weak_ptr<void>& known = owners_[{pool_id, part, external.handle, external.offset}];
+  std::shared_ptr<void> owner = known.lock();
+  if (owner == nullptr) known = owner = std::make_shared<char>();
+  return owner;
+}
+
+Status PoolManager::DetachUnowned(const std::string& pool_id, uint32_t part,
+                                  const ExternalMemory& external) {
+  CallScope in_call(this, kDetach);
+  std::unique_lock<std::mutex> lock(mutex_);
+  const auto owner = owners_.find({pool_id, part, external.handle, external.offset});
+  if (owner != owners_.end()) {
+    if (!owner->second.expired()) return Status{};
+    owners_.erase(owner);
+  }
+  // It can have ended while its memory was still being attached.
+  if (HasPendingAttachLocked(pool_id)) {
+    return Status::Error("detach: pool attachment is in progress; retain the allocation");
+  }
+  Pool* pool = FindLocked(pool_id);
+  if (pool == nullptr || part >= pool->parts.size()) return Status{};
+  const Part& have = pool->parts[part];
+  if (!have.attached || !have.external || have.external_handle != external.handle ||
+      have.external_offset != external.offset)
+    return Status{};
+  // Nothing begins to read from it any more, so that it gets idle.
+  if (!std::exchange(pool->unowned, true)) {
+    MORI_UMBP_WARN("[L1Pool] the process that attached pool={} has ended: {}", pool_id,
+                   pool->quarantined
+                       ? "it is quarantined, so its memory stays in use until this server restarts"
+                       : "detaching it");
+  }
+  return pool->quarantined ? Status{} : DestroyLocked(lock, pool);
+}
+
+bool PoolManager::Wait(std::chrono::milliseconds time) {
+  std::unique_lock<std::mutex> lock(waits_mutex_);
+  return !waits_stopped_.wait_for(lock, time, [&] { return stop_waits_; });
+}
+
+void PoolManager::StopWaits() {
+  std::lock_guard<std::mutex> lock(waits_mutex_);
+  stop_waits_ = true;
+  waits_stopped_.notify_all();
 }
 
 std::vector<PoolStats> PoolManager::Stats() const {

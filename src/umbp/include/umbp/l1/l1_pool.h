@@ -28,12 +28,14 @@
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -625,6 +627,17 @@ class PoolManager {
                     const FetchOptions& options = {});
   Status Clear(const std::string& pool_id);
   Status Detach(const std::string& pool_id);
+  // For memory that a process attaches of its own: to be held from before it does for as long
+  // as the process lives.
+  std::shared_ptr<void> Own(const std::string& pool_id, uint32_t part,
+                            const ExternalMemory& external);
+  // Detaches the pool if it has that memory and nobody owns it any more. An error means that
+  // it has to be tried again, as with Detach. A quarantined pool stays as it is.
+  Status DetachUnowned(const std::string& pool_id, uint32_t part, const ExternalMemory& external);
+  // Calls that last as long as their caller wait here. False once StopWaits was called, which
+  // is for a server that is about to stop: it waits for its calls.
+  bool Wait(std::chrono::milliseconds time);
+  void StopWaits();
   std::vector<PoolStats> Stats() const;
 
   // Prefer the least recently released spare. With keep_copies=N, a copy is spare if at least N
@@ -943,6 +956,7 @@ class PoolManager {
     bool backed = false;
     bool quarantined = false;  // Copy or unmap completion has not been confirmed.
     bool unmapping = false;    // A detach is still releasing the parts outside mutex_.
+    bool unowned = false;      // Its process has ended: see DetachUnowned.
     // Names the group and how its slots are cut, for the store's key space.
     std::string space_prefix;
     uint32_t num_slots = 0;
@@ -1402,7 +1416,8 @@ class PoolManager {
   };
   class CallScope;
   static bool Readable(const Pool& pool, const Slot& slot) {
-    return !pool.quarantined && slot.writers == 0 && slot.written <= pool.committed;
+    return !pool.quarantined && !pool.unowned && slot.writers == 0 &&
+           slot.written <= pool.committed;
   }
   static bool Fillable(const Pool& pool, const Slot& slot) {
     return slot.released <= pool.committed && slot.written <= pool.committed;
@@ -1547,9 +1562,15 @@ class PoolManager {
   bool stop_releases_ = false;
   std::thread release_thread_;
 
+  std::mutex waits_mutex_;
+  std::condition_variable waits_stopped_;
+  bool stop_waits_ = false;
+
   mutable std::mutex mutex_;
   std::condition_variable idle_;
   std::unordered_map<std::string, std::unique_ptr<Pool>> pools_;
+  // See Own: by pool, part, handle and offset.
+  std::map<std::tuple<std::string, uint32_t, std::string, uint64_t>, std::weak_ptr<void>> owners_;
   // Rejected mappings whose unmap failed and which belong to no live pool.
   std::vector<Part> retained_parts_;
   std::unordered_map<std::string, Group> groups_;

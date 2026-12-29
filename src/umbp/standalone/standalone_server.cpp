@@ -758,6 +758,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // matter.
     client_mu_.lock();
     client_mu_.unlock();
+    if (l1_manager_) l1_manager_->StopWaits();
     const auto deadline = std::chrono::system_clock::now() + ShutdownDeadline();
     if (l1_peer_server_) l1_peer_server_->Shutdown(deadline);
     if (server_) server_->Shutdown(deadline);

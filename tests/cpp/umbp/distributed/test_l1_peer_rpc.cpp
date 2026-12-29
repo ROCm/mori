@@ -22,11 +22,19 @@
 // SPDX-License-Identifier: MIT
 // CPU-only peer RPC tests: real clients and PoolManager grants, with
 // host memory standing in for an external allocation. No HIP call is issued.
+#include <fcntl.h>
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <memory>
@@ -59,16 +67,23 @@ class RpcMemory final : public MemoryApi {
   void Free(int, void*, uint64_t) override { ADD_FAILURE() << "external allocation freed"; }
   bool Import(int, const std::string&, uint64_t offset, void** base, void** mapped,
               std::string*) override {
+    if (importing) importing();
     *mapped = bytes_;
     *base = bytes_ + offset;
     return true;
   }
-  void Unimport(int, void*) override {}
+  void Unimport(int, void*) override {
+    if (releasing) releasing();
+    ++released;
+  }
   bool Copy(int, void*, int, const void*, uint64_t, std::string*) override {
     ADD_FAILURE() << "probe/read-grant tests must not copy payload";
     return false;
   }
   bool Synchronize(int, std::string*) override { return true; }
+
+  std::function<void()> importing, releasing;
+  std::atomic<int> released{0};
 
  private:
   char bytes_[32768]{};
@@ -603,6 +618,164 @@ TEST(L1NamedWire, RoundTripsSchemaAndMultipleHandles) {
   EXPECT_FALSE(server.peer->AcquireRead(request).status.ok);
   EXPECT_TRUE(server.peer->ReleaseRead(request.operation_id, owner->Incarnation(), true).status.ok);
   EXPECT_TRUE(owner->Detach("pp").ok);
+}
+
+// An engine attaches memory of its own, and what becomes of it when the engine ends.
+class L1EngineExitTest : public ::testing::Test {
+ protected:
+  static ExternalMemory Memory(char fill = 'r') {
+    std::string handle = RpcDescriptor();
+    handle[8] = fill;
+    return {handle, 0, "hip_fabric"};
+  }
+  std::unique_ptr<L1Client> Engine(const ExternalMemory& memory = Memory()) {
+    auto engine = std::make_unique<L1Client>(address_);
+    const auto attached = engine->Attach("pool", "g", 0, 16, memory);
+    EXPECT_TRUE(attached.status.ok) << attached.status.error;
+    return engine;
+  }
+  size_t Pools() {
+    std::vector<PoolStats> stats;
+    EXPECT_TRUE(L1Client(address_).Stats(&stats).ok);
+    return stats.size();
+  }
+  bool Await(size_t pools, std::chrono::seconds time) {
+    const auto until = std::chrono::steady_clock::now() + time;
+    while (Pools() != pools) {
+      if (std::chrono::steady_clock::now() >= until) return false;
+      std::this_thread::sleep_for(20ms);
+    }
+    return true;
+  }
+
+  const std::string address_ = "unix:///tmp/umbp_l1_exit_" + std::to_string(getpid()) + ".sock";
+  const std::shared_ptr<RpcMemory> memory_ = std::make_shared<RpcMemory>();
+  std::unique_ptr<L1Server> server_ = std::make_unique<L1Server>(address_, memory_);
+};
+
+// The process of the two tests after it.
+TEST(L1EngineProcess, DISABLED_AttachesAndWaits) {
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  L1Client engine(std::getenv("UMBP_TEST_L1"));
+  ASSERT_TRUE(engine.Attach("pool", "g", 0, 16, {RpcDescriptor(), 0, "hip_fabric"}).status.ok);
+  ASSERT_EQ(write(std::atoi(std::getenv("UMBP_TEST_L1_ATTACHED")), "", 1), 1);
+  for (;;) pause();
+}
+
+class EngineProcess {
+ public:
+  explicit EngineProcess(const std::string& address) {
+    EXPECT_EQ(pipe(attached_), 0);
+    setenv("UMBP_TEST_L1", address.c_str(), 1);
+    setenv("UMBP_TEST_L1_ATTACHED", std::to_string(attached_[1]).c_str(), 1);
+    std::string exe = "/proc/self/exe", disabled = "--gtest_also_run_disabled_tests",
+                filter = "--gtest_filter=L1EngineProcess.DISABLED_AttachesAndWaits";
+    char* argv[] = {exe.data(), filter.data(), disabled.data(), nullptr};
+    posix_spawn_file_actions_t quiet;
+    posix_spawn_file_actions_init(&quiet);
+    posix_spawn_file_actions_addopen(&quiet, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    EXPECT_EQ(posix_spawn(&pid_, exe.c_str(), &quiet, nullptr, argv, environ), 0);
+    posix_spawn_file_actions_destroy(&quiet);
+  }
+  ~EngineProcess() {
+    close(attached_[0]);
+    close(attached_[1]);
+  }
+  bool Attached() {
+    pollfd ready{attached_[0], POLLIN, 0};
+    return poll(&ready, 1, 60000) == 1;
+  }
+  void Kill() {
+    kill(pid_, SIGKILL);
+    waitpid(pid_, nullptr, 0);
+  }
+
+ private:
+  int attached_[2];
+  pid_t pid_ = -1;
+};
+
+TEST_F(L1EngineExitTest, APoolGoesWithTheProcessThatAttachedIt) {
+  EngineProcess engine(address_);
+  EXPECT_TRUE(engine.Attached());
+  std::this_thread::sleep_for(300ms);
+  EXPECT_EQ(Pools(), 1u);
+  engine.Kill();
+  EXPECT_TRUE(Await(0, 5s));
+}
+
+TEST_F(L1EngineExitTest, APoolGoesWithAProcessThatEndedWhileItWasAttached) {
+  std::promise<void> importing, killed;
+  memory_->importing = [&] {
+    importing.set_value();
+    killed.get_future().wait();
+  };
+  EngineProcess engine(address_);
+  EXPECT_EQ(importing.get_future().wait_for(60s), std::future_status::ready);
+  engine.Kill();
+  std::this_thread::sleep_for(300ms);  // the server hears of it
+  EXPECT_EQ(memory_->released, 0);
+  killed.set_value();
+  for (int i = 0; i < 500 && memory_->released == 0; ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_EQ(memory_->released, 1);
+  EXPECT_TRUE(Await(0, 5s));
+}
+
+// It can be back before the server has let go of the memory it had.
+TEST_F(L1EngineExitTest, TheNextEngineAttachesOnceTheOldPoolHasGone) {
+  std::promise<void> releasing, released;
+  memory_->releasing = [&] {
+    if (memory_->released > 0) return;
+    releasing.set_value();
+    released.get_future().wait();
+  };
+  Engine().reset();
+  EXPECT_EQ(releasing.get_future().wait_for(10s), std::future_status::ready);
+  auto next = std::async(std::launch::async, [&] { return Engine(Memory('n')); });
+  EXPECT_EQ(next.wait_for(300ms), std::future_status::timeout);
+  released.set_value();
+  const auto engine = next.get();
+  EXPECT_EQ(Pools(), 1u);
+}
+
+TEST_F(L1EngineExitTest, APoolStaysWithAnotherOwnerAndWithOtherMemory) {
+  auto one = Engine(), two = Engine();
+  one.reset();
+  std::this_thread::sleep_for(500ms);
+  EXPECT_EQ(Pools(), 1u);
+  // The engine started again before the server noticed that it had ended.
+  auto next = Engine(Memory('n'));
+  two.reset();
+  std::this_thread::sleep_for(500ms);
+  EXPECT_EQ(Pools(), 1u);
+  next.reset();
+  EXPECT_TRUE(Await(0, 5s));
+}
+
+TEST_F(L1EngineExitTest, APoolWaitsForTheReadsOfOtherNodes) {
+  auto engine = Engine();
+  ASSERT_TRUE(engine->BindLayout("pool", Layout{1, {{0, 16}}}).ok);
+  ASSERT_TRUE(engine->Open("pool").status.ok);
+  ASSERT_EQ(engine->Allocate("pool", 1, 1).slots, (std::vector<uint32_t>{0}));
+  ASSERT_TRUE(engine->Apply("pool", {{OpKind::kPublish, 0, "a"}}).ok);
+  auto reader = MakeL1Peer(address_);
+  const auto probe = reader->Probe("g", {"a"}, {16}, "");
+  ASSERT_EQ(probe.available, 1u) << probe.status.error;
+  const std::string read = std::to_string(probe.read_epoch) + ":read";
+  ASSERT_TRUE(reader->AcquireRead({read, probe.incarnation, "g", {"a"}, {16}}).status.ok);
+  engine.reset();
+  std::this_thread::sleep_for(3s);
+  EXPECT_EQ(Pools(), 1u);
+  EXPECT_EQ(reader->Probe("g", {"a"}, {16}, "").available, 0u);  // no more of them
+  ASSERT_TRUE(reader->ReleaseRead(read, probe.incarnation, true).status.ok);
+  EXPECT_TRUE(Await(0, 10s));
+}
+
+TEST_F(L1EngineExitTest, AServerThatStopsDoesNotWaitForItsEngines) {
+  auto engine = Engine();
+  auto stopped = std::async(std::launch::async, [&] { server_.reset(); });
+  EXPECT_EQ(stopped.wait_for(2s), std::future_status::ready);
+  engine.reset();
 }
 
 }  // namespace

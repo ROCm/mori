@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "mori/utils/mori_log.hpp"
 #include "umbp/common/grpc_limits.h"
 #include "umbp_l1.grpc.pb.h"
 
@@ -74,6 +75,20 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     response->set_bytes(result.bytes);
     response->set_created(result.created);
     response->set_owner_incarnation(result.incarnation);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status KeepAttached(grpc::ServerContext* context, const pb::KeepAttachedRequest* request,
+                            grpc::ServerWriter<pb::StatusResponse>* writer) override {
+    const ExternalMemory external{request->external_handle(), request->external_offset(), {}};
+    std::shared_ptr<void> owner = manager_->Own(request->pool_id(), request->part(), external);
+    writer->SendInitialMetadata();
+    // Looks now and then: a thread that waits inside gRPC slows down the other calls.
+    while (!context->IsCancelled()) {
+      if (!manager_->Wait(std::chrono::milliseconds(100))) return grpc::Status::OK;
+    }
+    owner.reset();
+    DetachUnowned(request->pool_id(), request->part(), external);
     return grpc::Status::OK;
   }
 
@@ -325,6 +340,25 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
   }
 
  private:
+  // Of a process that has gone. Not before the reads of other nodes are through.
+  void DetachUnowned(const std::string& pool_id, uint32_t part, const ExternalMemory& external) {
+    using Clock = std::chrono::steady_clock;
+    const auto since = Clock::now();
+    auto told = since;
+    while (true) {
+      const Status status = manager_->DetachUnowned(pool_id, part, external);
+      if (status.ok || !manager_->Wait(std::chrono::seconds(1))) return;
+      const auto now = Clock::now();
+      if (now - told < std::chrono::minutes(1)) continue;
+      told = now;
+      MORI_UMBP_WARN(
+          "[L1Pool] pool={} is still in use {} s after its process ended, and so is its GPU "
+          "memory, until that is over or this server restarts: {}",
+          pool_id, std::chrono::duration_cast<std::chrono::seconds>(now - since).count(),
+          status.error);
+    }
+  }
+
   std::shared_ptr<PoolManager> manager_;
 };
 
@@ -516,6 +550,7 @@ class L1Server::Impl {
     server_ = builder.BuildAndStart();
   }
   ~Impl() {
+    manager_->StopWaits();
     if (server_) server_->Shutdown();
   }
 
@@ -533,14 +568,43 @@ bool L1Server::ok() const { return impl_->server_ != nullptr; }
 class L1Client::Impl {
  public:
   explicit Impl(const std::string& address)
-      : stub_(pb::UMBPL1Pool::NewStub(grpc::CreateCustomChannel(
-            address, grpc::InsecureChannelCredentials(), GrpcChannelArgs()))) {}
+      : channel_(grpc::CreateCustomChannel(address, grpc::InsecureChannelCredentials(),
+                                           GrpcChannelArgs())),
+        stub_(pb::UMBPL1Pool::NewStub(channel_)) {}
 
   static void Bound(grpc::ClientContext* context) {
     context->set_deadline(std::chrono::system_clock::now() + kCallDeadline);
   }
 
+  const std::shared_ptr<grpc::Channel> channel_;
   std::unique_ptr<pb::UMBPL1Pool::Stub> stub_;
+
+  // A call for each part this client attached of its own memory. Nothing comes back on it:
+  // the server detaches the pool when it breaks off, as it does when this process dies.
+  struct Kept {
+    ~Kept() {
+      context.TryCancel();
+      call->Finish();
+    }
+    grpc::ClientContext context;
+    std::unique_ptr<grpc::ClientReader<pb::StatusResponse>> call;
+  };
+  // Made before the server takes the memory, since this process can end in the middle of that.
+  std::unique_ptr<Kept> Keep(const std::string& pool_id, uint32_t part,
+                             const ExternalMemory& external) {
+    auto kept = std::make_unique<Kept>();
+    pb::KeepAttachedRequest request;
+    request.set_pool_id(pool_id);
+    request.set_part(part);
+    request.set_external_handle(external.handle);
+    request.set_external_offset(external.offset);
+    kept->call = stub_->KeepAttached(&kept->context, request);
+    kept->call->WaitForInitialMetadata();  // an older server ends the call instead
+    return kept;
+  }
+  std::mutex kept_mutex_;
+  std::unordered_map<std::string, std::unordered_map<uint32_t, std::unique_ptr<Kept>>> kept_;
+
   struct Owner {
     std::string incarnation;
     bool requires_incarnation = false;
@@ -576,6 +640,9 @@ AttachResult L1Client::Attach(const std::string& pool_id, const std::string& gro
   grpc::ClientContext context;
   context.set_wait_for_ready(true);
   context.set_deadline(std::chrono::system_clock::now() + std::chrono::minutes(10));
+  std::unique_ptr<Impl::Kept> kept;
+  if (!external.handle.empty() && impl_->channel_->WaitForConnected(context.deadline()))
+    kept = impl_->Keep(pool_id, part.index, external);
   AttachResult result;
   result.status = FromResponse(impl_->stub_->Attach(&context, request, &response), response);
   if (!result.status.ok) return result;
@@ -587,6 +654,11 @@ AttachResult L1Client::Attach(const std::string& pool_id, const std::string& gro
   {
     std::lock_guard<std::mutex> lock(impl_->owners_mutex_);
     impl_->owners_[pool_id] = {result.incarnation, external.kind == "hip_fabric"};
+  }
+  if (kept) {
+    // The one before ends after this one has begun, or the pool would go with it.
+    std::lock_guard<std::mutex> lock(impl_->kept_mutex_);
+    impl_->kept_[pool_id][part.index].swap(kept);
   }
   result.memory.kind = response.handle_kind();
   result.memory.handle = response.handle();
@@ -796,6 +868,10 @@ Status L1Client::Detach(const std::string& pool_id) {
          owner->second.incarnation == request.expected_incarnation())) {
       impl_->owners_.erase(owner);
     }
+  }
+  if (result.ok) {
+    std::lock_guard<std::mutex> lock(impl_->kept_mutex_);
+    impl_->kept_.erase(pool_id);
   }
   return result;
 }

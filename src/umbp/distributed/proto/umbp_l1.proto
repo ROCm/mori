@@ -41,6 +41,11 @@ service UMBPL1Pool {
   rpc Clear(PoolRequest) returns (StatusResponse);
   // Release the pool and its memory.
   rpc Detach(PoolRequest) returns (StatusResponse);
+  // For memory of its own a process calls this before it attaches it, and it stays open for as
+  // long as the process lives. However that ends, the call ends with it, and the pool is
+  // detached: an engine that starts in its place could not allocate the memory otherwise.
+  // Sends nothing but its metadata, once the server has taken note.
+  rpc KeepAttached(KeepAttachedRequest) returns (stream StatusResponse);
   rpc Stats(StatsRequest) returns (StatsResponse);
 
   // Native L1 peer control. These RPCs carry metadata only: payload bytes
@@ -73,6 +78,14 @@ message PoolRequest {
   // Detach: reject a replacement service incarnation. An empty successor
   // pool table is not proof that reads from the previous owner have drained.
   string expected_incarnation = 2;
+}
+
+message KeepAttachedRequest {
+  string pool_id = 1;
+  uint32 part = 2;
+  // As in the AttachRequest. A pool that has other memory by the time the call ends stays.
+  bytes external_handle = 3;
+  uint64 external_offset = 4;
 }
 
 message AttachRequest {

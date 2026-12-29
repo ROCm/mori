@@ -62,6 +62,8 @@ unless those are already set.
   (`Restart=always`) or `docker run --restart=always`. UMBP does not start them
   again, and an engine set to start the server (`auto_start`) does so only once.
   The engines attach to a restarted server on their own. Its cache starts empty.
+  An engine can be restarted without the server, and finds the cache as it was:
+  the server lets go of the GPU memory of an engine that ends, however it does.
 - **Give the master an address that stays**: an IP, or a name that resolves while the
   master is down as well, such as a Kubernetes Service with a cluster IP and not a
   headless one. gRPC waits longer and longer, up to two minutes, before it looks up a
