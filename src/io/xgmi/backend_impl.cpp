@@ -44,6 +44,7 @@
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/host_utils.hpp"
 #include "src/io/fabric/sdma_completion.hpp"
 
@@ -250,6 +251,78 @@ std::vector<MergedSeg> MergeSegments(const SizeVec& localOffsets, const SizeVec&
   return segments;
 }
 
+using Rect = XgmiBackendSession::Rect;
+
+// MORI_IO_XGMI_SDMA_RECT=0 copies strided entries row by row, as for any other entries.
+bool RectCopiesEnabled() {
+  static const bool enabled = []() {
+    const char* v = mori::env::Get("MORI_IO_XGMI_SDMA_RECT");
+    const bool on = v == nullptr || v[0] == '\0' || mori::env::detail::ParseBool(v).value_or(true);
+    if (!on) MORI_IO_INFO("XGMI: MORI_IO_XGMI_SDMA_RECT=0; strided entries are copied row by row");
+    return on;
+  }();
+  return enabled;
+}
+
+// A batch of 2D copies between GPUs goes to ROCr's batch copy from HIP 7.18. ROCr runs it on the
+// SDMA engine of the peer link from ROCm 10.3 (ROCm/rocm-systems@90ddc8a); before that it runs it
+// on one host-facing engine shared by every peer. HIP 7.17 and older run each entry as a blit
+// kernel on the compute units. All of them copy correctly; only the speed differs.
+
+// Issues rects as 2D copies on stream. Between GPUs they go as one batch, which ROCr runs on
+// the link's SDMA engine; within one GPU HIP's copy kernels are faster than SDMA. Returns
+// false, with nothing left in flight, if HIP rejects one; the caller then copies them row by row.
+bool IssueRectCopies(const std::vector<Rect>& rects, bool isRead, bool sameGpu, char* localBase,
+                     char* remoteBase, hipStream_t stream) {
+  if (!RectCopiesEnabled()) return false;
+  if (sameGpu) {
+    for (const Rect& rc : rects) {
+      char* local = localBase + rc.localOff;
+      char* remote = remoteBase + rc.remoteOff;
+      hipError_t err = isRead ? hipMemcpy2DAsync(local, rc.localPitch, remote, rc.remotePitch,
+                                                 rc.sz, rc.rows, hipMemcpyDeviceToDevice, stream)
+                              : hipMemcpy2DAsync(remote, rc.remotePitch, local, rc.localPitch,
+                                                 rc.sz, rc.rows, hipMemcpyDeviceToDevice, stream);
+      if (err != hipSuccess) {
+        (void)hipGetLastError();
+        (void)hipStreamSynchronize(stream);
+        return false;
+      }
+    }
+    return true;
+  }
+#if HIP_VERSION >= 70100000
+  std::vector<hipMemcpy3DBatchOp> ops(rects.size());
+  for (size_t i = 0; i < rects.size(); ++i) {
+    const Rect& rc = rects[i];
+    auto operand = [&](char* base, size_t off, size_t pitch) {
+      hipMemcpy3DOperand o{};
+      o.type = hipMemcpyOperandTypePointer;
+      o.op.ptr.ptr = base + off;
+      o.op.ptr.rowLength = pitch;
+      o.op.ptr.layerHeight = rc.rows;
+      return o;
+    };
+    hipMemcpy3DOperand local = operand(localBase, rc.localOff, rc.localPitch);
+    hipMemcpy3DOperand remote = operand(remoteBase, rc.remoteOff, rc.remotePitch);
+    ops[i].src = isRead ? remote : local;
+    ops[i].dst = isRead ? local : remote;
+    ops[i].extent = make_hipExtent(rc.sz, rc.rows, 1);
+    ops[i].srcAccessOrder = hipMemcpySrcAccessOrderStream;
+  }
+  // ROCm 7.2 dereferences failIdx unchecked.
+  size_t failIdx = 0;
+  if (hipMemcpy3DBatchAsync(ops.size(), ops.data(), &failIdx, 0, stream) != hipSuccess) {
+    (void)hipGetLastError();
+    (void)hipStreamSynchronize(stream);
+    return false;
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
 }  // namespace
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -394,6 +467,33 @@ void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size
 void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeVec& remoteOffsets,
                                         const SizeVec& sizes, TransferStatus* status,
                                         TransferUniqueId id, bool isRead) {
+  IssueBatch(localOffsets, remoteOffsets, sizes, {}, status, id, isRead);
+}
+
+void XgmiBackendSession::BatchReadWriteStrided(const SizeVec& localOffsets,
+                                               const SizeVec& remoteOffsets, const SizeVec& sizes,
+                                               const SizeVec& rows, const SizeVec& localPitches,
+                                               const SizeVec& remotePitches, TransferStatus* status,
+                                               TransferUniqueId id, bool isRead) {
+  SizeVec lo, ro, sz;
+  std::vector<Rect> rects;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    if (sizes[i] == 0 || rows[i] == 0) continue;
+    if (rows[i] == 1 || (localPitches[i] == sizes[i] && remotePitches[i] == sizes[i])) {
+      lo.push_back(localOffsets[i]);
+      ro.push_back(remoteOffsets[i]);
+      sz.push_back(sizes[i] * rows[i]);
+    } else {
+      rects.push_back({localOffsets[i], remoteOffsets[i], sizes[i], rows[i], localPitches[i],
+                       remotePitches[i]});
+    }
+  }
+  IssueBatch(lo, ro, sz, std::move(rects), status, id, isRead);
+}
+
+void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& remoteOffsets,
+                                    const SizeVec& sizes, std::vector<Rect> rects,
+                                    TransferStatus* status, TransferUniqueId id, bool isRead) {
   auto peerLock = LockPeer(peer);
   if (peer && peer->deregistered) {
     status->Update(StatusCode::ERR_BAD_STATE, kDeregisteredText);
@@ -404,17 +504,27 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
   assert(batchSize == localOffsets.size());
   assert(batchSize == remoteOffsets.size());
 
-  if (batchSize == 0) {
+  if (batchSize == 0 && rects.empty()) {
     status->SetCode(StatusCode::SUCCESS);
     return;
   }
 
-  const std::vector<MergedSeg> segments = MergeSegments(localOffsets, remoteOffsets, sizes);
-  if (segments.empty()) {
+  std::vector<MergedSeg> segments = MergeSegments(localOffsets, remoteOffsets, sizes);
+  if (segments.empty() && rects.empty()) {
     status->SetCode(StatusCode::SUCCESS);
     return;
   }
-  if (TrySdma(segments, status, id, isRead)) return;
+  auto addRows = [&rects](std::vector<MergedSeg>& to) {
+    for (const Rect& rc : rects)
+      for (size_t r = 0; r < rc.rows; ++r)
+        to.push_back({rc.localOff + r * rc.localPitch, rc.remoteOff + r * rc.remotePitch, rc.sz});
+  };
+  if (config.sdmaCopy != XgmiSdmaCopy::OFF) {
+    // Row by row: HIP's 2D copies launch kernels before HIP 7.18.
+    std::vector<MergedSeg> all = segments;
+    addRows(all);
+    if (TrySdma(all, status, id, isRead)) return;
+  }
 
   const int srcDevice = isRead ? remoteDevice : localDevice;
   const int dstDevice = isRead ? localDevice : remoteDevice;
@@ -439,6 +549,41 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
     if (event != nullptr) {
       eventPool->PutEvent(event, kernelDevice);
     }
+    return;
+  }
+
+  // Strided entries go first, on the same stream; if HIP rejects them, their rows join the rest.
+  const bool rectsIssued =
+      !rects.empty() &&
+      IssueRectCopies(rects, isRead, srcDevice == dstDevice && !hiddenRemote,
+                      static_cast<char*>(localAddr), static_cast<char*>(remoteAddr), stream);
+  if (!rects.empty() && !rectsIssued) addRows(segments);
+
+  // Copies of a strided batch may be in flight when a later step fails. Wait for them before
+  // reporting the failure: the caller may then free or reuse the buffers.
+  const bool strided = !rects.empty();
+  auto drainStrided = [&]() {
+    if (strided) WaitForHipStreamDrain(stream, -1, "XGMI failed strided transfer");
+  };
+
+  if (segments.empty()) {
+    if (!rectsIssued) {
+      status->SetCode(StatusCode::SUCCESS);
+      eventPool->PutEvent(event, kernelDevice);
+      return;
+    }
+    err = hipEventRecord(event, stream);
+    if (err != hipSuccess) {
+      drainStrided();
+      status->Update(StatusCode::ERR_GPU_OP,
+                     std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
+      eventPool->PutEvent(event, kernelDevice);
+      return;
+    }
+    status->SetCode(StatusCode::IN_PROGRESS);
+    ArmTransferCompletion(status, event, kernelDevice, eventPool);
+    MORI_IO_TRACE("XGMI: Batch transfer via 2D copies, id={}, rects={}, isRead={}", id,
+                  rects.size(), isRead);
     return;
   }
 
@@ -515,6 +660,7 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
       err = hipModuleLaunchKernel(sgFunc, numBlocks, 1, 1, threadsPerBlock, 1, 1, 0, stream,
                                   kernelArgs, nullptr);
       if (err != hipSuccess) {
+        drainStrided();
         status->Update(
             StatusCode::ERR_GPU_OP,
             std::string("XGMI: scatter/gather kernel launch failed: ") + hipGetErrorString(err));
@@ -526,7 +672,8 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
       err = hipEventRecord(event, stream);
       if (err != hipSuccess) {
         // The kernel was submitted. Drain its accesses before reporting failure.
-        if (buffer) (void)hipStreamSynchronize(stream);
+        drainStrided();
+        if (buffer && !strided) (void)hipStreamSynchronize(stream);
         status->Update(StatusCode::ERR_GPU_OP,
                        std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
         if (!buffer) (void)hipFree(dMeta);
@@ -550,7 +697,7 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
   // Fallback: individual hipMemcpy per merged segment — always uses dstDevice
   // because hipMemcpyPeerAsync handles cross-device routing internally.
   int eventDevice = kernelDevice;
-  if (kernelOnLocal) {
+  if (kernelOnLocal && !rectsIssued) {
     (void)hipSetDevice(dstDevice);
     hipStream_t memcpyStream = streamPool->GetNextStream(dstDevice);
     hipEvent_t memcpyEvent = eventPool->GetEvent(dstDevice);
@@ -577,6 +724,7 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
       err = hipMemcpyPeerAsync(dst, dstDevice, src, srcDevice, seg.sz, stream);
     }
     if (err != hipSuccess) {
+      drainStrided();
       status->Update(StatusCode::ERR_GPU_OP,
                      std::string("XGMI: memcpy failed: ") + hipGetErrorString(err));
       eventPool->PutEvent(event, eventDevice);
@@ -586,6 +734,7 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
 
   err = hipEventRecord(event, stream);
   if (err != hipSuccess) {
+    drainStrided();
     status->Update(StatusCode::ERR_GPU_OP,
                    std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
     eventPool->PutEvent(event, eventDevice);
@@ -1522,6 +1671,23 @@ void XgmiBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
   sess->BatchReadWrite(localOffsets, remoteOffsets, sizes, status, id, isRead);
 }
 
+void XgmiBackend::BatchReadWriteStrided(const MemoryDesc& localDest, const SizeVec& localOffsets,
+                                        const MemoryDesc& remoteSrc, const SizeVec& remoteOffsets,
+                                        const SizeVec& sizes, const SizeVec& rows,
+                                        const SizeVec& localPitches, const SizeVec& remotePitches,
+                                        TransferStatus* status, TransferUniqueId id, bool isRead) {
+  std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
+  if (sess == nullptr) {
+    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
+                                                  ? kDeregisteredText
+                                                  : "XGMI: Failed to create session");
+    return;
+  }
+
+  sess->BatchReadWriteStrided(localOffsets, remoteOffsets, sizes, rows, localPitches, remotePitches,
+                              status, id, isRead);
+}
+
 BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remote) {
   // Held to the end: a deregistration of the engine waits, then closes the mapping opened here.
   std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
@@ -1565,9 +1731,11 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
 
   MORI_IO_INFO("XGMI: Created hidden-device IPC session (local id={}, remote id={}, device={})",
                local.id, remote.id, localDevice);
-  return new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, localDevice, true, this,
-                                streamPool.get(), eventPool.get(), peer,
-                                SdmaPathsFor(local, localAddr, remote, remoteAddr));
+  auto* hidden = new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, localDevice,
+                                        true, this, streamPool.get(), eventPool.get(), peer,
+                                        SdmaPathsFor(local, localAddr, remote, remoteAddr));
+  hidden->hiddenRemote = true;
+  return hidden;
 }
 
 std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
@@ -1627,6 +1795,7 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
   auto sess = std::make_shared<XgmiBackendSession>(
       config, localAddr, remoteAddr, localDevice, remoteDevice, ipcSession, this, streamPool.get(),
       eventPool.get(), peer, SdmaPathsFor(local, localAddr, remote, remoteAddr));
+  sess->hiddenRemote = !visibleRemote.has_value();
   MORI_IO_TRACE("XGMI: Created session for local.id={}, remote.id={}", local.id, remote.id);
   std::lock_guard<std::mutex> lock(sessionCacheMu);
   // Another thread may have been first.

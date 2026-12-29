@@ -69,6 +69,7 @@ from mori.cco.device.fusion import COUNTER_ORDERS
 from mori.ir.triton import cco
 
 from .kernels_triton_bf16 import _check_stream, _num_xcds, _pinned, pid_grid, remap_xcd
+from .layout import PIPE_TICKETS, pipe_counter_slots
 
 #: The FlyDSL kernel's fp8 quantisations, each with the Triton kernel it runs.
 QUANTS = ("ptpc", "blockscale", "mxfp8", "mxfp8_raw")
@@ -1086,13 +1087,16 @@ def compile_triton_gemm_scatter_fp8(
     if pipe_groups:
         if not fuse or relaxed_rows or order != "hook":
             raise ValueError("pipe_groups needs the fused tail on the hook's walk")
-        if pipe_groups > 4 or ws > 4 or chunks % pipe_groups:
+        if pipe_groups > PIPE_TICKETS or chunks % pipe_groups:
             raise ValueError(
-                f"pipe_groups={pipe_groups} must be <= 4 and divide chunks={chunks}, "
-                f"at world_size <= 4 (got {ws})"
+                f"pipe_groups={pipe_groups} must be <= {PIPE_TICKETS} and divide "
+                f"chunks={chunks}"
             )
-        if cfg.gather_bands < 8:
-            raise ValueError("pipe_groups needs gather_bands >= 8 for its counters")
+        if cfg.gather_bands < pipe_counter_slots(ws):
+            raise ValueError(
+                f"pipe_groups needs gather_bands >= {pipe_counter_slots(ws)} for its "
+                f"counters at world_size {ws}, got {cfg.gather_bands}"
+            )
     hook = dict(
         FUSE=fuse,
         OWN_ORDER=order == "own",
@@ -1112,9 +1116,10 @@ def compile_triton_gemm_scatter_fp8(
         EMIT_PUT=1 if emit_put else 0,
         CTR_ORDER=COUNTER_ORDERS[atomic_order],
         # The pipe's counters sit in the gather's band counters, as the FlyDSL
-        # kernel's: 4 group tickets, then one posted-chunk count per destination.
+        # kernel's: PIPE_TICKETS group tickets, then one posted-chunk count per
+        # destination (pipe_counter_slots).
         PIPE_GROUP_CHUNKS=chunks // pipe_groups if pipe_groups else 0,
-        POSTED_OFF=cfg.gather_counter_off + 4 * 4 if pipe_groups else 0,
+        POSTED_OFF=cfg.gather_counter_off + PIPE_TICKETS * 4 if pipe_groups else 0,
     )
     extern_libs = cco.get_extern_libs() if fuse else None
     num_xcds = _num_xcds()

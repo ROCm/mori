@@ -21,7 +21,6 @@
 // SOFTWARE.
 #include "src/io/xgmi/sdma_copy.hpp"
 
-#include <dlfcn.h>
 #include <hip/hip_runtime_api.h>
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
@@ -39,6 +38,7 @@
 #include <unordered_map>
 
 #include "mori/io/logging.hpp"
+#include "src/io/fabric/hsa_agents.hpp"
 
 namespace mori::io::xgmi {
 
@@ -261,14 +261,6 @@ constexpr size_t kBatchEntries = 4096;  // in one submission
 constexpr uint32_t kBatchEngine = 1;    // ROCr's first one
 
 #ifdef HSA_AMD_MEMORY_COPY_OP_VERSION
-using BatchCopyFn = decltype(&hsa_amd_memory_async_batch_copy);
-// Looked up, not linked: the ROCr that runs can be older than the one mori was built with.
-BatchCopyFn BatchCopy() {
-  static const auto fn =
-      reinterpret_cast<BatchCopyFn>(dlsym(RTLD_DEFAULT, "hsa_amd_memory_async_batch_copy"));
-  return fn;
-}
-
 hsa_status_t PostBatch(const CopySegment* const* segments, size_t count, const SdmaRoute& route,
                        hsa_signal_t signal) {
   std::vector<void*> src(count);
@@ -290,10 +282,9 @@ hsa_status_t PostBatch(const CopySegment* const* segments, size_t count, const S
   op.dst_list = dst.data();
   op.dst_agent_list = to.data();
   op.size_list = size.data();
-  return BatchCopy()(&op, 1, 0, nullptr);
+  return fabric::RocrBatchCopy(&op);
 }
 #else
-void* BatchCopy() { return nullptr; }
 hsa_status_t PostBatch(const CopySegment* const*, size_t, const SdmaRoute&, hsa_signal_t) {
   return HSA_STATUS_ERROR;
 }
@@ -312,7 +303,7 @@ bool BatchesRunOnSdma(uint64_t gpu) {
 }  // namespace
 
 bool CopiesInBatch(size_t bytes) {
-  static const bool available = BatchCopy() != nullptr && !EnvIs("HSA_SDMA_LINEAR_B2B", "0");
+  static const bool available = fabric::RocrHasBatchCopy() && !EnvIs("HSA_SDMA_LINEAR_B2B", "0");
   return available && bytes >= kBatchMinBytes && bytes <= kBatchMaxBytes;
 }
 

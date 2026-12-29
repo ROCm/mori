@@ -144,6 +144,62 @@ def test_small_segments(op, b2b):
         assert ("submissions of the SDMA batch copy" in out) == (b2b is None)
 
 
+def run_strided(mode):
+    """Blocks of rows, one entry contiguous, with the bytes between the rows checked."""
+    a, b = make_pair("sdma_strided", getattr(XgmiSdmaCopy, mode))
+    # size, rows, local pitch, remote pitch
+    entries = [
+        (4096, 50, 9000, 8192),
+        (20000, 40, 20000, 30000),
+        (150001, 7, 200000, 150001),
+        (65536, 3, 65536, 65536),
+        (777, 1, 0, 0),
+    ]
+    local, remote, ends = [], [], [GUARD, GUARD]
+    for size, rows, *pitches in entries:
+        local.append(ends[0])
+        remote.append(ends[1])
+        ends = [e + rows * max(p, size) + 64 for e, p in zip(ends, pitches)]
+    data = torch.randint(1, 256, (ends[1],), dtype=torch.uint8)
+    src = data.to("cuda:1")
+    dst = torch.zeros(ends[0], dtype=torch.uint8, device="cuda:0")
+    want = torch.zeros(ends[0], dtype=torch.uint8)
+    for (size, rows, lp, rp), lo, ro in zip(entries, local, remote):
+        for r in range(rows):
+            want[lo + r * lp :][:size] = data[ro + r * rp :][:size]
+    for dev in (0, 1):
+        torch.cuda.synchronize(dev)
+    mems = a.register_torch_tensor(dst), b.register_torch_tensor(src)
+    sizes, rows, lps, rps = map(list, zip(*entries))
+    # Without the contiguous entries too: nothing but blocks of rows.
+    for n in (3, len(entries)):
+        columns = [c[:n] for c in (local, remote, sizes, rows, lps, rps)]
+        lo, ro, sz, rw, lp, rp = columns
+        uid = [a.allocate_transfer_uid()]
+        wait_ok(
+            a.batch_read_strided(
+                [mems[0]], [lo], [mems[1]], [ro], [sz], [rw], [lp], [rp], uid
+            )[0]
+        )
+        torch.cuda.synchronize(0)
+        end = local[n] if n < len(entries) else ends[0]
+        assert torch.equal(dst.cpu()[:end], want[:end])
+
+
+@pytest.mark.parametrize("mode", ("OFF", "PREFER", "REQUIRE"))
+def test_strided_reads(mode):
+    out = in_a_process_of_its_own(f"strided_{mode}", MORI_IO_LOG_LEVEL="trace")
+    assert "RESULT ok" in out, out[-4000:]
+    assert out.count("issued on SDMA") == (0 if mode == "OFF" else 2)
+
+
+def test_strided_reads_fall_back_to_2d_copies():
+    env = {"MORI_IO_LOG_LEVEL": "trace", "HSA_ENABLE_PEER_SDMA": "0"}
+    out = in_a_process_of_its_own("strided_PREFER", **env)
+    assert "RESULT ok" in out, out[-4000:]
+    assert "issued on SDMA" not in out
+
+
 def test_many_source_tensors_to_every_peer():
     """The shape of an expert migration: one call, separate source tensors, one buffer per peer."""
     peers = range(1, torch.cuda.device_count())
@@ -490,6 +546,9 @@ if __name__ == "__main__":
         print("RESULT ok")
     elif what == "small":
         run_skewed("write", sizes=[4 << 10])
+        print("RESULT ok")
+    elif what.startswith("strided_"):
+        run_strided(what[len("strided_") :])
         print("RESULT ok")
     elif what.startswith("batches_"):
         run_batches(what[len("batches_") :])

@@ -617,6 +617,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     _v2sdma = False
 
     def __init__(self, cfg, comm):
+        from mori.ops.dispatch_combine import ep_sim_active
+
+        if ep_sim_active():
+            raise NotImplementedError(
+                "MORI_EP_SIM_ENABLE simulates the flydsl backend of dispatch_combine_v2 only"
+            )
         self.cfg = cfg
         self.comm = comm
         self._device_index = torch.cuda.current_device()
@@ -656,7 +662,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self._ll_recv_cap = cfg.world_size * lay["max_tok"] if split else 0
         self._ll_last = False
         card = _card_layout(cfg) if self._is1250 else None
-        self._ll128_dedup = card is not None
+        self._ll128_dedup = card is not None and card.get("ll_dedup", True)
         self._card = card if self._ll128_geom is None else None
 
         # "auto" resolves before the gate and the arena, from the config alone,

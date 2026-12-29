@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1709,6 +1710,31 @@ TEST(PosixEngine, RoundTripsScatteredPagesThroughAFile) {
     EXPECT_EQ(std::string(kPage - 100, '\0'), std::string(tail.data() + 100, kPage - 100));
     ::close(fd);
   }
+  ::unlink(path.c_str());
+}
+
+// A read that runs past the end of the file fails with EIO, not with whatever
+// errno was left from before.
+TEST(PosixEngine, AReadPastTheEndOfTheFileFailsWithEio) {
+  constexpr size_t kPage = 4096;
+  const std::string path = ::testing::TempDir() + "/umbp_posix_engine_eof.bin";
+  const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ASSERT_GE(fd, 0);
+  const std::vector<char> page(kPage, 'x');
+  ASSERT_EQ(static_cast<ssize_t>(kPage), ::pwrite(fd, page.data(), kPage, 0));
+
+  std::vector<char> dst(2 * kPage);
+  const TransferRef file = TransferRef::File(fd, 0, 2 * kPage);
+  const TransferRef mem = TransferRef::HostBytes(dst.data(), dst.size());
+  PosixEngine engine;
+  auto planned = engine.Plan({MakeItem(file, 0, mem, 0, 2 * kPage, 7)});
+  ASSERT_TRUE(planned.rejected_tags.empty());
+  errno = 0;
+  std::vector<TransferFailure> failures;
+  if (auto handle = engine.Submit(std::move(planned.plans))) handle->Wait(&failures);
+  ASSERT_EQ(1u, failures.size());
+  EXPECT_EQ(static_cast<uint32_t>(EIO), failures[0].code);
+  ::close(fd);
   ::unlink(path.c_str());
 }
 

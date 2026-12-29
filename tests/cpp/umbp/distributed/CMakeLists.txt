@@ -341,11 +341,44 @@ target_link_options(
   -Wl,--wrap=hipStreamCreateWithFlags)
 add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
 
+# Fault handling also runs on CPU CI, through the real HipMemoryApi.
+umbp_add_gtest_binary(test_l1_hip_copy_cpu umbp_l1 hip::host)
+target_link_options(test_l1_hip_copy_cpu PRIVATE
+  -Wl,--wrap=hipGetDevice -Wl,--wrap=hipSetDevice
+  -Wl,--wrap=hipStreamCreateWithFlags -Wl,--wrap=hipMemcpyAsync
+  -Wl,--wrap=hipStreamSynchronize -Wl,--wrap=hipDeviceSynchronize
+  -Wl,--wrap=hipDeviceCanAccessPeer -Wl,--wrap=hipDeviceEnablePeerAccess
+  -Wl,--wrap=hipGetLastError)
+add_test(NAME test_l1_hip_copy_cpu COMMAND test_l1_hip_copy_cpu)
+
+
+# The direct L1 path: fragmented SDMA batches and ordinary HIP fallbacks. Its own
+# main sets ROCr's B2B mode before HIP initialization.
+add_executable(test_l1_hsa_copy test_l1_hsa_copy.cpp)
+target_link_libraries(test_l1_hsa_copy PRIVATE umbp_l1 hip::host GTest::gtest)
+target_link_options(test_l1_hsa_copy PRIVATE -Wl,--wrap=hipMemcpyAsync)
+target_compile_features(test_l1_hsa_copy PRIVATE cxx_std_17)
+add_test(NAME test_l1_hsa_copy COMMAND test_l1_hsa_copy)
+
 umbp_add_gtest_binary(test_l1_peer umbp_l1)
 add_test(NAME test_l1_peer COMMAND test_l1_peer)
 
 umbp_add_gtest_binary(test_l1_peer_rpc umbp_l1)
 add_test(NAME test_l1_peer_rpc COMMAND test_l1_peer_rpc)
+
+# The master's L1 directory on its own (doc/design-l1-master.md): no gRPC, no pools.
+umbp_add_gtest_binary(test_l1_directory umbp_common)
+add_test(NAME test_l1_directory COMMAND test_l1_directory)
+
+# The L1 master end to end in one process: pool managers, a store they share
+# and the directory, with the test handing the batches over.
+umbp_add_gtest_binary(test_l1_master umbp_common)
+add_test(NAME test_l1_master COMMAND test_l1_master)
+
+# The same over gRPC: a MasterServer, the servers' client threads, and a
+# node's heartbeats for the store's side. Loopback only.
+umbp_add_grpc_binary(test_l1_master_rpc test_l1_master_rpc.cpp GTest::gtest_main)
+add_test(NAME test_l1_master_rpc COMMAND test_l1_master_rpc)
 
 umbp_add_gtest_binary(test_page_backend umbp_common)
 add_test(NAME test_page_backend COMMAND test_page_backend)
@@ -418,6 +451,7 @@ add_test(NAME test_hbm_backend COMMAND test_hbm_backend)
 # through it.  Its own main sets the environment ROCr reads at initialisation.
 # Skipped without a GPU or without ROCr's batch copy.
 add_executable(test_hbm_copy_hsa test_hbm_copy_hsa.cpp)
+target_include_directories(test_hbm_copy_hsa PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(test_hbm_copy_hsa PRIVATE umbp_common hip::host GTest::gtest)
 target_compile_features(test_hbm_copy_hsa PRIVATE cxx_std_17)
 add_test(NAME test_hbm_copy_hsa COMMAND test_hbm_copy_hsa)
@@ -515,6 +549,11 @@ endif()
 add_test(NAME test_batch_resolve_codec COMMAND test_batch_resolve_codec)
 # Virtual storage and modeled transfers through the production control plane; no GPU needed.
 umbp_add_grpc_binary(test_umbp_sim test_sim.cpp GTest::gtest_main)
+add_library(test_sim_link_model MODULE ${CMAKE_SOURCE_DIR}/tests/cpp/utils/sim_link_model.cpp)
+target_include_directories(test_sim_link_model PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_dependencies(test_umbp_sim test_sim_link_model)
+target_compile_definitions(test_umbp_sim
+                           PRIVATE TEST_SIM_LINK_LIB="$<TARGET_FILE:test_sim_link_model>")
 add_test(NAME umbp_sim COMMAND test_umbp_sim)
 set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0")
 add_test(NAME umbp_sim_fused COMMAND test_umbp_sim

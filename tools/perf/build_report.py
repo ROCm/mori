@@ -35,6 +35,8 @@ mirror the project README's ``## Benchmarks`` section:
 * **MORI-IO**: an RDMA/XGMI transfer table (bandwidth + latency per message size).
   ``read`` records are excluded - the nightly read step is a fixed-size smoke
   check, not a sweep, so its numbers are not comparable to the write sweep.
+* **MegaMoE**: one layer's time in the run ``--run-id`` (default: the newest), against
+  the median of the others; a slowdown past ``_MEGA_MOE_SLOWER`` is marked and warned about.
 
 Also writes ``history.jsonl`` (merged/deduped records) so the next run can feed
 it back in. Stdlib only; append the report to ``$GITHUB_STEP_SUMMARY`` and/or
@@ -48,6 +50,7 @@ import glob
 import html
 import json
 import os
+import statistics
 
 # Kernel display + sort order for the EP tables.
 _KERNEL_TYPE_LABEL = {"v0": "V0", "v1": "V1", "v1_ll": "V1-LL", "async_ll": "ASYNC-LL"}
@@ -73,6 +76,11 @@ def _series_key(category, params):
         return (
             f"{p.get('op_type')}/{p.get('backend')} "
             f"msg{p.get('msg_size')} bs{p.get('batch_size')}"
+        )
+    if category == "mega_moe":
+        return (
+            f"{p.get('net')} shared={p.get('shared')} "
+            f"ranks={p.get('ranks')} tok{p.get('tokens')}"
         )
     return json.dumps(params, sort_keys=True)
 
@@ -605,7 +613,65 @@ def _io_section(records):
     return "\n".join(lines)
 
 
-def build_markdown(records):
+_MEGA_MOE_NETS = {
+    "flash": "DeepSeek V4.1 Flash",
+    "v4_pro": "DeepSeek V4 Pro",
+    "m3": "MiniMax M3",
+    "k3": "Kimi K3",
+}
+#: marked: this much slower than the median of at least _MEGA_MOE_RUNS earlier runs
+_MEGA_MOE_SLOWER, _MEGA_MOE_RUNS = 0.10, 3
+
+
+def _mega_moe_section(records, run_id=None):
+    """(the section, the configs that got slower)."""
+    recs = [r for r in records if r.get("category") == "mega_moe"]
+    if not recs:
+        return "", []
+    run_id = run_id or max(recs, key=lambda r: r.get("ts", 0)).get("run_id")
+    now, before = {}, {}
+    for r in recs:
+        p, us = r["params"], r["metrics"]["layer_us"]
+        key = (p["ranks"], p["net"], p["shared"], int(p["tokens"]))
+        if r.get("run_id") == run_id:
+            now[key] = us
+        else:
+            before.setdefault(key, []).append(us)
+    if not now:
+        return "## MegaMoE\n\n> This run recorded no MegaMoE times.\n", []
+    tables, slower = {}, []
+    for (ranks, net, shared, tokens), us in sorted(now.items()):
+        old = before.get((ranks, net, shared, tokens), [])
+        cell = f"{us:g}"
+        if old:
+            gain = statistics.median(old) / us - 1
+            cell += f" ({gain:+.0%})"
+            slow = us > (1 + _MEGA_MOE_SLOWER) * statistics.median(old)
+            if slow and len(old) >= _MEGA_MOE_RUNS:
+                cell = f"**{cell}** ⚠️"
+                name = f"{_MEGA_MOE_NETS.get(net, net)}, {ranks} ranks, {tokens} tokens"
+                slower.append(f"{name}: {us:g} us, {gain:+.0%}")
+        row = _MEGA_MOE_NETS.get(net, net)
+        if shared:
+            row += f", {'MXFP4' if shared == 'fp4' else shared.upper()} shared expert"
+        tables.setdefault(ranks, {}).setdefault(row, {})[tokens] = cell
+    parts = [
+        "## MegaMoE",
+        "",
+        "One layer in a graph of 8, us (+x%: the median of the earlier runs / this run - 1, negative is slower).",
+        "",
+    ]
+    for ranks, rows in tables.items():
+        cols = sorted({t for row in rows.values() for t in row})
+        parts.append(f"| {ranks} ranks, tokens a rank | {' | '.join(map(str, cols))} |")
+        parts.append("|---" * (len(cols) + 1) + "|")
+        for name, row in rows.items():
+            parts.append(f"| {name} | {' | '.join(row.get(t, '') for t in cols)} |")
+        parts.append("")
+    return "\n".join(parts), slower
+
+
+def build_markdown(records, run_id=None):
     total = len(records)
     platforms = sorted({r.get("platform", "") for r in records if r.get("platform")})
     runs = sorted(
@@ -633,6 +699,9 @@ def build_markdown(records):
     io = _io_section(records)
     if io:
         parts.append(io)
+    mega_moe, _ = _mega_moe_section(records, run_id)
+    if mega_moe:
+        parts.append(mega_moe)
 
     return "\n".join(parts)
 
@@ -649,6 +718,7 @@ def main():
         required=True,
         help="Directory to write report.md and history.jsonl into.",
     )
+    ap.add_argument("--run-id", help="The run this report is of.")
     args = ap.parse_args()
 
     records = load_records(args.input_dir)
@@ -661,7 +731,7 @@ def main():
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
 
     report_path = os.path.join(args.output_dir, "report.md")
-    md = build_markdown(records)
+    md = build_markdown(records, args.run_id)
     with open(report_path, "w", encoding="utf-8") as fh:
         fh.write(md + "\n")
 
@@ -670,6 +740,8 @@ def main():
     print(f"Wrote {history_path}")
     if not records:
         print("WARNING: no perf records found; report is empty.")
+    for line in _mega_moe_section(records, args.run_id)[1]:
+        print(f"::warning title=MegaMoE got slower::{line}")
 
 
 if __name__ == "__main__":

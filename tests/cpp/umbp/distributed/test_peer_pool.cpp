@@ -2756,6 +2756,236 @@ TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
             (std::vector<bool>{false}));
 }
 
+// A node whose only tier is an SSD with a four-page staging arena, holding six
+// one-page keys, and another tray's exportable HBM as its GPU sees it.
+struct SsdPushNode {
+  SsdPushNode() : path(::testing::TempDir() + "/umbp-peer-pool-push-XXXXXX") {
+    EXPECT_NE(::mkdtemp(path.data()), nullptr);
+    SsdBackend::Config cfg;
+    cfg.page_size = kHostPage;
+    cfg.staging_pages = kStagingPages;
+    cfg.ssd.enabled = true;
+    cfg.ssd.ssd.enabled = true;
+    cfg.ssd.ssd.storage_dir = path;
+    cfg.ssd.ssd.capacity_bytes = 64ULL << 20;
+    cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+    auto backend = MakeInstrumentedBackend(std::make_unique<SsdBackend>(std::move(cfg)));
+    EXPECT_TRUE(backend->Init(&engine));
+    EXPECT_TRUE(registry.Register("ssd", std::move(backend)));
+    pool = std::make_unique<PeerPool>(&registry, MakeSingleBackendPolicy(), &engine);
+    pool->EnableFabricDirect(&peers);
+    auto* ssd = registry.Get("ssd");
+    for (size_t k = 0; k < kKeys; ++k) {
+      auto request = PutRequest(Key(k), "ssd");
+      request.size = kValue;
+      request.tier = TierType::SSD;
+      const auto allocation = pool->BatchAllocate({request}).front();
+      EXPECT_EQ(allocation.allocation.outcome, AllocateOutcome::kSuccessAllocated) << k;
+      if (allocation.allocation.pages.size() != 1) {
+        ADD_FAILURE() << "key " << k << " was not handed one staging page";
+        continue;
+      }
+      const auto& page = allocation.allocation.pages.front();
+      std::memset(static_cast<char*>(ssd->BufferRef(page.buffer_index).host_ptr) +
+                      page.page_index * kHostPage,
+                  Byte(k), kValue);
+      EXPECT_TRUE(
+          pool->BatchCommit({PoolCommitRequest{
+                                {allocation.backend_id, allocation.allocation.slot_id}, Key(k)}})
+              .front()
+              .commit.success)
+          << k;
+    }
+    remote = engine.RegisterMemory(remote_bytes.data(), remote_bytes.size(),
+                                   mori::io::MemoryLocationType::GPU, 0);
+  }
+  ~SsdPushNode() {
+    pool.reset();
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+  static std::string Key(size_t k) { return "k" + std::to_string(k); }
+  static char Byte(size_t k) { return static_cast<char>('a' + k); }
+  // Key `k` whole, into its own slice of the reader's memory.
+  std::vector<FabricDirectRange> Whole(size_t k) const { return {{0, kValue, remote, k * kValue}}; }
+  bool Landed(size_t k) const {
+    return std::all_of(remote_bytes.begin() + k * kValue, remote_bytes.begin() + (k + 1) * kValue,
+                       [k](char byte) { return byte == Byte(k); });
+  }
+  static constexpr uint32_t kStagingPages = 4;
+  static constexpr size_t kKeys = 6;
+  static constexpr uint64_t kValue = 64;
+  std::string path;
+  FabricShapedEngine engine;
+  BackendRegistry registry;
+  KnownPeers peers;
+  std::unique_ptr<PeerPool> pool;
+  std::vector<char> remote_bytes = std::vector<char>(kKeys * kValue, char{0x5A});
+  TransferRef remote;
+  const FabricDirectPeer other{"tray-b", "engine-desc"};
+};
+
+// The SSD stages at most half its arena for one local resolve and answers
+// kBusy for the rest. A push of more than that must come back for the busy
+// keys, not report them as not pushed (which a fabric-only reader counts as
+// misses).
+TEST(PeerPoolFabricDirect, OwnerPushOfMoreThanTheStagingArenaGoesInRounds) {
+  SsdPushNode node;
+  std::vector<std::string> keys;
+  std::vector<std::vector<FabricDirectRange>> ranges;
+  for (size_t k = 0; k < SsdPushNode::kKeys; ++k) {
+    keys.push_back(SsdPushNode::Key(k));
+    ranges.push_back(node.Whole(k));
+  }
+  // "gone" is in no tier: still a plain false, and it does not stop the rounds.
+  keys.insert(keys.begin() + 3, "gone");
+  ranges.insert(ranges.begin() + 3, {{0, 8, node.remote, 0}});
+
+  const auto pushed = node.pool->PushToReader(keys, ranges, node.other);
+  EXPECT_EQ(pushed, (std::vector<bool>{true, true, true, false, true, true, true}));
+  for (size_t k = 0; k < SsdPushNode::kKeys; ++k) EXPECT_TRUE(node.Landed(k)) << k;
+  const auto stats = node.pool->GetFabricDirectStats();
+  EXPECT_EQ(stats.pushed_reads, SsdPushNode::kKeys);
+  EXPECT_EQ(stats.pushed_bytes, SsdPushNode::kKeys * SsdPushNode::kValue);
+  // More than one copy: the arena cannot hold the batch at once.
+  EXPECT_GT(node.engine.copies.load(), 1);
+}
+
+// UMBP_RESOLVE_BUSY_TIMEOUT_MS for one test: set before the pool and its
+// threads exist, put back after they are gone.
+struct ScopedBusyTimeout {
+  explicit ScopedBusyTimeout(const char* ms) { setenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS", ms, 1); }
+  ~ScopedBusyTimeout() { unsetenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS"); }
+};
+
+// While other readers hold the whole arena a push waits for them, up to
+// UMBP_RESOLVE_BUSY_TIMEOUT_MS, as a local read does.
+TEST(PeerPoolFabricDirect, OwnerPushWaitsForAStagingArenaOtherReadersHold) {
+  ScopedBusyTimeout timeout("200");
+  SsdPushNode node;
+  const auto hold = [&](size_t first) {
+    auto held = node.pool->BatchResolve({SsdPushNode::Key(first), SsdPushNode::Key(first + 1)},
+                                        false, false, ResolveReader::kLocal);
+    EXPECT_TRUE(held[0].resolved.found && held[1].resolved.found) << first;
+    return held;
+  };
+  auto first_half = hold(0);
+  auto second_half = hold(2);  // the arena's four pages are now held
+
+  const auto begin = std::chrono::steady_clock::now();
+  EXPECT_EQ(node.pool->PushToReader({SsdPushNode::Key(4)}, {node.Whole(4)}, node.other),
+            (std::vector<bool>{false}));
+  EXPECT_GE(std::chrono::steady_clock::now() - begin, std::chrono::milliseconds(200));
+  EXPECT_FALSE(node.Landed(4));
+
+  std::thread release([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    first_half.clear();
+    second_half.clear();
+  });
+  EXPECT_EQ(node.pool->PushToReader({SsdPushNode::Key(4), SsdPushNode::Key(5)},
+                                    {node.Whole(4), node.Whole(5)}, node.other),
+            (std::vector<bool>{true, true}));
+  release.join();
+  EXPECT_TRUE(node.Landed(4));
+  EXPECT_TRUE(node.Landed(5));
+}
+
+// A push whose reader has gone stops asking: it neither waits out the budget
+// nor writes the keys it had not reached.
+TEST(PeerPoolFabricDirect, OwnerPushStopsBetweenRoundsOnceTheReaderCancelled) {
+  ScopedBusyTimeout timeout("30000");
+  SsdPushNode node;
+  std::vector<std::string> keys;
+  std::vector<std::vector<FabricDirectRange>> ranges;
+  for (size_t k = 0; k < SsdPushNode::kKeys; ++k) {
+    keys.push_back(SsdPushNode::Key(k));
+    ranges.push_back(node.Whole(k));
+  }
+  // Six keys, two per round: cancelled after the first round.
+  const auto begin = std::chrono::steady_clock::now();
+  const auto pushed = node.pool->PushToReader(keys, ranges, node.other, [] { return true; });
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(10));
+  EXPECT_EQ(pushed, (std::vector<bool>{true, true, false, false, false, false}));
+  for (size_t k = 0; k < SsdPushNode::kKeys; ++k) EXPECT_EQ(node.Landed(k), k < 2) << k;
+}
+
+// A reader that goes while the push pauses gets no further round, even when
+// the arena has room again by then.
+TEST(PeerPoolFabricDirect, OwnerPushStopsAfterAPauseOnceTheReaderCancelled) {
+  ScopedBusyTimeout timeout("30000");
+  SsdPushNode node;
+  auto first_half = node.pool->BatchResolve({SsdPushNode::Key(0), SsdPushNode::Key(1)}, false,
+                                            false, ResolveReader::kLocal);
+  auto second_half = node.pool->BatchResolve({SsdPushNode::Key(2), SsdPushNode::Key(3)}, false,
+                                             false, ResolveReader::kLocal);
+  ASSERT_TRUE(first_half[0].resolved.found && first_half[1].resolved.found);
+  ASSERT_TRUE(second_half[0].resolved.found && second_half[1].resolved.found);
+  // Asked after the round that moved nothing, and again after its pause: by
+  // then the other readers have let go of the arena and this one has gone.
+  int asked = 0;
+  const auto pushed =
+      node.pool->PushToReader({SsdPushNode::Key(4)}, {node.Whole(4)}, node.other, [&] {
+        if (++asked > 1) return true;
+        first_half.clear();
+        second_half.clear();
+        return false;
+      });
+  EXPECT_EQ(pushed, (std::vector<bool>{false}));
+  EXPECT_EQ(asked, 2);
+  EXPECT_FALSE(node.Landed(4));
+}
+
+// A medium whose resolve blocks before it answers busy, as an SSD read does
+// while it waits for a staged read another reader started.
+class SlowBusyResolveBackend final : public MockBackend {
+ public:
+  explicit SlowBusyResolveBackend(TierType tier) : MockBackend(tier) {}
+
+  std::vector<ResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool /*include_descs*/,
+      bool /*allow_file_refs*/ = false, ResolveReader /*reader*/ = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* /*extents*/ = nullptr) override {
+    ++calls;
+    std::this_thread::sleep_for(kBlock);
+    std::vector<ResolvedEntry> results(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (Contains(keys[i])) results[i].outcome = ResolveOutcome::kBusy;
+    }
+    return results;
+  }
+
+  static constexpr std::chrono::milliseconds kBlock{80};
+  std::atomic<int> calls{0};
+};
+
+// A round that moved nothing counts whole against the budget: the time its
+// resolve blocked, not only the pause after it.
+TEST(PeerPoolFabricDirect, OwnerPushCountsABlockedResolveAgainstItsBudget) {
+  ScopedBusyTimeout timeout("200");
+  FabricShapedEngine engine;
+  BackendRegistry registry;
+  KnownPeers peers;
+  auto backend = std::make_unique<SlowBusyResolveBackend>(TierType::DRAM);
+  auto* slow = backend.get();
+  ASSERT_TRUE(registry.Register(std::move(backend)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  pool.EnableFabricDirect(&peers);
+  CommitKey(&pool, "k");
+  std::vector<char> remote_bytes(64, char{0x5A});
+  const TransferRef remote = engine.RegisterMemory(remote_bytes.data(), remote_bytes.size(),
+                                                   mori::io::MemoryLocationType::GPU, 0);
+  const FabricDirectPeer other{"tray-b", "engine-desc"};
+
+  slow->calls = 0;
+  EXPECT_EQ(pool.PushToReader({"k"}, {{{0, 8, remote, 0}}}, other), (std::vector<bool>{false}));
+  // 80 ms a resolve against 200 ms: the third round finds the budget spent.
+  // Counting the pauses alone (1, 2, 4, ... 50 ms) would take nine rounds.
+  EXPECT_GE(slow->calls.load(), 1);
+  EXPECT_LE(slow->calls.load(), 3);
+  EXPECT_EQ(remote_bytes, std::vector<char>(64, char{0x5A}));
+}
+
 TEST(PeerPoolLocalEviction, WatermarksCanBeReplacedWhileThePoolRuns) {
   LocalCopyEngine engine;
   BackendRegistry registry;
