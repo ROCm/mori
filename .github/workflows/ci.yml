@@ -832,6 +832,15 @@ jobs:
             timeout 300 ctest --output-on-failure --no-tests=error
           "
 
+      # The metrics server (src/metrics) behind the master's metrics port; its
+      # tests live outside tests/cpp/umbp.
+      - name: Metrics server tests
+        run: |
+          $CT exec $CONTAINER bash -c "
+            cd $GITHUB_WORKSPACE/build/tests/cpp/metrics &&
+            timeout 300 ctest --output-on-failure --no-tests=error
+          "
+
       # A test that asks for the io_uring backend still passes when the
       # container cannot create a ring: the SSD tier falls back to the POSIX
       # driver with a warning, and the driver-level cases print SKIPPED.  Fail

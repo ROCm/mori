@@ -43,11 +43,15 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
+#include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace mori {
@@ -141,6 +145,37 @@ class MetricsServer {
                          const std::vector<uint64_t>& bucket_counts, uint64_t count, double sum);
 
   // ------------------------------------------------------------------
+  // Extra routes
+  // ------------------------------------------------------------------
+
+  struct HttpResponse {
+    int status{200};  // 200, 400, 404, 405, 414, 500 or 503
+    std::string content_type{"text/plain; charset=utf-8"};
+    std::string body;
+    // Further headers, as (name, value), e.g. the Allow header of a 405.
+    std::vector<std::pair<std::string, std::string>> headers;
+  };
+
+  // Called for every request whose target is not /metrics, with the request
+  // method and raw request-target (path plus query string). Returns true when
+  // it produced `*out`; false falls through to the built-in 404. Each
+  // connection is served on its own thread, so the handler can run on several
+  // threads at once.
+  using RouteHandler =
+      std::function<bool(std::string_view method, std::string_view target, HttpResponse* out)>;
+
+  // At most this many connections are served at once, and at most
+  // kMaxConnectionsPerClient from one client address, so one client cannot
+  // take every slot; one more is closed unanswered until one of them finishes,
+  // and counted in mori_metrics_server_rejected_connections_total{reason}.
+  static constexpr size_t kMaxConnections = 64;
+  static constexpr size_t kMaxConnectionsPerClient = 16;
+
+  // Install (or, with an empty function, remove) the route handler.
+  // Thread-safe; takes effect from the next request.
+  void setRouteHandler(RouteHandler handler);
+
+  // ------------------------------------------------------------------
   // Accessors
   // ------------------------------------------------------------------
   int port() const noexcept { return port_; }
@@ -202,11 +237,28 @@ class MetricsServer {
       const std::map<std::string, LabeledCounterFamily>& labeled_counters,
       const std::map<std::string, LabeledHistogramFamily>& labeled_histograms);
 
+  // One connection being served on its own thread. fd is closed and set to -1
+  // under conn_mutex_, so the destructor can shut down the ones still open.
+  struct Connection {
+    int fd{-1};
+    bool done{false};
+    std::string peer;  // client address
+    std::thread thread;
+  };
+
   // Main loop running in accept_thread_.
   void acceptLoop();
 
-  // Handle a single connected client fd (read request, write response, close).
+  // A connection's thread: handleClient, then close the fd.
+  void serveConnection(Connection* conn);
+
+  // Handle a single connected client fd (read request, write response).
   void handleClient(int client_fd);
+
+  // Hand a non-/metrics request to the route handler, if one is installed.
+  bool handleRoute(const char* request, HttpResponse* out);
+  // "200 OK" etc. for a status the server sends; empty for any other.
+  static std::string StatusLine(int status);
 
   // ---- member data --------------------------------------------------
 
@@ -214,6 +266,13 @@ class MetricsServer {
   int server_fd_{-1};
   std::atomic<bool> running_{false};
   std::thread accept_thread_;
+
+  std::mutex conn_mutex_;
+  std::list<std::unique_ptr<Connection>> connections_;
+  uint64_t rejected_connections_{0};
+
+  std::mutex route_mutex_;
+  std::shared_ptr<const RouteHandler> route_handler_;
 
   mutable std::mutex mutex_;
   std::map<std::string, GaugeEntry> gauges_;
