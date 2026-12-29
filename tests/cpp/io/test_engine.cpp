@@ -1751,10 +1751,11 @@ DirectRdmaBackend MakeDirectRdmaBackend(const std::string& key) {
   return b;
 }
 
-MemoryDesc RegisterOnBackend(DirectRdmaBackend& b, const RegisteredGpuMem& mem, size_t size) {
+MemoryDesc RegisterOnBackend(DirectRdmaBackend& b, const RegisteredGpuMem& mem, size_t size,
+                             MemoryUniqueId id = 1) {
   MemoryDesc desc;
   desc.engineKey = b.desc.key;
-  desc.id = 1;  // Each engine numbers its memory from the same start.
+  desc.id = id;  // Each engine numbers its memory from the same start.
   desc.deviceId = 0;
   desc.data = reinterpret_cast<uintptr_t>(mem.ptr);
   desc.size = size;
@@ -2104,6 +2105,52 @@ void CaseRdmaDeregisterNamesItselfInTheStatus() {
   b.backend->DeregisterMemory(dstDesc);
   a.backend->DeregisterMemory(srcDesc);
 #endif
+}
+
+// Deregistering a buffer leaves alone what a transfer is using to reach another engine's
+// buffer of the same number.
+void CaseRdmaDeregisterMemoryKeepsSessionsWithOtherEngines() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  constexpr size_t kSize = 64 * 1024, kSpans = 64, kSpan = kSize / kSpans / 2;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("same_number_initiator");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("same_number_target");
+  a.backend->RegisterRemoteEngine(b.desc);
+  b.backend->RegisterRemoteEngine(a.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xF1);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  RegisteredGpuMem other = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize, /*id=*/2);
+  MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize, /*id=*/1);
+
+  SizeVec offsets;  // every other span, so that they stay requests of their own
+  for (size_t i = 0; i < kSpans; ++i) offsets.push_back(2 * i * kSpan);
+  std::atomic<bool> stop{false};
+  std::atomic<int> writes{0};
+  auto writer = std::async(std::launch::async, [&]() -> std::string {
+    for (; !stop; ++writes) {
+      TransferStatus status;
+      a.backend->BatchReadWrite(srcDesc, offsets, dstDesc, offsets, SizeVec(kSpans, kSpan), &status,
+                                /*id=*/1 + writes, /*isRead=*/false);
+      WaitOrAbort(&status, 5000, "a write beside a deregistration");
+      if (!status.Succeeded())
+        return "code=" + std::to_string(status.CodeUint32()) + ", msg='" + status.Message() + "'";
+    }
+    return "";
+  });
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < end) {
+    MemoryDesc otherDesc = RegisterOnBackend(a, other, kSize, /*id=*/1);
+    a.backend->DeregisterMemory(otherDesc);
+  }
+  stop = true;
+  const std::string failure = writer.get();
+  Require(failure.empty(), "write " + std::to_string(writes) + " failed: " + failure);
+  Require(writes > 0, "no write was done");
+
+  b.backend->DeregisterMemory(dstDesc);
+  a.backend->DeregisterMemory(srcDesc);
 }
 
 // Subprocess of CaseXgmiTransferAfterDeregisterIsRefused. Writes 0x5A into the exporter's
@@ -3033,6 +3080,8 @@ int main(int argc, char* argv[]) {
       {"rdma_deregistered_live_peer_rebuilds_at_once", CaseRdmaDeregisteredLivePeerRebuildsAtOnce},
       {"rdma_release_waits_out_an_async_event", CaseRdmaReleaseWaitsOutAnAsyncEvent},
       {"rdma_deregister_names_itself_in_the_status", CaseRdmaDeregisterNamesItselfInTheStatus},
+      {"rdma_deregister_memory_keeps_sessions_with_other_engines",
+       CaseRdmaDeregisterMemoryKeepsSessionsWithOtherEngines},
       {"engine_registration_follows_the_incarnation", CaseEngineRegistrationFollowsTheIncarnation},
       {"cp_connect_takes_a_shorter_timeout", CaseCpConnectTakesAShorterTimeout},
       {"xgmi_transfer_after_deregister_is_refused", CaseXgmiTransferAfterDeregisterIsRefused},
