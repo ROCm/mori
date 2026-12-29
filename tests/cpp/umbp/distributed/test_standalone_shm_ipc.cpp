@@ -626,16 +626,87 @@ TEST(StandaloneShmIpcTest, WorkerWaitsForItsTurnAtARestartedServer) {
   allocator.Free(handle);
 }
 
+int ListenAt(const std::string& path) {
+  const int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_un addr;
+  socklen_t addr_len = 0;
+  unlink(path.c_str());
+  if (FillSockaddr(path, &addr, &addr_len) &&
+      bind(sock, reinterpret_cast<sockaddr*>(&addr), addr_len) == 0 && listen(sock, 1) == 0)
+    return sock;
+  close(sock);
+  return -1;
+}
+
+// A server that is up again but hangs before it takes anything over keeps the client's own
+// thread, which has the time. The application is not to wait along with it.
+TEST(StandaloneShmIpcTest, RegistrationAndClearEndWhileARestartedServerHangs) {
+  class HungServer final : public ::umbp::UMBPStandalone::Service {
+    grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
+                      ::umbp::PingResponse* response) override {
+      response->set_ready(true);
+      return grpc::Status::OK;
+    }
+  };
+  const std::string address =
+      "unix:///tmp/umbp_standalone_hung_" + std::to_string(getpid()) + ".grpc.sock";
+  UMBPConfig cfg;
+  cfg.dram.capacity_bytes = 1 << 20;
+  cfg.ssd.enabled = false;
+  cfg.standalone_process.emplace().address = address;
+  cfg.standalone_process->startup_timeout_ms = 500;
+  auto server = std::make_unique<standalone::StandaloneServer>(cfg, address);
+  ASSERT_TRUE(server->Start());
+  auto client = CreateUMBPClient(cfg);
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymousShm;
+  HostBufferHandle handle = allocator.Alloc(4096, opts), more = allocator.Alloc(4096, opts);
+  const auto base = reinterpret_cast<uintptr_t>(handle.ptr);
+  ASSERT_TRUE(client->RegisterMemory(base, handle.mapped_size));
+  server->Shutdown();
+  server.reset();
+
+  HungServer service;
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(address, grpc::InsecureServerCredentials());
+  builder.RegisterService(&service);
+  auto hung = builder.BuildAndStart();
+  const int listener = ListenAt(standalone::DeriveFdSocketPath(address));
+  ASSERT_GE(listener, 0);
+  const int waiting = accept(listener, nullptr, nullptr);  // the client's thread, from here on
+  auto registered = std::async(std::launch::async, [&] {
+    return client->RegisterMemory(reinterpret_cast<uintptr_t>(more.ptr), more.mapped_size);
+  });
+  auto cleared = std::async(std::launch::async, [&] { return client->Clear(); });
+  const auto soon = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  EXPECT_EQ(cleared.wait_until(soon), std::future_status::ready);
+  EXPECT_EQ(registered.wait_until(soon), std::future_status::ready);
+  close(waiting);
+  close(listener);
+  hung->Shutdown();
+  hung.reset();
+  EXPECT_FALSE(cleared.get());
+  EXPECT_FALSE(registered.get());
+
+  // The next server gets everything that was registered before.
+  server = std::make_unique<standalone::StandaloneServer>(cfg, address);
+  EXPECT_TRUE(server->Start());
+  bool stored = false;
+  for (int i = 0; i < 1000 && !(stored = client->Put("key", base, 16)); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_TRUE(stored);
+  client->Close();
+  server->Shutdown();
+  allocator.Free(handle);
+  allocator.Free(more);
+}
+
 // A signal, such as that of Ctrl-C, does not turn this wait into one without an end.
 TEST(StandaloneShmIpcTest, WaitForTheServersAnswerOutlastsASignalAndStillEnds) {
   const std::string path = "/tmp/umbp_standalone_silent_" + std::to_string(getpid()) + ".sock";
-  const int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  sockaddr_un addr;
-  socklen_t addr_len = 0;
-  ASSERT_TRUE(FillSockaddr(path, &addr, &addr_len));
-  unlink(path.c_str());
-  ASSERT_EQ(bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len), 0);
-  ASSERT_EQ(listen(listener, 1), 0);
+  const int listener = ListenAt(path);
+  ASSERT_GE(listener, 0);
   struct sigaction handler{}, before{};
   handler.sa_handler = [](int) {};
   ASSERT_EQ(sigaction(SIGUSR1, &handler, &before), 0);

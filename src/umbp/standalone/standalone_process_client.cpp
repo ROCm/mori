@@ -531,6 +531,16 @@ void StandaloneProcessClient::SetPatience(std::optional<int> timeout_ms) {
   give_up_ = [this, limit] { return closing_ || ServerDied() || Clock::now() >= limit; };
 }
 
+std::unique_lock<std::shared_timed_mutex> StandaloneProcessClient::LockAlone(int patience_ms) {
+  using Clock = std::chrono::steady_clock;
+  const auto limit = Clock::now() + std::chrono::milliseconds(patience_ms);
+  std::unique_lock lock(op_mutex_, std::defer_lock);
+  while (!lock.try_lock_for(ConnectionWatch::kPeriod)) {
+    if (!attached_ && Clock::now() >= limit) break;
+  }
+  return lock;
+}
+
 void StandaloneProcessClient::WatchServer() {
   using Clock = std::chrono::steady_clock;
   constexpr auto kTick = ConnectionWatch::kPeriod;
@@ -1233,8 +1243,8 @@ bool StandaloneProcessClient::SetEvictionWatermarks(const std::string& tier, dou
 bool StandaloneProcessClient::Clear() {
   SimCall call(sim_trace_.get(), "clear", 0, 0);
   if (closing_) return call.Result(true);
-  if (!attached_) return call.Result(false);  // the lock is taken until it is
-  std::unique_lock lk(op_mutex_);
+  const auto lk = LockAlone(/*patience_ms=*/0);
+  if (!lk) return call.Result(false);
   if (closed_) return call.Result(true);
   ServerCall rpc(*this);
   ::umbp::Empty req;
@@ -1289,7 +1299,14 @@ bool StandaloneProcessClient::RegisterMemory(uintptr_t ptr, size_t size,
                                              MemoryRegistration /*mode*/) {
   SimCall call(sim_trace_.get(), "register_memory", 0, size);
   if (closing_) return false;
-  std::unique_lock lk(op_mutex_);
+  const auto lk = LockAlone(standalone_config_.startup_timeout_ms);
+  if (!lk) {
+    MORI_UMBP_ERROR(
+        "[StandaloneProcessClient] 0x{:x} is not registered: the server at {} restarted, and has "
+        "not taken over in {} ms what it had before",
+        ptr, address_, standalone_config_.startup_timeout_ms);
+    return call.Result(false);
+  }
   if (closed_) return false;
   SetPatience(standalone_config_.startup_timeout_ms);
   EnsureLifeline();
