@@ -320,14 +320,18 @@ void ReusedPeerId(Pair& p) {
 
 void QueryFailure(Pair& p, bool blocking) {
   Buffers mem(p, 4096);
-  auto s = mem.Session();
   TransferStatus status;
   fabric::CopyTestHooks hooks;
   hooks.failEventQuery = true;
   hooks.delayDrain = true;
   fabric::SetCopyTestHooks(&hooks);
-  Submit(s, false, {0}, {0}, {4096}, &status);  // Session polls once during submission.
+  {
+    auto s = mem.Session();
+    Submit(s, false, {0}, {0}, {4096}, &status);  // Session polls once during submission.
+  }
   const auto poll = status.WaitFor(0);
+  p.a.DeregisterRemoteEngine(p.b.GetEngineDesc());
+  const bool retained = !hooks.mapping.expired();
   hooks.failEventQuery = false;
   const auto timed = status.WaitFor(5);
   const auto pending = status.Message();
@@ -341,6 +345,9 @@ void QueryFailure(Pair& p, bool blocking) {
   Require(result == StatusCode::ERR_GPU_OP &&
               status.Message().find("hipEventQuery failed") != std::string::npos,
           "lost event query failure after drain");
+  Require(retained && hooks.mapping.expired(),
+          "deregistered peer mapping must survive only until the pending copy drains");
+  p.a.RegisterRemoteEngine(p.b.GetEngineDesc());
 }
 
 void Failure(Pair& p, bool eventFailure, bool drainFailure, bool read) {

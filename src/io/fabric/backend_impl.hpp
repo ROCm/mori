@@ -139,6 +139,7 @@ class FabricBackend : public Backend {
 
   std::shared_ptr<void> GetImportedAddress(const MemoryDesc& desc, int localDeviceId,
                                            std::string* error);
+  void DropImports(const EngineKey& engineKey, std::optional<MemoryUniqueId> memId = std::nullopt);
 
   struct ImportedRegion {
     std::array<char, kFabricHandleSize> token{};

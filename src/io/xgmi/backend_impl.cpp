@@ -33,7 +33,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <iterator>
 #include <mutex>
 #include <numeric>
@@ -42,6 +41,7 @@
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/host_utils.hpp"
 
 namespace mori {
@@ -115,65 +115,77 @@ class ScopedHipDeviceGuard {
 struct TransferCompletion {
   TransferStatus* status{nullptr};
   hipEvent_t event{nullptr};
+  hipStream_t stream{nullptr};
   int eventDevice{-1};
   EventPool* eventPool{nullptr};
-  std::function<void()> cleanup;
-  std::once_flag completionOnce;
-  std::atomic<bool> completed{false};
+  size_t* temporaryMeta{nullptr};
+  hipError_t queryError{hipSuccess};
   std::mutex eventMu;
+
+  void Finish(hipError_t err, const char* op) {
+    if (temporaryMeta) (void)hipFree(temporaryMeta);
+    eventPool->PutEvent(event, eventDevice);
+    event = nullptr;
+    if (err == hipSuccess) {
+      status->SetCode(StatusCode::SUCCESS);
+    } else {
+      status->Update(StatusCode::ERR_GPU_OP,
+                     std::string("XGMI: ") + op + " failed: " + hipGetErrorString(err));
+    }
+  }
 
   void FinalizeBlocking() {
     std::lock_guard<std::mutex> lock(eventMu);
-    std::call_once(completionOnce, [this]() {
-      hipError_t err = hipEventSynchronize(event);
-      if (err == hipSuccess) {
-        status->SetCode(StatusCode::SUCCESS);
-      } else {
-        status->Update(StatusCode::ERR_GPU_OP,
-                       std::string("XGMI: hipEventSynchronize failed: ") + hipGetErrorString(err));
-      }
-      if (cleanup) cleanup();
-      eventPool->PutEvent(event, eventDevice);
-      completed.store(true, std::memory_order_release);
-    });
+    if (!event) return;
+    hipError_t err = queryError == hipSuccess ? hipEventSynchronize(event) : queryError;
+    if (err != hipSuccess) WaitForHipStreamDrain(stream, eventDevice, "XGMI event wait");
+    Finish(err, queryError == hipSuccess ? "hipEventSynchronize" : "hipEventQuery");
   }
 
   void FinalizeNonBlocking() {
-    std::lock_guard<std::mutex> lock(eventMu);
-    if (completed.load(std::memory_order_acquire)) {
-      return;
-    }
-
-    hipError_t err = hipEventQuery(event);
-    if (err == hipErrorNotReady) {
-      (void)hipGetLastError();
-      return;
-    }
-
-    std::call_once(completionOnce, [this, err]() {
-      if (err == hipSuccess) {
-        status->SetCode(StatusCode::SUCCESS);
-      } else {
-        status->Update(StatusCode::ERR_GPU_OP,
-                       std::string("XGMI: hipEventQuery failed: ") + hipGetErrorString(err));
+    std::unique_lock<std::mutex> lock(eventMu, std::try_to_lock);
+    if (!lock || !event) return;
+    if (queryError == hipSuccess) {
+      const auto err = hipEventQuery(event);
+      if (err != hipSuccess) (void)hipGetLastError();
+      if (err == hipErrorNotReady) return;
+      queryError = err;
+      if (err != hipSuccess) {
+        status->SetMessage(std::string("XGMI: hipEventQuery failed: ") + hipGetErrorString(err) +
+                           ". Retain buffers until stream completion.");
       }
-      if (cleanup) cleanup();
-      eventPool->PutEvent(event, eventDevice);
-      completed.store(true, std::memory_order_release);
-    });
+    }
+    // A later event query cannot clear the first error. Poll the stream until it drains.
+    if (queryError != hipSuccess) {
+      ScopedHipDeviceGuard guard;
+      if (hipSetDevice(eventDevice) != hipSuccess || hipStreamQuery(stream) != hipSuccess) {
+        (void)hipGetLastError();
+        return;
+      }
+    }
+    Finish(queryError, "hipEventQuery");
   }
 };
 
-void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, int eventDevice,
-                           EventPool* eventPool, std::function<void()> cleanup = {}) {
+bool ArmTransferCompletion(TransferStatus* status, hipEvent_t event, hipStream_t stream,
+                           int eventDevice, EventPool* eventPool, size_t* temporaryMeta = nullptr) {
   auto completion = std::make_shared<TransferCompletion>();
   completion->status = status;
   completion->event = event;
+  completion->stream = stream;
   completion->eventDevice = eventDevice;
   completion->eventPool = eventPool;
-  completion->cleanup = std::move(cleanup);
+  completion->temporaryMeta = temporaryMeta;
+  hipError_t err = hipEventRecord(event, stream);
+  if (err != hipSuccess) {
+    WaitForHipStreamDrain(stream, eventDevice, "XGMI hipEventRecord");
+    completion->Finish(err, "hipEventRecord");
+    return false;
+  }
   status->SetWaitCallback([completion]() { completion->FinalizeBlocking(); });
   status->SetProgressCallback([completion]() { completion->FinalizeNonBlocking(); });
+  status->SetCode(StatusCode::IN_PROGRESS);
+  return true;
 }
 
 }  // namespace
@@ -263,16 +275,7 @@ void XgmiBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size
     }
   }
 
-  err = hipEventRecord(event, stream);
-  if (err != hipSuccess) {
-    status->Update(StatusCode::ERR_GPU_OP,
-                   std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
-    eventPool->PutEvent(event, dstDevice);
-    return;
-  }
-
-  status->SetCode(StatusCode::IN_PROGRESS);
-  ArmTransferCompletion(status, event, dstDevice, eventPool);
+  if (!ArmTransferCompletion(status, event, stream, dstDevice, eventPool)) return;
   MORI_IO_TRACE("XGMI: Transfer issued, id={}, size={}, isRead={}", id, size, isRead);
 }
 
@@ -430,32 +433,21 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
       void* kernelArgs[] = {&srcPtr, &dstPtr, &dSrcOff, &dDstOff, &dSizes, &numSegsInt};
       err = hipModuleLaunchKernel(sgFunc, numBlocks, 1, 1, threadsPerBlock, 1, 1, 0, stream,
                                   kernelArgs, nullptr);
+      if (buffer) submit.unlock();
       if (err != hipSuccess) {
+        // The metadata upload is already in flight.
+        WaitForHipStreamDrain(stream, kernelDevice, "XGMI scatter/gather kernel launch");
+        if (!buffer) (void)hipFree(dMeta);
+        eventPool->PutEvent(event, kernelDevice);
         status->Update(
             StatusCode::ERR_GPU_OP,
             std::string("XGMI: scatter/gather kernel launch failed: ") + hipGetErrorString(err));
-        if (!buffer) (void)hipFree(dMeta);
-        eventPool->PutEvent(event, kernelDevice);
         return;
       }
 
-      err = hipEventRecord(event, stream);
-      if (err != hipSuccess) {
-        // The kernel was submitted. Drain its accesses before reporting failure.
-        if (buffer) (void)hipStreamSynchronize(stream);
-        status->Update(StatusCode::ERR_GPU_OP,
-                       std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
-        if (!buffer) (void)hipFree(dMeta);
-        eventPool->PutEvent(event, kernelDevice);
+      if (!ArmTransferCompletion(status, event, stream, kernelDevice, eventPool,
+                                 buffer ? nullptr : dMeta)) {
         return;
-      }
-
-      status->SetCode(StatusCode::IN_PROGRESS);
-      if (buffer) {
-        ArmTransferCompletion(status, event, kernelDevice, eventPool);
-      } else {
-        ArmTransferCompletion(status, event, kernelDevice, eventPool,
-                              [dMeta]() { (void)hipFree(dMeta); });
       }
       MORI_IO_TRACE("XGMI: Batch transfer via scatter/gather kernel, id={}, segments={}, isRead={}",
                     id, numSegs, isRead);
@@ -481,6 +473,7 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
     }
   }
 
+  bool submitted = false;
   for (auto& seg : segments) {
     void* src = isRead ? static_cast<char*>(remoteAddr) + seg.remoteOff
                        : static_cast<char*>(localAddr) + seg.localOff;
@@ -493,23 +486,16 @@ void XgmiBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeV
       err = hipMemcpyPeerAsync(dst, dstDevice, src, srcDevice, seg.sz, stream);
     }
     if (err != hipSuccess) {
+      if (submitted) WaitForHipStreamDrain(stream, eventDevice, "XGMI batch memcpy");
+      eventPool->PutEvent(event, eventDevice);
       status->Update(StatusCode::ERR_GPU_OP,
                      std::string("XGMI: memcpy failed: ") + hipGetErrorString(err));
-      eventPool->PutEvent(event, eventDevice);
       return;
     }
+    submitted = true;
   }
 
-  err = hipEventRecord(event, stream);
-  if (err != hipSuccess) {
-    status->Update(StatusCode::ERR_GPU_OP,
-                   std::string("XGMI: hipEventRecord failed: ") + hipGetErrorString(err));
-    eventPool->PutEvent(event, eventDevice);
-    return;
-  }
-
-  status->SetCode(StatusCode::IN_PROGRESS);
-  ArmTransferCompletion(status, event, eventDevice, eventPool);
+  if (!ArmTransferCompletion(status, event, stream, eventDevice, eventPool)) return;
   MORI_IO_TRACE("XGMI: Batch transfer via hipMemcpy, id={}, segments={}, isRead={}", id,
                 segments.size(), isRead);
 }
