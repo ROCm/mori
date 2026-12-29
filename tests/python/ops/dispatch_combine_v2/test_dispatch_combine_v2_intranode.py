@@ -418,15 +418,23 @@ def test_dispatch_combine_v2_intranode(case, case_output):
 @pytest.mark.skipif(
     _IS_GFX125X, reason="the per-block release is the gfx942/gfx950 body's"
 )
-@pytest.mark.parametrize("backend", ["default", "hip"])
-def test_dispatch_cached_window(backend):
+@pytest.mark.parametrize(
+    "knobs",
+    [
+        {},
+        {"MORI_V2_KERNEL_BACKEND": "hip"},
+        # Fails without the release; at the default shape even 2200 rounds can pass.
+        {"REROUTE": 500, "SWEEP": 512, "HIDDEN": 4096, "TOPK": 6},
+    ],
+    ids=["default", "hip", "reroute"],
+)
+def test_dispatch_cached_window(knobs):
     """A cached cco window (CCO_UNCACHED_WINDOW=0): each dispatch block releases its
     peer stores (writes its L2 back) before it arrives, and rows read right behind the
     counts must still be complete.
     """
     env = {"CCO_UNCACHED_WINDOW": 0, "DTYPE": "bf16", "COMBINE": "gather", "FRESH": 1}
-    if backend != "default":
-        env["MORI_V2_KERNEL_BACKEND"] = backend
+    env.update(knobs)
     rc, out = _run(env)
     _assert_all_pass(rc, out)
     _assert_tags(env, out)

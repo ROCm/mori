@@ -2500,9 +2500,8 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
   }
   if (!source) return std::nullopt;
   if (in_process) {
-    // Asked here and used at once: there is no round trip to keep the pass
-    // from waiting on, and every key this names is one the medium's own order
-    // need not take.
+    // Asked here and used at once: the wait is bounded (`LocalEvictionHooks`),
+    // and every key this names is one the medium's own order need not take.
     auto& asked = ranked_queries_[backend_id];
     const auto now = std::chrono::steady_clock::now();
     if (now < asked.empty_until) return std::nullopt;
