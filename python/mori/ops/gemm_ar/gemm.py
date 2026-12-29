@@ -51,6 +51,8 @@ from __future__ import annotations
 import flydsl.expr as fx
 import torch
 
+from mori.cco.device.flydsl.launch import PinnedLaunch
+
 from .kernels_fused import BLOCK_K, compile_fused_gemm_scatter
 from .layout import ArConfig
 from .op import (
@@ -62,7 +64,6 @@ from .op import (
     MXFP8_QUANTS,
     _flatten_mxfp8_a_scale,
     _flatten_mxfp8_raw_scale,
-    _PinnedLaunch,
     _tile_constraints,
     permlane_tile_constraint,
 )
@@ -207,7 +208,7 @@ class Mxfp8GemmOp:
         #: Rows M is zero-extended to: the packed A scale's group, or 1.
         self.m_group = SCALE_GROUP_M if quant == "mxfp8" else 1
         self.block_m, self.block_n = MXFP8_BLOCK_M, block_n
-        self._launch: dict[bool, _PinnedLaunch] = {}
+        self._launch: dict[bool, PinnedLaunch] = {}
         self._pad_in: torch.Tensor | None = None
 
     def padded_m(self, m: int) -> int:
@@ -219,7 +220,7 @@ class Mxfp8GemmOp:
         wide_grid = -(-m // self.block_m) * (self.n // self.block_n)
         return wide_grid < _WIDE_TILE_MIN_GRID
 
-    def _compiled(self, m: int) -> _PinnedLaunch:
+    def _compiled(self, m: int) -> PinnedLaunch:
         """The kernel for this M -- the narrow-N tile below the crossover.
 
         **Not a per-M cache**, unlike `GemmAllReduceOp`: there are exactly two
@@ -248,7 +249,7 @@ class Mxfp8GemmOp:
         # world_size=2 is the smallest ArConfig.validate accepts; nothing here
         # is distributed, and the window handles go in as 0 for the same reason.
         cfg = ArConfig(world_size=2, m=self.block_m, n=self.n)
-        hit = _PinnedLaunch(
+        hit = PinnedLaunch(
             compile_fused_gemm_scatter(
                 cfg,
                 0,

@@ -36,19 +36,15 @@ rules.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
-from flydsl.expr import gpu as fgpu
 from flydsl.expr.typing import Int64
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
+from mori.cco.device.fusion import PRODUCER_FENCES
 
 from ..gemm_ar._compat import (
-    atomic_add_u32,
-    atomic_store_u32,
     create_buffer_resource_from_addr,
-    signal_ptr,
     wave_uniform_i64,
 )
 
@@ -76,11 +72,8 @@ from ..gemm_ar._gemm_a16w16_8wave import (
     tile_constants,
 )
 from ..gemm_ar.kernels_fused import (
-    _acquire_peer_lock,
     _SwappedMfma,
 )
-from ._credit import call_epoch, lsa, post_credit, wait_credit
-from .kernels_sdma import _spin_until
 
 
 def compile_bf16_gemm_ag(
@@ -163,6 +156,10 @@ def compile_bf16_gemm_ag(
         raise ValueError(f"post must be lanes or serial, got {post!r}")
     if fence not in ("none", "leader", "all", "release"):
         raise ValueError(f"invalid producer fence: {fence!r}")
+    # The fused path's protocol -- the credit, the row-major walk (an XCD swizzle
+    # keeps its own) and the epilogue tail -- is the cco device bitcode's
+    # (cco_fusion_credit_begin, _rowmajor_tile_*, _gemm_ag_tile_done), the
+    # same protocol as kernels_fused.py's.
     if fuse and post == "lanes" and chunks > 1 and sdma_queues < chunks:
         raise ValueError(
             f"post='lanes' with chunks={chunks} needs sdma_queues >= {chunks}, "
@@ -267,19 +264,13 @@ def compile_bf16_gemm_ag(
     ):
         n_blocks = ceildiv(c_n, BLOCK_N)
         w_pre = cco.CachedWindow(win)
-        # Bases out here: the credit helpers run inside runtime `if`s.
-        wbase, wstride = w_pre.base, w_pre.stride
-        call_e = my_credits = None
+        call_e = None
         if const_expr(credit):
-            call_e = call_epoch(wbase, wstride, rank, flag_off)
-            my_credits = lsa(wbase, wstride, rank, credit_off)
-            # Block 0's first world lanes, before any GEMM work: block 0 is in
-            # the first wave, so a peer waiting on this never waits on a block
-            # that has not been scheduled.
-            if fx.block_idx.x == 0:
-                ctid = fx.thread_idx.x
-                if ctid < fx.Int32(ws) and ctid != fx.Int32(rank):
-                    post_credit(wbase, wstride, rank, ctid, credit_off, call_e)
+            call_e = fx.Int32(
+                raw_cco.cco_fusion_credit_begin(
+                    win=win, rank=rank, ws=ws, credit_off=credit_off, flag_off=flag_off
+                )
+            )
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         a_cur0 = lds.A_lds_cur_0
@@ -295,7 +286,18 @@ def compile_bf16_gemm_ag(
         wave_id = fx.thread_idx.x // 64
         wave_m = wave_id // 4
         wave_n = wave_id % 4
-        if const_expr(xcd_swizzle > 0):
+        if const_expr(fuse and not xcd_swizzle):
+            block_m = fx.Int32(
+                raw_cco.cco_fusion_rowmajor_tile_m(
+                    linear=fx.block_idx.x, n_blocks=n_blocks
+                )
+            )
+            block_n = fx.Int32(
+                raw_cco.cco_fusion_rowmajor_tile_n(
+                    linear=fx.block_idx.x, n_blocks=n_blocks
+                )
+            )
+        elif const_expr(xcd_swizzle > 0):
             block_m, block_n = _xcd_swizzle_any(
                 ceildiv(c_m, BLOCK_M), n_blocks, wgm=xcd_swizzle
             )
@@ -488,87 +490,31 @@ def compile_bf16_gemm_ag(
 
         # ---- producer publication and the all-gather epilogue ----
         if const_expr(fuse):
-            # Retire this block's stores into its own recv slot, then publish
-            # them for the copy engine to read.
-            wait_barrier(0)
-            if const_expr(fence == "all"):
-                raw_cco.cco_system_fence(fx.Int32(0))
-            elif const_expr(fence == "leader"):
-                # One wave per block, not every lane: every lane costs a
-                # whole-L2 writeback each. Legal because the half-wave barrier
-                # pair is closed above, so wait_barrier(0) really does mean
-                # every wave's stores have retired into this CU's L2.
-                raw_cco.cco_system_fence(fx.Int32(1))
-
-            elif const_expr(fence == "release"):
-                if fx.thread_idx.x == fx.Int32(0):
-                    _llvm.fence(_llvm.AtomicOrdering.release, syncscope="")
-
-            ctr_base = fx.Int64(w_pre.lsa_ptr(rank, counter_off))
-            lock_base = fx.Int64(w_pre.lsa_ptr(rank, lock_off))
-            sdma = cco.DevComm(dev_comm).sdma()
-            chunk = block_m // fx.Int32(m_tiles_per_chunk)
-            off = fx.Int64(chunk) * fx.Int64(chunk_bytes)
-            # Lane j owns destination (rank+1+j) and counter slot (chunk, j), so
-            # each lane learns from its own atomic that its block won and no
-            # broadcast is needed. See layout.counter_set_bytes.
-            lanes = ws - 1 if post == "lanes" else 1
-            if fx.thread_idx.x < fx.Int32(lanes):
-                j = fx.thread_idx.x
-                slot = chunk * fx.Int32(ws) + j
-                ctr = signal_ptr(ctr_base + fx.Int64(slot) * fx.Int64(4))
-                seq = fx.Int32(atomic_add_u32(ctr, 1, ordering="acq_rel")) + fx.Int32(1)
-                # The chunk's last tile this call; it puts the counter back to
-                # zero, as in kernels_fused.py.
-                if seq == fx.Int32(tiles_per_chunk):
-                    atomic_add_u32(ctr, fx.Int32(0) - fx.Int32(tiles_per_chunk))
-                    if const_expr(emit_put):
-                        if const_expr(post == "lanes"):
-                            d = (fx.Int32(rank + 1) + j) % fx.Int32(ws)
-                            if const_expr(credit):
-                                wait_credit(my_credits, d, call_e, _spin_until)
-                            sdma.put(
-                                d,
-                                win,
-                                fx.Int64(my_recv_slot) + off,
-                                win,
-                                fx.Int64(my_recv_slot) + off,
-                                fx.Int64(chunk_bytes),
-                                chunk % fx.Int32(sdma_queues),
-                                coop=cco.CoopScope.THREAD,
-                                signal=False,
-                            )
-                        else:
-                            if const_expr(credit):
-                                # Before the lock, so a wait never holds it.
-                                for jj in range_constexpr(ws - 1):
-                                    wait_credit(
-                                        my_credits,
-                                        fx.Int32((rank + 1 + jj) % ws),
-                                        call_e,
-                                        _spin_until,
-                                    )
-                            lock = signal_ptr(lock_base)
-                            if const_expr(chunks > 1):
-                                _acquire_peer_lock(lock)
-                            for jj in range_constexpr(ws - 1):
-                                dd = (rank + 1 + jj) % ws
-                                sdma.put(
-                                    fx.Int32(dd),
-                                    win,
-                                    fx.Int64(my_recv_slot) + off,
-                                    win,
-                                    fx.Int64(my_recv_slot) + off,
-                                    fx.Int64(chunk_bytes),
-                                    fx.Int32(dd % sdma_queues),
-                                    coop=cco.CoopScope.THREAD,
-                                    signal=False,
-                                )
-                            if const_expr(chunks > 1):
-                                atomic_store_u32(lock, 0)
-            # gcnasm closes its ChunkFused epilogue with a barrier here; its
-            # README lists removing it as a rejected experiment that deadlocked.
-            fgpu.barrier()
+            # The tail from the bitcode: block-cooperative, after the C stores.
+            epoch_arg = fx.Int32(0)
+            if const_expr(credit):
+                epoch_arg = call_e
+            raw_cco.cco_fusion_gemm_ag_tile_done(
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                rank=rank,
+                ws=ws,
+                m_tiles_per_chunk=m_tiles_per_chunk,
+                tiles_per_chunk=tiles_per_chunk,
+                chunk_bytes=chunk_bytes,
+                recv_off=my_recv_slot,
+                counter_off=counter_off,
+                credit_off=credit_off,
+                queues=sdma_queues,
+                epoch=epoch_arg,
+                credit=1 if credit else 0,
+                emit_put=1 if emit_put else 0,
+                fence=PRODUCER_FENCES[fence],
+                serial=1 if post == "serial" else 0,
+                chunks=chunks,
+                lock_off=lock_off,
+            )
 
     @flyc.jit
     def launch_gemm(

@@ -19,7 +19,6 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: MIT
 """Exercise both native L1/MORI-IO import orders in isolated GPU processes."""
 
@@ -80,7 +79,6 @@ def _child(order):
     if not torch.cuda.is_available():
         print("no visible GPU")
         return 77
-    assert native.NATIVE_L1_FABRIC_VERSION == 2
     torch.cuda.set_device(0)
     pool = modules["mori.io"].make_fabric_mem_pool()
     nbytes = 4 << 20

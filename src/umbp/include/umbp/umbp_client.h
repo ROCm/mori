@@ -35,6 +35,10 @@
 #include "umbp/common/config.h"
 #include "umbp/distributed/types.h"
 
+namespace mori::io {
+struct MemoryDesc;
+}
+
 namespace mori::umbp {
 
 enum class UMBPDeploymentMode : int {
@@ -60,14 +64,7 @@ enum class UMBPDeploymentMode : int {
 ///   - StandaloneProcessClient: gRPC forwarding to a standalone server, which
 ///     runs a DistributedClient of its own (with or without a master).
 ///
-/// There is deliberately no third, local-only implementation.  "Local" is a
-/// property of a deployment -- no master address -- not a separate client, so
-/// embedded and distributed, standalone-process and in-process, are the same
-/// code path with different configuration.
-///
-/// Use CreateUMBPClient() to obtain the appropriate implementation based on
-/// UMBPConfig. All methods are zero-copy and pointer-based, designed for
-/// sglang's HostKVCache page buffer model.
+/// Use CreateUMBPClient to select the implementation for a UMBPConfig.
 class IUMBPClient {
  public:
   virtual ~IUMBPClient() = default;
@@ -98,10 +95,7 @@ class IUMBPClient {
                                      const std::vector<uintptr_t>& srcs,
                                      const std::vector<size_t>& sizes) = 0;
 
-  /// Depth-aware batch put.  depths[i] is the radix-tree chain depth for
-  /// keys[i].  Standalone uses depth for local eviction priority; Distributed
-  /// forwards it to the Master for global eviction decisions.
-  /// Empty depths vector or depth == -1 falls back to plain LRU.
+  /// Depth hints are accepted for compatibility. They currently have no effect on eviction.
   virtual std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
                                               const std::vector<uintptr_t>& srcs,
                                               const std::vector<size_t>& sizes,
@@ -126,9 +120,8 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& sizes,
                                            const std::vector<std::vector<size_t>>& dst_offsets) = 0;
 
-  /// A lookup, for keys the caller means to read: whether each exists anywhere
-  /// in the pool.  This node leases the keys it holds for UMBP_LOOKUP_LEASE_MS
-  /// so the read that follows still finds them (see runtime-env-vars.md).
+  /// Reports whether each key exists anywhere in the pool. Outside master eviction mode,
+  /// local-first probes can lease local DRAM and HBM hits for UMBP_LOOKUP_LEASE_MS.
   virtual std::vector<bool> BatchExists(const std::vector<std::string>& keys) const = 0;
 
   /// The same answer as BatchExists, but changes nothing: no lease, no
@@ -168,11 +161,124 @@ class IUMBPClient {
   /// monitoring: 0 where unsupported, or from an older server.
   virtual size_t BatchRemove(const std::vector<std::string>& /*keys*/) { return 0; }
 
+  /// Give up objects whose content the caller holds a copy of elsewhere (the
+  /// L1 pools, for a block they have just loaded): free every copy on this
+  /// node, and, with a master, the copy on the node that holds it.  Unlike
+  /// BatchRemove this works with a master: the freeing node reports the
+  /// removal on its next heartbeat.  Best effort: a copy under a read lease,
+  /// pinned or in flight is kept.  result[i]: keys[i] had a copy freed.
+  virtual std::vector<bool> BatchDiscard(const std::vector<std::string>& keys) {
+    return std::vector<bool>(keys.size(), false);
+  }
+
   /// Install (or, with empty functions, remove) the hooks above on this
   /// node's store.  False where there is no store in this process to hook: a
   /// client that forwards to a server.  The functions must stay callable
   /// until they are replaced or the client is closed.
   virtual bool SetLocalEvictionHooks(LocalEvictionHooks /*hooks*/) { return false; }
+
+  // ---- Pool rules (doc/pool-rules.md) ----
+
+  /// The puts above, naming the keys' class: `classes` holds a pool (a name
+  /// of the caller's choosing) and one opaque tag per key, or a single tag for
+  /// all of them.  UMBP interprets neither; the node that stores a key applies
+  /// its rule for that pool and tag.  An object whose rule does not admit it is
+  /// not stored and reports false, like any put that did not store.  A key
+  /// that is already stored keeps the class it has.  Tags that do not fit the
+  /// batch fail it whole.  An empty pool is the plain put; a client or server
+  /// without pool rules stores the keys without a class.
+  virtual bool Put(const std::string& key, uintptr_t src, size_t size,
+                   const KeyClasses& /*classes*/) {
+    return Put(key, src, size);
+  }
+  virtual std::vector<bool> BatchPut(const std::vector<std::string>& keys,
+                                     const std::vector<uintptr_t>& srcs,
+                                     const std::vector<size_t>& sizes,
+                                     const KeyClasses& /*classes*/) {
+    return BatchPut(keys, srcs, sizes);
+  }
+  virtual std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
+                                              const std::vector<uintptr_t>& srcs,
+                                              const std::vector<size_t>& sizes,
+                                              const std::vector<int>& depths,
+                                              const KeyClasses& /*classes*/) {
+    return BatchPutWithDepth(keys, srcs, sizes, depths);
+  }
+  virtual std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
+                                           const std::vector<size_t>& object_sizes,
+                                           const std::vector<std::vector<uintptr_t>>& srcs,
+                                           const std::vector<std::vector<size_t>>& sizes,
+                                           const std::vector<std::vector<size_t>>& dst_offsets,
+                                           const KeyClasses& /*classes*/) {
+    return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets);
+  }
+
+  /// Change the class of keys that are stored with one, as their role
+  /// changes: they join `pool` under the given tags (one per key, or a single
+  /// tag for all) and keep their recency.  A key that is not stored, or was
+  /// stored without a class, is left as it is.  Applies to this node's media
+  /// only.  Returns the number of keys now in the class: 0 from a client or
+  /// server without pool rules.
+  /// `labels`, one per key or none: a 64-bit name of the caller's for each
+  /// object (a hash of what it holds, say), kept with the key and given back
+  /// by ListPoolObjects.  UMBP never reads it; a server without it ignores it.
+  /// A put gives its keys their labels the same way (KeyClasses::labels).
+  virtual size_t BatchSetKeyClass(const std::string& /*pool*/,
+                                  const std::vector<std::string>& /*keys*/,
+                                  const std::vector<uint32_t>& /*tags*/,
+                                  const std::vector<uint64_t>& /*labels*/ = {}) {
+    return 0;
+  }
+
+  /// One step of a listing of the objects this node stores under a class:
+  /// label, class, tier, size, time since the last use and since the put
+  /// (PoolObjectRecord), no key and no content.  Call it with cursor and epoch
+  /// 0, then with page->cursor and page->epoch of the call before, until
+  /// page->done; when page->restarted is set, drop the records of the earlier
+  /// calls.  It appends at most `max_objects` records to page->records; 0 asks
+  /// for the default, a slice's worth.
+  ///
+  /// The listing never holds the lock of the put and get decisions for the
+  /// whole table: it takes it in slices of about `slice_us` microseconds
+  /// (1..1000) and, where one call takes several slices, sleeps `gap_us`
+  /// between them.  What it gives is therefore not one instant.  False when
+  /// unsupported.
+  virtual bool ListPoolObjects(uint64_t /*cursor*/, uint64_t /*epoch*/, uint32_t /*max_objects*/,
+                               uint32_t /*slice_us*/, uint32_t /*gap_us*/,
+                               PoolObjectPage* /*page*/) {
+    return false;
+  }
+
+  /// Replace `pool`'s rule table (JSON, see PoolRuleTable) while the store
+  /// runs.  Stored bytes are untouched; the next decision uses the new table.
+  /// False, with the reason in *error, when the table is malformed or pool
+  /// rules are unsupported.
+  virtual bool SetPoolRules(const std::string& /*pool*/, const std::string& /*table_json*/,
+                            std::string* error = nullptr) {
+    if (error != nullptr) *error = "pool rules are unsupported by this client";
+    return false;
+  }
+
+  /// Every pool's table and per-class counters as JSON; "" when unsupported.
+  /// The document also carries the eviction watermarks in force.
+  virtual std::string GetPoolRulesState() { return {}; }
+
+  /// Replace, while the store runs, the eviction watermarks of this node's
+  /// `tier`: every backend of a medium ("HBM", "DRAM" or "SSD"), or the one
+  /// backend "backend:<name>", named as GetPoolRulesState lists it.  At
+  /// `high_watermark` of capacity the coldest keys leave until usage is back
+  /// at `low_watermark`.  Lowering the pair evicts down to the new low at
+  /// once, so move it in small steps.  Not persisted: a restart returns to the
+  /// configured pair.  One call is one commit: it changes every pair it names
+  /// or, returning false with the reason in *error, none.  It is refused
+  /// unless 0 < low < high <= 1 and a named backend evicts here, and when it
+  /// names only some members of a tier that offloads by watermark (such a tier
+  /// has one pair for all of them).
+  virtual bool SetEvictionWatermarks(const std::string& /*tier*/, double /*high_watermark*/,
+                                     double /*low_watermark*/, std::string* error = nullptr) {
+    if (error != nullptr) *error = "eviction watermarks are unsupported by this client";
+    return false;
+  }
 
   // ---- Lifecycle ----
 
@@ -196,7 +302,7 @@ class IUMBPClient {
 
   // ---- Introspection ----
 
-  /// Returns true when the client operates in distributed (master-led) mode.
+  /// Identifies DistributedClient, including embedded deployments without a master.
   virtual bool IsDistributed() const = 0;
 
   /// Returns the concrete deployment mode behind this client.
@@ -215,13 +321,8 @@ class IUMBPClient {
 
   // ---- Optional zero-copy hooks ----
   //
-  // Register a host buffer for zero-copy RDMA transfers.  Standalone
-  // mode needs no registration (CPU-local memcpy), so the default
-  // implementation is a no-op returning true.  DistributedClient
-  // overrides to pin + export the buffer through IOEngine.  Implementers
-  // that *do* require registration MUST override; callers may treat a
-  // `true` return as "registered or not-needed", and `false` as a hard
-  // failure that must be surfaced.
+  // Override when registration is required, including standalone IPC, and surface any false result
+  // to the caller.
   /// `loc`/`device` describe the CALLER's allocation (CPU or a GPU ordinal),
   /// not any storage medium — a GPU-resident src/dst (e.g. sglang HiCache
   /// device-resident KV pages) must be registered as such so the transfer
@@ -234,6 +335,9 @@ class IUMBPClient {
       mori::io::MemoryLocationType /*loc*/ = mori::io::MemoryLocationType::CPU, int /*device*/ = -1,
       MemoryRegistration /*mode*/ = MemoryRegistration::kPinned) {
     return true;
+  }
+  virtual bool RegisterFabricMemory(uintptr_t, size_t, int, const mori::io::MemoryDesc&) {
+    return false;
   }
   virtual void DeregisterMemory(uintptr_t /*ptr*/) {}
 
@@ -294,25 +398,8 @@ class IUMBPClient {
 /// Fill in an embedded (in-process, no master, no networking) distributed
 /// block for a config that names no deployment, and return the result.
 ///
-/// This is what makes "no configuration" mean "a private store in this
-/// process" now that there is no separate local client: the medium comes from
-/// the top-level dram/ssd blocks, identity is synthesized, and everything that
-/// needs a peer -- master address, IO engine host, peer service port -- is left
-/// empty so no socket is opened and no thread is started for a cluster this
-/// process is not part of.
-///
-/// Being embedded (in this process) and having a master are independent: a
-/// `distributed` block does NOT mean "not embedded", it means "I have opinions
-/// about some fields". Such a config keeps every value it sets and only has its
-/// blanks filled -- identity, and `dram_page_size` when it is 0 -- so a caller
-/// wanting one field need not hand-build the whole struct. The one value that
-/// is adjusted rather than merely filled is that page size, and only for a pool
-/// no peer shares (`peer_service_port == 0`): a page larger than the pool
-/// yields zero pages and makes every put fail with NO_SPACE silently, so an
-/// impossible size is shrunk to fit and warned about whether it was defaulted
-/// or asked for. The full set of embedded choices above is applied only
-/// when no `distributed` block was given at all, since only then is there no
-/// choice of the caller's to overwrite.
+/// For a masterless pool, supply identity defaults and disable heartbeats. Fit the page size only
+/// for private pools without a backend policy or shared page sizes.
 ///
 /// Two configs are returned unchanged: one naming `standalone_process` (a
 /// different client entirely -- the pool lives in the server process) and one

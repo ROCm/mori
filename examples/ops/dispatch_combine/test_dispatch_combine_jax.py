@@ -172,7 +172,7 @@ class EpDispatchCombineTestCase:
             src_token_pos = op.get_dispatch_src_token_pos(num)
 
             (combine_output, combine_weights) = op.combine(
-                dispatch_output.astype(self.dtype), dispatch_weights, dispatch_indices
+                dispatch_output.astype(self.dtype), dispatch_weights, indices
             )
 
             return (

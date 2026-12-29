@@ -275,6 +275,7 @@ struct EpCfg {
   bool cardFwdMark = false;
   bool cardCombine = false;
   bool ll128Dedup = false;
+  bool combineExitBarrier = false;
 };
 
 template <typename Self, typename Visit>
@@ -309,10 +310,11 @@ inline void VisitFields(Self& c, const EpCfg& d, Visit&& v) {
   MORI_FIELD(cardFwdMark);
   MORI_FIELD(cardCombine);
   MORI_FIELD(ll128Dedup);
+  MORI_FIELD(combineExitBarrier);
 #undef MORI_FIELD
 }
 
-MORI_JIT_ASSERT_FIELD_COUNT(EpCfg, 29, "added an EpCfg field -- update VisitFields(EpCfg) too");
+MORI_JIT_ASSERT_FIELD_COUNT(EpCfg, 30, "added an EpCfg field -- update VisitFields(EpCfg) too");
 
 inline std::string Render(const EpCfg& c) {
   const EpCfg d{};

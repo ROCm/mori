@@ -40,10 +40,7 @@
 
 #include "umbp/distributed/config.h"  // PeerSsdConfig
 #include "umbp/distributed/types.h"
-// RecordLocation is returned by value from LocateRecord, so the tier interface
-// is included here rather than forward-declared. peer/ssd is the SSD adapter
-// that already builds on the local tier (Phase 5 lint exempts this directory),
-// so this crosses no new boundary.
+// std::optional<RecordLocation> needs a complete RecordLocation definition.
 #include "umbp/local/tiers/tier_backend.h"
 
 namespace mori::umbp {
@@ -59,11 +56,7 @@ struct SsdReadOutcome {
 // read-prepare path, and Evict().  Reached through SsdBackend.  It never
 // decides to evict; it only offers candidates, in the tier's order when the
 // tier keeps one and in its own LRU otherwise.
-//
-// It reuses ONLY the low-level TierBackend (SSDTier).  Peer DRAM is owned by
-// PageBackend, and a second thing here that also held DRAM and demoted between
-// the two would scramble that ownership — which is what the deleted
-// LocalStorageManager did, and part of why it went.
+// PageBackend owns DRAM, and PeerPool coordinates moves between tiers.
 class PeerSsdManager {
  public:
   explicit PeerSsdManager(const PeerSsdConfig& cfg);
@@ -80,6 +73,9 @@ class PeerSsdManager {
 
   // {used_bytes, total_bytes}.  Reported via heartbeat as TierType::SSD.
   std::pair<size_t, size_t> Capacity() const;
+  // What a value of `size` bytes under `key` takes of that capacity: the tier's own word
+  // (TierBackend::ChargedBytes).  No tier: the value's own bytes.
+  uint64_t ChargedBytes(const std::string& key, uint64_t size) const;
 
   bool Exists(const std::string& key) const;
 
@@ -132,7 +128,8 @@ class PeerSsdManager {
   // Coldest first, skipping keys being read, pinned or evicted.  Frees nothing.
   // When the tier orders its own eviction (OrdersEviction()), its order is used
   // and each offer carries the bytes the tier credits it with; otherwise the
-  // order is this class's LRU and an offer carries the key's size.
+  // order is this class's LRU and an offer carries what the tier charges for the
+  // key (ChargedBytes of its size).
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count);
 
   // True when only the tier's own order frees space (the segment-log SSD tier
@@ -146,6 +143,12 @@ class PeerSsdManager {
   // Forwards to the tier: see TierBackend::SetRetiredFileHook.
   void SetRetiredFileHook(std::function<void(int fd)> on_close, std::chrono::milliseconds grace);
   TierSpaceStats SpaceStats() const { return backend_ ? backend_->SpaceStats() : TierSpaceStats{}; }
+  // Forwards to the tier: see TierBackend::ContiguousNeedBytes.
+  uint64_t ContiguousNeedBytes() const { return backend_ ? backend_->ContiguousNeedBytes() : 0; }
+  // Forwards to the tier: see TierBackend::LargestPlaceableBytes.
+  uint64_t LargestPlaceableBytes() const {
+    return backend_ ? backend_->LargestPlaceableBytes() : 0;
+  }
 
   // Distributed Clear: drop the logical owned-location map + undrained events,
   // then delete the physical SSD bytes (a user Clear means the cache is no
@@ -166,15 +169,7 @@ class PeerSsdManager {
   // in-flight (inflight_reads_) across that window so eviction skips it.
   SsdReadOutcome PrepareRead(const std::string& key, void* staging_ptr, size_t staging_cap);
 
-  // Batched form of PrepareRead: resolve + mark every key in flight under one
-  // lock, issue ONE backend BatchReadIntoPtr (fanned across drives by
-  // ShardedSsdTier), then release the marks in one pass.  Per-key semantics are
-  // identical to PrepareRead — including kNotFound for an evicting key and
-  // kSizeTooLarge rejected before any device IO.
-  //
-  // This is the throughput path: the per-key form costs one device read per
-  // key and leaves every drive but one idle, so a multi-drive tier can only be
-  // saturated through here.
+  // Batch whole objects and extents separately, with the same per-key errors as PrepareRead.
   //
   // @p dsts and @p caps are parallel to @p keys; the result is too.  A key
   // whose @p extents entry has a nonzero length reads only those object bytes
@@ -189,8 +184,7 @@ class PeerSsdManager {
   // Whether PrepareReadBatch can take extents: the tier reads sub-object ranges.
   bool SupportsRangedRead() const;
 
-  // Same shape as OwnedLocationSource (see the class comment above) — all
-  // events carry TierType::SSD.
+  // All events carry TierType::SSD.
   std::vector<KvEvent> DrainPendingEvents();
 
   // False stops recording ADD/REMOVE and drops what is queued.  The outbox has

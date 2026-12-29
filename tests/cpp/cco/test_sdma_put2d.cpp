@@ -187,9 +187,10 @@ __global__ void Put2DAggregateKernel(ccoWindowDevice* src, ccoWindowDevice* dst,
 
 // ring wrap: iteration i copies source row i % DST_ROWS (WRAP_W bytes) to the
 // same slot row, and every third iteration also posts a 32B linear copy of that
-// row into a side column, shifting the next run's alignment by one unit. Rows
-// repeat, but each repeat writes the same bytes, so the end state is fixed.
-static const uint32_t WRAP_ITERS = 4000;
+// row into a side column, so runs of two sizes interleave and cross the ring end
+// at changing offsets. Rows repeat, but each repeat writes the same bytes, so
+// the end state is fixed.
+static const uint32_t WRAP_ITERS = 4000 * (mori::cco::CCO_SDMA_QUEUE_SIZE >> 18);  // ~1.4 laps
 static const uint32_t WRAP_W = 64;
 static const uint32_t WRAP_SIDE_X = 1024;  // linear copies land at this column
 __global__ void RingWrapKernel(ccoWindowDevice* src, ccoWindowDevice* dst, ccoDevComm dc) {

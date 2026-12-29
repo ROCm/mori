@@ -25,6 +25,11 @@ service UMBPL1Pool {
   // Hand out slots for new content, evicting cached content only as far as
   // the caller says it must have.
   rpc Allocate(AllocateRequest) returns (AllocateResponse);
+  // Return final slot IDs while eviction reads may still be in flight.
+  // A separate method keeps old clients on synchronous Allocate.
+  rpc Reserve(AllocateRequest) returns (AllocateResponse);
+  // Fence a subset of the pending slots from one Reserve call.
+  rpc WaitWritable(WaitWritableRequest) returns (StatusResponse);
   // Hold / release / publish transitions, applied in order.
   rpc Apply(ApplyRequest) returns (StatusResponse);
   // The owner's device has finished every write issued up to a point in time.
@@ -47,6 +52,12 @@ service UMBPL1Pool {
   // Explicit release after every submitted device read has drained. Reads
   // are never freed by a lease timeout; an unreachable reader retains pins.
   rpc ReleaseRead(ReleaseReadRequest) returns (StatusResponse);
+  // Which of the keys this server will write to the store itself when its
+  // last copy goes, one answer per key: PeerProbe's lookup without the prefix
+  // rule, for copies not yet stored on a server that writes at eviction. Pins
+  // nothing and issues no epoch. A server that predates the call answers
+  // UNIMPLEMENTED, which the caller must read as "holds none".
+  rpc PeerHolds(PeerHoldsRequest) returns (PeerHoldsResponse);
 }
 
 message StatusResponse {
@@ -54,6 +65,7 @@ message StatusResponse {
   string error = 2;
   // ReleaseRead replies identify the owner even when rejecting a stale request.
   string owner_incarnation = 3;
+  uint32 named_layout_version = 4;
 }
 
 message PoolRequest {
@@ -80,8 +92,7 @@ message AttachRequest {
   // one slot table; each has its own memory, layout and commit. 0 parts = 1.
   uint32 part = 7;
   uint32 num_parts = 8;
-  // Empty preserves the original HIP IPC import. "hip_fabric" adopts a
-  // fabric-exportable allocation for direct cross-tray reads.
+  // Empty preserves HIP IPC; hip_fabric adopts exportable memory.
   string external_kind = 9;
 }
 
@@ -102,6 +113,7 @@ message AttachResponse {
 message Region {
   uint64 offset = 1;
   uint64 unit_bytes = 2;
+  string identity = 3;
 }
 
 message BindLayoutRequest {
@@ -148,6 +160,19 @@ message AllocateResponse {
   repeated uint32 slots = 3 [packed = true];
   // Keys whose content was destroyed to hand these slots out.
   repeated bytes evicted_keys = 4;
+  // Reserve only. WaitWritable must succeed before the owner overwrites
+  // or releases any of these slots.
+  uint64 reservation = 5;
+  repeated uint32 pending_slots = 6 [packed = true];
+}
+
+message WaitWritableRequest {
+  string pool_id = 1;
+  uint64 reservation = 2;
+  repeated uint32 slots = 3 [packed = true];
+  // Imminent overwrite only. Skip queued victim saves for these slots.
+  // A worker that already owns a source must always finish first.
+  bool drop_queued = 4;
 }
 
 enum OpKind {
@@ -213,6 +238,7 @@ message PeerProbeRequest {
   repeated bytes keys = 2;
   // Shape of one slot, in region order; offsets/slot counts may differ.
   repeated uint64 unit_bytes = 3 [packed = true];
+  string layout = 4;
 }
 
 message PeerProbeResponse {
@@ -224,6 +250,25 @@ message PeerProbeResponse {
   // operation_id must start with "<read_epoch>:". An old epoch cannot be
   // renewed on the same operation. Expiration never releases an active grant.
   uint64 read_epoch = 5;
+  string layout = 6;
+}
+
+message PeerHoldsRequest {
+  string group = 1;
+  repeated bytes keys = 2;
+  // As in PeerProbeRequest.
+  repeated uint64 unit_bytes = 3 [packed = true];
+  string layout = 4;
+  // The asker's store generation of the group (its key space in the store). A
+  // server in another one answers that it holds nothing.
+  uint64 generation = 5;
+}
+
+message PeerHoldsResponse {
+  bool ok = 1;
+  string error = 2;
+  // One per requested key, in request order.
+  repeated bool held = 3 [packed = true];
 }
 
 message AcquireReadRequest {
@@ -235,6 +280,7 @@ message AcquireReadRequest {
   repeated uint64 unit_bytes = 5 [packed = true];
   reserved 6;
   reserved "compact_handles";
+  string layout = 7;
 }
 
 message PeerReadRegion {
@@ -255,6 +301,7 @@ message AcquireReadResponse {
   repeated PeerReadRegion regions = 5;
   // Full opaque FABRIC descriptors, deduplicated within this response only.
   repeated bytes handles = 6;
+  string layout = 7;
 }
 
 message ReleaseReadRequest {
@@ -307,6 +354,16 @@ message PoolStats {
   uint64 store_released_slots = 25;
   uint64 store_dropped_held_slots = 26;
   uint64 store_dropped_keys = 27;
+  // Subset of lost_slots deliberately skipped at a reservation fence.
+  uint64 dropped_queued_slots = 28;
+  // Peer last copy (UMBP_L1_PEER_LAST_COPY; 0 without it): slots the writer
+  // ahead left unwritten because a peer said it holds their key, evictions of
+  // a last copy dropped without a write on such an answer (not in
+  // lost_slots), and the PeerHolds calls made for this pool and their keys.
+  uint64 peer_held_ahead_slots = 50;
+  uint64 peer_held_evictions = 51;
+  uint64 peer_holds_calls = 52;
+  uint64 peer_holds_keys = 53;
 }
 
 message StatsResponse {

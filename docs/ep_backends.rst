@@ -32,6 +32,14 @@ evaluating a migration.
        scatter combine, the ``max_total_recv_tokens`` cap, routing replay,
        ``local_expert_count()`` and BF16 standard-MoE conversion. Dispatch can carry
        already-quantized FP8/FP4 payloads. Does not require FlyDSL.
+   * - EPv2, HIP v2_sdma
+     - Same EPv2 import; ``v2_sdma=True`` (HIP backend)
+     - Intra-node, gfx942/gfx950
+     - Every byte between ranks moved by the SDMA copy engines, into the recv
+       views of the HIP intranode path. Gather combine in BF16/FP32, no
+       quantization or standard-MoE conversion, routing replay of the last
+       dispatch. Needs ``MORI_ENABLE_SDMA=1`` (process-wide). See
+       :doc:`api/communication`.
    * - EPv2, HIP internode preview
      - HIP backend with ``gpu_per_node < world_size``
      - Multiple physical nodes over CCO/GDA

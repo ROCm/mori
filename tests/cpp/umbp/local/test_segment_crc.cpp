@@ -126,7 +126,6 @@ void test_key_is_bound_to_record() {
 
 void test_empty_inputs() {
   std::cout << "test_empty_inputs... ";
-  // Zero-length update is the identity on the running digest.
   assert(CrcUpdate(nullptr, 0, 0x12345678u) == 0x12345678u);
   const std::string key = "k";
   assert(ComputeRecordCrc32(key, nullptr, 0) == ~CrcUpdate(key.data(), key.size()));

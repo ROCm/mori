@@ -21,6 +21,7 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
 | Question | File |
 |---|---|
 | What device ops exist / the C++ wrapper | `src/cco/device/cco_device_wrapper.cpp` |
+| The fused ops' protocol, the fusion hooks (keyword-only bindings, ABI version, candidate builds) | `src/cco/device/cco_fusion_hooks.hpp`, `python/mori/cco/device/fusion_abi.py`, `docs/fused-hooks.md` |
 | The shared ABI metadata | `python/mori/cco/device/ops.py` (`CCO_DEVICE_FUNCTIONS`) |
 | FlyDSL FFI objects | `python/mori/cco/device/flydsl/_bindings.py` |
 | Triton extern wrappers | `python/mori/ir/triton/cco/ops.py` |
@@ -45,10 +46,10 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   (`cco_gda_put__iw__inc__deferred` = indep warp + signal-inc on a DEFERRED
   handle). These are compile-time constants (Python enums), so `handles.py`
   picks the symbol by name at trace time and the kernel emits **one direct call
-  to one instantiation**. The team rides in a constant `GdaFlags` word that
-  folds once the wrapper is inlined. Passing a runtime DSL value for any
-  axis is a `TypeError` (it can't select a symbol). `always_inline` (`CCO_DEV`)
-  then inlines the thin forwarder into the kernel.
+  to one instantiation**. The team, and put_value's width, ride in a constant
+  `GdaFlags` word that folds once the wrapper is inlined. Passing a runtime DSL
+  value for any axis is a `TypeError` (it can't select a symbol).
+  `always_inline` (`CCO_DEV`) then inlines the thin forwarder into the kernel.
 - **ThreadMode is selectable** (`ThreadMode.INDEPENDENT` / `AGGREGATE`); the
   data path carries it as part of its `(ThreadMode,Coop)` tag (`it/iw/ib/at`).
   `AGGREGATE` is only valid with `CoopScope.THREAD` (cco coalesces the warp's
@@ -76,7 +77,20 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   `gda.put / put_value / get / signal / wait_signal / flush / flush_peer /
   flush_async / wait`. `team` (`Team.WORLD`, or `Team.GDA` for a peer numbered
   in the GDA team, i.e. the node index on a RAIL connection) rides in a
-  constant `GdaFlags` word.
+  constant `GdaFlags` word. `gda.rank` / `gda.n_ranks` are this rank's index in
+  that team and its size; `gda.world_peer(peer)` is a team peer's world rank.
+  - **Remote action** (`signal_op`) of put / put_value / signal: `INC` / `ADD`
+    add to the peer's signal slot `signal_id`, read there with `wait_signal` /
+    `read_signal`. `WINDOW_ADD` adds `signal_val` to the 8 bytes at `signal_off`
+    (8-byte aligned) in the peer's copy of `signal_win`, a window of the
+    caller's, which the peer polls itself. On a put it shares the put's
+    reservation and doorbell.
+  - **`put_value(..., value_bytes=n)`** writes the low `n` bytes (1 to 8,
+    default 8) of the value.
+  - **Counters** are local slots (`gda_counter_count` of them).
+    `gda.counter(id)` drains every GDA-team peer's QP on the context, as `flush`
+    does, then adds one to slot `id`; `wait_counter(id, least)` blocks until the
+    slot reaches `least`; `read_counter` / `reset_counter` read and zero it.
   - **Doorbell mode** belongs to the handle, `dc.gda(ctx,
     doorbell=GdaDoorbell.X)`, and is part of the symbol name. `IMMEDIATE`
     (default) posts ring for themselves. `DEFERRED` put / put_value / get post
@@ -101,13 +115,16 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
     warp.
 
   See examples 03/06.
-- **SDMA** (intra-node copy engine): `sdma.put / get` (window + offset) and
-  `put_ptr / get_ptr` (resolved addresses) mirror `ccoSdma`'s, with its template
+- **SDMA** (intra-node copy engine): `sdma.put / get` (window + offset),
+  `put_ptr / get_ptr` (resolved addresses) and their 2D forms `put2d / get2d`
+  and `put2d_ptr / get2d_ptr` mirror `ccoSdma`'s, with its template
   arguments as compile-time keywords (`coop`, `local_signal`, `remote_signal`,
   `aggregate` + `commit`, `signal_per_copy`, `same_queue`). A signal bumps
   `signal_slot(<sender lsa rank>, qid)` -- ours for `local_signal`, the peer's
   for `remote_signal` -- which `wait_signal` polls; `quiet / quiet_queue` drain
-  regardless. See example 07.
+  regardless. `kick_queue` rings a queue's last doorbell again, in case it was
+  lost, for a caller that waits on a peer's signal rather than draining its own
+  queue. See example 07.
 
 ## Build & run
 
@@ -116,7 +133,7 @@ then install MORI and the example runtime deps:
 
 ```bash
 pip install .                          # builds + co-locates all libmori_*.so
-pip install mpi4py "flydsl==0.4.0"     # mpi4py: bootstrap; flydsl: the device bindings
+pip install mpi4py "flydsl==0.5.5"     # mpi4py: bootstrap; flydsl: the device bindings
 ```
 
 After `pip install .` no `PYTHONPATH` / `LD_LIBRARY_PATH` / `MORI_CCO_BC` is
@@ -168,8 +185,10 @@ torchrun --standalone --nproc_per_node=2 \
      compile-time constant `flags` folds to one instantiation; the Python
      handles always pass one. Prefer this for an axis with many combinations.
    SDMA wrappers go inside `#if BUILD_CCO_SDMA`; the bitcode is always built
-   with it on. JIT re-compiles automatically — the cache key includes the
-   wrapper source and the cco headers.
+   with it on. JIT re-compiles automatically — the cache key includes
+   `src/cco/device/` and the cco headers. A fusion hook goes in
+   `cco_fusion_hooks.hpp` instead, and is registered with its parameter names
+   (docs/fused-hooks.md, "Calling a hook").
 2. Add the scalar signature once to `CCO_DEVICE_FUNCTIONS` in `ops.py`. Give an
    SDMA op a `family` starting with `sdma_`: tests that run a kernel use it to
    skip the op when the host library was built without SDMA queues.

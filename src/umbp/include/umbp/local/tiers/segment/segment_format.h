@@ -28,15 +28,8 @@
 namespace mori::umbp::segment {
 
 constexpr uint32_t kRecordMagic = 0x554D4250;  // "UMBP"
-// v2 switched the record checksum from CRC-32/ISO-HDLC to CRC-32C so it can use
-// the SSE4.2 crc32 instruction. The checksum values differ, so v1 records must
-// not be verified with the v2 routine; the scanner drops them on version
-// mismatch and the segment is refilled.
-// v3 padded the layout to kRecordAlign so every record starts, and every value
-// starts and ends, on an alignment boundary — the precondition for O_DIRECT.
-// The padding is unconditional (not gated on direct_io) so one directory can be
-// read back with either setting; only the reader's buffer alignment differs.
-// v2 records are dropped by the scanner on version mismatch, same as v1.
+// Version 3 uses CRC-32C and always pads records and values to kRecordAlign so buffered and direct
+// I/O share one layout. The scanner stops at incompatible versions.
 constexpr uint16_t kRecordVersion = 3;
 constexpr uint16_t kFlagCommitted = 1;
 // Set when the writer skipped checksumming (UMBP_SSD_VERIFY_CRC=0).  Recorded

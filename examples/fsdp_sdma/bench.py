@@ -63,6 +63,30 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--backend", default="nccl")
     parser.add_argument("--reshard-root", action="store_true")
     parser.add_argument(
+        "--sdma-all-gather",
+        choices=("off", "rank-major", "zero-copy"),
+        default="off",
+        help=(
+            "Single-node MORI SDMA all-gather through mori.ccl.torch_fsdp "
+            "(--mode mori): rank-major copy-out, or parameter-major zero-copy."
+        ),
+    )
+    parser.add_argument(
+        "--sdma-allgather",
+        choices=("off", "rank-major", "zero-copy"),
+        default="off",
+        help=(
+            "Install mori.ccl.torch_fsdp.MoriSdmaAllGather (single node). "
+            "zero-copy lets eligible groups view a parameter-major output."
+        ),
+    )
+    parser.add_argument(
+        "--sdma-pool",
+        action="store_true",
+        help="Share zero-copy outputs through three pool slots (two for "
+        "alternating layers, one for the root) instead of one per group.",
+    )
+    parser.add_argument(
         "--print-every",
         type=int,
         default=10,
@@ -187,8 +211,45 @@ def _iter_decoder_layers(model: torch.nn.Module) -> Iterable[torch.nn.Module]:
     )
 
 
+def _padded_group_bytes(
+    module: torch.nn.Module, exclude, world_size: int, dtype
+) -> int:
+    skip = {id(p) for m in exclude for p in m.parameters()}
+    numel = 0
+    for p in module.parameters():
+        if id(p) in skip:
+            continue
+        rows = -(-p.shape[0] // world_size) * world_size if p.dim() else world_size
+        numel += rows * (p.numel() // p.shape[0] if p.dim() else 1)
+    return numel * torch.empty((), dtype=dtype).element_size()
+
+
+def _install_sdma_allgather(model, layers, dtype, mode: str, use_pool: bool) -> None:
+    from mori.ccl.torch_fsdp import MoriSdmaAllGather, MoriSdmaAllGatherPool
+
+    zero_copy = mode == "zero-copy"
+    if not (zero_copy and use_pool):
+        comm = MoriSdmaAllGather(zero_copy_output=zero_copy)
+        for m in [*layers, model]:
+            m.set_custom_all_gather(comm)
+        return
+    world_size = dist.get_world_size()
+    layer_bytes = max(_padded_group_bytes(m, (), world_size, dtype) for m in layers)
+    root_bytes = _padded_group_bytes(model, layers, world_size, dtype)
+    pool = MoriSdmaAllGatherPool(
+        [layer_bytes, layer_bytes, root_bytes], device=torch.cuda.current_device()
+    )
+    for i, m in enumerate(layers):
+        m.set_custom_all_gather(MoriSdmaAllGather(output_pool=pool, buffer_index=i % 2))
+    model.set_custom_all_gather(MoriSdmaAllGather(output_pool=pool, buffer_index=2))
+
+
 def _apply_fsdp2(
-    model: torch.nn.Module, dtype: torch.dtype, reshard_root: bool
+    model: torch.nn.Module,
+    dtype: torch.dtype,
+    reshard_root: bool,
+    sdma_allgather: str = "off",
+    sdma_pool: bool = False,
 ) -> None:
     mp_policy = (
         MixedPrecisionPolicy(param_dtype=dtype, reduce_dtype=dtype)
@@ -201,9 +262,11 @@ def _apply_fsdp2(
         shards.append(layer)
     fully_shard(model, mp_policy=mp_policy, reshard_after_forward=reshard_root)
     shards.append(model)
+    if sdma_allgather != "off":
+        _install_sdma_allgather(model, shards[:-1], dtype, sdma_allgather, sdma_pool)
     # Our branch decouples the backend from env auto-wiring, so opt in
     # explicitly via the public set_custom_all_gather API (one per param group).
-    if os.environ.get("MORI_FSDP_ENABLE_HIER"):
+    elif os.environ.get("MORI_FSDP_ENABLE_HIER"):
         from mori_allgather import MoriAllGather
 
         ag = MoriAllGather()
@@ -306,7 +369,13 @@ def main() -> None:
             f"(num_params={num_params:,})...",
             flush=True,
         )
-    _apply_fsdp2(model, dtype=dtype, reshard_root=args.reshard_root)
+    _apply_fsdp2(
+        model,
+        dtype=dtype,
+        reshard_root=args.reshard_root,
+        sdma_allgather=args.sdma_allgather,
+        sdma_pool=args.sdma_pool,
+    )
     model.train()
     if rank == 0:
         print(
@@ -451,6 +520,8 @@ def main() -> None:
     if rank == 0:
         summary = {
             "mode": args.mode,
+            "sdma_allgather": args.sdma_allgather,
+            "sdma_pool": args.sdma_pool,
             "world_size": world_size,
             "seq_len": args.seq_len,
             "micro_batch_size": args.micro_batch_size,

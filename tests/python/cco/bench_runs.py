@@ -31,6 +31,7 @@ the exit code is the largest a run returned.
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -38,6 +39,12 @@ import torch.distributed as dist
 
 
 def main() -> int:
+    # The runs share this process, each closing its communicator before the next
+    # opens one: known issue 6 (.claude/skills/known-issues). Lines of a freed
+    # uncached window can stay dirty in the GPU's L2 and are written back, at the
+    # next code-object load, over memory a later run has taken since. mori reads
+    # the variable at each release, so setting it here is enough.
+    os.environ.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
     bench_path, runs = Path(sys.argv[1]), json.loads(sys.argv[2])
     # As if BENCH.py were the script: its siblings (timing.py) import by name.
     sys.path.insert(0, str(bench_path.parent))

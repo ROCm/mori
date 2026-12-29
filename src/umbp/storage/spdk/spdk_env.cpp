@@ -19,10 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-// MIT License
-//
-// SPDK environment — migrated to umbp namespace.
 
 #include "umbp/storage/spdk/spdk_env.h"
 
@@ -48,9 +44,6 @@ extern "C" {
 #define SPDK_DESC(p) (static_cast<struct spdk_bdev_desc*>(p))
 #define SPDK_CHAN(p) (static_cast<struct spdk_io_channel*>(p))
 
-// ---------------------------------------------------------------------------
-// File-local helpers
-// ---------------------------------------------------------------------------
 void umbp_bdev_init_complete_cb(void*, int) {}
 
 static void bdev_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev*, void*) {
@@ -342,7 +335,6 @@ int SpdkEnv::Init(const SpdkEnvConfig& config) {
     if (f) {
       fprintf(f, "{\n  \"subsystems\": [{\n    \"subsystem\": \"bdev\",\n    \"config\": [\n");
 
-      // Attach each NVMe controller.
       for (size_t i = 0; i < pci_addrs.size(); ++i) {
         std::string ctrl = "NVMe" + std::to_string(i);
         fprintf(f,
@@ -533,9 +525,6 @@ void SpdkEnv::SubmitIo(SpdkIoRequest* req) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// DMA buffer helpers
-// ---------------------------------------------------------------------------
 void* SpdkEnv::DmaMalloc(size_t size, size_t align) {
   return spdk_dma_malloc(size, align, nullptr);
 }

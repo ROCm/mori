@@ -22,7 +22,6 @@
 from mori import cpp as mori_cpp
 import torch
 import ctypes
-import warnings
 
 _PyCapsule_New = ctypes.pythonapi.PyCapsule_New
 _PyCapsule_New.restype = ctypes.py_object
@@ -123,20 +122,14 @@ class IOEngine:
             pass
 
     def _load_fabric_copy_kernel(self):
-        try:
-            from mori.io.fabric_copy_jit import ensure_fabric_copy_kernel
+        from mori.io.fabric_copy_jit import ensure_fabric_copy_kernel
 
+        try:
             hsaco_path = ensure_fabric_copy_kernel()
             self._engine.LoadFabricCopyModule(hsaco_path)
-        except Exception as e:
-            # Without this kernel, large FABRIC transfers fail (no memcpy fallback).
-            warnings.warn(
-                f"Failed to load fabric_copy kernel ({e}); FABRIC transfers "
-                "have no accelerated copy path and large transfers may fail. "
-                "Check that the fabric_copy kernel can be JIT-compiled.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+        except BaseException:
+            self._engine.RemoveBackend(mori_cpp.BackendType.FABRIC)
+            raise
 
     def remove_backend(self, type: mori_cpp.BackendType):
         return self._engine.RemoveBackend(type)

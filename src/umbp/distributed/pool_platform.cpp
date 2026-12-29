@@ -194,6 +194,16 @@ class RealPoolPlatform final : public PoolPlatform {
   bool HostFabricAddressable(const void* ptr, size_t size) const override {
     return io_engine_ != nullptr && io_engine_->HostRangeAddressable(ptr, size);
   }
+  std::optional<bool> CopyPagedRanges(const MediumBackend& backend, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>& resolved,
+                                      const std::vector<std::vector<void*>>& dsts,
+                                      const std::vector<std::vector<size_t>>& sizes,
+                                      const std::vector<std::vector<size_t>>& offsets, int device,
+                                      double* copy_seconds) override {
+    if (!hbm_engine_) return std::nullopt;
+    return hbm_engine_->CopyPagedRanges(backend, candidates, resolved, dsts, sizes, offsets, device,
+                                        copy_seconds);
+  }
   void ClearHostGatherRegions() override {
     if (io_engine_) io_engine_->DropHostViews();
     io_engine_ = nullptr;

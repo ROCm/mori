@@ -63,7 +63,6 @@ size_t IndexShardCount() {
   return kDefaultIndexShards;
 }
 
-// Locate (or insert) the location for (node_id, tier) within a location list.
 // Caller MUST hold the shard's unique lock. Returns a pointer into `locations`
 // that's stable until the next mutation.
 std::pair<Location*, bool> FindOrInsertLocation(std::vector<Location>& locations,
@@ -98,14 +97,7 @@ size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
     Shard& shard, const std::string& node_id, const KvEvent& ev,
     std::chrono::system_clock::time_point now) {
   if (ev.kind == KvEvent::Kind::ADD) {
-    auto& entry = shard.entries[ev.key];
-    if (entry.locations.empty()) {
-      entry.metrics.created_at = now;
-      entry.metrics.last_accessed_at = now;
-      entry.metrics.access_count = 0;
-      entry.last_accessed_rep.store(now.time_since_epoch().count(), std::memory_order_release);
-      entry.atomic_access_count.store(0, std::memory_order_relaxed);
-    }
+    auto& entry = shard.entries.try_emplace(ev.key, now).first->second;
     auto [loc, inserted] = FindOrInsertLocation(entry.locations, node_id, ev.tier, ev.logical_tier);
     // Idempotent; must run on duplicate ADDs too.
     shard.node_to_keys[node_id].insert(ev.key);
@@ -143,8 +135,8 @@ size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
   return 1;
 }
 
-void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(Shard& shard,
-                                                            const std::string& node_id) {
+void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(
+    Shard& shard, const std::string& node_id, const std::unordered_set<std::string>& retained) {
   auto rev_it = shard.node_to_keys.find(node_id);
   if (rev_it == shard.node_to_keys.end()) return;
   auto keys = std::move(rev_it->second);
@@ -156,7 +148,7 @@ void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(Shard& shard,
     locs.erase(std::remove_if(locs.begin(), locs.end(),
                               [&](const Location& l) { return l.node_id == node_id; }),
                locs.end());
-    if (locs.empty()) shard.entries.erase(eit);
+    if (locs.empty() && !retained.count(key)) shard.entries.erase(eit);
   }
 }
 
@@ -207,27 +199,19 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
   // never tears), but a concurrent reader may observe some shards replaced and
   // others not — see the atomicity contract in master_metadata_store.h.
   for (size_t si = 0; si < num_shards_; ++si) {
+    std::unordered_set<std::string> next_keys;
+    for (const KvEvent* ev : adds_by_shard[si]) next_keys.insert(ev->key);
+
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
-
-    // O(N_node_in_shard) clear via the shard-local reverse index.
-    RemoveNodeLocationsLocked(sh, node_id);
-
+    // Keep leases and recency even when this node owns the only copy of a retained key.
+    RemoveNodeLocationsLocked(sh, node_id, next_keys);
     for (const KvEvent* ev : adds_by_shard[si]) {
-      auto& entry = sh.entries[ev->key];
-      if (entry.locations.empty()) {
-        entry.metrics.created_at = now;
-        entry.metrics.last_accessed_at = now;
-        entry.metrics.access_count = 0;
-        entry.last_accessed_rep.store(now.time_since_epoch().count(), std::memory_order_release);
-        entry.atomic_access_count.store(0, std::memory_order_relaxed);
-      }
-      auto [loc, inserted] =
-          FindOrInsertLocation(entry.locations, node_id, ev->tier, ev->logical_tier);
-      (void)inserted;
-      loc->size = ev->size;
-      sh.node_to_keys[node_id].insert(ev->key);
+      auto& entry = sh.entries.try_emplace(ev->key, now).first->second;
+      FindOrInsertLocation(entry.locations, node_id, ev->tier, ev->logical_tier).first->size =
+          ev->size;
     }
+    if (!next_keys.empty()) sh.node_to_keys.emplace(node_id, std::move(next_keys));
   }
 }
 
@@ -331,11 +315,7 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
     const std::string& node_id, uint64_t seq, std::chrono::system_clock::time_point now,
     const std::map<TierType, TierCapacity>& caps, const std::vector<KvEvent>& events,
     bool is_full_sync, const std::map<std::string, LogicalTierCapacity>& logical_caps) {
-  // Cross-domain write (approach A), hot path: seq-CAS + client-record update
-  // under meta_mutex_, then the block apply AFTER releasing it so heartbeats to
-  // different shards apply in parallel (PR #440's win) instead of serializing on
-  // the meta lock. Never nested; not globally atomic. See the atomicity contract
-  // in master_metadata_store.h.
+  // Release meta_mutex_ before applying events so separate shards can advance in parallel.
   bool apply = false;
   {
     std::unique_lock lock(meta_mutex_);
@@ -388,9 +368,6 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
 
 std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
     std::chrono::system_clock::time_point cutoff) {
-  // Cross-domain write (approach A): flip ALIVE→EXPIRED + drop external-kv under
-  // meta_mutex_; drop block locations AFTER releasing it, per-shard. Non-nested,
-  // not globally atomic (same benign residue window as UnregisterClient).
   std::vector<std::string> dead_nodes;
   {
     std::unique_lock lock(meta_mutex_);

@@ -170,19 +170,19 @@ bytes of fp8 rows and `P * m_max * 4` bytes of scales, each rounded up to
 ## 5. Calling the operator
 
 ```python
-c = op(a_fp8, b_preshuffled, a_scale, b_scale, out=None)
+c = op(a, b, a_scale, b_scale, out=None)
 ```
 
 | Argument | Shape | Dtype | Notes |
 |---|---|---|---|
-| `a_fp8` | `[M, K]` | `torch.float8_e4m3fn` | This rank's tokens. M is `a_fp8.shape[0]`: a multiple of 256, at most `op.m_max`, the same on every rank. Copied into this rank's window slot unless it is that slot (`local_rows(M)[0]`), so any strides work. |
-| `b_preshuffled` | `[N, K]` | `torch.float8_e4m3fn` | This rank's weight shard through `preshuffle_b`. A non-contiguous one is copied on every call; `preshuffle_b` returns a contiguous tensor. |
+| `a` | `[M, K]` | `torch.float8_e4m3fn` | This rank's tokens. M is `a.shape[0]`: a multiple of 256, at most `op.m_max`, the same on every rank. Copied into this rank's window slot unless it is that slot (`local_rows(M)[0]`), so any strides work. |
+| `b` | `[N, K]` | `torch.float8_e4m3fn` | This rank's weight shard through `preshuffle_b`. A non-contiguous one is copied on every call; `preshuffle_b` returns a contiguous tensor. |
 | `a_scale` | `[M]` or `[M, 1]` | `torch.float32` | Per-token scale, M elements. Copied into the window unless it is `local_rows(M)[1]`. |
 | `b_scale` | `[N]` or `[1, N]` | `torch.float32` | Per-channel scale of this rank's shard, N elements. |
 | `out` | `[P*M, N]` | `torch.bfloat16` | Optional, contiguous. The result is written there and `out` is returned. |
 
 Every tensor must be on the GPU. The scales multiply back:
-`A ≈ a_fp8.float() * a_scale[:, None]`, and likewise each row of B with
+`A ≈ a.float() * a_scale[:, None]`, and likewise each row of B with
 `b_scale`.
 
 **Returns** `C_r`, `[P*M, N]` bf16, rows `[s*M, (s+1)*M)` from rank `s`.
@@ -283,7 +283,7 @@ They say whether a shape is expressible, not whether fused is faster.
 | Window | fits in `per_rank_vmm` | `RuntimeError: ccoMemAlloc failed: -1`, with "slot exhausted" in the log |
 | M per call | a multiple of 256, at most `op.m_max` | `ValueError: M=... must be a multiple of 256; use padded_m() and pad_rows()`, or `M=... exceeds the window's m_max=...` |
 | M per call | the same on every rank | not checked: wrong results or a hang |
-| `a_fp8`, `b_preshuffled` | `[M, K]` and `[N, K]`, `torch.float8_e4m3fn`, on the GPU | `ValueError: ... must be (..., ...)`, `must be one of ['torch.float8_e4m3fn']`, or `must be on a GPU` |
+| `a`, `b` | `[M, K]` and `[N, K]`, `torch.float8_e4m3fn`, on the GPU | `ValueError: ... must be (..., ...)`, `must be one of ['torch.float8_e4m3fn']`, or `must be on a GPU` |
 | `a_scale`, `b_scale` | `torch.float32`, M and N elements, on the GPU | `ValueError: ... must be torch.float32`, or `must have ... elements` |
 | `out` | contiguous `[P*M, N]` bf16 on the GPU | `ValueError: out must be a (..., ...) bfloat16 tensor`, or `out must be a contiguous GPU tensor` |
 | After `close()` | | `RuntimeError: this AgGemmOp has been closed` |

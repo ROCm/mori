@@ -72,6 +72,11 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
         for a config whose world spans nodes, and the run would produce wrong
         results rather than fail: nothing else here reads gpu_per_node.
         """
+        if getattr(cfg, "v2_sdma", False):
+            return (
+                "v2_sdma is a hip backend family; pass kernel_backend='hip' or leave "
+                "it unset",
+            )
         if cfg.is_internode:
             return (
                 f"gpu_per_node={cfg.gpu_per_node} < world_size={cfg.world_size} "

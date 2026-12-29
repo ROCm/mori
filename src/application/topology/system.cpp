@@ -112,6 +112,8 @@ std::vector<Candidate> SortCandidates(TopoSystem* sys, TopoNodeGpu* dev, bool al
   auto nics = allNics ? net->GetAllNics() : net->GetNics();
   std::vector<Candidate> candidates;
   for (auto* nic : nics) {
+    // No PCI BDF (a virtual device): its 0 would name the domain-0 root complex.
+    if (nic->busId.packed == 0) continue;
     TopoNodePci* nicPci = pci->Node(nic->busId);
     if (!nicPci) continue;  // NIC BDF not present in the scanned PCI tree
     TopoPathPci* path = pci->Path(dev->busId, nic->busId);
@@ -203,6 +205,8 @@ std::vector<std::string> TopoSystem::MatchCpuNics(int numaNode, int k) {
   }
 
   std::sort(candidates.begin(), candidates.end(), [&](TopoNodeNic* a, TopoNodeNic* b) -> bool {
+    // A NIC without a PCI BDF ranks last, as GPU pairing skips it.
+    if ((a->busId.packed == 0) != (b->busId.packed == 0)) return b->busId.packed == 0;
     if (numaNode >= 0) {
       TopoNodePci* aNode = pci->Node(a->busId);
       TopoNodePci* bNode = pci->Node(b->busId);

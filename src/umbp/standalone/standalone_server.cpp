@@ -19,9 +19,6 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Copyright © Advanced Micro Devices, Inc. All rights reserved.
-//
-// MIT License
 #include "umbp/standalone/standalone_server.h"
 
 #include <grpcpp/grpcpp.h>
@@ -65,6 +62,7 @@
 #include "umbp/distributed/metrics/prometheus_metric_sink.h"
 #include "umbp/distributed/tier_proto.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
+#include "umbp/l1/l1_fabric.h"
 #include "umbp/l1/l1_service.h"
 #include "umbp/sim/sim.h"
 #include "umbp/standalone/external_kv_identity_client.h"
@@ -117,32 +115,14 @@ UMBPConfig NormalizeBackendConfig(UMBPConfig config) {
   // server constructor. The server backend must never consume that field,
   // otherwise CreateUMBPClient would recursively create a client to itself.
   config.standalone_process.reset();
-  // Resolve the deployment here rather than leaving it to CreateUMBPClient:
-  // the server keeps this config and answers questions about the backend from
-  // it (peer address, external-KV identity), so it has to describe the backend
-  // that was actually built.  Without this, a server started with no
-  // distributed environment would hold distributed=nullopt while its client
-  // reported Distributed, and every external-identity registration would fail
-  // on a config field the client no longer agreed with.
+  // Normalize the configuration before client creation so the server and client agree on the peer
+  // address and external KV identity.
   return WithEmbeddedDefaults(config);
 }
 
-// The live medium, or DRAM for a config that names none (which cannot happen
-// after NormalizeBackendConfig, and is the harmless answer if it did).
+// Return the configured medium selector, defaulting to DRAM.
 UMBPMedium BackendMedium(const UMBPConfig& config) {
   return config.distributed.has_value() ? config.distributed->medium : UMBPMedium::DRAM;
-}
-
-::umbp::StandaloneBackendMode BackendModeToProto(UMBPDeploymentMode mode) {
-  switch (mode) {
-    case UMBPDeploymentMode::Distributed:
-      return ::umbp::STANDALONE_BACKEND_DISTRIBUTED;
-    case UMBPDeploymentMode::Local:
-      return ::umbp::STANDALONE_BACKEND_LOCAL;
-    case UMBPDeploymentMode::StandaloneProcess:
-    default:
-      return ::umbp::STANDALONE_BACKEND_UNKNOWN;
-  }
 }
 
 std::chrono::milliseconds FdHandshakeTimeout() {
@@ -178,28 +158,12 @@ class DataPathLock {
   std::unique_lock<std::shared_mutex> exclusive_;
 };
 
-// The key lists BatchGetRanges callers have asked the server to remember.
-//
-// A layer-wise restore names one key set once per layer group -- eight times
-// over at UMBP_LAYER_GROUP=8 -- and the keys are the only part of the request
-// that is identical across those calls. At a thousand-odd ~128-byte keys that
-// is over a hundred kilobytes serialized, then a heap allocation per key to
-// deserialize, seven times for nothing.
-//
-// A handle stands in for the list. It is deliberately only a hint: the table is
-// bounded and evicts, a handle it no longer holds is reported unknown and the
-// caller repeats the call carrying its keys, and nothing has to be closed or
-// revoked for the entry to go away. That is what keeps a client crash, a server
-// restart, or a caller that simply forgets from mattering at all.
-//
+// Handles avoid resending key lists for each layer group. Eviction is safe because clients retry
+// unknown handles with the full list.
 // The fingerprint is the safety property. It is recorded when the handle is
 // minted and checked on every use, so the handle cannot name a list other than
 // the one it was minted for even if a caller confuses two of its own.
-// Whether the handles are doing anything is not something a caller can see: a
-// hit and a miss both return the right bytes, and a miss only shows up as a
-// request that was larger than it had to be. UMBP_KEY_HANDLE_DEBUG=1 makes the
-// mechanism observable so a deployment can tell "working" from "silently
-// resending every time".
+// Enable UMBP_KEY_HANDLE_DEBUG to measure otherwise transparent key-list retries.
 bool KeyHandleDebugEnabled() {
   static const bool enabled = [] {
     const char* raw = std::getenv("UMBP_KEY_HANDLE_DEBUG");
@@ -240,10 +204,7 @@ class KeyHandleTable {
     const uint64_t handle = next_++;
     ++mints_;
     while (held_.size() >= capacity) {
-      // Drawn, not aged: the readers behind this table cycle through their key
-      // sets in a fixed order, and evicting by age under a cycle evicts
-      // precisely the set that is about to be asked for. Random replacement
-      // has no such worst case; past capacity it decays as capacity/cycle.
+      // Random replacement avoids systematic LRU misses on repeated scans larger than the cache.
       const size_t victim = rng_() % held_.size();
       entries_.erase(held_[victim]);
       held_[victim] = held_.back();
@@ -266,13 +227,8 @@ class KeyHandleTable {
         entries_.size());
   }
 
-  // One table serves every rank on the node, and each of them has as many key
-  // sets live as its reader's chunking produces -- not the handful this was
-  // sized for. Defaulted to eight ranks' worth of a generous per-rank count,
-  // and settable because that chunking belongs to the caller: an entry holds
-  // one key set, so roughly 160 KiB for the thousand-odd 128-byte keys a layer
-  // group asks about, and this default is therefore some 80 MiB against a node
-  // whose tier is measured in terabytes.
+  // Ranks share this table. At roughly 160 KiB per key list the 512-entry default costs about 80
+  // MiB.
   static size_t Capacity() {
     static const size_t capacity = [] {
       size_t configured = 512;
@@ -305,27 +261,10 @@ class KeyHandleTable {
   uint64_t mints_ = 0;
 };
 
-// What a hit rate cannot tell you is whether a bigger table would have helped.
-// This measures that directly, because "the handles are not working" and "the
-// handles cannot work at this size" call for different fixes and look the same
-// from a hit count.
-//
-// A key set is identified here by its FINGERPRINT, not by its handle. The
-// fingerprint is the only identifier that survives the client's own cache
-// missing: a set the client has forgotten comes back as a fresh mint carrying
-// a handle the server has never issued, so counting mints of a fingerprint
-// already seen is what exposes thrash on the CLIENT side -- which the server's
-// hit rate hides completely, having never been asked.
-//
-// The measure is reuse distance: how many OTHER key sets a client touched
-// between two uses of one set. An LRU of capacity C hits exactly those reuses
-// whose distance is below C, so the distribution answers "what capacity would
-// be enough" rather than only "the current one is not". It also names the case
-// where no capacity is enough: a reader that cycles through N sets in a fixed
-// order puts every reuse at distance N-1 with nothing below it, and that is
-// the one shape under which LRU degrades to a 0% hit rate instead of a merely
-// worse one -- the eviction always lands on the very next set to be used.
-//
+// Track fingerprints across handle changes so remints reveal client-side eviction even when the
+// server sees no lookup miss.
+// Reuse distance counts distinct intervening sets. An LRU of capacity C hits when the distance is
+// less than C.
 // Debug-only, and priced accordingly: the distance is a walk of a list bounded
 // by kTrackedSets, paid per ranged get, against an RPC that already resolves a
 // thousand keys. Nothing here runs when the env var is unset.
@@ -352,8 +291,6 @@ class KeyHandleStats {
 
     auto seen = state.at.find(fingerprint);
     if (seen == state.at.end()) {
-      // Never seen from this client, so not a reuse at all: no cache of any
-      // size could have held it, and the mint it costs is unavoidable.
       ++state.first_sight;
     } else {
       ++state.reuse_bins[BinOf(
@@ -380,9 +317,7 @@ class KeyHandleStats {
   }
 
  private:
-  // Past this a reuse is reported as "beyond", which is already the answer:
-  // no table anyone would configure is going to hold a thousand key sets per
-  // client. Bounding it is also what keeps the distance walk affordable.
+  // Bound the recency walk. Reuses beyond this window count as first sightings.
   static constexpr size_t kTrackedSets = 1024;
   static constexpr size_t kBins = 14;  // bin 0 = distance 0, bin i = [2^(i-1), 2^i)
   static constexpr uint64_t kReportEvery = 512;
@@ -403,15 +338,13 @@ class KeyHandleStats {
     uint64_t misses = 0;
     uint64_t mints = 0;
     uint64_t reminted = 0;     // a set seen before, minted again: client-side thrash
-    uint64_t first_sight = 0;  // unavoidable: no cache could have held it
+    uint64_t first_sight = 0;  // new set or one evicted from the tracking window
     std::map<size_t, uint64_t> key_counts;
     std::array<uint64_t, kBins> reuse_bins{};
     size_t tracked_max = 0;
   };
 
-  // "An LRU of this capacity would have hit this share of the reuses." The
-  // candidates bracket what the two tables are set to today so a report can be
-  // read straight off as a sizing decision.
+  // Estimate the LRU hit fraction at each capacity using observed reuses.
   static constexpr size_t kCapacityProbes[] = {8, 16, 32, 64, 128, 256, 512, 1024};
 
   void ReportLocked() const {
@@ -445,8 +378,7 @@ class KeyHandleStats {
       MORI_UMBP_INFO("[KeyHandleStats] client={} reuses={} would-hit-at-capacity:{}", client_id,
                      reuses, cdf);
 
-      // The tail layer group chunks to a different size than the full groups,
-      // so its key sets are new every time. It shows up here as a second peak.
+      // Different chunk sizes can produce several peaks.
       std::vector<std::pair<size_t, uint64_t>> counts(state.key_counts.begin(),
                                                       state.key_counts.end());
       std::sort(counts.begin(), counts.end(),
@@ -551,12 +483,40 @@ class EngineL1MemoryApi final : public l1::MemoryApi {
   HbmCopyEngine engine_;
 };
 
-std::shared_ptr<l1::MemoryApi> MakeL1MemoryApi() {
+std::shared_ptr<l1::MemoryApi> MakeL1MemoryApi(const std::string& fabric_kernel_path) {
+  const char* kind = std::getenv("UMBP_L1_MEMORY_KIND");
+  if (kind != nullptr && kind[0] != '\0' && std::strcmp(kind, "hip_ipc") != 0) {
+    if (std::strcmp(kind, "hip_fabric") != 0)
+      throw std::invalid_argument("UMBP_L1_MEMORY_KIND must be hip_ipc or hip_fabric");
+    MORI_UMBP_INFO("[StandaloneServer] L1 fetch copies use native FABRIC");
+    // Keep tracked completion and direct FABRIC copies: the gather wrapper
+    // only implements the HIP IPC path and must not wrap this backend.
+    return l1::MakeFabricMemoryApi(fabric_kernel_path);
+  }
   std::shared_ptr<l1::MemoryApi> api = l1::MakeHipMemoryApi();
   const char* raw = std::getenv("UMBP_L1_GATHER_COPY");
   if (raw != nullptr && std::strcmp(raw, "0") == 0) return api;
   MORI_UMBP_INFO("[StandaloneServer] L1 fetch copies go through the HBM copy engine (gather)");
   return std::make_shared<EngineL1MemoryApi>(std::move(api));
+}
+
+std::vector<std::shared_ptr<l1::PeerApi>> L1PeersFromEnv() {
+  std::vector<std::shared_ptr<l1::PeerApi>> peers;
+  const char* raw = std::getenv("UMBP_L1_PEERS");
+  const std::string addresses = raw != nullptr ? raw : "";
+  size_t start = 0;
+  while (start < addresses.size()) {
+    const size_t end = addresses.find(',', start);
+    const std::string entry = addresses.substr(start, end - start);
+    const size_t first = entry.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos) {
+      peers.push_back(
+          l1::MakeL1Peer(entry.substr(first, entry.find_last_not_of(" \t\r\n") - first + 1)));
+    }
+    if (end == std::string::npos) break;
+    start = end + 1;
+  }
+  return peers;
 }
 
 bool EnvSwitchOn(const char* name) {
@@ -613,19 +573,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   };
 
  public:
-  // `config` must already be normalized (see NormalizeBackendConfig) — the
-  // constructor hands it straight to CreateUMBPClient.
+  // NormalizeBackendConfig selects a DistributedClient even without a master.
   Impl(const UMBPConfig& config, std::string address)
       : backend_config_(config),
         client_(CreateUMBPClient(backend_config_)),
-        // Concurrent reads for every medium but SSD, whose manager serializes
-        // around its staging arena.  Keyed on the LIVE medium rather than on
-        // ssd.enabled: that flag defaults to true and now describes a tier the
-        // backend may not serve at all, so reading it here would serialize a
-        // DRAM server for no reason.
-        shared_reads_(BackendMedium(backend_config_) != UMBPMedium::SSD),
-        concurrent_backend_(shared_reads_ && client_ != nullptr &&
-                            client_->GetDeploymentMode() == UMBPDeploymentMode::Distributed),
+        // Only the SSD medium needs to serialize access to its staging arena.
+        // ssd.enabled also defaults to true on DRAM servers.
+        concurrent_backend_(BackendMedium(backend_config_) != UMBPMedium::SSD),
         address_(std::move(address)),
         fd_socket_path_(DeriveFdSocketPath(address_)) {
     if (backend_config_.sim.enabled)
@@ -640,7 +594,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // first, since its handlers call the L1 pools; then the pools, which give
     // their memory back to the store through client_mu_ while it still exists.
     server_.reset();
+    l1_peer_server_.reset();
     l1_service_.reset();
+    l1_peer_service_.reset();
     l1_manager_.reset();
   }
 
@@ -659,6 +615,21 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     unlink(grpc_path.c_str());
     unlink(fd_socket_path_.c_str());
 
+    // Build one manager for the local engine and remote L1 control service.
+    // Neither memory API initializes a GPU before an engine attaches a pool.
+    try {
+      auto api = MakeL1MemoryApi(backend_config_.distributed
+                                     ? backend_config_.distributed->io_engine.fabric_kernel_path
+                                     : UMBPIoEngineConfig{}.fabric_kernel_path);
+      l1_fabric_ = api->SupportsFabric();
+      l1_manager_ = std::make_shared<l1::PoolManager>(std::move(api));
+      l1_manager_->ConfigurePeers(L1PeersFromEnv());
+      PutStoreUnderL1Pools();
+    } catch (const std::exception& exc) {
+      MORI_UMBP_ERROR("[StandaloneServer] cannot configure L1 pools: {}", exc.what());
+      return false;
+    }
+
     if (!StartFdListener()) return false;
 
     grpc::ServerBuilder builder;
@@ -669,10 +640,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     int selected_port = 0;
     builder.AddListeningPort(address_, grpc::InsecureServerCredentials(), &selected_port);
     builder.RegisterService(this);
-    // L1 block pools ride the same socket. Registering costs nothing: no GPU
-    // context or memory exists until an engine attaches a pool.
-    l1_manager_ = std::make_shared<l1::PoolManager>(MakeL1MemoryApi());
-    PutStoreUnderL1Pools();
     l1_service_ = l1::MakeL1PoolService(l1_manager_);
     builder.RegisterService(l1_service_.get());
     mode_t old_umask = umask(0077);
@@ -685,15 +652,30 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
 
     chmod(grpc_path.c_str(), 0600);
+    if (const char* peer_address = std::getenv("UMBP_L1_PEER_ADDRESS");
+        peer_address != nullptr && peer_address[0] != '\0') {
+      // Export only L1 control RPCs over TCP. Both services refer to the same
+      // pools, backing store and incarnation; there is no second pool manager.
+      grpc::ServerBuilder peer_builder;
+      ApplyGrpcLimits(&peer_builder);
+      l1_peer_service_ = l1::MakeL1PoolService(l1_manager_);
+      peer_builder.RegisterService(l1_peer_service_.get());
+      int peer_port = 0;
+      peer_builder.AddListeningPort(peer_address, grpc::InsecureServerCredentials(), &peer_port);
+      l1_peer_server_ = peer_builder.BuildAndStart();
+      if (!l1_peer_server_ || peer_port == 0) {
+        MORI_UMBP_ERROR("[StandaloneServer] failed to start L1 peer server on {}", peer_address);
+        Shutdown();
+        return false;
+      }
+      MORI_UMBP_INFO("[StandaloneServer] L1 peer control listening on {}", peer_address);
+    }
     MORI_UMBP_INFO("[StandaloneServer] listening grpc={} fd_socket={}", address_, fd_socket_path_);
     if (concurrent_backend_) {
       MORI_UMBP_INFO(
           "[StandaloneServer] data plane: concurrent reads and writes, unlocked lookups "
           "(medium={})",
           TierTypeName(ToTierType(BackendMedium(backend_config_))));
-    } else if (shared_reads_) {
-      MORI_UMBP_INFO("[StandaloneServer] data plane: concurrent reads (medium={})",
-                     TierTypeName(ToTierType(BackendMedium(backend_config_))));
     } else {
       MORI_UMBP_INFO("[StandaloneServer] data plane: serialized reads (SSD medium)");
     }
@@ -704,6 +686,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (server_) server_->Wait();
   }
 
+  bool RetainsResources() const { return retain_resources_; }
+
   void Shutdown() {
     bool expected = false;
     if (!shutdown_.compare_exchange_strong(expected, true)) return;
@@ -713,12 +697,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // round numbers would otherwise take its last, most-settled window of
     // measurements with it.
     key_handle_stats_.Report();
-    if (server_) {
-      server_->Shutdown(std::chrono::system_clock::now() + ShutdownDeadline());
-    }
+    const auto deadline = std::chrono::system_clock::now() + ShutdownDeadline();
+    if (l1_peer_server_) l1_peer_server_->Shutdown(deadline);
+    if (server_) server_->Shutdown(deadline);
     UnregisterAllExternalIdentities();
     // The pools stop writing evicted content to the store before it closes.
     if (l1_manager_) l1_manager_->StopBackingStore();
+    if (l1_manager_ && l1_manager_->HasPendingCopies()) {
+      retain_resources_ = true;
+      MORI_UMBP_ERROR(
+          "[StandaloneServer] L1 copies have not drained; retaining pools, store client and "
+          "all mappings until process exit");
+      return;
+    }
     if (l1_manager_ && client_) client_->SetLocalEvictionHooks(LocalEvictionHooks{});
     {
       std::unique_lock<std::shared_mutex> lock(client_mu_);
@@ -736,17 +727,21 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
                     ::umbp::PingResponse* response) override {
     response->set_ready(!shutdown_.load());
-    response->set_deployment_mode(BackendModeToProto(client_->GetDeploymentMode()));
-    // The inner client is the authority now that local SSD serves ranges; the
-    // extra ssd.enabled veto here would keep refusing a backend that can.
+    response->set_deployment_mode(::umbp::STANDALONE_BACKEND_DISTRIBUTED);
     response->set_supports_ranged_io(client_->SupportsRangedIO());
     response->set_simulation(backend_config_.sim.enabled);
     return grpc::Status::OK;
   }
 
+  static KeyClasses ClassesOf(const ::umbp::PutClasses& classes) {
+    return KeyClasses{classes.pool(),
+                      {classes.tags().begin(), classes.tags().end()},
+                      {classes.labels().begin(), classes.labels().end()}};
+  }
+
   grpc::Status Put(grpc::ServerContext*, const ::umbp::PutRequest* request,
                    ::umbp::BoolResponse* response) override {
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     uintptr_t ptr = 0;
     if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
                       request->size(), &ptr)) {
@@ -757,13 +752,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
     }
-    SetBool(response, client_->Put(request->key(), ptr, static_cast<size_t>(request->size())));
+    SetBool(response, client_->Put(request->key(), ptr, static_cast<size_t>(request->size()),
+                                   ClassesOf(request->classes())));
     return grpc::Status::OK;
   }
 
   grpc::Status Get(grpc::ServerContext*, const ::umbp::GetRequest* request,
                    ::umbp::BoolResponse* response) override {
-    DataPathLock lock(client_mu_, ReadLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     uintptr_t ptr = 0;
     if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
                       request->size(), &ptr)) {
@@ -782,7 +778,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                         ::umbp::BatchBoolResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<size_t> sizes = Sizes(*request);
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> ptrs;
     if (!ResolveBatch(*request, &ptrs)) {
       FillFalse(request->keys_size(), response);
@@ -795,7 +791,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPut(keys, ptrs, sizes), response);
+    FillResults(client_->BatchPut(keys, ptrs, sizes, ClassesOf(request->classes())), response);
     return grpc::Status::OK;
   }
 
@@ -815,7 +811,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                          request->sizes(static_cast<int>(i))});
     }
 
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> flat_ptrs;
     if (!ResolveRanges(request->client_id(), queries, &flat_ptrs, /*allow_zero=*/true) ||
         shutdown_.load()) {
@@ -846,7 +842,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPutRanges(keys, object_sizes, ptrs, sizes, offsets), response);
+    FillResults(client_->BatchPutRanges(keys, object_sizes, ptrs, sizes, offsets,
+                                        ClassesOf(request->classes())),
+                response);
     return grpc::Status::OK;
   }
 
@@ -874,7 +872,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                          request->sizes(i)});
     }
 
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> ptrs;
     if (!ResolveRanges(request->client_id(), queries, &ptrs, /*allow_zero=*/false)) {
       FillFalse(request->keys_size(), response);
@@ -887,7 +885,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPutWithDepth(keys, ptrs, sizes, depths), response);
+    FillResults(
+        client_->BatchPutWithDepth(keys, ptrs, sizes, depths, ClassesOf(request->classes())),
+        response);
     return grpc::Status::OK;
   }
 
@@ -895,7 +895,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                         ::umbp::BatchBoolResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<size_t> sizes = Sizes(*request);
-    DataPathLock lock(client_mu_, ReadLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> ptrs;
     if (!ResolveBatch(*request, &ptrs)) {
       FillFalse(request->keys_size(), response);
@@ -960,7 +960,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                          request->sizes(static_cast<int>(i))});
     }
 
-    DataPathLock lock(client_mu_, ReadLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     std::vector<uintptr_t> flat_ptrs;
     if (!ResolveRanges(request->client_id(), queries, &flat_ptrs, /*allow_zero=*/true) ||
         shutdown_.load()) {
@@ -1092,12 +1092,112 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status BatchRemove(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
                            ::umbp::CountResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
-    DataPathLock lock(client_mu_, WriteLocking());
+    DataPathLock lock(client_mu_, DataLocking());
     if (shutdown_.load()) {
       response->set_count(0);
       return grpc::Status::OK;
     }
     response->set_count(client_->BatchRemove(keys));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status BatchSetKeyClass(grpc::ServerContext*, const ::umbp::KeyClassRequest* request,
+                                ::umbp::CountResponse* response) override {
+    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    std::vector<uint32_t> tags(request->tags().begin(), request->tags().end());
+    std::vector<uint64_t> labels(request->labels().begin(), request->labels().end());
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load()) {
+      response->set_count(0);
+      return grpc::Status::OK;
+    }
+    response->set_count(client_->BatchSetKeyClass(request->pool(), keys, tags, labels));
+    return grpc::Status::OK;
+  }
+
+  // The listing takes the data-path lock and the rules lock one slice at a
+  // time and sleeps between two slices, so a put or a get waits for one slice
+  // at most, however many objects there are.
+  grpc::Status ListPoolObjects(grpc::ServerContext*, const ::umbp::PoolObjectsRequest* request,
+                               ::umbp::PoolObjectsResponse* response) override {
+    constexpr uint32_t kDefaultObjects = 16384, kMaxObjects = 65536;  // 2 MiB of records at most
+    constexpr uint32_t kDefaultSliceUs = 20, kMaxGapUs = 100000;
+    const uint32_t wanted = std::min(
+        request->max_objects() == 0 ? kDefaultObjects : request->max_objects(), kMaxObjects);
+    const uint32_t slice_us = request->slice_us() == 0 ? kDefaultSliceUs : request->slice_us();
+    const auto gap = std::chrono::microseconds(std::min(request->gap_us(), kMaxGapUs));
+    PoolObjectPage page;
+    uint64_t cursor = request->cursor(), epoch = request->epoch();
+    bool restarted = false;
+    while (true) {
+      const size_t listed = page.records.size() / sizeof(PoolObjectRecord);
+      if (page.done || listed >= wanted) break;
+      {
+        DataPathLock lock(client_mu_, LookupLocking());
+        // Not "no pool rules": a listing that runs into the shutdown must not read as an
+        // older server, nor go on asking for a page that will not come.
+        if (shutdown_.load()) {
+          return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the store is shutting down");
+        }
+        if (!client_->ListPoolObjects(cursor, epoch, wanted - static_cast<uint32_t>(listed),
+                                      slice_us, 0, &page)) {
+          if (shutdown_.load()) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the store is shutting down");
+          }
+          return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "no pool rules on this node");
+        }
+      }
+      restarted = restarted || page.restarted;
+      cursor = page.cursor;
+      epoch = page.epoch;
+      if (!page.done) std::this_thread::sleep_for(gap);
+    }
+    response->set_records(std::move(page.records));
+    response->set_cursor(cursor);
+    response->set_epoch(epoch);
+    response->set_done(page.done);
+    response->set_restarted(restarted);
+    for (const auto& pool : page.pools) response->add_pools(pool);
+    response->set_now_unix_s(page.now_unix_s);
+    response->set_max_hold_ns(page.max_hold_ns);
+    response->set_slices(page.slices);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SetPoolRules(grpc::ServerContext*, const ::umbp::PoolRulesRequest* request,
+                            ::umbp::BoolResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load()) {
+      response->set_ok(false);
+      response->set_error("the server is shutting down");
+      return grpc::Status::OK;
+    }
+    std::string error;
+    response->set_ok(client_->SetPoolRules(request->pool(), request->table_json(), &error));
+    response->set_error(error);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status GetPoolRulesState(grpc::ServerContext*, const ::umbp::Empty*,
+                                 ::umbp::PoolRulesStateResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (!shutdown_.load()) response->set_json(client_->GetPoolRulesState());
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SetEvictionWatermarks(grpc::ServerContext*,
+                                     const ::umbp::EvictionWatermarksRequest* request,
+                                     ::umbp::BoolResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load()) {
+      response->set_ok(false);
+      response->set_error("the server is shutting down");
+      return grpc::Status::OK;
+    }
+    std::string error;
+    response->set_ok(client_->SetEvictionWatermarks(request->tier(), request->high_watermark(),
+                                                    request->low_watermark(), &error));
+    response->set_error(error);
     return grpc::Status::OK;
   }
 
@@ -1152,10 +1252,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status ReportExternalKvBlocks(grpc::ServerContext*,
                                       const ::umbp::StandaloneExternalKvMutationRequest* request,
                                       ::umbp::BoolResponse* response) override {
-    if (!BackendIsDistributed()) {
-      SetBool(response, true);
-      return grpc::Status::OK;
-    }
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
@@ -1169,10 +1265,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status RevokeExternalKvBlocks(grpc::ServerContext*,
                                       const ::umbp::StandaloneExternalKvMutationRequest* request,
                                       ::umbp::BoolResponse* response) override {
-    if (!BackendIsDistributed()) {
-      SetBool(response, true);
-      return grpc::Status::OK;
-    }
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
@@ -1186,10 +1278,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status RevokeAllExternalKvBlocksAtTier(
       grpc::ServerContext*, const ::umbp::StandaloneExternalKvTierRequest* request,
       ::umbp::BoolResponse* response) override {
-    if (!BackendIsDistributed()) {
-      SetBool(response, true);
-      return grpc::Status::OK;
-    }
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
@@ -1202,13 +1290,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status MatchExternalKv(grpc::ServerContext*,
                                const ::umbp::StandaloneMatchExternalKvRequest* request,
                                ::umbp::StandaloneMatchExternalKvResponse* response) override {
-    if (!BackendIsDistributed()) return grpc::Status::OK;
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
     std::vector<IUMBPClient::ExternalKvMatch> matches;
     if (auto identity = GetExternalIdentity(request->client_id())) {
       matches = identity->MatchExternalKv(hashes, request->count_as_hit());
     } else {
-      DataPathLock lock(client_mu_, ReadLocking());
+      DataPathLock lock(client_mu_, DataLocking());
       if (!shutdown_.load()) matches = client_->MatchExternalKv(hashes, request->count_as_hit());
     }
     FillExternalKvMatches(matches, response);
@@ -1218,13 +1305,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status GetExternalKvHitCounts(
       grpc::ServerContext*, const ::umbp::StandaloneExternalKvHitCountsRequest* request,
       ::umbp::StandaloneExternalKvHitCountsResponse* response) override {
-    if (!BackendIsDistributed()) return grpc::Status::OK;
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
     std::vector<IUMBPClient::ExternalKvHitCountEntry> entries;
     if (auto identity = GetExternalIdentity(request->client_id())) {
       entries = identity->GetExternalKvHitCounts(hashes);
     } else {
-      DataPathLock lock(client_mu_, ReadLocking());
+      DataPathLock lock(client_mu_, DataLocking());
       if (!shutdown_.load()) entries = client_->GetExternalKvHitCounts(hashes);
     }
     FillExternalKvHitCounts(entries, response);
@@ -1267,16 +1353,18 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     bool gem = false;  // HipGemImport'ed dma-buf, not hipIpcOpenMemHandle'd
   };
 
-  // The store this server hosts, as the L1 pools' backing store: every call
-  // is made as the server's own data-path handlers make theirs, under
-  // client_mu_ in the mode the deployment asks for, and refused once the
-  // server is shutting down. What it calls is `MakeL1BackingStore`.
+  // Serialize backing-store calls against client shutdown. Memory removal must still release
+  // existing registrations.
   class L1Store final : public l1::BackingStore {
    public:
     explicit L1Store(Impl* server)
-        : server_(server), inner_(MakeL1BackingStore(server->client_.get())) {}
+        : server_(server),
+          inner_(MakeL1BackingStore(server->client_.get(), mori::io::MemoryLocationType::GPU,
+                                    server->l1_fabric_ ? MemoryRegistration::kPinned
+                                                       : MemoryRegistration::kLocalCopyOnly)) {}
 
-    bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) override {
+    bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
+                   const l1::ExternalMemory* external = nullptr) override {
       Stage stage(this, kRegister);
       std::unique_lock<std::shared_mutex> lock(server_->client_mu_);
       stage.Entered();
@@ -1284,7 +1372,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         *error = "the server is shutting down";
         return false;
       }
-      return inner_->AddMemory(base, bytes, device, error);
+      return inner_->AddMemory(base, bytes, device, error, external);
     }
     void RemoveMemory(void* base) override {
       Stage stage(this, kRegister);
@@ -1294,14 +1382,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
       Stage stage(this, kWrite);
-      DataPathLock lock(server_->client_mu_, server_->WriteLocking());
+      DataPathLock lock(server_->client_mu_, server_->DataLocking());
       stage.Entered();
       if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
       return inner_->Write(space, blocks);
     }
     std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
       Stage stage(this, kRead);
-      DataPathLock lock(server_->client_mu_, server_->ReadLocking());
+      DataPathLock lock(server_->client_mu_, server_->DataLocking());
       stage.Entered();
       if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
       return inner_->Read(space, blocks);
@@ -1322,11 +1410,18 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
       return inner_->Lookup(space, keys);
     }
+    // Load and remove: the store gives up keys a pool has just loaded. Taken
+    // as a write is: it changes what the store holds.
+    std::vector<bool> Remove(const std::string& space,
+                             const std::vector<std::string>& keys) override {
+      Stage stage(this, kWrite);
+      DataPathLock lock(server_->client_mu_, server_->DataLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
+      return inner_->Remove(space, keys);
+    }
 
-    // For the pool manager's report of a call that does not come back: where
-    // this wrapper's calls are. One waiting for client_mu_ is behind a
-    // registration or the shutdown, which take it alone; one inside the store
-    // is behind something of the store's or of the device runtime's.
+    // Distinguish calls waiting for client_mu_ from calls already inside the store.
     std::string Describe() override {
       static const char* const kNames[kKinds] = {"write", "read", "lookup", "register"};
       std::string waiting;
@@ -1393,7 +1488,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // where, is the store's own configuration (UMBP_DRAM_CAPACITY and the rest).
   void PutStoreUnderL1Pools() {
     if (!EnvSwitchOn("UMBP_L1_DRAM_STORE")) return;
-    if (!BackendIsDistributed() || backend_config_.sim.enabled) {
+    if (backend_config_.sim.enabled) {
       MORI_UMBP_ERROR(
           "[StandaloneServer] UMBP_L1_DRAM_STORE needs a real store in this server; the L1 "
           "pools keep no evicted content");
@@ -1408,12 +1503,20 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     const bool has_master = backend_config_.distributed.has_value() &&
                             !backend_config_.distributed->master_config.master_address.empty();
-    if (has_master && !client_->SupportsRangedIO()) {
+    const bool direct_fabric =
+        l1_fabric_ && has_master &&
+        backend_config_.distributed->io_engine.mode == UMBPTransferMode::kFabricStrict;
+    if (has_master && !direct_fabric && !client_->SupportsRangedIO()) {
       MORI_UMBP_WARN(
           "[StandaloneServer] UMBP_L1_DRAM_STORE with a master and no ranged scratch arena: an "
           "evicted L1 slot the master routes to another node cannot be sent and is lost");
     }
-    l1_manager_->SetBackingStore(std::make_shared<L1Store>(this), l1::BackingStoreOptionsFromEnv());
+    l1::BackingStoreOptions options = l1::BackingStoreOptionsFromEnv();
+    // Without a master the store is this node's own DRAM: no peer server
+    // writes to it or reads from it, so no last copy is left to a peer or
+    // taken over from one (UMBP_L1_PEER_LAST_COPY).
+    options.store_shared = has_master;
+    l1_manager_->SetBackingStore(std::make_shared<L1Store>(this), options);
     // The store evicts on its own: the pools hear what it drops, and name the
     // keys they still hold for it to drop first.
     const bool told = ConnectL1StoreEviction(client_.get(), l1_manager_);
@@ -1425,20 +1528,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         has_master ? "placed by the master" : "this node's DRAM");
   }
 
-  bool BackendIsDistributed() const {
-    return client_ && client_->GetDeploymentMode() == UMBPDeploymentMode::Distributed;
-  }
-
-  DataPathLocking ReadLocking() const {
-    return shared_reads_ ? DataPathLocking::kShared : DataPathLocking::kExclusive;
-  }
-  DataPathLocking WriteLocking() const {
+  DataPathLocking DataLocking() const {
     return concurrent_backend_ ? DataPathLocking::kShared : DataPathLocking::kExclusive;
   }
   // A lookup dereferences no registered memory, so it needs the lifetime
   // barrier no more than the backend needs the serialization.
   DataPathLocking LookupLocking() const {
-    return concurrent_backend_ ? DataPathLocking::kNone : ReadLocking();
+    return concurrent_backend_ ? DataPathLocking::kNone : DataPathLocking::kExclusive;
   }
 
   std::string BackendPeerAddress() const {
@@ -1449,7 +1545,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   }
 
   bool EnsureExternalIdentity(const ::umbp::RegisterMemoryRequest& request) {
-    if (!BackendIsDistributed()) return true;
     if (request.worker_node_id().empty()) return true;
     if (!backend_config_.distributed.has_value()) return false;
 
@@ -1764,11 +1859,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   void RegisterGpuIpc(const ::umbp::RegisterMemoryRequest& request,
                       ::umbp::BoolResponse* response) {
-    const UMBPDeploymentMode mode = client_->GetDeploymentMode();
-    if (mode != UMBPDeploymentMode::Distributed) {
-      SetBool(response, false, "GPU IPC registration requires a Distributed backend");
-      return;
-    }
     if (BackendMedium(backend_config_) == UMBPMedium::SSD) {
       SetBool(response, false,
               "GPU IPC registration is not supported on an SSD medium "
@@ -1834,23 +1924,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     entry.device_id = request.device_id();
     entry.alloc_base = request.alloc_base();
     entry.client_id = request.client_id();
-    // Both modes declare the imported mapping to the inner backend; only Local
-    // pins it. Ranged distributed I/O stages remote objects through a registered
-    // host arena, so an RDMA MR over this mapping buys nothing, and the dmabuf
-    // fallback is unsafe for IPC-imported ROCm mappings.
-    //
-    // Declaring it is not optional in either mode. Leaving it out is correct --
-    // an unregistered device pointer is classified rather than assumed host, so
-    // HbmCopyEngine still claims the pair -- but a range that misses the region
-    // table is described by its own address instead of its region base, so it
-    // becomes its own transfer plan instead of sharing one. Measured on
-    // DSv4-Pro/TP8 at 256K, that is plan = 23.2% of a ranged call against 1.4%
-    // once declared.
+    // Register the region so ranges share one transfer plan. Remote I/O uses
+    // a host staging arena, and the dmabuf fallback for pinning is unsafe for
+    // IPC-imported ROCm mappings.
     if (!RegisterBackendMemory(entry.base, static_cast<size_t>(entry.size),
                                mori::io::MemoryLocationType::GPU, entry.device_id,
-                               mode == UMBPDeploymentMode::Local
-                                   ? MemoryRegistration::kPinned
-                                   : MemoryRegistration::kLocalCopyOnly)) {
+                               MemoryRegistration::kLocalCopyOnly)) {
       ReleaseIpcMapping(key);
       SetBool(response, false, "inner backend RegisterMemory failed");
       return;
@@ -2136,7 +2215,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   UMBPConfig backend_config_;
   std::unique_ptr<IUMBPClient> client_;
   std::unique_ptr<MemoryImporter> memory_importer_;
-  const bool shared_reads_;
   // A distributed backend on a non-SSD medium synchronizes concurrent puts,
   // gets and lookups itself -- it is driven that way by an embedded client's
   // threads -- so client_mu_ only has to be the lifetime barrier for it.
@@ -2147,20 +2225,21 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // until the server is destroyed.
   std::shared_ptr<l1::PoolManager> l1_manager_;
   std::unique_ptr<grpc::Service> l1_service_;
+  std::unique_ptr<grpc::Service> l1_peer_service_;
   std::unique_ptr<grpc::Server> server_;
+  std::unique_ptr<grpc::Server> l1_peer_server_;
+  bool l1_fabric_ = false;
+  bool retain_resources_ = false;
   std::atomic<bool> shutdown_{false};
 
   // Data operations acquire client_mu_ before memory_mu_ and keep the client
   // lock through the backend call, making it the lifetime barrier for resolved
   // host/GPU mappings. Lifecycle paths never hold the two locks at once.
-  // Registration changes take it exclusively; how data operations take it is
-  // ReadLocking()/WriteLocking()/LookupLocking().
+  // Registration changes take it exclusively. See DataLocking() and LookupLocking().
   std::shared_mutex client_mu_;
   mutable std::shared_mutex memory_mu_;
   std::mutex ipc_mu_;
-  // A worker registers N non-contiguous host regions (e.g. DeepSeek-V4's KV
-  // side pools), so each client_id maps to a list of regions, resolved by
-  // worker_base at data-op time.
+  // Each client can register multiple host or GPU regions keyed by the worker base address.
   std::map<std::string, std::vector<RegisteredMemory>> memory_;
   std::map<IpcKey, IpcMapping> ipc_maps_;
   std::mutex external_identity_lifecycle_mu_;
@@ -2190,10 +2269,7 @@ int ResolveMetricsPortFromEnv(bool* ok, std::string* error) {
   try {
     std::size_t consumed = 0;
     const long port = std::stol(value, &consumed);
-    // std::stol stops at the first character it cannot use and reports success
-    // for what it did read, so "9O92" (letter O) would resolve to port 9 and
-    // bind -- or fail to bind -- somewhere nobody is looking. Anything left
-    // over means the operator wrote something other than a port number.
+    // std::stol accepts numeric prefixes, so reject any trailing characters.
     if (consumed != value.size()) {
       if (ok != nullptr) *ok = false;
       if (error != nullptr) {
@@ -2221,10 +2297,7 @@ int ResolveMetricsPortFromEnv(bool* ok, std::string* error) {
 
 StandaloneServer::StandaloneServer(UMBPConfig config, std::string address)
     : config_(NormalizeBackendConfig(std::move(config))), address_(std::move(address)) {
-  // Metrics are only this process's job when it has no master.  With one, the
-  // PoolClient below ships every series to that master, which already owns a
-  // MetricsServer and merges them there — binding a second endpoint here would
-  // publish the same numbers twice to anything scraping both.
+  // When a master publishes these metrics, a second local endpoint would double-count them.
   const bool has_master =
       config_.distributed.has_value() && !config_.distributed->master_config.master_address.empty();
 
@@ -2232,9 +2305,6 @@ StandaloneServer::StandaloneServer(UMBPConfig config, std::string address)
   std::string port_error;
   const int metrics_port = ResolveMetricsPortFromEnv(&port_ok, &port_error);
   if (!port_ok) {
-    // Refuse to quietly fall back to the default: an operator who set the
-    // variable wants a specific answer, and guessing one hides the typo until
-    // someone notices a blank dashboard.
     MORI_UMBP_ERROR("[StandaloneServer] {}", port_error);
     throw std::runtime_error(port_error);
   }
@@ -2248,10 +2318,7 @@ StandaloneServer::StandaloneServer(UMBPConfig config, std::string address)
     MORI_UMBP_INFO(
         "[StandaloneServer] metrics endpoint disabled by UMBP_STANDALONE_METRICS_PORT=0");
   } else if (!config_.distributed.has_value()) {
-    // Unreachable via NormalizeBackendConfig, which synthesizes a deployment
-    // for exactly this case.  Handled rather than asserted because the
-    // alternative is dereferencing an empty optional to store the sink pointer,
-    // and a missing endpoint is a better failure than that.
+    // NormalizeBackendConfig normally supplies a deployment even for a masterless server.
     MORI_UMBP_WARN(
         "[StandaloneServer] metrics endpoint not started: no distributed deployment was resolved, "
         "so there is no client to publish through");
@@ -2259,16 +2326,11 @@ StandaloneServer::StandaloneServer(UMBPConfig config, std::string address)
     const std::string node_id = config_.distributed->master_config.node_id;
     try {
       metric_sink_ = std::make_unique<PrometheusMetricSink>(metrics_port, node_id);
-      // Borrowed by the PoolClient that Impl builds below.  metric_sink_ is
-      // declared before impl_ in the header, so it outlives it.
       config_.distributed->metric_sink = metric_sink_.get();
       MORI_UMBP_INFO("[StandaloneServer] metrics endpoint on http://0.0.0.0:{}/metrics (node='{}')",
                      metric_sink_->port(), node_id);
     } catch (const std::exception& exc) {
-      // A busy port must not take the data plane down with it: a server that
-      // stores KV but cannot be scraped is strictly better than one that does
-      // not start.  It is an ERROR because the operator asked for metrics and
-      // is not getting them.
+      // A metrics bind failure must leave the data plane available.
       MORI_UMBP_ERROR(
           "[StandaloneServer] metrics endpoint failed to bind port {} ({}); continuing without "
           "metrics",
@@ -2280,7 +2342,15 @@ StandaloneServer::StandaloneServer(UMBPConfig config, std::string address)
   impl_ = std::make_unique<Impl>(config_, address_);
 }
 
-StandaloneServer::~StandaloneServer() { Shutdown(); }
+StandaloneServer::~StandaloneServer() {
+  Shutdown();
+  if (impl_ && impl_->RetainsResources()) {
+    // L1Store borrows Impl and the backend borrows the metrics sink. Preserve
+    // the complete owner graph while a remote device may still touch memory.
+    (void)impl_.release();
+    (void)metric_sink_.release();
+  }
+}
 
 bool StandaloneServer::Start() { return impl_->Start(); }
 

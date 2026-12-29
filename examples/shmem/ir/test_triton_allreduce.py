@@ -205,6 +205,43 @@ def bench(label, fn, warmup=20, iters=200):
 # ===================================================================
 # 5. Test
 # ===================================================================
+def run_kernel_a(
+    symm_buf, result_a, expected, mype, npes, N, M, K, MAX_PES, extern_libs
+):
+    print(f"[PE {mype}] --- Kernel A: device-side shmem_ptr_p2p ---")
+    grid_a = (triton.cdiv(N, 1024),)
+    allreduce_p2p_kernel[grid_a](
+        symm_buf, result_a, npes, N, MAX_PES=MAX_PES, extern_libs=extern_libs
+    )
+    torch.cuda.synchronize()
+
+    best_a = allreduce_p2p_kernel.best_config
+    grid_a = (triton.cdiv(N, best_a.kwargs["BLOCK_SIZE"]),)
+    allreduce_p2p_kernel[grid_a](
+        symm_buf, result_a, npes, N, MAX_PES=MAX_PES, extern_libs=extern_libs
+    )
+    torch.cuda.synchronize()
+
+    err_a = (result_a.float() - expected.float()).abs().max().item()
+    print(f"[PE {mype}] A max_err={err_a:.6f}")
+    torch.testing.assert_close(
+        result_a.view(M, K), expected.view(M, K), atol=1e-1, rtol=1e-1
+    )
+    print(
+        f"[PE {mype}] A PASS (BLOCK_SIZE={best_a.kwargs['BLOCK_SIZE']}, warps={best_a.num_warps})"
+    )
+
+    us_a = bench(
+        "A",
+        lambda: allreduce_p2p_kernel[grid_a](
+            symm_buf, result_a, npes, N, MAX_PES=MAX_PES, extern_libs=extern_libs
+        ),
+    )
+    bw_a = N * 2 * npes / (us_a * 1e-6) / 1e9
+    print(f"[PE {mype}] A: {us_a:.1f} us, {bw_a:.1f} GB/s")
+    return us_a, bw_a
+
+
 def test_allreduce(mype, npes, extern_libs):
     import mori.shmem as ms
     from mori.shmem import mori_shmem_create_tensor
@@ -240,40 +277,7 @@ def test_allreduce(mype, npes, extern_libs):
 
     ms.shmem_barrier_all()
 
-    # -- Kernel A --
-    print(f"[PE {mype}] --- Kernel A: device-side shmem_ptr_p2p ---")
-    grid_a = (triton.cdiv(N, 1024),)
-    allreduce_p2p_kernel[grid_a](
-        symm_buf, result_a, npes, N, MAX_PES=MAX_PES, extern_libs=extern_libs
-    )
-    torch.cuda.synchronize()
-
-    best_a = allreduce_p2p_kernel.best_config
-    grid_a = (triton.cdiv(N, best_a.kwargs["BLOCK_SIZE"]),)
-    allreduce_p2p_kernel[grid_a](
-        symm_buf, result_a, npes, N, MAX_PES=MAX_PES, extern_libs=extern_libs
-    )
-    torch.cuda.synchronize()
-
-    err_a = (result_a.float() - expected.float()).abs().max().item()
-    print(f"[PE {mype}] A max_err={err_a:.6f}")
-    torch.testing.assert_close(
-        result_a.view(M, K), expected.view(M, K), atol=1e-1, rtol=1e-1
-    )
-    print(
-        f"[PE {mype}] A PASS (BLOCK_SIZE={best_a.kwargs['BLOCK_SIZE']}, warps={best_a.num_warps})"
-    )
-
-    us_a = bench(
-        "A",
-        lambda: allreduce_p2p_kernel[grid_a](
-            symm_buf, result_a, npes, N, MAX_PES=MAX_PES, extern_libs=extern_libs
-        ),
-    )
-    bw_a = N * 2 * npes / (us_a * 1e-6) / 1e9
-    print(f"[PE {mype}] A: {us_a:.1f} us, {bw_a:.1f} GB/s")
-
-    # -- Kernel B --
+    # A peer reached over RDMA (another node, or MORI_DISABLE_P2P) has no P2P pointer.
     is_rdma = False
     for pe in range(npes):
         if pe != mype:
@@ -281,6 +285,17 @@ def test_allreduce(mype, npes, extern_libs):
                 is_rdma = True
                 break
 
+    # -- Kernel A --
+    if not is_rdma:
+        us_a, bw_a = run_kernel_a(
+            symm_buf, result_a, expected, mype, npes, N, M, K, MAX_PES, extern_libs
+        )
+    else:
+        print(
+            f"[PE {mype}] --- Kernel A skipped: it needs a P2P pointer to every peer ---"
+        )
+
+    # -- Kernel B --
     CPP = 1 if is_rdma else 8
     NW = 16
     transport_name = "RDMA/IBGDA" if is_rdma else "P2P"
@@ -356,7 +371,8 @@ def test_allreduce(mype, npes, extern_libs):
 
     if mype == 0:
         print(f"\n[PE 0] Summary ({npes} PEs, {M}x{K} bf16 = {nbytes//1024} KB):")
-        print(f"  Kernel A (shmem_ptr_p2p):      {us_a:.1f} us, {bw_a:.1f} GB/s")
+        if not is_rdma:
+            print(f"  Kernel A (shmem_ptr_p2p):      {us_a:.1f} us, {bw_a:.1f} GB/s")
         print(f"  Kernel B (put+signal, 1 kern): {us_b:.1f} us")
 
 

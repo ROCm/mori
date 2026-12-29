@@ -20,18 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Tests for MasterClient::FlushHeartbeat():
-//
-//  1. FlushHeartbeat() wakes the sleeping heartbeat thread and fires a
-//     heartbeat immediately, well before the configured interval elapses.
-//
-//  2. FlushHeartbeat() called before StartHeartbeat() is a safe no-op —
-//     no crash, no heartbeat sent.
-//
-//  3. FlushHeartbeat() called while a heartbeat RPC is in-flight sets
-//     flush_requested_, so the next loop iteration fires immediately once
-//     the in-flight RPC completes (rather than sleeping the full interval).
-
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/server_builder.h>
 #include <gtest/gtest.h>
@@ -150,12 +138,6 @@ class RecordingMasterService final : public ::umbp::UMBPMaster::Service {
   bool released_ = false;
 };
 
-// Upstream drove this through a bespoke OwnedLocationSource holding a vector of
-// events. That type is gone — MediumBackend absorbed it — so the backlog is
-// built the way a real one arises: commit `count` keys into a backend and let
-// its outbox fill. MockBackend is a full MediumBackend, so this exercises the
-// same DrainAllBackends path production uses.
-//
 // The registry must be attached to the client only AFTER the commits, because
 // SetBackendRegistry installs the auto-flush hook: with it installed, the
 // commits themselves would flush and the backlog would never accumulate.
@@ -231,12 +213,6 @@ class FlushHeartbeatTest : public ::testing::Test {
   std::unique_ptr<grpc::Server> server_;
 };
 
-// --------------------------------------------------------------------------
-// Test 1: FlushHeartbeat wakes the sleeping heartbeat thread immediately.
-//
-// With a 10-second interval the first heartbeat would not arrive for ~10s.
-// FlushHeartbeat() must deliver it within 500 ms.
-// --------------------------------------------------------------------------
 TEST_F(FlushHeartbeatTest, WakesHeartbeatThreadImmediately) {
   constexpr int kLongIntervalMs = 10'000;
   constexpr int kFlushDeadlineMs = 500;
@@ -260,9 +236,6 @@ TEST_F(FlushHeartbeatTest, WakesHeartbeatThreadImmediately) {
       << "Heartbeat arrived after " << elapsed_ms << " ms (budget " << kFlushDeadlineMs << " ms)";
 }
 
-// --------------------------------------------------------------------------
-// Test 2: FlushHeartbeat() before StartHeartbeat() is a safe no-op.
-// --------------------------------------------------------------------------
 TEST_F(FlushHeartbeatTest, NoOpBeforeStart) {
   ASSERT_NO_FATAL_FAILURE(BuildServer(5000));
 
@@ -286,13 +259,7 @@ TEST_F(FlushHeartbeatTest, NoOpBeforeStart) {
   EXPECT_EQ(service_->Count(), 0) << "No heartbeat should have been sent";
 }
 
-// --------------------------------------------------------------------------
-// Test 3: FlushHeartbeat() called while a heartbeat RPC is in-flight.
-//
-// flush_requested_ persists past the in-flight send; the next wait_for
-// iteration sees it as true and fires immediately — gap from RPC release
-// to second heartbeat must be well under the 10-second interval.
-// --------------------------------------------------------------------------
+// A flush requested during an RPC must survive until the heartbeat loop checks again.
 TEST_F(FlushHeartbeatTest, FlushWhileRPCInFlightFiresNextTickImmediately) {
   constexpr int kLongIntervalMs = 10'000;
   constexpr int kDeadlineMs = 1000;

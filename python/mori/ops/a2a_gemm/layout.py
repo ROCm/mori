@@ -39,7 +39,17 @@ the same per-source layout::
 
 ``send[d]`` is the row block bound for rank ``d`` -- a contiguous slab, which is
 why the head shard can go out as one put per destination and band. ``recv[s]``
-is what source ``s`` sent here. The GEMM reads A one K segment at a time from
+is what source ``s`` sent here.
+
+A band is ``ceil(m_tiles / chunks)`` row tiles, so ``chunks`` need not divide
+the row tiles (MiniMax-H3's 3968 tokens per rank are 31 tiles of 128, a prime,
+and 15.5 of 256, whose partial last tile reads the same padding past its rows):
+the last band is short, but its put moves a whole band's bytes like the others
+-- the copy-engine poster takes one size for every band. The rows it reads past
+``send[d]`` are the next slab's (or, past the last, the window beyond ``send``),
+and where they land is the tail of a ``recv`` slot sized for ``chunks`` whole
+bands (``recv_slot_bytes``), which no GEMM tile reads. ``recv`` slots are
+``slab_bytes`` apart when the bands are even. The GEMM reads A one K segment at a time from
 whichever of the two holds it: ``send[rank]`` for this rank's own columns, which
 never travel, and ``recv[s]`` for every other source. The A scale is one fp32
 per token over *all* K, so it is computed from the gathered row maxima before
@@ -68,8 +78,13 @@ MAX_WORLD = 8
 MAX_CHUNKS = 16
 ALIGN = 128
 FP8_BYTES = 1
-#: The GEMM's K step; a source's K segment is a whole number of them.
+BF16_BYTES = 2
+#: The GEMM's K step; a source's K segment is a whole number of them. The fp8
+#: GEMM's; the bf16 one (kernels_bf16.py) steps by 64 elements, also 128 bytes.
 BLOCK_K = 128
+BLOCK_K_BF16 = 64
+#: The M granule: block_m is whole granules, and so is m_local.
+GRANULE_M = 128
 
 
 def _align(value: int, alignment: int = ALIGN) -> int:
@@ -85,6 +100,14 @@ class A2aGemmConfig:
     chunks: int = 1
     #: Diagnostic: reserve a stamp region after ``recv`` (see ``stamp_slots``).
     timeline: bool = False
+    #: Bytes per element of A: 1 for the fp8 GEMM (kernels.py), 2 for the bf16
+    #: one (kernels_bf16.py). Every payload size and offset is in bytes.
+    elem_bytes: int = FP8_BYTES
+
+    @property
+    def block_k(self) -> int:
+        """The GEMM's K step in elements: 128 fp8 or 64 bf16, 128 bytes either way."""
+        return BLOCK_K if self.elem_bytes == FP8_BYTES else BLOCK_K_BF16
 
     @property
     def k_shard(self) -> int:
@@ -93,15 +116,30 @@ class A2aGemmConfig:
 
     @property
     def k_steps_per_shard(self) -> int:
-        return self.k_shard // BLOCK_K
+        return self.k_shard // self.block_k
 
     @property
     def m_tiles(self) -> int:
-        return self.m_local // self.block_m
+        """Row tiles; the last is partial when ``block_m`` does not divide
+        ``m_local`` (``partial_m``)."""
+        return -(-self.m_local // self.block_m)
+
+    @property
+    def partial_m(self) -> bool:
+        """The last row tile runs past ``m_local``, as 3968 tokens do at
+        ``block_m=256`` (the bf16 GEMM only, kernels_bf16.py): its rows past
+        ``m_local`` read a band's padding (or, from ``send``, the next slab) and
+        are not stored."""
+        return self.m_local % self.block_m != 0
 
     @property
     def m_tiles_per_chunk(self) -> int:
-        return self.m_tiles // self.chunks
+        """Row tiles per band; the last band has what is left."""
+        return -(-self.m_tiles // self.chunks)
+
+    @property
+    def chunk_rows(self) -> int:
+        return self.m_tiles_per_chunk * self.block_m
 
     # --- control ---
 
@@ -135,12 +173,18 @@ class A2aGemmConfig:
 
     @property
     def slab_bytes(self) -> int:
-        """One (source, destination) block: ``[m_local, k_shard]`` fp8."""
-        return self.m_local * self.k_shard * FP8_BYTES
+        """One (source, destination) block: ``[m_local, k_shard]`` of A's dtype."""
+        return self.m_local * self.k_shard * self.elem_bytes
 
     @property
     def chunk_bytes(self) -> int:
-        return self.slab_bytes // self.chunks
+        """One band's put, the short last band's included."""
+        return self.chunk_rows * self.k_shard * self.elem_bytes
+
+    @property
+    def recv_slot_bytes(self) -> int:
+        """A ``recv`` slot: ``chunks`` whole bands, ``slab_bytes`` when they are even."""
+        return self.chunks * self.chunk_bytes
 
     @property
     def send_off(self) -> int:
@@ -156,11 +200,11 @@ class A2aGemmConfig:
         return _align(self.send_off + self.world_size * self.slab_bytes, 4096)
 
     def recv_slot_off(self, src: int) -> int:
-        return self.recv_off + src * self.slab_bytes
+        return self.recv_off + src * self.recv_slot_bytes
 
     @property
     def recv_end(self) -> int:
-        return self.recv_off + self.world_size * self.slab_bytes
+        return self.recv_off + self.world_size * self.recv_slot_bytes
 
     # --- diagnostic timeline: u64 s_memrealtime stamps ---
     #: [0] block 0 start, [1] its puts issued, [2] its quiet done,
@@ -203,26 +247,37 @@ class A2aGemmConfig:
             raise ValueError(
                 f"world_size must be in [2, {MAX_WORLD}], got {self.world_size}"
             )
-        if self.block_m < 128 or self.block_m % 128:
+        if self.block_m < GRANULE_M or self.block_m % GRANULE_M:
             raise ValueError(
-                f"block_m={self.block_m} must be a positive multiple of 128"
+                f"block_m={self.block_m} must be a positive multiple of {GRANULE_M}"
             )
         if not 1 <= self.chunks <= MAX_CHUNKS:
             raise ValueError(f"chunks must be in [1, {MAX_CHUNKS}], got {self.chunks}")
-        if self.m_local < 1 or self.m_local % (self.block_m * self.chunks):
+        if self.m_local < 1 or self.m_local % GRANULE_M:
             raise ValueError(
                 f"m_local={self.m_local} must be a positive multiple of "
-                f"block_m*chunks={self.block_m * self.chunks}: a chunk is a whole "
-                f"number of row tiles, and a tile waits on exactly one chunk"
+                f"{GRANULE_M}: a band is whole row tiles, and only the last tile "
+                f"may be partial"
             )
-        if self.k % (self.world_size * BLOCK_K):
+        if (self.chunks - 1) * self.m_tiles_per_chunk >= self.m_tiles:
             raise ValueError(
-                f"K={self.k} must be a multiple of world_size*{BLOCK_K}="
-                f"{self.world_size * BLOCK_K}: a source's K segment is a whole "
+                f"chunks={self.chunks} over {self.m_tiles} row tiles leaves a band "
+                f"empty (bands of {self.m_tiles_per_chunk} tiles): use fewer"
+            )
+        if self.elem_bytes not in (FP8_BYTES, BF16_BYTES):
+            raise ValueError(
+                f"elem_bytes must be {FP8_BYTES} (fp8) or {BF16_BYTES} (bf16), got "
+                f"{self.elem_bytes}"
+            )
+        bk = self.block_k
+        if self.k % (self.world_size * bk):
+            raise ValueError(
+                f"K={self.k} must be a multiple of world_size*{bk}="
+                f"{self.world_size * bk}: a source's K segment is a whole "
                 f"number of K steps"
             )
-        if self.k < 2 * BLOCK_K:
-            raise ValueError(f"K={self.k} must be at least {2 * BLOCK_K}")
+        if self.k < 2 * bk:
+            raise ValueError(f"K={self.k} must be at least {2 * bk}")
         if self.operand_bytes >= 1 << 31:
             raise ValueError(
                 f"send+recv span {self.operand_bytes} bytes; the A buffer "
@@ -230,4 +285,12 @@ class A2aGemmConfig:
             )
 
 
-__all__ = ["A2aGemmConfig", "BLOCK_K", "MAX_CHUNKS", "MAX_WORLD"]
+__all__ = [
+    "A2aGemmConfig",
+    "BF16_BYTES",
+    "BLOCK_K",
+    "BLOCK_K_BF16",
+    "FP8_BYTES",
+    "MAX_CHUNKS",
+    "MAX_WORLD",
+]

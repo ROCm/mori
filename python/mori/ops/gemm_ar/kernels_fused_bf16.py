@@ -37,11 +37,12 @@ Two halves, each reused rather than rewritten:
   ordering edges it needs are carried over verbatim from the kernel those
   blocks were validated in.
 * **The tile order and the epilogue tail** are ``kernels_fused.py``'s: the
-  destination-rotated chunk-major walk, one monotonic counter per
-  ``(dest, chunk)``, the ``acq_rel`` atomic as the release, and the elected
-  block's locked ``sdma.put`` from this rank's input region into the peer's
-  recv slot. Nothing there depends on the GEMM's precision -- C is BF16 either
-  way -- so the reduce and gather phases (``build_sdma_phases``) are unchanged.
+  destination-rotated chunk-major walk, one counter per ``(dest, chunk)`` that
+  the completing tile puts back to zero, the ``acq_rel`` atomic as the release,
+  and the elected block's locked ``sdma.put`` from this rank's input region
+  into the peer's recv slot. Nothing there depends on the GEMM's precision --
+  C is BF16 either way -- so the reduce and gather phases
+  (``build_sdma_phases``) are unchanged.
 
 Only the default fused-SDMA shape is supported: no ``chunk_bands``, no
 ``relaxed_rows``, no FP8 scatter, no LSA transport. Those are fp8-path
@@ -60,12 +61,11 @@ too, and a fix to the tail in ``kernels_fused.py``.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr, rocdl
-from flydsl.expr import gpu as fgpu
 from flydsl.expr.typing import Int64
 
-import mori.cco.device.flydsl as cco
+from mori.cco.device.flydsl import _bindings as raw_cco
+from mori.cco.device.fusion import COUNTER_ORDERS, Segment
 
-from ._compat import atomic_add_u32, atomic_store_u32, signal_ptr
 from ._gemm_a8w8_8wave import (
     G2SLoader,
     _xcd_swizzle_any,
@@ -83,7 +83,7 @@ from ._gemm_a16w16_8wave import (
     make_bf16_buffer_tensor,
     tile_constants,
 )
-from .kernels_fused import _acquire_peer_lock, _SwappedMfma
+from .kernels_fused import _SwappedMfma
 
 
 def compile_fused_gemm_scatter_bf16(
@@ -114,6 +114,10 @@ def compile_fused_gemm_scatter_bf16(
     ``fuse=False`` is the identical kernel minus the epilogue tail, which is
     the split baseline and the GEMM-only control: validate it before trusting a
     fused number, since a GEMM bug and a transport bug otherwise look the same.
+
+    The fused path's tile walk and epilogue tail are the cco device bitcode's
+    (``cco_fusion_gemm_ar_tile_m`` / ``_tile_n`` / ``_tile_done``): the same
+    protocol, written once for every kernel language. This file keeps the GEMM.
     """
     if wait_policy not in ("tuned", "safe", "conservative"):
         raise ValueError(
@@ -142,6 +146,11 @@ def compile_fused_gemm_scatter_bf16(
     if n_stripe < N // BLOCK_N and not rotated:
         raise ValueError("a striped tile order needs rotated=True")
     slice_rows = M // ws
+    # The fused path's protocol is the cco device bitcode's: the tile walk for
+    # the rotated, unstriped order (the tail is keyed by the tile, so a striped
+    # or unrotated walk is this file's own) and the epilogue tail, with the
+    # counter's ordering as an argument.
+    hook_walk = fuse and rotated and n_stripe == N // BLOCK_N
     if rotated and slice_rows % BLOCK_M:
         raise ValueError(
             f"each peer's row slice ({slice_rows}) must be a whole number of "
@@ -168,12 +177,24 @@ def compile_fused_gemm_scatter_bf16(
             f"BLOCK_M={BLOCK_M} row-bands in each peer's slice"
         )
     m_tiles_per_chunk = max(1, m_tiles_per_peer // chunks) if fuse else 1
-    tiles_per_chunk = m_tiles_per_chunk * n_blocks_const
     chunk_bytes = m_tiles_per_chunk * BLOCK_M * N * 2
     counter_off, lock_off = cfg.counter_off, cfg.lock_off
     in_off = cfg.input_off
     my_recv_slot = cfg.recv_slot_off(rank) if cfg.recv_slots else 0
     slice_bytes = cfg.scatter_slice_bytes
+    # The hook's payload, one segment: the chunk's C rows, from this rank's input
+    # region (the destination's slice) into the destination's recv slot.
+    hook_seg0 = (
+        Segment(
+            src=in_off,
+            src_peer=slice_bytes,
+            dst=my_recv_slot,
+            chunk=chunk_bytes,
+            width=chunk_bytes,
+        )
+        if fuse
+        else None
+    )
 
     # The bf16 mainloop's waits (_gemm_a16w16_8wave's users carry the derivation).
     def _wb(tuned):
@@ -216,7 +237,6 @@ def compile_fused_gemm_scatter_bf16(
         win: Int64,
     ):
         n_blocks = ceildiv(c_n, BLOCK_N)
-        w_pre = cco.CachedWindow(win)
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         a_cur0 = lds.A_lds_cur_0
@@ -233,8 +253,23 @@ def compile_fused_gemm_scatter_bf16(
         wave_m = wave_id // 4
         wave_n = wave_id % 4
 
-        # ---- tile order: kernels_fused.py's ----
-        if const_expr(rotated):
+        # ---- tile order: kernels_fused.py's, or the bitcode hook's ----
+        if const_expr(hook_walk):
+            block_m = fx.Int32(
+                raw_cco.cco_fusion_gemm_ar_tile_m(
+                    linear=fx.block_idx.x,
+                    n_blocks=n_blocks_const,
+                    ws=ws,
+                    rank=rank,
+                    m_tiles_per_peer=m_tiles_per_peer,
+                )
+            )
+            block_n = fx.Int32(
+                raw_cco.cco_fusion_gemm_ar_tile_n(
+                    linear=fx.block_idx.x, n_blocks=n_blocks_const
+                )
+            )
+        elif const_expr(rotated):
             # Destination-rotated, chunk-major: walk (chunk, dest, n) so every
             # link starts streaming in the first 1/(chunks*world) of the GEMM.
             if const_expr(n_stripe >= n_blocks_const):
@@ -396,50 +431,27 @@ def compile_fused_gemm_scatter_bf16(
         store_c.store(c10_frag, base_row + LDS_BLOCK_M, base_col + 0)
         store_c.store(c11_frag, base_row + LDS_BLOCK_M, base_col + LDS_BLOCK_N)
 
-        # ---- epilogue tail: kernels_fused.py's, BF16 scatter only ----
+        # ---- epilogue tail: the bitcode hook (block-cooperative: every thread
+        # calls it after its C stores); no pipe, no compact layout ----
         if const_expr(fuse):
-            # Retire every lane's stores and agree block-wide; the acq_rel
-            # counter atomic below is the release (no fence: measured there).
-            wait_barrier(0)
-            ctr_base = fx.Int64(w_pre.lsa_ptr(rank, counter_off))
-            lock_base = fx.Int64(w_pre.lsa_ptr(rank, lock_off))
-            sdma = cco.DevComm(dev_comm).sdma()
-            if fx.thread_idx.x == 0:
-                dest = block_m // fx.Int32(m_tiles_per_peer)
-                chunk = (block_m % fx.Int32(m_tiles_per_peer)) // fx.Int32(
-                    m_tiles_per_chunk
-                )
-                slot = dest * fx.Int32(chunks) + chunk
-                ctr = signal_ptr(ctr_base + fx.Int64(slot) * fx.Int64(4))
-                seq = fx.Int32(
-                    atomic_add_u32(ctr, 1, ordering=atomic_order)
-                ) + fx.Int32(1)
-                # Counters are never reset: "last tile of this chunk, this
-                # epoch" is a modulo test, which keeps graph replay correct.
-                if seq % fx.Int32(tiles_per_chunk) == fx.Int32(0):
-                    if const_expr(emit_put) and dest != fx.Int32(rank):
-                        off = fx.Int64(chunk) * fx.Int64(chunk_bytes)
-                        lock = signal_ptr(lock_base + fx.Int64(dest) * fx.Int64(4))
-                        if const_expr(chunks > 1):
-                            _acquire_peer_lock(lock)
-                        sdma.put(
-                            dest,
-                            win,
-                            fx.Int64(my_recv_slot) + off,
-                            win,
-                            fx.Int64(in_off)
-                            + fx.Int64(dest) * fx.Int64(slice_bytes)
-                            + off,
-                            fx.Int64(chunk_bytes),
-                            dest % fx.Int32(sdma_queues),
-                            coop=cco.CoopScope.THREAD,
-                            signal=False,
-                        )
-                        if const_expr(chunks > 1):
-                            atomic_store_u32(lock, 0)
-            # gcnasm closes its ChunkFused epilogue with a barrier here; removing
-            # it deadlocked there.
-            fgpu.barrier()
+            raw_cco.cco_fusion_gemm_ar_tile_done(
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                rank=rank,
+                m=M,
+                slice_rows=slice_rows,
+                block_rows=BLOCK_M,
+                n_blocks=n_blocks_const,
+                m_tiles_per_chunk=m_tiles_per_chunk,
+                chunks=chunks,
+                counter_off=counter_off,
+                lock_off=lock_off,
+                queues=sdma_queues,
+                emit_put=1 if emit_put else 0,
+                ctr_order=COUNTER_ORDERS[atomic_order],
+                seg0=hook_seg0,
+            )
 
     @flyc.jit
     def launch(

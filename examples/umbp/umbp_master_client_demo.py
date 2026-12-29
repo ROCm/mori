@@ -43,10 +43,6 @@ import sys
 import time
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Locate the master binary
-# ---------------------------------------------------------------------------
-
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_BIN = _REPO_ROOT / "build/src/umbp/umbp_master"
 
@@ -70,10 +66,6 @@ if not MASTER_BIN.is_file():
         "Build it with:  mkdir -p build && cd build && cmake .. -DBUILD_UMBP=ON && make -j umbp_master\n"
         "Or pass the path directly:  python examples/umbp/umbp_master_client_demo.py /path/to/umbp_master"
     )
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 
 def _free_port() -> int:
@@ -127,7 +119,7 @@ def master_server():
 
 
 @contextlib.contextmanager
-def registered_client(master_address: str, node_id: str, tier_caps: dict):
+def registered_client(master_address: str, node_id: str):
     """Yield a distributed UMBPClient that is registered and auto-unregisters on exit."""
     from mori.cpp import UMBPClient, UMBPConfig, UMBPDistributedConfig
 
@@ -149,11 +141,6 @@ def registered_client(master_address: str, node_id: str, tier_caps: dict):
         print(f"[client] {node_id!r} unregistered")
 
 
-# ---------------------------------------------------------------------------
-# Demo
-# ---------------------------------------------------------------------------
-
-
 def bind_external(client, hashes, tier) -> None:
     assert client.report_external_kv_blocks(hashes, tier)
 
@@ -165,17 +152,10 @@ def unbind_external(client, hashes, tier) -> None:
 def run_demo(master_address: str) -> None:
     from mori.cpp import UMBPMasterClient, UMBPTierType
 
-    _1GB = 1 * 1024 * 1024 * 1024
-    DRAM_CAPS = {UMBPTierType.DRAM: (_1GB, _1GB)}
-    HBM_CAPS = {UMBPTierType.HBM: (_1GB, _1GB)}
-
-    # ------------------------------------------------------------------
-    # Scenario 1 – single node: report then match
-    # ------------------------------------------------------------------
     print("\n--- Scenario 1: report and match (single node) ---")
     hashes_a = [f"block-{i:04d}" for i in range(5)]
 
-    with registered_client(master_address, "node-a", DRAM_CAPS) as ca:
+    with registered_client(master_address, "node-a") as ca:
         bind_external(ca, hashes_a, UMBPTierType.DRAM)
         print(f"[node-a] reported {len(hashes_a)} blocks on DRAM")
 
@@ -192,15 +172,12 @@ def run_demo(master_address: str) -> None:
         assert set(m.hashes_by_tier[UMBPTierType.DRAM]) == set(hashes_a)
         assert all_hashes == set(hashes_a)
 
-    # ------------------------------------------------------------------
-    # Scenario 2 – two nodes, same hashes, different tiers
-    # ------------------------------------------------------------------
     print("\n--- Scenario 2: multi-node, mixed tiers ---")
     shared_hashes = [f"shared-{i:04d}" for i in range(4)]
 
     with (
-        registered_client(master_address, "node-b", DRAM_CAPS) as cb,
-        registered_client(master_address, "node-c", HBM_CAPS) as cc,
+        registered_client(master_address, "node-b") as cb,
+        registered_client(master_address, "node-c") as cc,
     ):
 
         bind_external(cb, shared_hashes, UMBPTierType.DRAM)
@@ -216,15 +193,12 @@ def run_demo(master_address: str) -> None:
         assert "node-b" in found and UMBPTierType.DRAM in found["node-b"]
         assert "node-c" in found and UMBPTierType.HBM in found["node-c"]
 
-    # ------------------------------------------------------------------
-    # Scenario 3 – revoke removes blocks from the index
-    # ------------------------------------------------------------------
     print("\n--- Scenario 3: revoke ---")
     hashes_d = [f"evict-{i:04d}" for i in range(6)]
     to_revoke = hashes_d[:3]
     to_keep = hashes_d[3:]
 
-    with registered_client(master_address, "node-d", DRAM_CAPS) as cd:
+    with registered_client(master_address, "node-d") as cd:
         bind_external(cd, hashes_d, UMBPTierType.DRAM)
         unbind_external(cd, to_revoke, UMBPTierType.DRAM)
         print(f"[node-d] revoked {len(to_revoke)} blocks, kept {len(to_keep)}")
@@ -249,9 +223,6 @@ def run_demo(master_address: str) -> None:
             f"[check]  kept={len(kept_matches)} blocks visible, revoked=0 blocks visible  ✓"
         )
 
-    # ------------------------------------------------------------------
-    # Scenario 4 – query with no server match returns empty list
-    # ------------------------------------------------------------------
     print("\n--- Scenario 4: unknown hashes return empty list ---")
     ghost_client = UMBPMasterClient(master_address)
     result = ghost_client.match_external_kv(["no-such-hash-0", "no-such-hash-1"])
@@ -260,10 +231,6 @@ def run_demo(master_address: str) -> None:
 
     print("\nAll scenarios passed.")
 
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     with master_server() as addr:

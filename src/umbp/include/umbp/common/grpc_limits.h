@@ -87,7 +87,6 @@ inline void ApplyGrpcLimits(grpc::ChannelArguments* args) {
   args->SetMaxSendMessageSize(bytes);
 }
 
-// Sugar for the common case of a channel with no other arguments.
 inline grpc::ChannelArguments GrpcChannelArgs() {
   grpc::ChannelArguments args;
   ApplyGrpcLimits(&args);

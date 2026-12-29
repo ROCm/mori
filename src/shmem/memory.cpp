@@ -261,14 +261,14 @@ application::SymmMemObjPtr ShmemQueryMemObjPtr(void* localPtr) {
 int ShmemBufferRegister(void* ptr, size_t size) {
   ShmemStates* states = ShmemStatesSingleton::GetInstance();
   states->CheckStatusValid();
-  states->memoryStates->mrMgr->RegisterBuffer(ptr, size);
+  if (states->memoryStates->mrMgr) states->memoryStates->mrMgr->RegisterBuffer(ptr, size);
   return 0;
 }
 
 int ShmemBufferDeregister(void* ptr, size_t size) {
   ShmemStates* states = ShmemStatesSingleton::GetInstance();
   states->CheckStatusValid();
-  states->memoryStates->mrMgr->DeregisterBuffer(ptr);
+  if (states->memoryStates->mrMgr) states->memoryStates->mrMgr->DeregisterBuffer(ptr);
   return 0;
 }
 
@@ -313,9 +313,12 @@ uint64_t ShmemPtrP2p(const uint64_t destPtr, const int myPe, int destPe) {
   }
 
   // Validate pointer is within symmetric heap bounds
+  bool vmm = states->memoryStates->useVMMHeap;
   uintptr_t localAddrInt = static_cast<uintptr_t>(destPtr);
-  uintptr_t heapBaseAddr = reinterpret_cast<uintptr_t>(states->memoryStates->staticHeapBasePtr);
-  uintptr_t heapEndAddr = heapBaseAddr + states->memoryStates->staticHeapSize;
+  uintptr_t heapBaseAddr = reinterpret_cast<uintptr_t>(
+      vmm ? states->memoryStates->vmmHeapBaseAddr : states->memoryStates->staticHeapBasePtr);
+  uintptr_t heapEndAddr = heapBaseAddr + (vmm ? states->memoryStates->vmmHeapVirtualSize
+                                              : states->memoryStates->staticHeapSize);
 
   if (localAddrInt < heapBaseAddr || localAddrInt >= heapEndAddr) {
     MORI_SHMEM_ERROR("Pointer 0x{:x} is not in symmetric heap [0x{:x}, 0x{:x})", localAddrInt,
@@ -326,13 +329,16 @@ uint64_t ShmemPtrP2p(const uint64_t destPtr, const int myPe, int destPe) {
   // Calculate offset and get peer address
   size_t offset = localAddrInt - heapBaseAddr;
 
-  application::SymmMemObjPtr heapObj = states->memoryStates->staticHeapObj;
+  application::SymmMemObjPtr heapObj =
+      vmm ? states->memoryStates->vmmHeapObj : states->memoryStates->staticHeapObj;
   if (heapObj->Get() == nullptr) {
     MORI_SHMEM_ERROR("Failed to get heap symmetric memory object");
     return 0;
   }
 
-  uint64_t peerBaseAddr = heapObj->peerPtrs[destPe];
+  // Zero for peers without a P2P mapping of the heap
+  uint64_t peerBaseAddr = heapObj->p2pPeerPtrs[destPe];
+  if (peerBaseAddr == 0) return 0;
   uint64_t remoteAddr = peerBaseAddr + offset;
 
   MORI_SHMEM_TRACE("P2P pointer conversion: local=0x{:x} -> remote=0x{:x} (PE {} -> {})", destPtr,
