@@ -61,6 +61,7 @@ from .route_state import (
     LPLB_ALGO_OFF,
     ROUTE_LUT_SLOTS,
     ROUTE_STATE_HDR,
+    fast_eplb_resolve_id,
     fast_eplb_update_device,
 )
 from .small import peer_ptrs
@@ -104,8 +105,8 @@ MIG_F_SEQ = 13
 MIG_F_SKEW_STREAK = 14
 MIG_F_COOLDOWN_UNTIL = 15
 
-# telemetry int64[12] layout (100 MHz memrealtime ticks = 10 ns/tick):
-TEL_WORDS = 12
+# telemetry int64[13] layout (100 MHz memrealtime ticks = 10 ns/tick):
+TEL_WORDS = 13
 TEL_ELECT_CALLS = 0
 TEL_ELECT_TICKS = 1
 TEL_ELECTIONS_OK = 2
@@ -118,6 +119,7 @@ TEL_COMMIT_ACTIVE = 8
 TEL_COMMIT_WAIT_TICKS = 9
 TEL_COMMIT_COPY_TICKS = 10
 TEL_COMMIT_NOOP_TICKS = 11
+TEL_SWAPS = 12
 
 # Device-resident EPLB policy config int32[16] (hot-swappable via set_policy(), CUDA-Graph safe):
 CFG_WORDS = 16
@@ -259,7 +261,7 @@ def _build_fused_lplb_eplb_direct_kernel(
     world_size: int,
     epr: int,
     queue_id: int,
-    region_sizes: tuple[int, int, int, int],
+    region_sizes: tuple[int, ...],
     phys_cnt_stride: int,
     slot_direct: bool,
 ):
@@ -294,11 +296,12 @@ def _build_fused_lplb_eplb_direct_kernel(
     cols_per_lane = wg_size // lanes_per_rank
     red_dists = tuple(1 << b for b in range(lanes_per_rank.bit_length() - 2, -1, -1))
 
+    n_reg = len(region_sizes)
     rloads_bytes = ws * wg_size * 8
     final_rloads_off = rloads_bytes
     hot_red_off = final_rloads_off + ws * 8
-    vic_red_off = hot_red_off + num_waves * 16
-    multi_cnt_off = vic_red_off + num_waves * 20
+    vic_red_off = hot_red_off + num_waves * 24
+    multi_cnt_off = vic_red_off + num_waves * 24
     elect_lds_bytes = ((multi_cnt_off + num_waves * 4 + 15) // 16) * 16
     total_lds_bytes = max(8192 * 4, elect_lds_bytes)
 
@@ -349,7 +352,7 @@ def _build_fused_lplb_eplb_direct_kernel(
     @flyc.kernel(
         name=(
             f"mega_moe_fused_direct_lplb_eplb_r{rank}_w{ws}_e{int(epr)}_q{queue_id}_o1"
-            f"_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v6"
+            f"_nr{n_reg}_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_v8"
         ),
         known_block_size=[wg_size, 1, 1],
     )
@@ -374,7 +377,13 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_algo_override: fx.Int32,
         arg_sbm_q4_override: fx.Int32,
         arg_num_passes: fx.Int32,
+        arg_route_in_ids: fx.Int64,
+        arg_route_out_ids: fx.Int64,
+        arg_route_state_cur: fx.Int64,
+        route_n_total: fx.Int32,
+        route_topk: fx.Int32,
     ):
+        bid = fx.Int32(fx.block_idx.x)
         tid = fx.Int32(fx.thread_idx.x)
         lane = tid & fx.Int32(63)
         wave_id = tid >> fx.Int32(6)
@@ -382,793 +391,1299 @@ def _build_fused_lplb_eplb_direct_kernel(
         lds_work_i32 = fx.Int32(fx.ptrtoint(lds.buf.ptr))
         lds_work_i64 = fx.Int64(fx.ptrtoint(lds.buf.ptr))
 
-        st = ptr_buf_tensor(arg_route_state, fx.Int32)
-        ms = ptr_buf_tensor(arg_mig_state, fx.Int32)
-        lms = ptr_buf_tensor(arg_layer_mig_state, fx.Int32)
-        lsig = ptr_buf_tensor(arg_layer_mig_sig, fx.Int64)
-        infl = ptr_buf_tensor(arg_inflight_state, fx.Int32)
-        lms_off = layer_id * fx.Int32(MIG_STATE_WORDS)
-        tel = ptr_buf_tensor(arg_telemetry, fx.Int64)
-
-        algo_pre = (arg_algo_override >= fx.Int32(0)).select(
-            arg_algo_override, st[fx.Int32(8)]
-        )
-        umask_pre = st[fx.Int32(9)]
-        step_before = st[fx.Int32(7)]
-        is_active = algo_pre != fx.Int32(LPLB_ALGO_OFF)
-        did_lplb_update = is_active & ((step_before & umask_pre) == fx.Int32(0))
-        l_state_pre = lms[lms_off + fx.Int32(MIG_F_STATE)]
-        # Synchronize all 4 waves after reading st[7] before tid==0 writes st[7] + 1.
-        fx.barrier()
-
-        # Fast-path early exit: non-update step (or algo=OFF) with no in-flight migration
-        # on this layer skips LPLB device entry, commit/elect/submit checks, and telemetry RMW.
-        if (not did_lplb_update) & (l_state_pre == fx.Int32(MIG_IDLE)):
-            if is_active & (tid == fx.Int32(0)):
-                st[fx.Int32(7)] = step_before + fx.Int32(1)
-        else:
-
-            # ---- Phase 1: LPLB route_state_update (only on update steps) ----
-            if did_lplb_update:
-                fast_eplb_update_device(
-                    tid,
-                    lds_work_i64,
-                    arg_route_state,
-                    npes=ws,
-                    epr=epr,
-                    arg_p2p_phys=arg_p2p_phys,
-                    arg_expected=arg_expected,
-                    phys_cnt_stride=phys_cnt_stride,
-                    num_slots=ROUTE_LUT_SLOTS,
-                    pb=wg_size,
-                    slot_direct=slot_direct,
-                    arg_algo_override=arg_algo_override,
-                    arg_sbm_q4_override=arg_sbm_q4_override,
-                    arg_num_passes=arg_num_passes,
+        if bid > fx.Int32(0):
+            r_idx = (bid - fx.Int32(1)) * fx.Int32(wg_size) + tid
+            if r_idx < route_n_total:
+                r_in = ptr_buf_tensor(arg_route_in_ids, fx.Int32)
+                r_out = ptr_buf_tensor(arg_route_out_ids, fx.Int32)
+                r_st = ptr_buf_tensor(arg_route_state_cur, fx.Int32)
+                r_tok = r_idx // route_topk
+                r_out[r_idx] = fast_eplb_resolve_id(
+                    r_st, r_in[r_idx], r_tok, rank=rank, num_slots=ROUTE_LUT_SLOTS
                 )
-            else:
-                if is_active & (tid == fx.Int32(0)):
-                    st[fx.Int32(7)] = step_before + fx.Int32(1)
+        else:
+            st = ptr_buf_tensor(arg_route_state, fx.Int32)
+            ms = ptr_buf_tensor(arg_mig_state, fx.Int32)
+            lms = ptr_buf_tensor(arg_layer_mig_state, fx.Int32)
+            lsig = ptr_buf_tensor(arg_layer_mig_sig, fx.Int64)
+            infl = ptr_buf_tensor(arg_inflight_state, fx.Int32)
+            lms_off = layer_id * fx.Int32(MIG_STATE_WORDS)
+            tel = ptr_buf_tensor(arg_telemetry, fx.Int64)
+
+            algo_pre = (arg_algo_override >= fx.Int32(0)).select(
+                arg_algo_override, st[fx.Int32(8)]
+            )
+            umask_pre = st[fx.Int32(9)]
+            step_before = st[fx.Int32(7)]
+            is_active = algo_pre != fx.Int32(LPLB_ALGO_OFF)
+            did_lplb_update = is_active & ((step_before & umask_pre) == fx.Int32(0))
+            l_state_pre = lms[lms_off + fx.Int32(MIG_F_STATE)]
+            # Synchronize all 4 waves after reading st[7] before tid==0 writes st[7] + 1.
             fx.barrier()
 
-            l_state = lms[lms_off + fx.Int32(MIG_F_STATE)]
-            l_commit_step = lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)]
-            step_after = st[fx.Int32(7)]
-            commit_ready = (l_state == fx.Int32(MIG_COPYING)) & (
-                step_after >= l_commit_step
-            )
-            submit_ready = l_state == fx.Int32(MIG_QUIESCED)
+            # Fast-path early exit: non-update step (or algo=OFF) with no in-flight migration
+            # on this layer skips LPLB device entry, commit/elect/submit checks, and telemetry RMW.
+            if (not did_lplb_update) & (l_state_pre == fx.Int32(MIG_IDLE)):
+                if is_active & (tid == fx.Int32(0)):
+                    st[fx.Int32(7)] = step_before + fx.Int32(1)
+            else:
 
-            if commit_ready:
-                # ---- Phase 2: Per-Layer 1-WG Non-Staging Commit (exact FIFO signal wait + publish) ----
-                if tid == fx.Int32(0):
-                    t0_c = memrealtime()
-                    src_rank = lms[lms_off + fx.Int32(MIG_F_SRC_RANK)]
-                    dst_rank = lms[lms_off + fx.Int32(MIG_F_DST_RANK)]
-                    victim_slot = lms[lms_off + fx.Int32(MIG_F_VICTIM_SLOT)]
-                    sdma = cco.DevComm(dev_comm).sdma()
-                    if src_rank == fx.Int32(rank):
-                        sdma.quiet_queue(dst_rank, fx.Int32(queue_id))
-                    if dst_rank == fx.Int32(rank):
-                        sig_expected = lsig[layer_id]
-                        sdma.wait_signal(src_rank, fx.Int32(queue_id), sig_expected)
-                        comm_ops.fence_system_acquire()
+                # ---- Phase 1: LPLB route_state_update (only on update steps) ----
+                if did_lplb_update:
+                    fast_eplb_update_device(
+                        tid,
+                        lds_work_i64,
+                        arg_route_state,
+                        npes=ws,
+                        epr=epr,
+                        arg_p2p_phys=arg_p2p_phys,
+                        arg_expected=arg_expected,
+                        phys_cnt_stride=phys_cnt_stride,
+                        num_slots=ROUTE_LUT_SLOTS,
+                        pb=wg_size,
+                        slot_direct=slot_direct,
+                        arg_algo_override=arg_algo_override,
+                        arg_sbm_q4_override=arg_sbm_q4_override,
+                        arg_num_passes=arg_num_passes,
+                    )
+                else:
+                    if is_active & (tid == fx.Int32(0)):
+                        st[fx.Int32(7)] = step_before + fx.Int32(1)
+                fx.barrier()
 
-                    e_log_p = st[fx.Int32(0)]
-                    max_rep_p = st[fx.Int32(1)]
-                    lut_off_p = st[fx.Int32(2)]
-                    l2p_off_p = st[fx.Int32(3)]
-                    rcnt_off_p = st[fx.Int32(4)]
-                    ema_off_p = st[fx.Int32(5)]
-                    multi_off_p = ema_off_p + e_log_p
-                    hot_logical_p = lms[lms_off + fx.Int32(MIG_F_HOT_LOGICAL)]
-                    victim_pid_p = dst_rank * fx.Int32(epr) + victim_slot
-                    rc_h_p = st[rcnt_off_p + hot_logical_p]
-                    if rc_h_p < max_rep_p:
-                        h_l2p_p = l2p_off_p + hot_logical_p * max_rep_p
-                        st[h_l2p_p + rc_h_p] = victim_pid_p
-                        new_rc_p = rc_h_p + fx.Int32(1)
-                        st[rcnt_off_p + hot_logical_p] = new_rc_p
-                        h_lut_p = lut_off_p + hot_logical_p * fx.Int32(ROUTE_LUT_SLOTS)
-                        for s in range_constexpr(ROUTE_LUT_SLOTS):
-                            rep_idx = (fx.Int32(s) * new_rc_p) // fx.Int32(
+                l_state = lms[lms_off + fx.Int32(MIG_F_STATE)]
+                l_commit_step = lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)]
+                step_after = st[fx.Int32(7)]
+                commit_ready = (l_state == fx.Int32(MIG_COPYING)) & (
+                    step_after >= l_commit_step
+                )
+                submit_ready = l_state == fx.Int32(MIG_QUIESCED)
+
+                if commit_ready:
+                    # ---- Phase 2: Per-Layer 1-WG Non-Staging Commit (exact FIFO signal wait + publish) ----
+                    if tid == fx.Int32(0):
+                        t0_c = memrealtime()
+                        src_rank = lms[lms_off + fx.Int32(MIG_F_SRC_RANK)]
+                        dst_rank = lms[lms_off + fx.Int32(MIG_F_DST_RANK)]
+                        victim_slot = lms[lms_off + fx.Int32(MIG_F_VICTIM_SLOT)]
+                        sdma = cco.DevComm(dev_comm).sdma()
+                        if src_rank == fx.Int32(rank):
+                            sdma.quiet_queue(dst_rank, fx.Int32(queue_id))
+                        if dst_rank == fx.Int32(rank):
+                            sig_expected = lsig[layer_id]
+                            sdma.wait_signal(src_rank, fx.Int32(queue_id), sig_expected)
+                            comm_ops.fence_system_acquire()
+
+                        e_log_p = st[fx.Int32(0)]
+                        max_rep_p = st[fx.Int32(1)]
+                        lut_off_p = st[fx.Int32(2)]
+                        l2p_off_p = st[fx.Int32(3)]
+                        rcnt_off_p = st[fx.Int32(4)]
+                        ema_off_p = st[fx.Int32(5)]
+                        multi_off_p = ema_off_p + e_log_p
+                        hot_logical_p = lms[lms_off + fx.Int32(MIG_F_HOT_LOGICAL)]
+                        victim_pid_p = dst_rank * fx.Int32(epr) + victim_slot
+                        rc_h_p = st[rcnt_off_p + hot_logical_p]
+                        if rc_h_p < max_rep_p:
+                            h_l2p_p = l2p_off_p + hot_logical_p * max_rep_p
+                            st[h_l2p_p + rc_h_p] = victim_pid_p
+                            new_rc_p = rc_h_p + fx.Int32(1)
+                            st[rcnt_off_p + hot_logical_p] = new_rc_p
+                            h_lut_p = lut_off_p + hot_logical_p * fx.Int32(
                                 ROUTE_LUT_SLOTS
                             )
-                            st[h_lut_p + fx.Int32(s)] = st[h_l2p_p + rep_idx]
-                        if rc_h_p == fx.Int32(1):
-                            n_multi_p = st[fx.Int32(6)]
-                            st[multi_off_p + n_multi_p] = hot_logical_p
-                            st[fx.Int32(6)] = n_multi_p + fx.Int32(1)
-                    lms[lms_off + fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
-                    cur_inf = infl[fx.Int32(0)]
-                    new_inf = (cur_inf > fx.Int32(0)).select(
-                        cur_inf - fx.Int32(1), fx.Int32(0)
-                    )
-                    infl[fx.Int32(0)] = new_inf
-                    ms[fx.Int32(MIG_F_STATE)] = (new_inf > fx.Int32(0)).select(
-                        fx.Int32(MIG_COPYING), fx.Int32(MIG_IDLE)
-                    )
-                    t1_c = memrealtime()
-                    tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[
-                        fx.Int32(TEL_COMMIT_CALLS)
-                    ] + fx.Int64(1)
-                    tel[fx.Int32(TEL_COMMIT_ACTIVE)] = tel[
-                        fx.Int32(TEL_COMMIT_ACTIVE)
-                    ] + fx.Int64(1)
-                    tel[fx.Int32(TEL_COMMIT_WAIT_TICKS)] = tel[
-                        fx.Int32(TEL_COMMIT_WAIT_TICKS)
-                    ] + (t1_c - t0_c)
-            elif submit_ready:
-                # ---- Phase 3 (fallback): Direct Non-Staging SDMA Submit from external QUIESCED ----
-                if tid == fx.Int32(0):
-                    t0_s = memrealtime()
-                    cfg = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
-                    commit_delay = cfg[fx.Int32(CFG_COMMIT_DELAY)]
-                    src_rank = lms[lms_off + fx.Int32(MIG_F_SRC_RANK)]
-                    src_slot = lms[lms_off + fx.Int32(MIG_F_SRC_SLOT)]
-                    dst_rank = lms[lms_off + fx.Int32(MIG_F_DST_RANK)]
-                    victim_slot = lms[lms_off + fx.Int32(MIG_F_VICTIM_SLOT)]
-                    mig_seq = fx.Int64(lms[lms_off + fx.Int32(MIG_F_SEQ)])
-                    p_ack = ptr_buf_tensor(arg_p2p_drain_ack, fx.Int64)
-
-                    if dst_rank == fx.Int32(rank):
-                        comm_ops.fence_system_release()
-                        comm_ops.store_i64_global_system_monotonic(
-                            p_ack[fx.Int32(rank)], mig_seq
+                            for s in range_constexpr(ROUTE_LUT_SLOTS):
+                                rep_idx = (fx.Int32(s) * new_rc_p) // fx.Int32(
+                                    ROUTE_LUT_SLOTS
+                                )
+                                st[h_lut_p + fx.Int32(s)] = st[h_l2p_p + rep_idx]
+                            if rc_h_p == fx.Int32(1):
+                                n_multi_p = st[fx.Int32(6)]
+                                st[multi_off_p + n_multi_p] = hot_logical_p
+                                st[fx.Int32(6)] = n_multi_p + fx.Int32(1)
+                        lms[lms_off + fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_IDLE)
+                        cur_inf = infl[fx.Int32(0)]
+                        new_inf = (cur_inf > fx.Int32(0)).select(
+                            cur_inf - fx.Int32(1), fx.Int32(0)
                         )
+                        infl[fx.Int32(0)] = new_inf
+                        ms[fx.Int32(MIG_F_STATE)] = (new_inf > fx.Int32(0)).select(
+                            fx.Int32(MIG_COPYING), fx.Int32(MIG_IDLE)
+                        )
+                        t1_c = memrealtime()
+                        tel[fx.Int32(TEL_COMMIT_CALLS)] = tel[
+                            fx.Int32(TEL_COMMIT_CALLS)
+                        ] + fx.Int64(1)
+                        tel[fx.Int32(TEL_COMMIT_ACTIVE)] = tel[
+                            fx.Int32(TEL_COMMIT_ACTIVE)
+                        ] + fx.Int64(1)
+                        tel[fx.Int32(TEL_COMMIT_WAIT_TICKS)] = tel[
+                            fx.Int32(TEL_COMMIT_WAIT_TICKS)
+                        ] + (t1_c - t0_c)
+                elif submit_ready:
+                    # ---- Phase 3 (fallback): Direct Non-Staging SDMA Submit from external QUIESCED ----
+                    if tid == fx.Int32(0):
+                        t0_s = memrealtime()
+                        cfg = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
+                        commit_delay = cfg[fx.Int32(CFG_COMMIT_DELAY)]
+                        src_rank = lms[lms_off + fx.Int32(MIG_F_SRC_RANK)]
+                        src_slot = lms[lms_off + fx.Int32(MIG_F_SRC_SLOT)]
+                        dst_rank = lms[lms_off + fx.Int32(MIG_F_DST_RANK)]
+                        victim_slot = lms[lms_off + fx.Int32(MIG_F_VICTIM_SLOT)]
+                        mig_seq = fx.Int64(lms[lms_off + fx.Int32(MIG_F_SEQ)])
+                        p_ack = ptr_buf_tensor(arg_p2p_drain_ack, fx.Int64)
 
-                    if src_rank == fx.Int32(rank):
-                        dst_ack_ptr = p_ack[dst_rank]
-                        seen_ack = fx.Int64(comm_ops.load_i64_acquire(dst_ack_ptr))
-                        while seen_ack < mig_seq:
-                            rocdl.s_sleep(1)
-                            seen_ack = fx.Int64(comm_ops.load_i64_acquire(dst_ack_ptr))
-                        comm_ops.fence_system_acquire()
-                        pptrs = ptr_buf_tensor(arg_peer_layer_ptrs, fx.Int64)
-                        pstrides = ptr_buf_tensor(arg_peer_layer_strides, fx.Int64)
-                        src_base = (layer_id * fx.Int32(ws) + src_rank) * fx.Int32(4)
-                        dst_base = (layer_id * fx.Int32(ws) + dst_rank) * fx.Int32(4)
-                        if (pptrs[src_base] != fx.Int64(0)) & (
-                            pptrs[dst_base] != fx.Int64(0)
-                        ):
+                        if dst_rank == fx.Int32(rank):
                             comm_ops.fence_system_release()
-                            sdma = cco.DevComm(dev_comm).sdma()
-                            for k in range_constexpr(4):
-                                src_va = (
-                                    pptrs[src_base + fx.Int32(k)]
-                                    + fx.Int64(src_slot)
-                                    * pstrides[src_base + fx.Int32(k)]
-                                )
-                                dst_va = (
-                                    pptrs[dst_base + fx.Int32(k)]
-                                    + fx.Int64(victim_slot)
-                                    * pstrides[dst_base + fx.Int32(k)]
-                                )
-                                if const_expr(k < 3):
-                                    sdma.put_ptr(
-                                        dst_rank,
-                                        dst_va,
-                                        src_va,
-                                        fx.Int64(region_sizes[k]),
-                                        fx.Int32(queue_id),
-                                        coop=cco.CoopScope.THREAD,
-                                        local_signal=False,
-                                        remote_signal=False,
-                                        aggregate=True,
-                                    )
-                                else:
-                                    sdma.put_ptr(
-                                        dst_rank,
-                                        dst_va,
-                                        src_va,
-                                        fx.Int64(region_sizes[k]),
-                                        fx.Int32(queue_id),
-                                        coop=cco.CoopScope.THREAD,
-                                        local_signal=True,
-                                        remote_signal=True,
-                                        aggregate=True,
-                                    )
-                            sdma.commit(
-                                dst_rank, fx.Int32(queue_id), coop=cco.CoopScope.THREAD
+                            comm_ops.store_i64_global_system_monotonic(
+                                p_ack[fx.Int32(rank)], mig_seq
                             )
 
-                    lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)] = (
-                        step_after + commit_delay
-                    )
-                    lms[lms_off + fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_COPYING)
-                    t1_s = memrealtime()
-                    dt_s = t1_s - t0_s
-                    tel[fx.Int32(TEL_SUBMIT_CALLS)] = tel[
-                        fx.Int32(TEL_SUBMIT_CALLS)
-                    ] + fx.Int64(1)
-                    tel[fx.Int32(TEL_SUBMIT_TICKS)] = (
-                        tel[fx.Int32(TEL_SUBMIT_TICKS)] + dt_s
-                    )
-                    tel[fx.Int32(TEL_SUBMIT_ACTIVE)] = tel[
-                        fx.Int32(TEL_SUBMIT_ACTIVE)
-                    ] + fx.Int64(1)
-                    tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] = (
-                        tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] + dt_s
-                    )
-            else:
-                # ---- Phase 3: Elect & Quiesce (IDLE -> QUIESCED; SDMA fires on next step!) ----
-                t0_e = fx.Int64(0)
-                if tid == fx.Int32(0):
-                    t0_e = memrealtime()
-                cfg = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
-                min_ratio_num = cfg[fx.Int32(CFG_MIN_RATIO_NUM)]
-                min_ratio_den = cfg[fx.Int32(CFG_MIN_RATIO_DEN)]
-                commit_delay = cfg[fx.Int32(CFG_COMMIT_DELAY)]
-                skew_num = cfg[fx.Int32(CFG_SKEW_NUM)]
-                skew_den = cfg[fx.Int32(CFG_SKEW_DEN)]
-                min_skew_streak = cfg[fx.Int32(CFG_MIN_SKEW_STREAK)]
-                min_total_ema = cfg[fx.Int32(CFG_MIN_TOTAL_EMA)]
-                cooldown_steps = cfg[fx.Int32(CFG_COOLDOWN_STEPS)]
-                elect_interval = cfg[fx.Int32(CFG_ELECT_INTERVAL)]
-                max_inflight = cfg[fx.Int32(CFG_MAX_INFLIGHT)]
-                cur_inflight = infl[fx.Int32(0)]
+                        if src_rank == fx.Int32(rank):
+                            dst_ack_ptr = p_ack[dst_rank]
+                            seen_ack = fx.Int64(comm_ops.load_i64_acquire(dst_ack_ptr))
+                            while seen_ack < mig_seq:
+                                rocdl.s_sleep(1)
+                                seen_ack = fx.Int64(
+                                    comm_ops.load_i64_acquire(dst_ack_ptr)
+                                )
+                            comm_ops.fence_system_acquire()
+                            pptrs = ptr_buf_tensor(arg_peer_layer_ptrs, fx.Int64)
+                            pstrides = ptr_buf_tensor(arg_peer_layer_strides, fx.Int64)
+                            src_base = (layer_id * fx.Int32(ws) + src_rank) * fx.Int32(
+                                4
+                            )
+                            dst_base = (layer_id * fx.Int32(ws) + dst_rank) * fx.Int32(
+                                4
+                            )
+                            if (pptrs[src_base] != fx.Int64(0)) & (
+                                pptrs[dst_base] != fx.Int64(0)
+                            ):
+                                comm_ops.fence_system_release()
+                                sdma = cco.DevComm(dev_comm).sdma()
+                                for k in range_constexpr(4):
+                                    src_va = (
+                                        pptrs[src_base + fx.Int32(k)]
+                                        + fx.Int64(src_slot)
+                                        * pstrides[src_base + fx.Int32(k)]
+                                    )
+                                    dst_va = (
+                                        pptrs[dst_base + fx.Int32(k)]
+                                        + fx.Int64(victim_slot)
+                                        * pstrides[dst_base + fx.Int32(k)]
+                                    )
+                                    if const_expr(k < 3):
+                                        sdma.put_ptr(
+                                            dst_rank,
+                                            dst_va,
+                                            src_va,
+                                            fx.Int64(region_sizes[k]),
+                                            fx.Int32(queue_id),
+                                            coop=cco.CoopScope.THREAD,
+                                            local_signal=False,
+                                            remote_signal=False,
+                                            aggregate=True,
+                                        )
+                                    else:
+                                        sdma.put_ptr(
+                                            dst_rank,
+                                            dst_va,
+                                            src_va,
+                                            fx.Int64(region_sizes[k]),
+                                            fx.Int32(queue_id),
+                                            coop=cco.CoopScope.THREAD,
+                                            local_signal=True,
+                                            remote_signal=True,
+                                            aggregate=True,
+                                        )
+                                sdma.commit(
+                                    dst_rank,
+                                    fx.Int32(queue_id),
+                                    coop=cco.CoopScope.THREAD,
+                                )
 
-                if (
-                    did_lplb_update
-                    & (l_state == fx.Int32(MIG_IDLE))
-                    & (cur_inflight < max_inflight)
-                    & (elect_interval >= fx.Int32(1))
-                    & ((step_before % elect_interval) == fx.Int32(0))
-                ):
-                    lg = ptr_buf_tensor(arg_layer_gate, fx.Int32)
-                    lg_base = layer_id * fx.Int32(2)
-                    cd_until = lg[lg_base + fx.Int32(1)]
-                    in_cooldown = step_after < cd_until
-                    if in_cooldown & (min_skew_streak >= fx.Int32(1)):
-                        if tid == fx.Int32(0):
-                            lg[lg_base] = fx.Int32(0)
-                            ms[fx.Int32(MIG_F_SKEW_STREAK)] = fx.Int32(0)
-                    else:
-                        e_log = st[fx.Int32(0)]
-                        max_rep = st[fx.Int32(1)]
-                        lut_off = st[fx.Int32(2)]
-                        l2p_off = st[fx.Int32(3)]
-                        rcnt_off = st[fx.Int32(4)]
-                        ema_off = st[fx.Int32(5)]
-                        multi_off = ema_off + e_log
-
-                        is_decode = algo_pre == fx.Int32(LPLB_ALGO_DECODE)
-                        eff_sbm_q4 = (arg_sbm_q4_override > fx.Int32(0)).select(
-                            arg_sbm_q4_override, st[fx.Int32(12)]
+                        lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)] = (
+                            step_after + commit_delay
                         )
-                        for r in range_constexpr(ws):
-                            _lds_store_i64(
-                                lds_work_i32
-                                + (fx.Int32(r) * fx.Int32(wg_size) + tid) * fx.Int32(8),
-                                fx.Int64(0),
-                            )
-                        fx.barrier()
+                        lms[lms_off + fx.Int32(MIG_F_STATE)] = fx.Int32(MIG_COPYING)
+                        t1_s = memrealtime()
+                        dt_s = t1_s - t0_s
+                        tel[fx.Int32(TEL_SUBMIT_CALLS)] = tel[
+                            fx.Int32(TEL_SUBMIT_CALLS)
+                        ] + fx.Int64(1)
+                        tel[fx.Int32(TEL_SUBMIT_TICKS)] = (
+                            tel[fx.Int32(TEL_SUBMIT_TICKS)] + dt_s
+                        )
+                        tel[fx.Int32(TEL_SUBMIT_ACTIVE)] = tel[
+                            fx.Int32(TEL_SUBMIT_ACTIVE)
+                        ] + fx.Int64(1)
+                        tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] = (
+                            tel[fx.Int32(TEL_SUBMIT_ACTIVE_TICKS)] + dt_s
+                        )
+                else:
+                    # ---- Phase 3: Elect & Quiesce (IDLE -> QUIESCED; SDMA fires on next step!) ----
+                    t0_e = fx.Int64(0)
+                    if tid == fx.Int32(0):
+                        t0_e = memrealtime()
+                    cfg = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
+                    min_ratio_num = cfg[fx.Int32(CFG_MIN_RATIO_NUM)]
+                    min_ratio_den = cfg[fx.Int32(CFG_MIN_RATIO_DEN)]
+                    commit_delay = cfg[fx.Int32(CFG_COMMIT_DELAY)]
+                    skew_num = cfg[fx.Int32(CFG_SKEW_NUM)]
+                    skew_den = cfg[fx.Int32(CFG_SKEW_DEN)]
+                    min_skew_streak = cfg[fx.Int32(CFG_MIN_SKEW_STREAK)]
+                    min_total_ema = cfg[fx.Int32(CFG_MIN_TOTAL_EMA)]
+                    cooldown_steps = cfg[fx.Int32(CFG_COOLDOWN_STEPS)]
+                    elect_interval = cfg[fx.Int32(CFG_ELECT_INTERVAL)]
+                    max_inflight = cfg[fx.Int32(CFG_MAX_INFLIGHT)]
+                    cur_inflight = infl[fx.Int32(0)]
 
-                        my_raw_ema = fx.Int64(0)
-                        for e in range(tid, e_log, fx.Int32(wg_size)):
-                            e = fx.Int32(e)
-                            em = st[ema_off + e]
-                            rc = st[rcnt_off + e]
-                            if (em > fx.Int32(0)) & (rc > fx.Int32(0)):
-                                my_raw_ema = my_raw_ema + fx.Int64(em)
-                                if is_decode:
-                                    p_prim = st[lut_off + e * fx.Int32(ROUTE_LUT_SLOTS)]
-                                    if p_prim >= fx.Int32(0):
-                                        owner = p_prim // fx.Int32(epr)
-                                        addr = lds_work_i32 + (
-                                            owner * fx.Int32(wg_size) + tid
-                                        ) * fx.Int32(8)
-                                        _lds_store_i64(
-                                            addr,
-                                            _lds_load_i64(addr)
-                                            + fx.Int64(eff_sbm_q4)
-                                            + fx.Int64(em),
-                                        )
-                                else:
-                                    per_rep = fx.Int64(em // rc)
-                                    base = l2p_off + e * max_rep
-                                    for j in range(fx.Int32(0), rc, fx.Int32(1)):
-                                        j = fx.Int32(j)
-                                        pid = st[base + j]
-                                        owner = pid // fx.Int32(epr)
-                                        addr = lds_work_i32 + (
-                                            owner * fx.Int32(wg_size) + tid
-                                        ) * fx.Int32(8)
-                                        _lds_store_i64(
-                                            addr, _lds_load_i64(addr) + per_rep
-                                        )
-                        fx.barrier()
+                    if (
+                        did_lplb_update
+                        & (l_state == fx.Int32(MIG_IDLE))
+                        & (cur_inflight < max_inflight)
+                        & (elect_interval >= fx.Int32(1))
+                        & ((step_before % elect_interval) == fx.Int32(0))
+                    ):
+                        lg = ptr_buf_tensor(arg_layer_gate, fx.Int32)
+                        lg_base = layer_id * fx.Int32(2)
+                        cd_until = lg[lg_base + fx.Int32(1)]
+                        in_cooldown = step_after < cd_until
+                        if in_cooldown & (min_skew_streak >= fx.Int32(1)):
+                            if tid == fx.Int32(0):
+                                lg[lg_base] = fx.Int32(0)
+                                ms[fx.Int32(MIG_F_SKEW_STREAK)] = fx.Int32(0)
+                        else:
+                            e_log = st[fx.Int32(0)]
+                            max_rep = st[fx.Int32(1)]
+                            lut_off = st[fx.Int32(2)]
+                            l2p_off = st[fx.Int32(3)]
+                            rcnt_off = st[fx.Int32(4)]
+                            ema_off = st[fx.Int32(5)]
+                            multi_off = ema_off + e_log
 
-                        for d_raw in range_constexpr(6):
-                            my_raw_ema = my_raw_ema + _bperm_i64(
-                                my_raw_ema, lane ^ fx.Int32(1 << (5 - d_raw))
+                            def _eplb_dec_cost(em64, sbm64):
+                                pos = em64 > fx.Int64(0)
+                                em_s = pos.select(em64, fx.Int64(0))
+                                hbm = (sbm64 * em_s) // (em_s + fx.Int64(12))
+                                return pos.select(hbm + em_s, fx.Int64(0))
+
+                            is_decode = algo_pre == fx.Int32(LPLB_ALGO_DECODE)
+                            eff_sbm_q4 = (arg_sbm_q4_override > fx.Int32(0)).select(
+                                arg_sbm_q4_override, st[fx.Int32(12)]
                             )
-                        if lane == fx.Int32(0):
-                            _lds_store_i64(
-                                lds_work_i32
-                                + fx.Int32(hot_red_off)
-                                + wave_id * fx.Int32(8),
-                                my_raw_ema,
-                            )
-                        if tid < fx.Int32(ws * lanes_per_rank):
-                            my_r = tid // fx.Int32(lanes_per_rank)
-                            my_l = tid - my_r * fx.Int32(lanes_per_rank)
-                            acc = fx.Int64(0)
-                            c_start = my_l * fx.Int32(cols_per_lane)
-                            for c_off in range_constexpr(cols_per_lane):
-                                acc = acc + _lds_load_i64(
-                                    lds_work_i32
-                                    + (
-                                        my_r * fx.Int32(wg_size)
-                                        + c_start
-                                        + fx.Int32(c_off)
-                                    )
-                                    * fx.Int32(8)
-                                )
-                            for dist in range_constexpr(len(red_dists)):
-                                d = red_dists[dist]
-                                acc = acc + _bperm_i64(acc, lane ^ fx.Int32(d))
-                            if my_l == fx.Int32(0):
+                            sbm64 = fx.Int64(eff_sbm_q4)
+                            for r in range_constexpr(ws):
                                 _lds_store_i64(
                                     lds_work_i32
-                                    + fx.Int32(final_rloads_off)
-                                    + my_r * fx.Int32(8),
-                                    acc,
+                                    + (fx.Int32(r) * fx.Int32(wg_size) + tid)
+                                    * fx.Int32(8),
+                                    fx.Int64(0),
                                 )
-                        fx.barrier()
-
-                        total_raw_ema = fx.Int64(0)
-                        for w in range_constexpr(num_waves):
-                            total_raw_ema = total_raw_ema + _lds_load_i64(
-                                lds_work_i32 + fx.Int32(hot_red_off + w * 8)
-                            )
-                        total_ema = fx.Int64(0)
-                        max_rl = fx.Int64(-1)
-                        min_rl = fx.Int64(0x7FFFFFFFFFFFFFFF)
-                        max_r = fx.Int32(-1)
-                        for r in range_constexpr(ws):
-                            rl = _lds_load_i64(
-                                lds_work_i32 + fx.Int32(final_rloads_off + r * 8)
-                            )
-                            total_ema = total_ema + rl
-                            if rl > max_rl:
-                                max_rl = rl
-                                max_r = fx.Int32(r)
-                            if rl < min_rl:
-                                min_rl = rl
-
-                        ema_ok = total_raw_ema >= fx.Int64(min_total_ema)
-                        skew_ok = (
-                            (max_rl >= fx.Int64(0))
-                            & (total_ema > fx.Int64(0))
-                            & (
-                                max_rl * fx.Int64(ws) * fx.Int64(skew_den)
-                                >= total_ema * fx.Int64(skew_num)
-                            )
-                        )
-                        if tid == fx.Int32(0):
-                            prev_streak = lg[lg_base]
-                            upd_streak = (ema_ok & skew_ok).select(
-                                prev_streak + fx.Int32(1), fx.Int32(0)
-                            )
-                            lg[lg_base] = upd_streak
-                            ms[fx.Int32(MIG_F_SKEW_STREAK)] = upd_streak
-                            _lds_store_i32(
-                                lds_work_i32 + fx.Int32(hot_red_off), upd_streak
-                            )
-                        fx.barrier()
-                        new_streak = _lds_load_i32(lds_work_i32 + fx.Int32(hot_red_off))
-
-                        gates_ok = (
-                            ema_ok
-                            & skew_ok
-                            & (new_streak >= min_skew_streak)
-                            & (max_r >= fx.Int32(0))
-                        )
-                        if gates_ok:
-                            hot_e = fx.Int32(-1)
-                            hot_em = fx.Int32(0)
-                            hot_rc = fx.Int32(1)
-                            src_pid_best = fx.Int32(-1)
-                            for e in range(tid, e_log, fx.Int32(wg_size)):
-                                e = fx.Int32(e)
-                                rc = st[rcnt_off + e]
-                                em = st[ema_off + e]
-                                if (
-                                    (rc > fx.Int32(0))
-                                    & (rc < max_rep)
-                                    & (em > fx.Int32(0))
-                                ):
-                                    base = l2p_off + e * max_rep
-                                    on_max = fx.Int32(0)
-                                    cand_src = fx.Int32(-1)
-                                    if is_decode:
-                                        p_prim = st[
-                                            lut_off + e * fx.Int32(ROUTE_LUT_SLOTS)
-                                        ]
-                                        if (
-                                            (p_prim >= fx.Int32(0))
-                                            & ((p_prim // fx.Int32(epr)) == max_r)
-                                            & (
-                                                fx.Int64(eff_sbm_q4) + fx.Int64(em)
-                                                < (max_rl - min_rl)
-                                            )
-                                        ):
-                                            on_max = fx.Int32(1)
-                                            cand_src = p_prim
-                                    else:
-                                        for j in range(fx.Int32(0), rc, fx.Int32(1)):
-                                            j = fx.Int32(j)
-                                            pid = st[base + j]
-                                            if (pid // fx.Int32(epr)) == max_r:
-                                                on_max = fx.Int32(1)
-                                                if cand_src < fx.Int32(0):
-                                                    cand_src = pid
-                                    if on_max != fx.Int32(0):
-                                        better = hot_e < fx.Int32(0)
-                                        if not better:
-                                            lhs = fx.Int64(em) * fx.Int64(
-                                                is_decode.select(fx.Int32(1), hot_rc)
-                                            )
-                                            rhs = fx.Int64(hot_em) * fx.Int64(
-                                                is_decode.select(fx.Int32(1), rc)
-                                            )
-                                            better = (lhs > rhs) | (
-                                                (lhs == rhs) & (e < hot_e)
-                                            )
-                                        if better:
-                                            hot_e = e
-                                            hot_em = em
-                                            hot_rc = rc
-                                            src_pid_best = cand_src
-
-                            for d in range_constexpr(6):
-                                partner = lane ^ fx.Int32(1 << (5 - d))
-                                o_e = _bperm_i32(hot_e, partner)
-                                o_em = _bperm_i32(hot_em, partner)
-                                o_rc = _bperm_i32(hot_rc, partner)
-                                o_src = _bperm_i32(src_pid_best, partner)
-                                take = fx.Int32(0)
-                                if o_e >= fx.Int32(0):
-                                    if hot_e < fx.Int32(0):
-                                        take = fx.Int32(1)
-                                    else:
-                                        lhs = fx.Int64(o_em) * fx.Int64(
-                                            is_decode.select(fx.Int32(1), hot_rc)
-                                        )
-                                        rhs = fx.Int64(hot_em) * fx.Int64(
-                                            is_decode.select(fx.Int32(1), o_rc)
-                                        )
-                                        if (lhs > rhs) | ((lhs == rhs) & (o_e < hot_e)):
-                                            take = fx.Int32(1)
-                                if take != fx.Int32(0):
-                                    hot_e = o_e
-                                    hot_em = o_em
-                                    hot_rc = o_rc
-                                    src_pid_best = o_src
-
-                            if lane == fx.Int32(0):
-                                w_base = (
-                                    lds_work_i32
-                                    + fx.Int32(hot_red_off)
-                                    + wave_id * fx.Int32(16)
-                                )
-                                _lds_store_i32(w_base, hot_e)
-                                _lds_store_i32(w_base + fx.Int32(4), hot_em)
-                                _lds_store_i32(w_base + fx.Int32(8), hot_rc)
-                                _lds_store_i32(w_base + fx.Int32(12), src_pid_best)
                             fx.barrier()
 
-                            hot_e = fx.Int32(-1)
-                            hot_em = fx.Int32(0)
-                            hot_rc = fx.Int32(1)
-                            src_pid_best = fx.Int32(-1)
+                            # Pass 1: Exact LUT-aware rank loads + smooth Poisson Decode HBM cost.
+                            my_raw_ema = fx.Int64(0)
+                            for e in range(tid, e_log, fx.Int32(wg_size)):
+                                e = fx.Int32(e)
+                                em = st[ema_off + e]
+                                rc = st[rcnt_off + e]
+                                if (em > fx.Int32(0)) & (rc > fx.Int32(0)):
+                                    em64 = fx.Int64(em)
+                                    my_raw_ema = my_raw_ema + em64
+                                    if rc == fx.Int32(1):
+                                        p0 = st[l2p_off + e * max_rep]
+                                        if p0 >= fx.Int32(0):
+                                            owner = p0 // fx.Int32(epr)
+                                            add_c = is_decode.select(
+                                                _eplb_dec_cost(em64, sbm64), em64
+                                            )
+                                            addr = lds_work_i32 + (
+                                                owner * fx.Int32(wg_size) + tid
+                                            ) * fx.Int32(8)
+                                            _lds_store_i64(
+                                                addr, _lds_load_i64(addr) + add_c
+                                            )
+                                    else:
+                                        lut_b = lut_off + e * fx.Int32(ROUTE_LUT_SLOTS)
+                                        p0 = st[lut_b]
+                                        p15 = st[lut_b + fx.Int32(ROUTE_LUT_SLOTS - 1)]
+                                        if p0 == p15:
+                                            if p0 >= fx.Int32(0):
+                                                owner = p0 // fx.Int32(epr)
+                                                add_c = is_decode.select(
+                                                    _eplb_dec_cost(em64, sbm64), em64
+                                                )
+                                                addr = lds_work_i32 + (
+                                                    owner * fx.Int32(wg_size) + tid
+                                                ) * fx.Int32(8)
+                                                _lds_store_i64(
+                                                    addr, _lds_load_i64(addr) + add_c
+                                                )
+                                        else:
+                                            if is_decode:
+                                                k0 = fx.Int32(0)
+                                                for s in range_constexpr(
+                                                    ROUTE_LUT_SLOTS
+                                                ):
+                                                    k0 = k0 + (
+                                                        st[lut_b + fx.Int32(s)] == p0
+                                                    ).select(fx.Int32(1), fx.Int32(0))
+                                                em0 = (em64 * fx.Int64(k0)) >> fx.Int64(
+                                                    4
+                                                )
+                                                em1 = em64 - em0
+                                                if (p0 >= fx.Int32(0)) & (
+                                                    em0 > fx.Int64(0)
+                                                ):
+                                                    o0 = p0 // fx.Int32(epr)
+                                                    a0 = lds_work_i32 + (
+                                                        o0 * fx.Int32(wg_size) + tid
+                                                    ) * fx.Int32(8)
+                                                    _lds_store_i64(
+                                                        a0,
+                                                        _lds_load_i64(a0)
+                                                        + _eplb_dec_cost(em0, sbm64),
+                                                    )
+                                                if (p15 >= fx.Int32(0)) & (
+                                                    em1 > fx.Int64(0)
+                                                ):
+                                                    o1 = p15 // fx.Int32(epr)
+                                                    a1 = lds_work_i32 + (
+                                                        o1 * fx.Int32(wg_size) + tid
+                                                    ) * fx.Int32(8)
+                                                    _lds_store_i64(
+                                                        a1,
+                                                        _lds_load_i64(a1)
+                                                        + _eplb_dec_cost(em1, sbm64),
+                                                    )
+                                            else:
+                                                per_s = em64 >> fx.Int64(4)
+                                                rem_s = em & fx.Int32(15)
+                                                for s in range_constexpr(
+                                                    ROUTE_LUT_SLOTS
+                                                ):
+                                                    ps = st[lut_b + fx.Int32(s)]
+                                                    if ps >= fx.Int32(0):
+                                                        ow = ps // fx.Int32(epr)
+                                                        sh = per_s + (
+                                                            fx.Int32(s) < rem_s
+                                                        ).select(
+                                                            fx.Int64(1), fx.Int64(0)
+                                                        )
+                                                        addr = lds_work_i32 + (
+                                                            ow * fx.Int32(wg_size) + tid
+                                                        ) * fx.Int32(8)
+                                                        _lds_store_i64(
+                                                            addr,
+                                                            _lds_load_i64(addr) + sh,
+                                                        )
+                            fx.barrier()
+
+                            for d_raw in range_constexpr(6):
+                                my_raw_ema = my_raw_ema + _bperm_i64(
+                                    my_raw_ema, lane ^ fx.Int32(1 << (5 - d_raw))
+                                )
+                            if lane == fx.Int32(0):
+                                _lds_store_i64(
+                                    lds_work_i32
+                                    + fx.Int32(hot_red_off)
+                                    + wave_id * fx.Int32(8),
+                                    my_raw_ema,
+                                )
+                            if tid < fx.Int32(ws * lanes_per_rank):
+                                my_r = tid // fx.Int32(lanes_per_rank)
+                                my_l = tid - my_r * fx.Int32(lanes_per_rank)
+                                acc = fx.Int64(0)
+                                c_start = my_l * fx.Int32(cols_per_lane)
+                                for c_off in range_constexpr(cols_per_lane):
+                                    acc = acc + _lds_load_i64(
+                                        lds_work_i32
+                                        + (
+                                            my_r * fx.Int32(wg_size)
+                                            + c_start
+                                            + fx.Int32(c_off)
+                                        )
+                                        * fx.Int32(8)
+                                    )
+                                for dist in range_constexpr(len(red_dists)):
+                                    d = red_dists[dist]
+                                    acc = acc + _bperm_i64(acc, lane ^ fx.Int32(d))
+                                if my_l == fx.Int32(0):
+                                    _lds_store_i64(
+                                        lds_work_i32
+                                        + fx.Int32(final_rloads_off)
+                                        + my_r * fx.Int32(8),
+                                        acc,
+                                    )
+                            fx.barrier()
+
+                            total_raw_ema = fx.Int64(0)
                             for w in range_constexpr(num_waves):
-                                w_base = lds_work_i32 + fx.Int32(hot_red_off + w * 16)
-                                o_e = _lds_load_i32(w_base)
-                                o_em = _lds_load_i32(w_base + fx.Int32(4))
-                                o_rc = _lds_load_i32(w_base + fx.Int32(8))
-                                o_src = _lds_load_i32(w_base + fx.Int32(12))
-                                if o_e >= fx.Int32(0):
-                                    take = hot_e < fx.Int32(0)
-                                    if not take:
-                                        lhs = fx.Int64(o_em) * fx.Int64(
-                                            is_decode.select(fx.Int32(1), hot_rc)
-                                        )
-                                        rhs = fx.Int64(hot_em) * fx.Int64(
-                                            is_decode.select(fx.Int32(1), o_rc)
-                                        )
-                                        take = (lhs > rhs) | (
-                                            (lhs == rhs) & (o_e < hot_e)
-                                        )
+                                total_raw_ema = total_raw_ema + _lds_load_i64(
+                                    lds_work_i32 + fx.Int32(hot_red_off + w * 8)
+                                )
+                            total_ema = fx.Int64(0)
+                            max_rl = fx.Int64(-1)
+                            min_rl = fx.Int64(0x7FFFFFFFFFFFFFFF)
+                            max_r = fx.Int32(-1)
+                            min_r = fx.Int32(-1)
+                            for r in range_constexpr(ws):
+                                rl = _lds_load_i64(
+                                    lds_work_i32 + fx.Int32(final_rloads_off + r * 8)
+                                )
+                                total_ema = total_ema + rl
+                                if rl > max_rl:
+                                    max_rl = rl
+                                    max_r = fx.Int32(r)
+                                if rl < min_rl:
+                                    min_rl = rl
+                                    min_r = fx.Int32(r)
+
+                            ema_ok = total_raw_ema >= fx.Int64(min_total_ema)
+                            skew_ok = (
+                                (max_rl >= fx.Int64(0))
+                                & (total_ema > fx.Int64(0))
+                                & (
+                                    max_rl * fx.Int64(ws) * fx.Int64(skew_den)
+                                    >= total_ema * fx.Int64(skew_num)
+                                )
+                            )
+                            if tid == fx.Int32(0):
+                                prev_streak = lg[lg_base]
+                                upd_streak = (ema_ok & skew_ok).select(
+                                    prev_streak + fx.Int32(1), fx.Int32(0)
+                                )
+                                lg[lg_base] = upd_streak
+                                ms[fx.Int32(MIG_F_SKEW_STREAK)] = upd_streak
+                                _lds_store_i32(
+                                    lds_work_i32 + fx.Int32(hot_red_off), upd_streak
+                                )
+                            fx.barrier()
+                            new_streak = _lds_load_i32(
+                                lds_work_i32 + fx.Int32(hot_red_off)
+                            )
+
+                            gates_ok = (
+                                ema_ok
+                                & skew_ok
+                                & (new_streak >= min_skew_streak)
+                                & (max_r >= fx.Int32(0))
+                            )
+                            if gates_ok:
+                                # Pass 2: Active-share hot candidate on max_r (supports Decode mega-hot split).
+                                hot_e = fx.Int32(-1)
+                                hot_em = fx.Int32(0)
+                                hot_rc = fx.Int32(1)
+                                src_pid_best = fx.Int32(-1)
+                                hot_score = fx.Int32(0)
+                                for e in range(tid, e_log, fx.Int32(wg_size)):
+                                    e = fx.Int32(e)
+                                    rc = st[rcnt_off + e]
+                                    em = st[ema_off + e]
+                                    if (
+                                        (rc > fx.Int32(0))
+                                        & (rc < max_rep)
+                                        & (em > fx.Int32(0))
+                                    ):
+                                        s_max = fx.Int32(0)
+                                        cand_src = fx.Int32(-1)
+                                        if rc == fx.Int32(1):
+                                            p0 = st[l2p_off + e * max_rep]
+                                            if (p0 >= fx.Int32(0)) & (
+                                                (p0 // fx.Int32(epr)) == max_r
+                                            ):
+                                                s_max = fx.Int32(ROUTE_LUT_SLOTS)
+                                                cand_src = p0
+                                        else:
+                                            lut_b = lut_off + e * fx.Int32(
+                                                ROUTE_LUT_SLOTS
+                                            )
+                                            p0 = st[lut_b]
+                                            p15 = st[
+                                                lut_b + fx.Int32(ROUTE_LUT_SLOTS - 1)
+                                            ]
+                                            if p0 == p15:
+                                                if (p0 >= fx.Int32(0)) & (
+                                                    (p0 // fx.Int32(epr)) == max_r
+                                                ):
+                                                    s_max = fx.Int32(ROUTE_LUT_SLOTS)
+                                                    cand_src = p0
+                                            else:
+                                                for s in range_constexpr(
+                                                    ROUTE_LUT_SLOTS
+                                                ):
+                                                    ps = st[lut_b + fx.Int32(s)]
+                                                    if (ps >= fx.Int32(0)) & (
+                                                        (ps // fx.Int32(epr)) == max_r
+                                                    ):
+                                                        s_max = s_max + fx.Int32(1)
+                                                        if cand_src < fx.Int32(0):
+                                                            cand_src = ps
+                                        if s_max > fx.Int32(0):
+                                            sh_max = fx.Int32(
+                                                (fx.Int64(em) * fx.Int64(s_max))
+                                                >> fx.Int64(4)
+                                            )
+                                            sh_max = (sh_max > fx.Int32(0)).select(
+                                                sh_max, fx.Int32(1)
+                                            )
+                                            elig = fx.Int32(1)
+                                            sc = sh_max
+                                            if is_decode:
+                                                c_max = _eplb_dec_cost(
+                                                    fx.Int64(sh_max), sbm64
+                                                )
+                                                splittable = (
+                                                    (eff_sbm_q4 > fx.Int32(0))
+                                                    & (em >= (eff_sbm_q4 * fx.Int32(3)))
+                                                    & (s_max >= fx.Int32(8))
+                                                )
+                                                elig = (
+                                                    (c_max < (max_rl - min_rl))
+                                                    | splittable
+                                                ).select(fx.Int32(1), fx.Int32(0))
+                                                sc = em
+                                            if elig != fx.Int32(0):
+                                                better = (
+                                                    (hot_e < fx.Int32(0))
+                                                    | (sc > hot_score)
+                                                    | ((sc == hot_score) & (e < hot_e))
+                                                )
+                                                if better:
+                                                    hot_e = e
+                                                    hot_em = em
+                                                    hot_rc = rc
+                                                    src_pid_best = cand_src
+                                                    hot_score = sc
+
+                                for d in range_constexpr(6):
+                                    partner = lane ^ fx.Int32(1 << (5 - d))
+                                    o_e = _bperm_i32(hot_e, partner)
+                                    o_em = _bperm_i32(hot_em, partner)
+                                    o_rc = _bperm_i32(hot_rc, partner)
+                                    o_src = _bperm_i32(src_pid_best, partner)
+                                    o_sc = _bperm_i32(hot_score, partner)
+                                    take = (o_e >= fx.Int32(0)) & (
+                                        (hot_e < fx.Int32(0))
+                                        | (o_sc > hot_score)
+                                        | ((o_sc == hot_score) & (o_e < hot_e))
+                                    )
                                     if take:
                                         hot_e = o_e
                                         hot_em = o_em
                                         hot_rc = o_rc
                                         src_pid_best = o_src
-
-                            if hot_e >= fx.Int32(0):
-                                hot_rank_mask = fx.Int32(0)
-                                h_base = l2p_off + hot_e * max_rep
-                                for j in range(fx.Int32(0), hot_rc, fx.Int32(1)):
-                                    j = fx.Int32(j)
-                                    hr = st[h_base + j] // fx.Int32(epr)
-                                    hot_rank_mask = hot_rank_mask | (fx.Int32(1) << hr)
-
-                                vic_e = fx.Int32(-1)
-                                vic_em = fx.Int32(0)
-                                vic_rc = fx.Int32(2)
-                                vic_pid = fx.Int32(-1)
-                                vic_pos = fx.Int32(-1)
-                                for e in range(tid, e_log, fx.Int32(wg_size)):
-                                    e = fx.Int32(e)
-                                    rc = st[rcnt_off + e]
-                                    if (e != hot_e) & (rc > fx.Int32(1)):
-                                        em = st[ema_off + e]
-                                        e_prim = st[
-                                            lut_off + e * fx.Int32(ROUTE_LUT_SLOTS)
-                                        ]
-                                        base = l2p_off + e * max_rep
-                                        cand_pid = fx.Int32(-1)
-                                        cand_pos = fx.Int32(-1)
-                                        cand_inact = fx.Int32(0)
-                                        cand_rl = fx.Int64(0x7FFFFFFFFFFFFFFF)
-                                        for j in range(fx.Int32(0), rc, fx.Int32(1)):
-                                            j = fx.Int32(j)
-                                            pid = st[base + j]
-                                            dr = pid // fx.Int32(epr)
-                                            if (
-                                                hot_rank_mask & (fx.Int32(1) << dr)
-                                            ) == fx.Int32(0):
-                                                dr_rl = _lds_load_i64(
-                                                    lds_work_i32
-                                                    + fx.Int32(final_rloads_off)
-                                                    + dr * fx.Int32(8)
-                                                )
-                                                p_inact = (
-                                                    is_decode & (pid != e_prim)
-                                                ).select(fx.Int32(1), fx.Int32(0))
-                                                if (
-                                                    dr_rl * fx.Int64(ws) <= total_ema
-                                                ) & (
-                                                    (cand_pid < fx.Int32(0))
-                                                    | (p_inact > cand_inact)
-                                                    | (
-                                                        (p_inact == cand_inact)
-                                                        & (
-                                                            (dr_rl < cand_rl)
-                                                            | (
-                                                                (dr_rl == cand_rl)
-                                                                & (pid < cand_pid)
-                                                            )
-                                                        )
-                                                    )
-                                                ):
-                                                    cand_pid = pid
-                                                    cand_pos = j
-                                                    cand_inact = p_inact
-                                                    cand_rl = dr_rl
-                                        if cand_pid >= fx.Int32(0):
-                                            em = (cand_inact != fx.Int32(0)).select(
-                                                fx.Int32(0), em
-                                            )
-                                            better = vic_e < fx.Int32(0)
-                                            if not better:
-                                                lhs = fx.Int64(em) * fx.Int64(
-                                                    vic_rc - fx.Int32(1)
-                                                )
-                                                rhs = fx.Int64(vic_em) * fx.Int64(
-                                                    rc - fx.Int32(1)
-                                                )
-                                                better = (lhs < rhs) | (
-                                                    (lhs == rhs) & (e < vic_e)
-                                                )
-                                            if better:
-                                                vic_e = e
-                                                vic_em = em
-                                                vic_rc = rc
-                                                vic_pid = cand_pid
-                                                vic_pos = cand_pos
-
-                                for d in range_constexpr(6):
-                                    partner = lane ^ fx.Int32(1 << (5 - d))
-                                    o_e = _bperm_i32(vic_e, partner)
-                                    o_em = _bperm_i32(vic_em, partner)
-                                    o_rc = _bperm_i32(vic_rc, partner)
-                                    o_pid = _bperm_i32(vic_pid, partner)
-                                    o_pos = _bperm_i32(vic_pos, partner)
-                                    take = fx.Int32(0)
-                                    if o_e >= fx.Int32(0):
-                                        if vic_e < fx.Int32(0):
-                                            take = fx.Int32(1)
-                                        else:
-                                            lhs = fx.Int64(o_em) * fx.Int64(
-                                                vic_rc - fx.Int32(1)
-                                            )
-                                            rhs = fx.Int64(vic_em) * fx.Int64(
-                                                o_rc - fx.Int32(1)
-                                            )
-                                            if (lhs < rhs) | (
-                                                (lhs == rhs) & (o_e < vic_e)
-                                            ):
-                                                take = fx.Int32(1)
-                                    if take != fx.Int32(0):
-                                        vic_e = o_e
-                                        vic_em = o_em
-                                        vic_rc = o_rc
-                                        vic_pid = o_pid
-                                        vic_pos = o_pos
+                                        hot_score = o_sc
 
                                 if lane == fx.Int32(0):
                                     w_base = (
                                         lds_work_i32
-                                        + fx.Int32(vic_red_off)
+                                        + fx.Int32(hot_red_off)
                                         + wave_id * fx.Int32(20)
                                     )
-                                    _lds_store_i32(w_base, vic_e)
-                                    _lds_store_i32(w_base + fx.Int32(4), vic_em)
-                                    _lds_store_i32(w_base + fx.Int32(8), vic_rc)
-                                    _lds_store_i32(w_base + fx.Int32(12), vic_pid)
-                                    _lds_store_i32(w_base + fx.Int32(16), vic_pos)
+                                    _lds_store_i32(w_base, hot_e)
+                                    _lds_store_i32(w_base + fx.Int32(4), hot_em)
+                                    _lds_store_i32(w_base + fx.Int32(8), hot_rc)
+                                    _lds_store_i32(w_base + fx.Int32(12), src_pid_best)
+                                    _lds_store_i32(w_base + fx.Int32(16), hot_score)
                                 fx.barrier()
+
+                                hot_e = fx.Int32(-1)
+                                hot_em = fx.Int32(0)
+                                hot_rc = fx.Int32(1)
+                                src_pid_best = fx.Int32(-1)
+                                hot_score = fx.Int32(0)
+                                for w in range_constexpr(num_waves):
+                                    w_base = lds_work_i32 + fx.Int32(
+                                        hot_red_off + w * 20
+                                    )
+                                    o_e = _lds_load_i32(w_base)
+                                    o_em = _lds_load_i32(w_base + fx.Int32(4))
+                                    o_rc = _lds_load_i32(w_base + fx.Int32(8))
+                                    o_src = _lds_load_i32(w_base + fx.Int32(12))
+                                    o_sc = _lds_load_i32(w_base + fx.Int32(16))
+                                    if (o_e >= fx.Int32(0)) & (
+                                        (hot_e < fx.Int32(0))
+                                        | (o_sc > hot_score)
+                                        | ((o_sc == hot_score) & (o_e < hot_e))
+                                    ):
+                                        hot_e = o_e
+                                        hot_em = o_em
+                                        hot_rc = o_rc
+                                        src_pid_best = o_src
+                                        hot_score = o_sc
 
                                 vic_e = fx.Int32(-1)
                                 vic_em = fx.Int32(0)
                                 vic_rc = fx.Int32(2)
                                 vic_pid = fx.Int32(-1)
                                 vic_pos = fx.Int32(-1)
-                                for w in range_constexpr(num_waves):
-                                    w_base = lds_work_i32 + fx.Int32(
-                                        vic_red_off + w * 20
-                                    )
-                                    o_e = _lds_load_i32(w_base)
-                                    o_em = _lds_load_i32(w_base + fx.Int32(4))
-                                    o_rc = _lds_load_i32(w_base + fx.Int32(8))
-                                    o_pid = _lds_load_i32(w_base + fx.Int32(12))
-                                    o_pos = _lds_load_i32(w_base + fx.Int32(16))
-                                    if o_e >= fx.Int32(0):
-                                        take = vic_e < fx.Int32(0)
-                                        if not take:
-                                            lhs = fx.Int64(o_em) * fx.Int64(
-                                                vic_rc - fx.Int32(1)
+                                ratio_ok = fx.Int32(0) != fx.Int32(0)
+                                is_swap = fx.Int32(0)
+
+                                # Pass 3: Unified zero-load victim reclamation (Prefill + Decode).
+                                if hot_e >= fx.Int32(0):
+                                    hot_rank_mask = fx.Int32(0)
+                                    h_base = l2p_off + hot_e * max_rep
+                                    for j in range(fx.Int32(0), hot_rc, fx.Int32(1)):
+                                        j = fx.Int32(j)
+                                        hr = st[h_base + j] // fx.Int32(epr)
+                                        hot_rank_mask = hot_rank_mask | (
+                                            fx.Int32(1) << hr
+                                        )
+
+                                    for e in range(tid, e_log, fx.Int32(wg_size)):
+                                        e = fx.Int32(e)
+                                        rc = st[rcnt_off + e]
+                                        if (e != hot_e) & (rc > fx.Int32(1)):
+                                            em = st[ema_off + e]
+                                            lut_b = lut_off + e * fx.Int32(
+                                                ROUTE_LUT_SLOTS
                                             )
-                                            rhs = fx.Int64(vic_em) * fx.Int64(
-                                                o_rc - fx.Int32(1)
-                                            )
-                                            take = (lhs < rhs) | (
-                                                (lhs == rhs) & (o_e < vic_e)
-                                            )
-                                        if take:
+                                            p0_v = st[lut_b]
+                                            p15_v = st[
+                                                lut_b + fx.Int32(ROUTE_LUT_SLOTS - 1)
+                                            ]
+                                            base = l2p_off + e * max_rep
+                                            cand_pid = fx.Int32(-1)
+                                            cand_pos = fx.Int32(-1)
+                                            cand_inact = fx.Int32(0)
+                                            cand_sdr = fx.Int32(0)
+                                            cand_rl = fx.Int64(0x7FFFFFFFFFFFFFFF)
+                                            for j in range(
+                                                fx.Int32(0), rc, fx.Int32(1)
+                                            ):
+                                                j = fx.Int32(j)
+                                                pid = st[base + j]
+                                                dr = pid // fx.Int32(epr)
+                                                if (
+                                                    hot_rank_mask & (fx.Int32(1) << dr)
+                                                ) == fx.Int32(0):
+                                                    dr_rl = _lds_load_i64(
+                                                        lds_work_i32
+                                                        + fx.Int32(final_rloads_off)
+                                                        + dr * fx.Int32(8)
+                                                    )
+                                                    if (
+                                                        dr_rl * fx.Int64(ws)
+                                                        <= total_ema
+                                                    ):
+                                                        s_dr = fx.Int32(0)
+                                                        if p0_v == p15_v:
+                                                            s_dr = (p0_v == pid).select(
+                                                                fx.Int32(
+                                                                    ROUTE_LUT_SLOTS
+                                                                ),
+                                                                fx.Int32(0),
+                                                            )
+                                                        else:
+                                                            for s in range_constexpr(
+                                                                ROUTE_LUT_SLOTS
+                                                            ):
+                                                                if (
+                                                                    st[
+                                                                        lut_b
+                                                                        + fx.Int32(s)
+                                                                    ]
+                                                                    == pid
+                                                                ):
+                                                                    s_dr = (
+                                                                        s_dr
+                                                                        + fx.Int32(1)
+                                                                    )
+                                                        p_inact = (
+                                                            (s_dr == fx.Int32(0))
+                                                            | (em == fx.Int32(0))
+                                                        ).select(
+                                                            fx.Int32(1), fx.Int32(0)
+                                                        )
+                                                        if (
+                                                            (cand_pid < fx.Int32(0))
+                                                            | (p_inact > cand_inact)
+                                                            | (
+                                                                (p_inact == cand_inact)
+                                                                & (
+                                                                    (dr_rl < cand_rl)
+                                                                    | (
+                                                                        (
+                                                                            dr_rl
+                                                                            == cand_rl
+                                                                        )
+                                                                        & (
+                                                                            pid
+                                                                            < cand_pid
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        ):
+                                                            cand_pid = pid
+                                                            cand_pos = j
+                                                            cand_inact = p_inact
+                                                            cand_sdr = s_dr
+                                                            cand_rl = dr_rl
+                                            if cand_pid >= fx.Int32(0):
+                                                sh_v = fx.Int32(
+                                                    (fx.Int64(em) * fx.Int64(cand_sdr))
+                                                    >> fx.Int64(4)
+                                                )
+                                                sh_v = (
+                                                    (cand_inact == fx.Int32(0))
+                                                    & (sh_v == fx.Int32(0))
+                                                ).select(fx.Int32(1), sh_v)
+                                                eff_v = (
+                                                    cand_inact != fx.Int32(0)
+                                                ).select(fx.Int32(0), sh_v)
+                                                better = vic_e < fx.Int32(0)
+                                                if not better:
+                                                    lhs = fx.Int64(eff_v) * fx.Int64(
+                                                        vic_rc - fx.Int32(1)
+                                                    )
+                                                    rhs = fx.Int64(vic_em) * fx.Int64(
+                                                        rc - fx.Int32(1)
+                                                    )
+                                                    better = (lhs < rhs) | (
+                                                        (lhs == rhs) & (e < vic_e)
+                                                    )
+                                                if better:
+                                                    vic_e = e
+                                                    vic_em = eff_v
+                                                    vic_rc = rc
+                                                    vic_pid = cand_pid
+                                                    vic_pos = cand_pos
+
+                                    for d in range_constexpr(6):
+                                        partner = lane ^ fx.Int32(1 << (5 - d))
+                                        o_e = _bperm_i32(vic_e, partner)
+                                        o_em = _bperm_i32(vic_em, partner)
+                                        o_rc = _bperm_i32(vic_rc, partner)
+                                        o_pid = _bperm_i32(vic_pid, partner)
+                                        o_pos = _bperm_i32(vic_pos, partner)
+                                        take = fx.Int32(0)
+                                        if o_e >= fx.Int32(0):
+                                            if vic_e < fx.Int32(0):
+                                                take = fx.Int32(1)
+                                            else:
+                                                lhs = fx.Int64(o_em) * fx.Int64(
+                                                    vic_rc - fx.Int32(1)
+                                                )
+                                                rhs = fx.Int64(vic_em) * fx.Int64(
+                                                    o_rc - fx.Int32(1)
+                                                )
+                                                if (lhs < rhs) | (
+                                                    (lhs == rhs) & (o_e < vic_e)
+                                                ):
+                                                    take = fx.Int32(1)
+                                        if take != fx.Int32(0):
                                             vic_e = o_e
                                             vic_em = o_em
                                             vic_rc = o_rc
                                             vic_pid = o_pid
                                             vic_pos = o_pos
 
-                                pred_ok = fx.Int32(0)
-                                hyst_ok = fx.Int32(0)
-                                if (vic_e >= fx.Int32(0)) & (
-                                    src_pid_best >= fx.Int32(0)
-                                ):
-                                    dst_r_p = vic_pid // fx.Int32(epr)
-                                    dst_rl_p = _lds_load_i64(
-                                        lds_work_i32
-                                        + fx.Int32(final_rloads_off)
-                                        + dst_r_p * fx.Int32(8)
-                                    )
-                                    ok_flag = fx.Int32(1)
-                                    v_l2p_chk = l2p_off + vic_e * max_rep
-                                    if is_decode:
-                                        hot_cost_d = fx.Int64(eff_sbm_q4) + fx.Int64(
-                                            hot_em
+                                    if lane == fx.Int32(0):
+                                        w_base = (
+                                            lds_work_i32
+                                            + fx.Int32(vic_red_off)
+                                            + wave_id * fx.Int32(20)
                                         )
-                                        vic_cost_d = (vic_em > fx.Int32(0)).select(
-                                            fx.Int64(eff_sbm_q4) + fx.Int64(vic_em),
-                                            fx.Int64(0),
+                                        _lds_store_i32(w_base, vic_e)
+                                        _lds_store_i32(w_base + fx.Int32(4), vic_em)
+                                        _lds_store_i32(w_base + fx.Int32(8), vic_rc)
+                                        _lds_store_i32(w_base + fx.Int32(12), vic_pid)
+                                        _lds_store_i32(w_base + fx.Int32(16), vic_pos)
+                                    fx.barrier()
+
+                                    vic_e = fx.Int32(-1)
+                                    vic_em = fx.Int32(0)
+                                    vic_rc = fx.Int32(2)
+                                    vic_pid = fx.Int32(-1)
+                                    vic_pos = fx.Int32(-1)
+                                    for w in range_constexpr(num_waves):
+                                        w_base = lds_work_i32 + fx.Int32(
+                                            vic_red_off + w * 20
                                         )
-                                        vic_prim_d = st[
-                                            lut_off + vic_e * fx.Int32(ROUTE_LUT_SLOTS)
-                                        ]
-                                        vic_is_prim_d = vic_pid == vic_prim_d
-                                        pred_dst_d = (
-                                            dst_rl_p
-                                            - vic_is_prim_d.select(
-                                                vic_cost_d, fx.Int64(0)
+                                        o_e = _lds_load_i32(w_base)
+                                        o_em = _lds_load_i32(w_base + fx.Int32(4))
+                                        o_rc = _lds_load_i32(w_base + fx.Int32(8))
+                                        o_pid = _lds_load_i32(w_base + fx.Int32(12))
+                                        o_pos = _lds_load_i32(w_base + fx.Int32(16))
+                                        if o_e >= fx.Int32(0):
+                                            take = vic_e < fx.Int32(0)
+                                            if not take:
+                                                lhs = fx.Int64(o_em) * fx.Int64(
+                                                    vic_rc - fx.Int32(1)
+                                                )
+                                                rhs = fx.Int64(vic_em) * fx.Int64(
+                                                    o_rc - fx.Int32(1)
+                                                )
+                                                take = (lhs < rhs) | (
+                                                    (lhs == rhs) & (o_e < vic_e)
+                                                )
+                                            if take:
+                                                vic_e = o_e
+                                                vic_em = o_em
+                                                vic_rc = o_rc
+                                                vic_pid = o_pid
+                                                vic_pos = o_pos
+
+                                    pred_ok = fx.Int32(0)
+                                    hyst_ok = fx.Int32(0)
+                                    if (vic_e >= fx.Int32(0)) & (
+                                        src_pid_best >= fx.Int32(0)
+                                    ):
+                                        dst_r_p = vic_pid // fx.Int32(epr)
+                                        dst_rl_p = _lds_load_i64(
+                                            lds_work_i32
+                                            + fx.Int32(final_rloads_off)
+                                            + dst_r_p * fx.Int32(8)
+                                        )
+                                        ok_flag = fx.Int32(1)
+                                        v_l2p_chk = l2p_off + vic_e * max_rep
+                                        if is_decode:
+                                            splittable_h = (
+                                                eff_sbm_q4 > fx.Int32(0)
+                                            ) & (hot_em >= (eff_sbm_q4 * fx.Int32(3)))
+                                            hot_cost_d = splittable_h.select(
+                                                _eplb_dec_cost(
+                                                    fx.Int64(hot_em >> fx.Int32(1)),
+                                                    sbm64,
+                                                ),
+                                                _eplb_dec_cost(fx.Int64(hot_em), sbm64),
                                             )
-                                            + hot_cost_d
-                                        )
-                                        if pred_dst_d >= max_rl:
-                                            ok_flag = fx.Int32(0)
-                                        if vic_is_prim_d & (vic_cost_d > fx.Int64(0)):
-                                            fb_checked = fx.Int32(0)
-                                            for j in range(
-                                                fx.Int32(0), vic_rc, fx.Int32(1)
-                                            ):
-                                                j = fx.Int32(j)
-                                                if (j != vic_pos) & (
-                                                    fb_checked == fx.Int32(0)
+                                            vic_disp_d = (vic_em > fx.Int32(0)).select(
+                                                _eplb_dec_cost(fx.Int64(vic_em), sbm64),
+                                                fx.Int64(0),
+                                            )
+                                            pred_dst_d = (
+                                                dst_rl_p - vic_disp_d + hot_cost_d
+                                            )
+                                            if pred_dst_d >= max_rl:
+                                                ok_flag = fx.Int32(0)
+                                            if vic_disp_d > fx.Int64(0):
+                                                fb_checked = fx.Int32(0)
+                                                for j in range(
+                                                    fx.Int32(0), vic_rc, fx.Int32(1)
                                                 ):
-                                                    p_rem = st[v_l2p_chk + j]
-                                                    if p_rem >= fx.Int32(0):
-                                                        fb_checked = fx.Int32(1)
-                                                        r_rem = p_rem // fx.Int32(epr)
-                                                        rl_rem = _lds_load_i64(
-                                                            lds_work_i32
-                                                            + fx.Int32(final_rloads_off)
-                                                            + r_rem * fx.Int32(8)
-                                                        )
-                                                        rem_after = (
-                                                            rl_rem
-                                                            + vic_cost_d
-                                                            - (
-                                                                (r_rem == max_r).select(
+                                                    j = fx.Int32(j)
+                                                    if (j != vic_pos) & (
+                                                        fb_checked == fx.Int32(0)
+                                                    ):
+                                                        p_rem = st[v_l2p_chk + j]
+                                                        if p_rem >= fx.Int32(0):
+                                                            fb_checked = fx.Int32(1)
+                                                            r_rem = p_rem // fx.Int32(
+                                                                epr
+                                                            )
+                                                            rl_rem = _lds_load_i64(
+                                                                lds_work_i32
+                                                                + fx.Int32(
+                                                                    final_rloads_off
+                                                                )
+                                                                + r_rem * fx.Int32(8)
+                                                            )
+                                                            rem_after = (
+                                                                rl_rem
+                                                                + vic_disp_d
+                                                                - (
+                                                                    r_rem == max_r
+                                                                ).select(
                                                                     hot_cost_d,
                                                                     fx.Int64(0),
                                                                 )
                                                             )
+                                                            if rem_after >= max_rl:
+                                                                ok_flag = fx.Int32(0)
+                                            if hot_cost_d * fx.Int64(
+                                                min_ratio_den
+                                            ) >= vic_disp_d * fx.Int64(min_ratio_num):
+                                                hyst_ok = fx.Int32(1)
+                                        else:
+                                            hot_add_p = fx.Int64(hot_score) // fx.Int64(
+                                                2
+                                            )
+                                            hot_add_p = (
+                                                hot_add_p > fx.Int64(0)
+                                            ).select(hot_add_p, fx.Int64(1))
+                                            vic_disp_p = fx.Int64(vic_em)
+                                            vic_delta = (
+                                                vic_disp_p > fx.Int64(0)
+                                            ).select(
+                                                (
+                                                    vic_disp_p
+                                                    + fx.Int64(vic_rc - fx.Int32(2))
+                                                )
+                                                // fx.Int64(vic_rc - fx.Int32(1)),
+                                                fx.Int64(0),
+                                            )
+                                            if (
+                                                dst_rl_p - vic_disp_p + hot_add_p
+                                                >= max_rl
+                                            ):
+                                                ok_flag = fx.Int32(0)
+                                            if vic_delta > fx.Int64(0):
+                                                for j in range(
+                                                    fx.Int32(0), vic_rc, fx.Int32(1)
+                                                ):
+                                                    j = fx.Int32(j)
+                                                    if j != vic_pos:
+                                                        p_rem = st[v_l2p_chk + j]
+                                                        if p_rem >= fx.Int32(0):
+                                                            r_rem = p_rem // fx.Int32(
+                                                                epr
+                                                            )
+                                                            rl_rem = _lds_load_i64(
+                                                                lds_work_i32
+                                                                + fx.Int32(
+                                                                    final_rloads_off
+                                                                )
+                                                                + r_rem * fx.Int32(8)
+                                                            )
+                                                            rem_after = (
+                                                                rl_rem
+                                                                + vic_delta
+                                                                - (
+                                                                    r_rem == max_r
+                                                                ).select(
+                                                                    hot_add_p,
+                                                                    fx.Int64(0),
+                                                                )
+                                                            )
+                                                            if rem_after >= max_rl:
+                                                                ok_flag = fx.Int32(0)
+                                            if fx.Int64(hot_score) * fx.Int64(
+                                                min_ratio_den
+                                            ) >= vic_disp_p * fx.Int64(min_ratio_num):
+                                                hyst_ok = fx.Int32(1)
+                                        pred_ok = ok_flag
+                                    ratio_ok = (
+                                        (vic_e >= fx.Int32(0))
+                                        & (src_pid_best >= fx.Int32(0))
+                                        & (pred_ok != fx.Int32(0))
+                                        & (hyst_ok != fx.Int32(0))
+                                    )
+
+                                # Pass 3B: Zero-Downtime Pairwise Recycle-Swap when direct replication
+                                # is blocked by full redundant slots on cold ranks.
+                                if (
+                                    (
+                                        ratio_ok.select(fx.Int32(0), fx.Int32(1))
+                                        != fx.Int32(0)
+                                    )
+                                    & (min_r >= fx.Int32(0))
+                                    & (min_r != max_r)
+                                ):
+                                    vm_e = fx.Int32(-1)
+                                    vm_inact = fx.Int32(-1)
+                                    vm_em = fx.Int32(0x7FFFFFFF)
+                                    vm_rc = fx.Int32(2)
+                                    vm_pid = fx.Int32(-1)
+                                    vm_pos = fx.Int32(-1)
+
+                                    cold_e = fx.Int32(-1)
+                                    cold_em = fx.Int32(0x7FFFFFFF)
+                                    cold_pid = fx.Int32(-1)
+                                    best_r1_em = fx.Int32(0)
+
+                                    for e in range(tid, e_log, fx.Int32(wg_size)):
+                                        e = fx.Int32(e)
+                                        rc = st[rcnt_off + e]
+                                        em = st[ema_off + e]
+                                        base = l2p_off + e * max_rep
+                                        if rc == fx.Int32(1):
+                                            p0 = st[base]
+                                            if p0 >= fx.Int32(0):
+                                                ow = p0 // fx.Int32(epr)
+                                                if ow == min_r:
+                                                    if (
+                                                        (cold_e < fx.Int32(0))
+                                                        | (em < cold_em)
+                                                        | (
+                                                            (em == cold_em)
+                                                            & (e < cold_e)
                                                         )
-                                                        if rem_after >= max_rl:
-                                                            ok_flag = fx.Int32(0)
-                                        vic_disp_d = vic_is_prim_d.select(
-                                            vic_cost_d, fx.Int64(0)
-                                        )
-                                        if hot_cost_d * fx.Int64(
-                                            min_ratio_den
-                                        ) >= vic_disp_d * fx.Int64(min_ratio_num):
-                                            hyst_ok = fx.Int32(1)
-                                    else:
-                                        hot_old_s = fx.Int64(hot_em) // fx.Int64(hot_rc)
-                                        hot_new_s = fx.Int64(hot_em) // fx.Int64(
-                                            hot_rc + fx.Int32(1)
-                                        )
-                                        vic_old_s = fx.Int64(vic_em) // fx.Int64(vic_rc)
-                                        vic_new_s = fx.Int64(vic_em) // fx.Int64(
-                                            vic_rc - fx.Int32(1)
-                                        )
-                                        vic_delta = vic_new_s - vic_old_s
-                                        if dst_rl_p - vic_old_s + hot_new_s >= max_rl:
-                                            ok_flag = fx.Int32(0)
-                                        for j in range(
-                                            fx.Int32(0), vic_rc, fx.Int32(1)
-                                        ):
-                                            j = fx.Int32(j)
-                                            if j != vic_pos:
-                                                p_rem = st[v_l2p_chk + j]
-                                                if p_rem >= fx.Int32(0):
-                                                    r_rem = p_rem // fx.Int32(epr)
-                                                    rl_rem = _lds_load_i64(
-                                                        lds_work_i32
-                                                        + fx.Int32(final_rloads_off)
-                                                        + r_rem * fx.Int32(8)
-                                                    )
-                                                    if r_rem == max_r:
-                                                        if (
-                                                            rl_rem
-                                                            - (hot_old_s - hot_new_s)
-                                                            + vic_delta
-                                                            >= max_rl
-                                                        ):
-                                                            ok_flag = fx.Int32(0)
+                                                    ):
+                                                        cold_e = e
+                                                        cold_em = em
+                                                        cold_pid = p0
+                                                if (ow == max_r) & (em > fx.Int32(0)):
+                                                    ok_r1 = fx.Int32(1)
+                                                    if is_decode:
+                                                        c_r1 = _eplb_dec_cost(
+                                                            fx.Int64(em), sbm64
+                                                        )
+                                                        sp_r1 = (
+                                                            eff_sbm_q4 > fx.Int32(0)
+                                                        ) & (
+                                                            em
+                                                            >= (
+                                                                eff_sbm_q4 * fx.Int32(3)
+                                                            )
+                                                        )
+                                                        ok_r1 = (
+                                                            (c_r1 < (max_rl - min_rl))
+                                                            | sp_r1
+                                                        ).select(
+                                                            fx.Int32(1), fx.Int32(0)
+                                                        )
+                                                    if (ok_r1 != fx.Int32(0)) & (
+                                                        em > best_r1_em
+                                                    ):
+                                                        best_r1_em = em
+                                        if rc > fx.Int32(1):
+                                            lut_b = lut_off + e * fx.Int32(
+                                                ROUTE_LUT_SLOTS
+                                            )
+                                            p0_v = st[lut_b]
+                                            p15_v = st[
+                                                lut_b + fx.Int32(ROUTE_LUT_SLOTS - 1)
+                                            ]
+                                            for j in range(
+                                                fx.Int32(0), rc, fx.Int32(1)
+                                            ):
+                                                j = fx.Int32(j)
+                                                pid = st[base + j]
+                                                if (pid >= fx.Int32(0)) & (
+                                                    (pid // fx.Int32(epr)) == max_r
+                                                ):
+                                                    s_m = fx.Int32(0)
+                                                    if p0_v == p15_v:
+                                                        s_m = (p0_v == pid).select(
+                                                            fx.Int32(ROUTE_LUT_SLOTS),
+                                                            fx.Int32(0),
+                                                        )
                                                     else:
-                                                        if rl_rem + vic_delta >= max_rl:
-                                                            ok_flag = fx.Int32(0)
-                                        if fx.Int64(hot_em) * fx.Int64(
-                                            vic_rc - fx.Int32(1)
-                                        ) * fx.Int64(min_ratio_den) >= fx.Int64(
-                                            vic_em
-                                        ) * fx.Int64(
-                                            hot_rc + fx.Int32(1)
-                                        ) * fx.Int64(
-                                            min_ratio_num
+                                                        for s in range_constexpr(
+                                                            ROUTE_LUT_SLOTS
+                                                        ):
+                                                            if (
+                                                                st[lut_b + fx.Int32(s)]
+                                                                == pid
+                                                            ):
+                                                                s_m = s_m + fx.Int32(1)
+                                                    inact_v = (
+                                                        (s_m == fx.Int32(0))
+                                                        | (em == fx.Int32(0))
+                                                    ).select(fx.Int32(1), fx.Int32(0))
+                                                    rem_ok = fx.Int32(1)
+                                                    if inact_v == fx.Int32(0):
+                                                        sh_m = fx.Int32(
+                                                            (
+                                                                fx.Int64(em)
+                                                                * fx.Int64(s_m)
+                                                            )
+                                                            >> fx.Int64(4)
+                                                        )
+                                                        sh_m = (
+                                                            sh_m > fx.Int32(0)
+                                                        ).select(sh_m, fx.Int32(1))
+                                                        add_r = is_decode.select(
+                                                            _eplb_dec_cost(
+                                                                fx.Int64(sh_m), sbm64
+                                                            ),
+                                                            fx.Int64(sh_m)
+                                                            // fx.Int64(
+                                                                rc - fx.Int32(1)
+                                                            ),
+                                                        )
+                                                        for j2 in range(
+                                                            fx.Int32(0), rc, fx.Int32(1)
+                                                        ):
+                                                            j2 = fx.Int32(j2)
+                                                            if j2 != j:
+                                                                pr = st[base + j2]
+                                                                if pr >= fx.Int32(0):
+                                                                    rr = pr // fx.Int32(
+                                                                        epr
+                                                                    )
+                                                                    rlr = _lds_load_i64(
+                                                                        lds_work_i32
+                                                                        + fx.Int32(
+                                                                            final_rloads_off
+                                                                        )
+                                                                        + rr
+                                                                        * fx.Int32(8)
+                                                                    )
+                                                                    if (
+                                                                        rlr + add_r
+                                                                        >= max_rl
+                                                                    ):
+                                                                        rem_ok = (
+                                                                            fx.Int32(0)
+                                                                        )
+                                                    if rem_ok != fx.Int32(0):
+                                                        better_vm = (
+                                                            (vm_e < fx.Int32(0))
+                                                            | (inact_v > vm_inact)
+                                                            | (
+                                                                (inact_v == vm_inact)
+                                                                & (
+                                                                    (em < vm_em)
+                                                                    | (
+                                                                        (em == vm_em)
+                                                                        & (e < vm_e)
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                        if better_vm:
+                                                            vm_e = e
+                                                            vm_inact = inact_v
+                                                            vm_em = em
+                                                            vm_rc = rc
+                                                            vm_pid = pid
+                                                            vm_pos = j
+
+                                    for d in range_constexpr(6):
+                                        partner = lane ^ fx.Int32(1 << (5 - d))
+                                        ov_e = _bperm_i32(vm_e, partner)
+                                        ov_in = _bperm_i32(vm_inact, partner)
+                                        ov_em = _bperm_i32(vm_em, partner)
+                                        ov_rc = _bperm_i32(vm_rc, partner)
+                                        ov_pid = _bperm_i32(vm_pid, partner)
+                                        ov_pos = _bperm_i32(vm_pos, partner)
+                                        if (ov_e >= fx.Int32(0)) & (
+                                            (vm_e < fx.Int32(0))
+                                            | (ov_in > vm_inact)
+                                            | (
+                                                (ov_in == vm_inact)
+                                                & (
+                                                    (ov_em < vm_em)
+                                                    | ((ov_em == vm_em) & (ov_e < vm_e))
+                                                )
+                                            )
                                         ):
-                                            hyst_ok = fx.Int32(1)
-                                    pred_ok = ok_flag
-                                ratio_ok = (
-                                    (vic_e >= fx.Int32(0))
-                                    & (src_pid_best >= fx.Int32(0))
-                                    & (pred_ok != fx.Int32(0))
-                                    & (hyst_ok != fx.Int32(0))
-                                )
+                                            vm_e = ov_e
+                                            vm_inact = ov_in
+                                            vm_em = ov_em
+                                            vm_rc = ov_rc
+                                            vm_pid = ov_pid
+                                            vm_pos = ov_pos
+
+                                        oc_e = _bperm_i32(cold_e, partner)
+                                        oc_em = _bperm_i32(cold_em, partner)
+                                        oc_pid = _bperm_i32(cold_pid, partner)
+                                        if (oc_e >= fx.Int32(0)) & (
+                                            (cold_e < fx.Int32(0))
+                                            | (oc_em < cold_em)
+                                            | ((oc_em == cold_em) & (oc_e < cold_e))
+                                        ):
+                                            cold_e = oc_e
+                                            cold_em = oc_em
+                                            cold_pid = oc_pid
+
+                                        or1 = _bperm_i32(best_r1_em, partner)
+                                        best_r1_em = (or1 > best_r1_em).select(
+                                            or1, best_r1_em
+                                        )
+
+                                    if lane == fx.Int32(0):
+                                        wb1 = (
+                                            lds_work_i32
+                                            + fx.Int32(vic_red_off)
+                                            + wave_id * fx.Int32(24)
+                                        )
+                                        _lds_store_i32(wb1, vm_e)
+                                        _lds_store_i32(wb1 + fx.Int32(4), vm_inact)
+                                        _lds_store_i32(wb1 + fx.Int32(8), vm_em)
+                                        _lds_store_i32(wb1 + fx.Int32(12), vm_rc)
+                                        _lds_store_i32(wb1 + fx.Int32(16), vm_pid)
+                                        _lds_store_i32(wb1 + fx.Int32(20), vm_pos)
+
+                                        wb2 = (
+                                            lds_work_i32
+                                            + fx.Int32(hot_red_off)
+                                            + wave_id * fx.Int32(16)
+                                        )
+                                        _lds_store_i32(wb2, cold_e)
+                                        _lds_store_i32(wb2 + fx.Int32(4), cold_em)
+                                        _lds_store_i32(wb2 + fx.Int32(8), cold_pid)
+                                        _lds_store_i32(wb2 + fx.Int32(12), best_r1_em)
+                                    fx.barrier()
+
+                                    vm_e = fx.Int32(-1)
+                                    vm_inact = fx.Int32(-1)
+                                    vm_em = fx.Int32(0x7FFFFFFF)
+                                    vm_rc = fx.Int32(2)
+                                    vm_pid = fx.Int32(-1)
+                                    vm_pos = fx.Int32(-1)
+                                    cold_e = fx.Int32(-1)
+                                    cold_em = fx.Int32(0x7FFFFFFF)
+                                    cold_pid = fx.Int32(-1)
+                                    best_r1_em = fx.Int32(0)
+                                    for w in range_constexpr(num_waves):
+                                        wb1 = lds_work_i32 + fx.Int32(
+                                            vic_red_off + w * 24
+                                        )
+                                        ov_e = _lds_load_i32(wb1)
+                                        ov_in = _lds_load_i32(wb1 + fx.Int32(4))
+                                        ov_em = _lds_load_i32(wb1 + fx.Int32(8))
+                                        ov_rc = _lds_load_i32(wb1 + fx.Int32(12))
+                                        ov_pid = _lds_load_i32(wb1 + fx.Int32(16))
+                                        ov_pos = _lds_load_i32(wb1 + fx.Int32(20))
+                                        if (ov_e >= fx.Int32(0)) & (
+                                            (vm_e < fx.Int32(0))
+                                            | (ov_in > vm_inact)
+                                            | (
+                                                (ov_in == vm_inact)
+                                                & (
+                                                    (ov_em < vm_em)
+                                                    | ((ov_em == vm_em) & (ov_e < vm_e))
+                                                )
+                                            )
+                                        ):
+                                            vm_e = ov_e
+                                            vm_inact = ov_in
+                                            vm_em = ov_em
+                                            vm_rc = ov_rc
+                                            vm_pid = ov_pid
+                                            vm_pos = ov_pos
+
+                                        wb2 = lds_work_i32 + fx.Int32(
+                                            hot_red_off + w * 16
+                                        )
+                                        oc_e = _lds_load_i32(wb2)
+                                        oc_em = _lds_load_i32(wb2 + fx.Int32(4))
+                                        oc_pid = _lds_load_i32(wb2 + fx.Int32(8))
+                                        or1 = _lds_load_i32(wb2 + fx.Int32(12))
+                                        if (oc_e >= fx.Int32(0)) & (
+                                            (cold_e < fx.Int32(0))
+                                            | (oc_em < cold_em)
+                                            | ((oc_em == cold_em) & (oc_e < cold_e))
+                                        ):
+                                            cold_e = oc_e
+                                            cold_em = oc_em
+                                            cold_pid = oc_pid
+                                        best_r1_em = (or1 > best_r1_em).select(
+                                            or1, best_r1_em
+                                        )
+
+                                    cold_denom = (cold_em > fx.Int32(0)).select(
+                                        cold_em, fx.Int32(1)
+                                    )
+                                    swap_ok = (
+                                        (vm_e >= fx.Int32(0))
+                                        & (cold_e >= fx.Int32(0))
+                                        & (cold_e != vm_e)
+                                        & (best_r1_em > fx.Int32(0))
+                                        & (
+                                            fx.Int64(best_r1_em)
+                                            * fx.Int64(min_ratio_den)
+                                            >= fx.Int64(cold_denom)
+                                            * fx.Int64(min_ratio_num)
+                                        )
+                                    )
+                                    if swap_ok:
+                                        hot_e = cold_e
+                                        src_pid_best = cold_pid
+                                        vic_e = vm_e
+                                        vic_rc = vm_rc
+                                        vic_pid = vm_pid
+                                        vic_pos = vm_pos
+                                        ratio_ok = fx.Int32(1) == fx.Int32(1)
+                                        is_swap = fx.Int32(1)
+
                                 if ratio_ok:
                                     new_rc_v = vic_rc - fx.Int32(1)
                                     n_multi = fx.Int32(0)
@@ -1305,23 +1820,23 @@ def _build_fused_lplb_eplb_direct_kernel(
                                             new_sig & fx.Int64(0xFFFFFFFF)
                                         )
                                         ms[fx.Int32(MIG_F_VICTIM_LOGICAL)] = vic_e
-                                        lg[lg_base] = fx.Int32(0)
-                                        lg[lg_base + fx.Int32(1)] = (
-                                            step_after + cooldown_steps
+                                        eff_cd = (is_swap != fx.Int32(0)).select(
+                                            commit_delay + fx.Int32(1), cooldown_steps
                                         )
+                                        lg[lg_base] = fx.Int32(0)
+                                        lg[lg_base + fx.Int32(1)] = step_after + eff_cd
                                         ms[fx.Int32(MIG_F_SKEW_STREAK)] = fx.Int32(0)
                                         ms[fx.Int32(MIG_F_COOLDOWN_UNTIL)] = (
-                                            step_after + cooldown_steps
+                                            step_after + eff_cd
                                         )
                                         tel[fx.Int32(TEL_ELECTIONS_OK)] = tel[
                                             fx.Int32(TEL_ELECTIONS_OK)
                                         ] + fx.Int64(1)
+                                        if is_swap != fx.Int32(0):
+                                            tel[fx.Int32(TEL_SWAPS)] = tel[
+                                                fx.Int32(TEL_SWAPS)
+                                            ] + fx.Int64(1)
 
-                                        # Same-step drain_ack retirement handshake + immediate direct SDMA submit:
-                                        # dst_rank has already finished this step's GEMM on its forward stream and
-                                        # every rank has unrouted vic_pid before the next forward; src_rank acquires
-                                        # dst_rank's mig_seq ack and launches direct SDMA immediately (eliminating
-                                        # the fixed 1-step MIG_QUIESCED wait).
                                         t0_es = memrealtime()
                                         mig_seq_e = fx.Int64(new_seq)
                                         p_ack_e = ptr_buf_tensor(
@@ -1353,16 +1868,16 @@ def _build_fused_lplb_eplb_direct_kernel(
                                             )
                                             src_base_e = (
                                                 layer_id * fx.Int32(ws) + src_rank
-                                            ) * fx.Int32(4)
+                                            ) * fx.Int32(n_reg)
                                             dst_base_e = (
                                                 layer_id * fx.Int32(ws) + dst_rank
-                                            ) * fx.Int32(4)
+                                            ) * fx.Int32(n_reg)
                                             if (pptrs_e[src_base_e] != fx.Int64(0)) & (
                                                 pptrs_e[dst_base_e] != fx.Int64(0)
                                             ):
                                                 comm_ops.fence_system_release()
                                                 sdma_e = cco.DevComm(dev_comm).sdma()
-                                                for k in range_constexpr(4):
+                                                for k in range_constexpr(n_reg):
                                                     src_va_e = (
                                                         pptrs_e[
                                                             src_base_e + fx.Int32(k)
@@ -1381,7 +1896,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                                                             dst_base_e + fx.Int32(k)
                                                         ]
                                                     )
-                                                    if const_expr(k < 3):
+                                                    if const_expr(k < n_reg - 1):
                                                         sdma_e.put_ptr(
                                                             dst_rank,
                                                             dst_va_e,
@@ -1435,14 +1950,14 @@ def _build_fused_lplb_eplb_direct_kernel(
                                             + dt_es
                                         )
 
-                if tid == fx.Int32(0):
-                    t1_e = memrealtime()
-                    tel[fx.Int32(TEL_ELECT_CALLS)] = tel[
-                        fx.Int32(TEL_ELECT_CALLS)
-                    ] + fx.Int64(1)
-                    tel[fx.Int32(TEL_ELECT_TICKS)] = tel[fx.Int32(TEL_ELECT_TICKS)] + (
-                        t1_e - t0_e
-                    )
+                    if tid == fx.Int32(0):
+                        t1_e = memrealtime()
+                        tel[fx.Int32(TEL_ELECT_CALLS)] = tel[
+                            fx.Int32(TEL_ELECT_CALLS)
+                        ] + fx.Int64(1)
+                        tel[fx.Int32(TEL_ELECT_TICKS)] = tel[
+                            fx.Int32(TEL_ELECT_TICKS)
+                        ] + (t1_e - t0_e)
 
     @flyc.jit
     def launch(
@@ -1466,6 +1981,12 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_algo_override: fx.Int32,
         arg_sbm_q4_override: fx.Int32,
         arg_num_passes: fx.Int32,
+        arg_route_in_ids: fx.Int64,
+        arg_route_out_ids: fx.Int64,
+        arg_route_state_cur: fx.Int64,
+        route_n_total: fx.Int32,
+        route_topk: fx.Int32,
+        grid_x: fx.Int32,
         stream: fx.Stream,
     ):
         _fused_direct(
@@ -1489,7 +2010,12 @@ def _build_fused_lplb_eplb_direct_kernel(
             arg_algo_override,
             arg_sbm_q4_override,
             arg_num_passes,
-        ).launch(grid=(1, 1, 1), block=(wg_size, 1, 1), stream=stream)
+            arg_route_in_ids,
+            arg_route_out_ids,
+            arg_route_state_cur,
+            route_n_total,
+            route_topk,
+        ).launch(grid=(grid_x, 1, 1), block=(wg_size, 1, 1), stream=stream)
 
     return launch
 
@@ -1522,7 +2048,7 @@ class AsyncExpertMigrator:
         world_size: int,
         epr: int,
         num_layers: int,
-        expert_byte_sizes: tuple[int, int, int, int],
+        expert_byte_sizes: Sequence[int],
         queue_id: int = 2,
         device: torch.device | str | int | None = None,
         min_ratio_num: int = 5,
@@ -1545,9 +2071,9 @@ class AsyncExpertMigrator:
         if queue_id < 0:
             raise ValueError(f"queue_id must be >= 0, got {queue_id}")
         sizes = tuple(int(s) for s in expert_byte_sizes)
-        if len(sizes) != 4 or any(s <= 0 for s in sizes):
+        if len(sizes) < 1 or any(s <= 0 for s in sizes):
             raise ValueError(
-                f"expert_byte_sizes must be 4 positive ints (w1, w1_scale, w2, w2_scale), got {expert_byte_sizes!r}"
+                f"expert_byte_sizes must be a non-empty sequence of positive ints, got {expert_byte_sizes!r}"
             )
 
         self.comm = comm
@@ -1555,7 +2081,8 @@ class AsyncExpertMigrator:
         self.world_size = int(world_size)
         self.epr = int(epr)
         self.num_layers = int(num_layers)
-        self.expert_byte_sizes: tuple[int, int, int, int] = sizes
+        self.expert_byte_sizes: tuple[int, ...] = sizes
+        self.num_regions: int = len(sizes)
         self.queue_id = int(queue_id)
         self.device = (
             torch.device("cuda", torch.cuda.current_device())
@@ -1596,7 +2123,7 @@ class AsyncExpertMigrator:
         # Zero-staging direct HIP IPC metadata buffer: 320 B for 4-region handle exchange
         # + 64 B aligned epoch-tagged drain_ack slot (0 MiB staging VRAM).
         self._ipc_opened: dict[tuple[int, bytes], int] = {}
-        self._ipc_meta_mem = comm.alloc_mem(4 * _IPC_META_REC_BYTES + 64)
+        self._ipc_meta_mem = comm.alloc_mem(self.num_regions * _IPC_META_REC_BYTES + 64)
         self._ipc_meta_win = comm.register_window(
             self._ipc_meta_mem.ptr, self._ipc_meta_mem.size
         )
@@ -1607,7 +2134,7 @@ class AsyncExpertMigrator:
             self.weight_dev_comm, self._ipc_meta_mem.ptr, self.world_size
         )
         self._drain_ack_peers = torch.tensor(
-            [p + 4 * _IPC_META_REC_BYTES for p in self._ipc_meta_peers],
+            [p + self.num_regions * _IPC_META_REC_BYTES for p in self._ipc_meta_peers],
             dtype=torch.int64,
             device=self.device,
         )
@@ -1628,10 +2155,14 @@ class AsyncExpertMigrator:
             (self.world_size, self.world_size), dtype=torch.int64, device=self.device
         )
         self.peer_layer_ptrs = torch.zeros(
-            (self.num_layers, self.world_size, 4), dtype=torch.int64, device=self.device
+            (self.num_layers, self.world_size, self.num_regions),
+            dtype=torch.int64,
+            device=self.device,
         )
         self.peer_layer_strides = torch.zeros(
-            (self.num_layers, self.world_size, 4), dtype=torch.int64, device=self.device
+            (self.num_layers, self.world_size, self.num_regions),
+            dtype=torch.int64,
+            device=self.device,
         )
         self.layer_gate_state = torch.zeros(
             (self.num_layers, 2), dtype=torch.int32, device=self.device
@@ -1648,8 +2179,16 @@ class AsyncExpertMigrator:
         self._policy_cfg_host: list[int] = [0] * CFG_WORDS
         self._fused_kernels: dict[tuple[int, bool], object] = {}
         self._registered_layers: set[int] = set()
-        self._registered_ptrs: dict[int, tuple[int, int, int, int]] = {}
+        self._registered_ptrs: dict[int, tuple[int, ...]] = {}
         self._registered_tensors: dict[int, tuple[torch.Tensor, ...]] = {}
+        self._aux_stream: torch.cuda.Stream | None = None
+        self._aux_pending: bool = False
+        self._aux_last_lid: int = -1
+        self._max_registered_lid: int = -1
+        self._aux_fork_events: list[torch.cuda.Event] = []
+        self._aux_done_events: list[torch.cuda.Event] = []
+        self._defer_to_next_route: bool = False
+        self._pending_fused: tuple | None = None
         self.set_policy(
             min_ratio_num=min_ratio_num,
             min_ratio_den=min_ratio_den,
@@ -1713,6 +2252,8 @@ class AsyncExpertMigrator:
             raise ValueError(f"max_inflight must be >= 1, got {cfg[CFG_MAX_INFLIGHT]}")
         self._policy_cfg_host = cfg
         st = self._stream(stream)
+        self.flush_pending_fused(st)
+        self.join_aux_stream(st)
         with torch.cuda.stream(st):
             self.policy_cfg.copy_(
                 torch.tensor(cfg, dtype=torch.int32, device=self.device)
@@ -1724,6 +2265,149 @@ class AsyncExpertMigrator:
 
     def _stream(self, stream: torch.cuda.Stream | None) -> torch.cuda.Stream:
         return torch.cuda.current_stream(self.device) if stream is None else stream
+
+    def set_aux_stream(self, aux_stream: torch.cuda.Stream | None) -> None:
+        """Enable or disable race-free aux-stream overlap for ``launch_fused_step``.
+
+        When enabled, non-final layers (``layer_id < num_layers - 1``) fork the fused
+        LPLB+EPLB kernel onto ``aux_stream`` after ``MegaMoeOp`` completes, overlapping
+        it with the next layer's Attention/Norm/QKV while ``join_aux_stream`` enforces
+        hardware ordering before the next ``MegaMoeOp`` touches shared epoch/phys_cnt
+        buffers. The final layer runs inline on the main stream so CUDA Graph capture
+        always terminates with all forked branches joined.
+        """
+        self._check_open()
+        if self._aux_pending:
+            self.join_aux_stream()
+        self._aux_stream = aux_stream
+        if aux_stream is not None and len(self._aux_fork_events) < self.num_layers:
+            self._aux_fork_events = [torch.cuda.Event() for _ in range(self.num_layers)]
+            self._aux_done_events = [torch.cuda.Event() for _ in range(self.num_layers)]
+
+    def join_aux_stream(self, stream: torch.cuda.Stream | None = None) -> None:
+        """Wait on ``stream`` for any pending aux-stream fused EPLB step to complete."""
+        if (
+            self._aux_stream is not None
+            and self._aux_pending
+            and self._aux_last_lid >= 0
+        ):
+            st = self._stream(stream)
+            st.wait_event(self._aux_done_events[self._aux_last_lid])
+            self._aux_pending = False
+
+    def set_defer_to_next_route(self, enabled: bool = True) -> None:
+        """Enable pure single-stream 1-launch ``route(L) + fused(L-1)`` fusion.
+
+        Defers non-final layer ``L-1``'s fused LPLB+EPLB work and executes it as ``WG 0``
+        in parallel with ``WG 1..G`` running ``fast_eplb_route(L)`` inside a single
+        single-stream kernel launch — eliminating 56 launches and 56 drain bubbles per
+        step with zero cross-stream events, compatible with full and piecewise CUDA Graphs.
+        """
+        self._check_open()
+        if self._pending_fused is not None:
+            self.flush_pending_fused()
+        if enabled and self._aux_stream is not None:
+            self.set_aux_stream(None)
+        self._defer_to_next_route = bool(enabled)
+
+    def has_pending_fused(self) -> bool:
+        return self._pending_fused is not None
+
+    def flush_pending_fused(self, stream: torch.cuda.Stream | None = None) -> None:
+        """Execute any deferred previous-layer fused LPLB+EPLB step standalone."""
+        if self._pending_fused is None:
+            return
+        pending = self._pending_fused
+        self._pending_fused = None
+        (
+            rs_prev,
+            lid_prev,
+            p2p_ptr,
+            exp_ptr,
+            stride,
+            slot_direct,
+            algo_ov,
+            sbm_ov,
+            n_passes,
+        ) = pending
+        self._launch_fused_raw(
+            rs_prev,
+            layer_id=lid_prev,
+            p2p_phys_cnt_ptr=p2p_ptr,
+            expected_ptr=exp_ptr,
+            phys_cnt_stride=stride,
+            slot_direct=slot_direct,
+            algo_override=algo_ov,
+            sbm_q4_override=sbm_ov,
+            num_passes=n_passes,
+            route_in_ptr=0,
+            route_out_ptr=0,
+            route_state_cur_ptr=0,
+            route_n_total=0,
+            route_topk=1,
+            grid_x=1,
+            stream=stream,
+        )
+
+    def launch_fused_with_route(
+        self,
+        logical_ids: torch.Tensor,
+        cur_route_state: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        """Single-launch kernel executing deferred ``_fused_direct(L-1)`` (WG 0) in
+        parallel with ``fast_eplb_route(L)`` (WG 1..G) on one stream."""
+        if (
+            logical_ids.ndim != 2
+            or logical_ids.dtype != torch.int32
+            or not logical_ids.is_contiguous()
+        ):
+            raise ValueError("logical_ids must be a contiguous 2D int32 tensor [T, K]")
+        if out is None:
+            out = torch.empty_like(logical_ids)
+        tokens, topk = int(logical_ids.shape[0]), int(logical_ids.shape[1])
+        n_total = tokens * topk
+        if self._pending_fused is None:
+            from .route_state import fast_eplb_route
+
+            return fast_eplb_route(
+                logical_ids, cur_route_state, rank=self.rank, out=out, stream=stream
+            )
+        pending = self._pending_fused
+        self._pending_fused = None
+        (
+            rs_prev,
+            lid_prev,
+            p2p_ptr,
+            exp_ptr,
+            stride,
+            slot_direct,
+            algo_ov,
+            sbm_ov,
+            n_passes,
+        ) = pending
+        route_wgs = (n_total + 255) // 256 if n_total > 0 else 0
+        self._launch_fused_raw(
+            rs_prev,
+            layer_id=lid_prev,
+            p2p_phys_cnt_ptr=p2p_ptr,
+            expected_ptr=exp_ptr,
+            phys_cnt_stride=stride,
+            slot_direct=slot_direct,
+            algo_override=algo_ov,
+            sbm_q4_override=sbm_ov,
+            num_passes=n_passes,
+            route_in_ptr=logical_ids.data_ptr() if n_total > 0 else 0,
+            route_out_ptr=out.data_ptr() if n_total > 0 else 0,
+            route_state_cur_ptr=cur_route_state.data_ptr() if n_total > 0 else 0,
+            route_n_total=n_total,
+            route_topk=max(topk, 1),
+            grid_x=1 + route_wgs,
+            stream=stream,
+        )
+        return out
 
     def validate_layer_id(self, layer_id: int) -> int:
         """Validate ``layer_id`` is in range and registered."""
@@ -1740,12 +2424,25 @@ class AsyncExpertMigrator:
     def validate_layer_weights(self, layer_id: int, expert_weights) -> int:
         """Validate ``layer_id`` is registered and matches ``expert_weights`` pointers."""
         lid = self.validate_layer_id(layer_id)
-        got = (
-            int(expert_weights.w1.data_ptr()),
-            int(expert_weights.w1_scale.data_ptr()),
-            int(expert_weights.w2.data_ptr()),
-            int(expert_weights.w2_scale.data_ptr()),
-        )
+        if hasattr(expert_weights, "w1") and hasattr(expert_weights, "w2"):
+            if self.num_regions == 2:
+                got = (
+                    int(expert_weights.w1.data_ptr()),
+                    int(expert_weights.w2.data_ptr()),
+                )
+            else:
+                got = (
+                    int(expert_weights.w1.data_ptr()),
+                    int(expert_weights.w1_scale.data_ptr()),
+                    int(expert_weights.w2.data_ptr()),
+                    int(expert_weights.w2_scale.data_ptr()),
+                )
+        elif isinstance(expert_weights, (tuple, list)):
+            got = tuple(int(t.data_ptr()) for t in expert_weights)
+        else:
+            raise TypeError(
+                f"unsupported expert_weights type {type(expert_weights).__name__}"
+            )
         expected = self._registered_ptrs[lid]
         if got != expected:
             raise ValueError(
@@ -1777,6 +2474,8 @@ class AsyncExpertMigrator:
             if lid < 0 or lid >= self.num_layers:
                 raise ValueError(f"layer_id {lid} out of range [0, {self.num_layers})")
         st = self._stream(stream)
+        self.flush_pending_fused(st)
+        self.join_aux_stream(st)
         st.synchronize()
 
         if layer_id is not None:
@@ -1820,15 +2519,20 @@ class AsyncExpertMigrator:
     def register_layer(
         self,
         layer_id: int,
-        w1: torch.Tensor,
-        w1_scale: torch.Tensor,
-        w2: torch.Tensor,
-        w2_scale: torch.Tensor,
-        *,
+        *weights: torch.Tensor | Sequence[torch.Tensor],
+        w1: torch.Tensor | None = None,
+        w1_scale: torch.Tensor | None = None,
+        w2: torch.Tensor | None = None,
+        w2_scale: torch.Tensor | None = None,
+        tensors: Sequence[torch.Tensor] | None = None,
         decode_primary: torch.Tensor | None = None,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Register local PyTorch weight tensors for ``layer_id`` and exchange HIP IPC handles.
+
+        Accepts either positional tensors matching ``expert_byte_sizes`` (e.g.
+        ``(w1, w1_scale, w2, w2_scale)`` or ``(w1, w2)``), a single sequence
+        ``[w1, w2, ...]`` / ``tensors=[...]``, or keyword args ``w1=...``.
 
         Collective across all EP ranks. If ``layer_id`` was already registered, any
         in-flight migration for that layer is drained first. Keeps references to the
@@ -1842,15 +2546,33 @@ class AsyncExpertMigrator:
         if lid in self._registered_layers:
             self.drain(layer_id=lid, stream=stream)
 
-        tensors: Sequence[tuple[str, torch.Tensor]] = (
-            ("w1", w1),
-            ("w1_scale", w1_scale),
-            ("w2", w2),
-            ("w2_scale", w2_scale),
-        )
+        if tensors is not None:
+            reg_tensors = tuple(tensors)
+        elif len(weights) == 1 and isinstance(weights[0], (tuple, list)):
+            reg_tensors = tuple(weights[0])
+        elif len(weights) > 0:
+            reg_tensors = tuple(weights)  # type: ignore[arg-type]
+        else:
+            reg_tensors = tuple(
+                t for t in (w1, w1_scale, w2, w2_scale) if t is not None
+            )
+
+        if len(reg_tensors) != self.num_regions:
+            raise ValueError(
+                f"register_layer({lid}) expected {self.num_regions} tensor(s) matching "
+                f"expert_byte_sizes, got {len(reg_tensors)}"
+            )
+
         ptrs: list[int] = []
         strides: list[int] = []
-        for (name, t), expected_bytes in zip(tensors, self.expert_byte_sizes):
+        for idx, (t, expected_bytes) in enumerate(
+            zip(reg_tensors, self.expert_byte_sizes)
+        ):
+            name = f"region[{idx}]"
+            if not isinstance(t, torch.Tensor):
+                raise TypeError(
+                    f"{name} must be a torch.Tensor, got {type(t).__name__}"
+                )
             if not t.is_cuda or t.device != self.device:
                 raise ValueError(
                     f"{name} must be on device {self.device}, got {t.device}"
@@ -1866,33 +2588,34 @@ class AsyncExpertMigrator:
             ptrs.append(int(t.data_ptr()))
             strides.append(expected_bytes)
 
-        local_buf = bytearray(4 * _IPC_META_REC_BYTES)
-        for k in range(4):
+        n_reg = self.num_regions
+        local_buf = bytearray(n_reg * _IPC_META_REC_BYTES)
+        for k in range(n_reg):
             hb, off_b = _hip_ipc_export(ptrs[k])
             rec = hb + struct.pack("<QQ", off_b, strides[k])
             local_buf[k * _IPC_META_REC_BYTES : (k + 1) * _IPC_META_REC_BYTES] = rec
         local_dev = from_gpu_ptr(
-            self._ipc_meta_mem.ptr, (4 * _IPC_META_REC_BYTES,), torch.uint8
+            self._ipc_meta_mem.ptr, (n_reg * _IPC_META_REC_BYTES,), torch.uint8
         )
         local_dev.copy_(torch.frombuffer(local_buf, dtype=torch.uint8).to(self.device))
         torch.cuda.synchronize(self.device)
         self.comm.barrier()
 
-        peer_ptrs_cpu = [[0] * 4 for _ in range(self.world_size)]
-        peer_strides_cpu = [[0] * 4 for _ in range(self.world_size)]
+        peer_ptrs_cpu = [[0] * n_reg for _ in range(self.world_size)]
+        peer_strides_cpu = [[0] * n_reg for _ in range(self.world_size)]
         for r in range(self.world_size):
             if r == self.rank:
-                for k in range(4):
+                for k in range(n_reg):
                     peer_ptrs_cpu[r][k] = ptrs[k]
                     peer_strides_cpu[r][k] = strides[k]
             else:
                 peer_dev = from_gpu_ptr(
                     self._ipc_meta_peers[r],
-                    (4 * _IPC_META_REC_BYTES,),
+                    (n_reg * _IPC_META_REC_BYTES,),
                     torch.uint8,
                 )
                 raw = bytes(peer_dev.cpu().tolist())
-                for k in range(4):
+                for k in range(n_reg):
                     rec = raw[k * _IPC_META_REC_BYTES : (k + 1) * _IPC_META_REC_BYTES]
                     hb = rec[:_HIP_IPC_HANDLE_BYTES]
                     off_b, st_b = struct.unpack("<QQ", rec[_HIP_IPC_HANDLE_BYTES:])
@@ -1913,11 +2636,11 @@ class AsyncExpertMigrator:
         dp_va = 0 if decode_primary is None else int(decode_primary.data_ptr())
         self.decode_primary_ptrs[lid] = dp_va
         self._registered_layers.add(lid)
-        self._registered_ptrs[lid] = (ptrs[0], ptrs[1], ptrs[2], ptrs[3])
+        if lid > self._max_registered_lid:
+            self._max_registered_lid = lid
+        self._registered_ptrs[lid] = tuple(ptrs)
         self._registered_tensors[lid] = (
-            (w1, w1_scale, w2, w2_scale)
-            if decode_primary is None
-            else (w1, w1_scale, w2, w2_scale, decode_primary)
+            reg_tensors if decode_primary is None else (*reg_tensors, decode_primary)
         )
 
     def _get_fused_kernel(self, phys_cnt_stride: int, slot_direct: bool):
@@ -1992,6 +2715,12 @@ class AsyncExpertMigrator:
             fx.Int32(-1),
             fx.Int32(0),
             fx.Int32(1),
+            fx.Int64(0),
+            fx.Int64(0),
+            fx.Int64(0),
+            fx.Int32(0),
+            fx.Int32(1),
+            fx.Int32(1),
             fx.Stream(st.cuda_stream),
         )
 
@@ -2010,11 +2739,93 @@ class AsyncExpertMigrator:
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Launch the single fused LPLB + Async SDMA EPLB kernel (zero host scheduling)."""
-        import flydsl.expr as fx
 
         self._check_open()
         lid = self.validate_layer_id(layer_id)
+        last_lid = (
+            self._max_registered_lid
+            if self._max_registered_lid >= 0
+            else (self.num_layers - 1)
+        )
+        if self._defer_to_next_route and last_lid > 0 and lid < last_lid:
+            if self._pending_fused is not None:
+                self.flush_pending_fused(stream)
+            self._pending_fused = (
+                route_state,
+                lid,
+                p2p_phys_cnt_ptr,
+                expected_ptr,
+                phys_cnt_stride,
+                slot_direct,
+                int(algo_override),
+                int(sbm_q4_override),
+                int(num_passes),
+            )
+            return
+        if self._pending_fused is not None:
+            self.flush_pending_fused(stream)
+        self._launch_fused_raw(
+            route_state,
+            layer_id=lid,
+            p2p_phys_cnt_ptr=p2p_phys_cnt_ptr,
+            expected_ptr=expected_ptr,
+            phys_cnt_stride=phys_cnt_stride,
+            slot_direct=slot_direct,
+            algo_override=int(algo_override),
+            sbm_q4_override=int(sbm_q4_override),
+            num_passes=int(num_passes),
+            route_in_ptr=0,
+            route_out_ptr=0,
+            route_state_cur_ptr=0,
+            route_n_total=0,
+            route_topk=1,
+            grid_x=1,
+            stream=stream,
+        )
+
+    def _launch_fused_raw(
+        self,
+        route_state: torch.Tensor,
+        *,
+        layer_id: int,
+        p2p_phys_cnt_ptr: int,
+        expected_ptr: int,
+        phys_cnt_stride: int,
+        slot_direct: bool,
+        algo_override: int,
+        sbm_q4_override: int,
+        num_passes: int,
+        route_in_ptr: int,
+        route_out_ptr: int,
+        route_state_cur_ptr: int,
+        route_n_total: int,
+        route_topk: int,
+        grid_x: int,
+        stream: torch.cuda.Stream | None,
+    ) -> None:
+        import flydsl.expr as fx
+
+        from ._vendor.tensor_shim import _run_compiled
+
         st = self._stream(stream)
+        last_lid = (
+            self._max_registered_lid
+            if self._max_registered_lid >= 0
+            else (self.num_layers - 1)
+        )
+        use_aux = (
+            self._aux_stream is not None
+            and route_n_total == 0
+            and last_lid > 0
+            and layer_id < last_lid
+        )
+        run_st = st
+        if use_aux:
+            assert self._aux_stream is not None
+            fork_ev = self._aux_fork_events[layer_id]
+            fork_ev.record(st)
+            self._aux_stream.wait_event(fork_ev)
+            run_st = self._aux_stream
         exe = self._get_fused_kernel(phys_cnt_stride, slot_direct)
         _run_compiled(
             exe,
@@ -2034,12 +2845,23 @@ class AsyncExpertMigrator:
             fx.Int64(self._drain_ack_peers.data_ptr()),
             fx.Int64(self.decode_primary_ptrs.data_ptr()),
             fx.Int64(self.telemetry.data_ptr()),
-            fx.Int32(lid),
+            fx.Int32(layer_id),
             fx.Int32(int(algo_override)),
             fx.Int32(int(sbm_q4_override)),
             fx.Int32(int(num_passes)),
-            fx.Stream(st.cuda_stream),
+            fx.Int64(route_in_ptr),
+            fx.Int64(route_out_ptr),
+            fx.Int64(route_state_cur_ptr),
+            fx.Int32(int(route_n_total)),
+            fx.Int32(int(route_topk)),
+            fx.Int32(int(grid_x)),
+            fx.Stream(run_st.cuda_stream),
         )
+        if use_aux:
+            assert self._aux_stream is not None
+            self._aux_done_events[layer_id].record(self._aux_stream)
+            self._aux_last_lid = layer_id
+            self._aux_pending = True
 
     def snapshot_telemetry(self) -> dict[str, float]:
         """Read GPU telemetry counters (100 MHz memrealtime -> microseconds). Call outside CUDA Graph."""
@@ -2052,6 +2874,7 @@ class AsyncExpertMigrator:
         return {
             "elect_calls": int(t[TEL_ELECT_CALLS]),
             "elections_ok": int(t[TEL_ELECTIONS_OK]),
+            "recycle_swaps": int(t[TEL_SWAPS]),
             "elect_total_us": t[TEL_ELECT_TICKS] * tick_us,
             "elect_avg_us": (t[TEL_ELECT_TICKS] * tick_us) / elect_calls,
             "submit_calls": int(t[TEL_SUBMIT_CALLS]),

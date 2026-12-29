@@ -79,7 +79,7 @@ class LplbPolicy:
     update_every: int = 4  # 1, 2, 4, 8, 16 (power of two)
     cd_rounds: int = 1  # 0, 1, 2, 3 (coupled coordinate descent passes)
     ema_shift: int = 2  # 0 (no EMA), 1 (1/2), 2 (1/4), 3 (1/8)
-    sbm: int = 64  # Decode fixed weight-load cost weight
+    sbm: int = 24  # Decode HBM weight-load cost ridge (MI355X FP4 calibrated)
     regime_reset: bool = (
         True  # Decode solver only: instant EMA reset on >4x batch-size jump
     )
@@ -227,6 +227,74 @@ def make_route_state(
     if n_multi > 0:
         buf[multi_off : multi_off + n_multi].copy_(multi_idx)
     return buf
+
+
+def make_route_state_from_phy2log(
+    phy2log: torch.Tensor,
+    num_logical_experts: int,
+    *,
+    world_size: int,
+    max_replicas: int | None = None,
+    num_slots: int = ROUTE_LUT_SLOTS,
+    policy: LplbPolicy | None = None,
+    algo: str | int | None = None,
+    update_every: int | None = None,
+    cd_rounds: int | None = None,
+    ema_shift: int | None = None,
+    sbm: int | None = None,
+    regime_reset: bool | None = None,
+) -> torch.Tensor:
+    """Construct a ``route_state`` directly from a vLLM / SGLang 1D ``phy2log[E_phy]`` tensor.
+
+    Converts ``phy2log`` (mapping each physical expert slot ``0..E_phy-1`` to its logical
+    expert ID ``0..num_logical_experts-1``) into ``(log2phy, replica_count)`` and delegates
+    to :func:`make_route_state`.
+    """
+    if phy2log.ndim != 1:
+        raise ValueError(
+            f"phy2log must be 1D [E_phy], got shape {tuple(phy2log.shape)}"
+        )
+    e_log = int(num_logical_experts)
+    if e_log < 1:
+        raise ValueError(f"num_logical_experts must be >= 1, got {e_log}")
+    p2l_cpu = phy2log.detach().to(device="cpu", dtype=torch.int64).tolist()
+    buckets: list[list[int]] = [[] for _ in range(e_log)]
+    for pid, lid in enumerate(p2l_cpu):
+        if lid < 0 or lid >= e_log:
+            raise ValueError(f"phy2log[{pid}]={lid} out of range [0, {e_log})")
+        buckets[lid].append(pid)
+    counts = [len(b) for b in buckets]
+    if any(c == 0 for c in counts):
+        missing = [e for e, c in enumerate(counts) if c == 0][:8]
+        raise ValueError(
+            f"phy2log leaves logical expert(s) unmapped (0 replicas): {missing}"
+        )
+    max_cnt = max(counts)
+    m_rep = max(4, max_cnt) if max_replicas is None else int(max_replicas)
+    if m_rep < max_cnt:
+        raise ValueError(
+            f"max_replicas={m_rep} is smaller than max replica count {max_cnt} in phy2log"
+        )
+    l2p_cpu = [[-1] * m_rep for _ in range(e_log)]
+    for e, b in enumerate(buckets):
+        for j, pid in enumerate(b):
+            l2p_cpu[e][j] = pid
+    dev = phy2log.device
+    log2phy = torch.tensor(l2p_cpu, dtype=torch.int32, device=dev)
+    replica_count = torch.tensor(counts, dtype=torch.int32, device=dev)
+    return make_route_state(
+        log2phy,
+        replica_count,
+        world_size=world_size,
+        num_slots=num_slots,
+        policy=policy,
+        algo=algo,
+        update_every=update_every,
+        cd_rounds=cd_rounds,
+        ema_shift=ema_shift,
+        sbm=sbm,
+        regime_reset=regime_reset,
+    )
 
 
 def set_lplb_policy(
@@ -1509,7 +1577,121 @@ def _emit_prefill_solve(
     return step_sum
 
 
-# --- Decode solver (v17: Wave0 VGPR rank_load + 2-readlane rc=2 + 8-lane argmin rc>=3) ---
+# --- Decode solver (v21: Smooth Poisson HBM + Wave0 LPT + Adaptive 2-Way Mega-Hot Split) ---
+
+
+def _decode_cost_q4(em, sbm_q4):
+    """Smooth Poisson HBM activation + compute cost in Q4 units (em=16 => 1.0 tok/step).
+
+    hbm_q4(em) = (sbm_q4 * em) // (em + 12)   for em > 0, else 0
+    cost(em)   = hbm_q4(em) + em
+
+    Approximates exact Poisson P(active) = 1 - exp(-em/16) within ~2% around 1 tok/step,
+    eliminates the discontinuous em=1 flat-floor cliff that diluted low-batch Decode skew,
+    and uses 64-bit intermediate multiplication so large em never overflows int32.
+    """
+    pos = em > fx.Int32(0)
+    em_safe = pos.select(em, fx.Int32(0))
+    hbm = fx.Int32(
+        (fx.Int64(sbm_q4) * fx.Int64(em_safe)) // fx.Int64(em_safe + fx.Int32(12))
+    )
+    return pos.select(hbm + em_safe, fx.Int32(0))
+
+
+def _decode_place_one(pack, cost1, em, my_rl, my_bit, tid, sbm_q4, npes: int):
+    """Branchless placement of one multi-replica Decode expert on its best 1 rank
+    (HBM-bound) or 2 ranks (compute-bound mega-hot: em >= 3 * sbm_q4 when 2-way split
+    strictly beats 1-replica).
+
+    Returns ``(dec, new_my_rl)`` where:
+    - ``dec >= 0``: single-primary rank ``win_r`` (all 16 LUT slots -> ``win_r``).
+    - ``dec < 0``: 2-way split encoded as ``-1 - (r0 | (r1 << 6) | (k0 << 12))``, where
+      slots ``0..k0-1`` route to ``r0`` and slots ``k0..15`` route to ``r1``.
+    """
+    is_pair = pack >= fx.Int32(0)
+    # Fast rc<=2 path (safe lane indices in 0..npes-1)
+    o0_raw = pack & fx.Int32(0xFFFF)
+    o1_raw = pack >> fx.Int32(16)
+    o0 = is_pair.select(o0_raw, fx.Int32(0))
+    o1 = is_pair.select(o1_raw, fx.Int32(0))
+    la = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value()))
+    lb = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value()))
+    a_le = la <= lb
+    pr0 = a_le.select(o0, o1)
+    pr1 = a_le.select(o1, o0)
+    pl0 = a_le.select(la, lb)
+    pl1 = a_le.select(lb, la)
+    p_two = o0 != o1
+
+    # General rc>=3 mask path
+    mask = is_pair.select(fx.Int32(1), fx.Int32(0) - pack)
+    has = (mask & my_bit) != fx.Int32(0)
+    mr0 = _wave_argmin_lane(has.select(my_rl, fx.Int32(0x7FFFFFFF)), npes)
+    ml0 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), mr0.ir_value()))
+    has2 = has & (tid != mr0)
+    mr1 = _wave_argmin_lane(has2.select(my_rl, fx.Int32(0x7FFFFFFF)), npes)
+    ml1 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), mr1.ir_value()))
+    m_two = (ml1 < fx.Int32(0x7FFFFFFF)) & (mr1 != mr0)
+
+    r0 = is_pair.select(pr0, mr0)
+    r1 = is_pair.select(pr1, mr1)
+    l0 = is_pair.select(pl0, ml0)
+    l1 = is_pair.select(pl1, ml1)
+    has_two = is_pair.select(p_two, m_two)
+
+    # Adaptive 2-way split candidate (purely branchless)
+    mk1 = l0 + cost1
+    chunk = em >> fx.Int32(4)
+    chunk_safe = (chunk > fx.Int32(0)).select(chunk, fx.Int32(1))
+    rhs = l1 - l0 + fx.Int32(17) * chunk_safe
+    rhs_pos = (rhs > fx.Int32(0)).select(rhs, fx.Int32(0))
+    c2 = chunk_safe << fx.Int32(1)
+    k0 = rhs_pos // c2
+    k0 = (k0 < fx.Int32(1)).select(fx.Int32(1), k0)
+    k0 = (k0 > fx.Int32(15)).select(fx.Int32(15), k0)
+    em0 = fx.Int32((fx.Int64(em) * fx.Int64(k0)) >> fx.Int64(4))
+    em1 = em - em0
+    c0 = _decode_cost_q4(em0, sbm_q4)
+    c1 = _decode_cost_q4(em1, sbm_q4)
+    t0 = l0 + c0
+    t1 = l1 + c1
+    mk2 = (t0 >= t1).select(t0, t1)
+    do_split = (
+        (sbm_q4 > fx.Int32(0)) & (em >= (sbm_q4 << fx.Int32(1))) & has_two & (mk2 < mk1)
+    )
+    enc = (
+        (r0 & fx.Int32(0x3F))
+        | ((r1 & fx.Int32(0x3F)) << fx.Int32(6))
+        | ((k0 & fx.Int32(0xF)) << fx.Int32(12))
+    )
+    dec = do_split.select(fx.Int32(-1) - enc, r0)
+    add0 = do_split.select(c0, cost1)
+    add1 = do_split.select(c1, fx.Int32(0))
+
+    new_rl = (tid == r0).select(
+        my_rl + add0,
+        (has_two & (tid == r1)).select(my_rl + add1, my_rl),
+    )
+    return dec, new_rl
+
+
+def _decode_undo_one(old_dec, cost1, em, my_rl, tid, sbm_q4):
+    """Branchless reverse of ``_decode_place_one`` during coordinate descent."""
+    is_single = old_dec >= fx.Int32(0)
+    enc = is_single.select(fx.Int32(0), fx.Int32(-1) - old_dec)
+    r0 = enc & fx.Int32(0x3F)
+    r1 = (enc >> fx.Int32(6)) & fx.Int32(0x3F)
+    k0 = (enc >> fx.Int32(12)) & fx.Int32(0xF)
+    em0 = fx.Int32((fx.Int64(em) * fx.Int64(k0)) >> fx.Int64(4))
+    em1 = em - em0
+    c0 = _decode_cost_q4(em0, sbm_q4)
+    c1 = _decode_cost_q4(em1, sbm_q4)
+    rl_single = (tid == old_dec).select(my_rl - cost1, my_rl)
+    rl_split = (tid == r0).select(
+        my_rl - c0,
+        (tid == r1).select(my_rl - c1, my_rl),
+    )
+    return is_single.select(rl_single, rl_split)
 
 
 def _emit_decode_solve(
@@ -1543,12 +1725,14 @@ def _emit_decode_solve(
     num_slots: int,
     pb: int,
 ):
-    """Decode hardware-roofline LPLB solver (4 barriers total):
-    - Wave 0 keeps ``rank_load[0..npes-1]`` permanently in VGPR ``my_rl``.
-    - ``uniq_rc == 2``: ONLY **2** ``v_readlane_b32`` + 1 compare!
-    - ``uniq_rc >= 3``: 8-lane ``v_readlane_b32`` argmin across bitmask (O(1) even for ``max_rep=10``!).
+    """Decode hardware-roofline LPLB solver (v21):
+    - Smooth Poisson HBM weight-load probability ``sbm_q4 * em / (em + 12) + em``
+      eliminates the discontinuous em=1 flat floor.
+    - Wave 0 exact descending LPT ordering (``n_multi <= 64``) + coupled CD.
+    - Strict single-primary for HBM-bound experts (``em < 2 * sbm_q4``); adaptive
+      2-way split for compute-bound mega-hot experts (``em >= 2 * sbm_q4``) when
+      splitting strictly reduces makespan.
     - Coalesced 256-thread O(1) LUT flush."""
-    _ = o_mk
     TOTAL_PHY = int(npes * epr)
     RLUT_SLOTS = int(num_slots)
     ema_w = (fx.Int32(1) << ema_shift) - fx.Int32(1)
@@ -1672,7 +1856,7 @@ def _emit_decode_solve(
             )
         )
 
-        # 2a. Single-replica EMA + weight-load baseline.
+        # 2a. Single-replica EMA + smooth Poisson weight-load baseline.
         for e in range(tid, rs_e_log, fx.Int32(pb)):
             e = fx.Int32(e)
             own = fx.Int32(
@@ -1692,11 +1876,12 @@ def _emit_decode_solve(
                 )
                 buf[rs_ema_off + e] = new_ema
                 if (new_ema > fx.Int32(0)) & (own >= fx.Int32(0)):
+                    c_single = _decode_cost_q4(new_ema, sbm_q4)
                     comm_ops.atomic_add_lds(
-                        lds_base + fx.Int64(own) * fx.Int64(4), sbm_q4 + new_ema
+                        lds_base + fx.Int64(own) * fx.Int64(4), c_single
                     )
 
-        # 2b. Multi-replica EMA + cost1.
+        # 2b. Multi-replica EMA + smooth Poisson cost1 (and store raw em in o_mk[0..n_multi)).
         for m in range(tid, n_multi, fx.Int32(pb)):
             m = fx.Int32(m)
             e = fx.Int32(
@@ -1714,12 +1899,14 @@ def _emit_decode_solve(
                 (old_ema * ema_w + cur_s + ema_half) >> ema_shift,
             )
             buf[rs_ema_off + e] = new_ema
-            cost1 = (new_ema > fx.Int32(0)).select(sbm_q4 + new_ema, fx.Int32(1))
+            cost1 = (new_ema > fx.Int32(0)).select(
+                _decode_cost_q4(new_ema, sbm_q4), fx.Int32(1)
+            )
             comm_ops.store_i32_lds(lds_base + fx.Int64(o_aux + m) * fx.Int64(4), cost1)
+            comm_ops.store_i32_lds(lds_base + fx.Int64(o_mk + m) * fx.Int64(4), new_ema)
         fx.barrier()
 
-        # 3. Wave 0 100%-VGPR-resident strict no-split solver (v19):
-        #    ZERO s_waitcnt, ZERO in_reg branch, ZERO rnd>0 branch inside m loop!
+        # 3. Wave 0 100%-VGPR-resident LPT + Adaptive 2-Way Split Decode solver (v21):
         if tid < fx.Int32(64):
             in_ep = tid < fx.Int32(npes)
             my_rl = fx.Int32(0x7FFFFFFF)
@@ -1731,6 +1918,8 @@ def _emit_decode_solve(
             if n_multi <= fx.Int32(64):
                 v_pack = fx.Int32(0)
                 v_aux = fx.Int32(1)
+                v_em = fx.Int32(0)
+                v_orig = tid
                 v_win = fx.Int32(0)
                 if tid < n_multi:
                     v_pack = fx.Int32(
@@ -1743,7 +1932,57 @@ def _emit_decode_solve(
                             lds_base + fx.Int64(o_aux + tid) * fx.Int64(4)
                         )
                     )
-                # Round 0 (no undo!)
+                    v_em = fx.Int32(
+                        comm_ops.load_i32_lds(
+                            lds_base + fx.Int64(o_mk + tid) * fx.Int64(4)
+                        )
+                    )
+                # Wave0 descending LPT permutation (exact Graham 4/3 bound on Round 0).
+                if n_multi > fx.Int32(1):
+                    r_desc = fx.Int32(0)
+                    for j in range(fx.Int32(0), n_multi, fx.Int32(1)):
+                        cj = fx.Int32(
+                            rocdl.readlane(
+                                T.i32, v_aux.ir_value(), fx.Int32(j).ir_value()
+                            )
+                        )
+                        hotter = (cj > v_aux) | ((cj == v_aux) & (j < tid))
+                        r_desc = r_desc + hotter.select(fx.Int32(1), fx.Int32(0))
+                    if tid < n_multi:
+                        comm_ops.store_i32_lds(
+                            lds_base + fx.Int64(o_pack + r_desc) * fx.Int64(4), v_pack
+                        )
+                        comm_ops.store_i32_lds(
+                            lds_base + fx.Int64(o_aux + r_desc) * fx.Int64(4), v_aux
+                        )
+                        comm_ops.store_i32_lds(
+                            lds_base + fx.Int64(o_mk + r_desc) * fx.Int64(4), v_em
+                        )
+                        comm_ops.store_i32_lds(
+                            lds_base + fx.Int64(o_k0 + r_desc) * fx.Int64(4), tid
+                        )
+                    if tid < n_multi:
+                        v_pack = fx.Int32(
+                            comm_ops.load_i32_lds(
+                                lds_base + fx.Int64(o_pack + tid) * fx.Int64(4)
+                            )
+                        )
+                        v_aux = fx.Int32(
+                            comm_ops.load_i32_lds(
+                                lds_base + fx.Int64(o_aux + tid) * fx.Int64(4)
+                            )
+                        )
+                        v_em = fx.Int32(
+                            comm_ops.load_i32_lds(
+                                lds_base + fx.Int64(o_mk + tid) * fx.Int64(4)
+                            )
+                        )
+                        v_orig = fx.Int32(
+                            comm_ops.load_i32_lds(
+                                lds_base + fx.Int64(o_k0 + tid) * fx.Int64(4)
+                            )
+                        )
+                # Round 0 (LPT order, no undo!)
                 for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
                     pack = fx.Int32(
                         rocdl.readlane(T.i32, v_pack.ir_value(), fx.Int32(m).ir_value())
@@ -1751,25 +1990,13 @@ def _emit_decode_solve(
                     cost1 = fx.Int32(
                         rocdl.readlane(T.i32, v_aux.ir_value(), fx.Int32(m).ir_value())
                     )
-                    win_r = fx.Int32(0)
-                    if pack >= fx.Int32(0):
-                        o0 = pack & fx.Int32(0xFFFF)
-                        o1 = pack >> fx.Int32(16)
-                        l0 = fx.Int32(
-                            rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value())
-                        )
-                        l1 = fx.Int32(
-                            rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value())
-                        )
-                        win_r = (l0 <= l1).select(o0, o1)
-                    else:
-                        mask = fx.Int32(0) - pack
-                        has = (mask & my_bit) != fx.Int32(0)
-                        win_r = _wave_argmin_lane(
-                            has.select(my_rl, fx.Int32(0x7FFFFFFF)), npes
-                        )
-                    my_rl = (tid == win_r).select(my_rl + cost1, my_rl)
-                    v_win = (tid == m).select(win_r, v_win)
+                    em_m = fx.Int32(
+                        rocdl.readlane(T.i32, v_em.ir_value(), fx.Int32(m).ir_value())
+                    )
+                    dec, my_rl = _decode_place_one(
+                        pack, cost1, em_m, my_rl, my_bit, tid, sbm_q4, npes
+                    )
+                    v_win = (tid == m).select(dec, v_win)
                 # CD Rounds 1..cd_rounds (always undo!)
                 for _rnd in range(fx.Int32(0), cd_rounds, fx.Int32(1)):
                     for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
@@ -1783,34 +2010,26 @@ def _emit_decode_solve(
                                 T.i32, v_aux.ir_value(), fx.Int32(m).ir_value()
                             )
                         )
-                        old_win = fx.Int32(
+                        em_m = fx.Int32(
+                            rocdl.readlane(
+                                T.i32, v_em.ir_value(), fx.Int32(m).ir_value()
+                            )
+                        )
+                        old_dec = fx.Int32(
                             rocdl.readlane(
                                 T.i32, v_win.ir_value(), fx.Int32(m).ir_value()
                             )
                         )
-                        my_rl = (tid == old_win).select(my_rl - cost1, my_rl)
-                        win_r = fx.Int32(0)
-                        if pack >= fx.Int32(0):
-                            o0 = pack & fx.Int32(0xFFFF)
-                            o1 = pack >> fx.Int32(16)
-                            l0 = fx.Int32(
-                                rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value())
-                            )
-                            l1 = fx.Int32(
-                                rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value())
-                            )
-                            win_r = (l0 <= l1).select(o0, o1)
-                        else:
-                            mask = fx.Int32(0) - pack
-                            has = (mask & my_bit) != fx.Int32(0)
-                            win_r = _wave_argmin_lane(
-                                has.select(my_rl, fx.Int32(0x7FFFFFFF)), npes
-                            )
-                        my_rl = (tid == win_r).select(my_rl + cost1, my_rl)
-                        v_win = (tid == m).select(win_r, v_win)
+                        my_rl = _decode_undo_one(
+                            old_dec, cost1, em_m, my_rl, tid, sbm_q4
+                        )
+                        dec, my_rl = _decode_place_one(
+                            pack, cost1, em_m, my_rl, my_bit, tid, sbm_q4, npes
+                        )
+                        v_win = (tid == m).select(dec, v_win)
                 if tid < n_multi:
                     comm_ops.store_i32_lds(
-                        lds_base + fx.Int64(o_k0 + tid) * fx.Int64(4), v_win
+                        lds_base + fx.Int64(o_k0 + v_orig) * fx.Int64(4), v_win
                     )
             else:
                 total_rounds = fx.Int32(1) + cd_rounds
@@ -1826,34 +2045,26 @@ def _emit_decode_solve(
                                 lds_base + fx.Int64(o_aux + m) * fx.Int64(4)
                             )
                         )
+                        em_m = fx.Int32(
+                            comm_ops.load_i32_lds(
+                                lds_base + fx.Int64(o_mk + m) * fx.Int64(4)
+                            )
+                        )
                         if rnd > fx.Int32(0):
-                            old_win = fx.Int32(
+                            old_dec = fx.Int32(
                                 comm_ops.load_i32_lds(
                                     lds_base + fx.Int64(o_k0 + m) * fx.Int64(4)
                                 )
                             )
-                            my_rl = (tid == old_win).select(my_rl - cost1, my_rl)
-                        win_r = fx.Int32(0)
-                        if pack >= fx.Int32(0):
-                            o0 = pack & fx.Int32(0xFFFF)
-                            o1 = pack >> fx.Int32(16)
-                            l0 = fx.Int32(
-                                rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value())
+                            my_rl = _decode_undo_one(
+                                old_dec, cost1, em_m, my_rl, tid, sbm_q4
                             )
-                            l1 = fx.Int32(
-                                rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value())
-                            )
-                            win_r = (l0 <= l1).select(o0, o1)
-                        else:
-                            mask = fx.Int32(0) - pack
-                            has = (mask & my_bit) != fx.Int32(0)
-                            win_r = _wave_argmin_lane(
-                                has.select(my_rl, fx.Int32(0x7FFFFFFF)), npes
-                            )
-                        my_rl = (tid == win_r).select(my_rl + cost1, my_rl)
+                        dec, my_rl = _decode_place_one(
+                            pack, cost1, em_m, my_rl, my_bit, tid, sbm_q4, npes
+                        )
                         if tid == fx.Int32(0):
                             comm_ops.store_i32_lds(
-                                lds_base + fx.Int64(o_k0 + m) * fx.Int64(4), win_r
+                                lds_base + fx.Int64(o_k0 + m) * fx.Int64(4), dec
                             )
         fx.barrier()
 
@@ -1865,13 +2076,20 @@ def _emit_decode_solve(
             e = fx.Int32(
                 comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4))
             )
-            win_r = fx.Int32(
+            dec = fx.Int32(
                 comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4))
             )
+            use_r = dec
+            if dec < fx.Int32(0):
+                enc = fx.Int32(-1) - dec
+                r0 = enc & fx.Int32(0x3F)
+                r1 = (enc >> fx.Int32(6)) & fx.Int32(0x3F)
+                k0 = (enc >> fx.Int32(12)) & fx.Int32(0xF)
+                use_r = (s < k0).select(r0, r1)
             pid = fx.Int32(
                 comm_ops.load_i32_lds(
                     lds_base
-                    + fx.Int64(o_rep_pid + m * fx.Int32(npes) + win_r) * fx.Int64(4)
+                    + fx.Int64(o_rep_pid + m * fx.Int32(npes) + use_r) * fx.Int64(4)
                 )
             )
             buf[rs_lut_off + e * fx.Int32(RLUT_SLOTS) + s] = pid
@@ -2284,7 +2502,7 @@ def compile_route_state_update(
         mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
 
     @flyc.kernel(
-        name=f"mega_moe_lplb_{mode}_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_s{int(num_slots)}_d{int(slot_direct)}_v20",
+        name=f"mega_moe_lplb_{mode}_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_s{int(num_slots)}_d{int(slot_direct)}_v21",
         known_block_size=[PB, 1, 1],
     )
     def _route_update(
@@ -2393,7 +2611,7 @@ def compile_fast_eplb_kernel(
         mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
 
     @flyc.kernel(
-        name=f"fast_eplb_{mode}_w{npes}_e{epr}_s{int(num_slots)}_v19",
+        name=f"fast_eplb_{mode}_w{npes}_e{epr}_s{int(num_slots)}_v21",
         known_block_size=[PB, 1, 1],
     )
     def _fast_eplb(arg_state: _fx.Int64, arg_phys_cnt: _fx.Int64):

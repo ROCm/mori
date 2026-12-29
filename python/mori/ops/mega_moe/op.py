@@ -805,10 +805,22 @@ class MegaMoeOp:
                     stacklevel=2,
                 )
             dense = not fuse
+        if migrator is not None:
+            migrator.join_aux_stream(st)
         if route_state is not None and tokens > 0:
-            topk_ids = _rs.fast_eplb_route(
-                topk_ids, route_state, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
-            )
+            if migrator is not None and migrator.has_pending_fused():
+                topk_ids = migrator.launch_fused_with_route(
+                    topk_ids,
+                    route_state,
+                    out=self._rs_ids_buf[:tokens],
+                    stream=st,
+                )
+            else:
+                topk_ids = _rs.fast_eplb_route(
+                    topk_ids, route_state, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
+                )
+        elif migrator is not None and migrator.has_pending_fused():
+            migrator.flush_pending_fused(st)
         num_passes = 1
         if small:
             self._call_small(x, topk_weights, topk_ids, w, out, st, fuse, second)
@@ -910,8 +922,9 @@ class MegaMoeOp:
         if route_mode is not None:
             rmode = ("decode" if small else "prefill") if route_mode == "auto" else route_mode
             algo_override = _rs._parse_algo(rmode)
-            sbm = 64 if small else self._choose.tile_m(max(tokens, 1))
-            sbm_q4_override = int(sbm) * 16
+            if route_mode == "auto":
+                sbm = 24 if small else self._choose.tile_m(max(tokens, 1))
+                sbm_q4_override = int(sbm) * 16
         # Ring holds 16 passes; clamp defensively if a synthetic call ever exceeds 16 passes.
         n_passes = max(1, min(int(num_passes), 16))
         if small:
