@@ -30,18 +30,22 @@
 // step before the copy itself is the one a server takes.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "umbp/common/config.h"
+#include "umbp/distributed/distributed_client.h"
 #include "umbp/l1/l1_pool.h"
 #include "umbp/standalone/l1_backing_store.h"
 #include "umbp/umbp_client.h"
@@ -94,17 +98,24 @@ class L1BackingStoreTest : public ::testing::Test {
     setenv("UMBP_DRAM_HOST_REGISTER", "0", 1);
   }
 
-  // A store of `pages` pages in this process: no master, no peers.
-  void BringStore(size_t pages) {
+  // A store of `pages` pages in this process: no master, no peers. With
+  // `policy`, the tiers that file names.
+  static UMBPConfig StoreConfig(size_t pages, const std::string& policy = "") {
     UMBPConfig config;
     config.dram.capacity_bytes = pages * kPage;
     config.dram.prefault = false;
+    // One key at a time leaves the SSD, as from the memory.
+    config.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
     UMBPDistributedConfig distributed;
     distributed.dram_page_size = kPage;
     distributed.io_engine.host.clear();
     distributed.peer_service_port = 0;
+    distributed.backend_policy_path = policy;
     config.distributed = distributed;
-    client = CreateUMBPClient(config);
+    return config;
+  }
+  void BringStore(size_t pages, const std::string& policy = "") {
+    client = CreateUMBPClient(StoreConfig(pages, policy));
     ASSERT_NE(client, nullptr);
     store = standalone::MakeL1BackingStore(client.get(), mori::io::MemoryLocationType::CPU);
   }
@@ -125,6 +136,25 @@ class L1BackingStoreTest : public ::testing::Test {
       ASSERT_TRUE(manager->BindLayout(id, part == 0 ? Layout0() : Layout1(), part).ok);
     }
     ASSERT_EQ(manager->Open(id).num_slots, kSlots);
+  }
+
+  // A store of a hundred pages of memory over an SSD of five hundred.
+  static std::string SsdDirectory() {
+    const std::string dir =
+        ::testing::TempDir() + "l1_backing_store_ssd_" + std::to_string(getpid());
+    std::filesystem::create_directories(dir);
+    return dir;
+  }
+  static std::string SsdPolicy(const std::string& dir) {
+    const std::string policy = dir + "/policy.json";
+    std::ofstream(policy) << R"({"schema_version": 1, "entry_tier": "warm",
+      "backends": {"dram": {"type": "dram", "capacity": "400KiB"},
+                   "ssd": {"type": "ssd", "capacity": "2MiB", "path": ")"
+                          << dir << R"(/data"}},
+      "tiers": [{"name": "warm", "backends": {"dram": 100}, "offload_to": ["cold"],
+                 "offload_trigger": "watermark", "high_watermark": 0.95, "low_watermark": 0.9},
+                {"name": "cold", "backends": {"ssd": 100}}]})";
+    return policy;
   }
 
   void Bring(size_t pages = 256) {
@@ -205,10 +235,12 @@ class L1BackingStoreTest : public ::testing::Test {
 
   // A small store whose own eviction is wired to the pools, as the standalone
   // server wires it: 100 pages, so it evicts at 95 down to 90.
-  void BringEvicting(const l1::BackingStoreOptions& options) {
-    BringStore(100);
+  void BringEvicting(const l1::BackingStoreOptions& options, const std::string& policy = "",
+                     std::shared_ptr<l1::MasterApi> master = nullptr) {
+    BringStore(100, policy);
     manager = std::make_shared<PoolManager>(l1::MakeHostMemoryApi());
     manager->SetBackingStore(store, options);
+    if (master != nullptr) manager->SetMaster(std::move(master));
     ASSERT_TRUE(standalone::ConnectL1StoreEviction(client.get(), manager));
     BringPool(0);
     BringPool(1);
@@ -569,6 +601,105 @@ TEST_F(L1BackingStoreTest, AFullStoreDropsWhatThePoolsStillHoldBeforeItsOwnColde
   EXPECT_TRUE(Holds(0, back.slots[1], 2));
 }
 
+// With an SSD below the store's memory: while that has room everything is moved
+// down. Once it is full too, what the pools hold is dropped, and what only the
+// store has is moved.
+TEST_F(L1BackingStoreTest, AFullStoreWithAnSsdDropsWhatThePoolsHoldAndMovesTheRestDown) {
+  const std::string dir = SsdDirectory();
+  const std::string policy = SsdPolicy(dir);
+  BringEvicting(l1::BackingStoreOptions{}, policy);
+  manager->SetReleaseRest(std::chrono::milliseconds(0));  // asked all the time from here on
+  // Objects of one page, each until it is taken: the memory makes room meanwhile.
+  const auto fill = [&](int count, int pause_ms = 0) {
+    const std::vector<uint8_t> page(kPage, 0x5A);
+    for (int i = 0; i < count; ++i, ++fillers) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
+      const std::string key = "filler/" + std::to_string(fillers);
+      if (!Eventually([&] {
+            return client->Put(key, reinterpret_cast<uintptr_t>(page.data()), page.size());
+          })) {
+        return false;
+      }
+    }
+    return true;
+  };
+  // One at a time, and again if there was no room just then.
+  const auto put = [&](const std::string& key, uint8_t seed) {
+    return Eventually([&] {
+      if (!InStore(key)) {
+        Cache(0, {key}, seed);
+        EvictAll(0);
+      }
+      return InStore(key);
+    });
+  };
+  ASSERT_TRUE(put("e", 5));
+  ASSERT_EQ(manager->Fetch("r1", {"e"}).slots.size(), 1u);
+  ASSERT_TRUE(fill(150, 3));  // more than the memory holds; the moves keep up
+  EXPECT_TRUE(InStore("e"));
+  EXPECT_EQ(StatsOf("r1").store_released_slots, 0u) << "asked what the pools hold";
+  // More than both hold: from here on every page the SSD takes costs it another.
+  ASSERT_TRUE(fill(550));
+  const uint64_t held = DroppedHeld();      // "e", when its turn has come
+  ASSERT_TRUE(put("c", 3) && put("d", 4));  // in the store only
+  ASSERT_TRUE(put("a", 1) && put("b", 2));
+  ASSERT_EQ(manager->Fetch("r1", {"a", "b"}).slots.size(), 2u);  // in r1 and in the store
+  // The memory has to part with all of this: with r1's two for good. (The
+  // pools had nothing to name so far, and are asked again after 200 ms.)
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  ASSERT_TRUE(fill(110));
+  ASSERT_TRUE(Eventually([&] { return DroppedHeld() >= held + 2; }));
+  EXPECT_FALSE(InStore("a"));
+  EXPECT_FALSE(InStore("b"));
+  EXPECT_TRUE(InStore("c"));
+  EXPECT_TRUE(InStore("d"));
+  // Each is somewhere: r1 still has what was dropped.
+  FetchResult back = manager->Fetch("r0", {"a", "b", "c", "d"});
+  ASSERT_EQ(back.slots.size(), 4u);
+  for (int i = 0; i < 4; ++i) EXPECT_TRUE(Holds(0, back.slots[i], static_cast<uint8_t>(1 + i)));
+  manager.reset();  // its writers use the store until then
+  store.reset();
+  client.reset();
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+}
+
+// The master is asked for the duplicates of the one that has to make room.
+TEST_F(L1BackingStoreTest, TheMemoryAndTheSsdEachAskTheMasterForWhatTheyHave) {
+  struct Asked final : l1::MasterApi {
+    bool Locate(const std::string&, const std::vector<std::string>&, std::vector<uint32_t>*,
+                uint32_t*) override {
+      return false;
+    }
+    bool Duplicates(size_t, l1::StoreMedium medium, std::vector<l1::MasterReply::Keys>*) override {
+      (medium == l1::StoreMedium::kSsd ? ssd : memory) = true;
+      return true;
+    }
+    std::atomic<bool> memory{false}, ssd{false};
+  };
+  const auto master = std::make_shared<Asked>();
+  const std::string dir = SsdDirectory();
+  BringEvicting(l1::BackingStoreOptions{}, SsdPolicy(dir), master);
+  for (bool more = true; more;) {
+    const l1::MasterEvents batch = manager->TakeMasterEvents(1000);
+    manager->ApplyMasterReply(batch, l1::MasterReply{});
+    more = batch.more;
+  }
+  const std::vector<uint8_t> page(kPage, 0x5A);
+  EXPECT_TRUE(Eventually([&] {
+    for (int i = 0; i < 20; ++i) {
+      client->Put("filler/" + std::to_string(fillers++), reinterpret_cast<uintptr_t>(page.data()),
+                  page.size());
+    }
+    return master->memory && master->ssd;
+  }));
+  manager.reset();
+  store.reset();
+  client.reset();
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+}
+
 // UMBP_L1_STORE_EVICT_HELD=0: the store goes by its own order alone, so what
 // only it holds is the first to go; the pools are still told what it dropped.
 TEST_F(L1BackingStoreTest, WithTheSwitchOffAFullStoreGoesByItsOwnOrderAlone) {
@@ -587,6 +718,32 @@ TEST_F(L1BackingStoreTest, WithTheSwitchOffAFullStoreGoesByItsOwnOrderAlone) {
   EXPECT_TRUE(InStore("a"));
   EXPECT_TRUE(InStore("b"));
   EXPECT_TRUE(manager->Fetch("r0", {"c"}).slots.empty()) << "gone for good";
+}
+
+// It is told of no names either: with an SSD it moves down as one without pools.
+TEST_F(L1BackingStoreTest, WithTheSwitchOffTheStoreHasNobodyToAsk) {
+  struct Listening final : DistributedClient {
+    using DistributedClient::DistributedClient;
+    bool SetLocalEvictionHooks(LocalEvictionHooks hooks) override {
+      asks = hooks.candidates != nullptr;
+      tells = hooks.dropped != nullptr;
+      return true;
+    }
+    bool asks = false;
+    bool tells = false;
+  };
+  BringStore(16);
+  for (const bool names : {true, false}) {
+    l1::BackingStoreOptions options;
+    options.release_held = names;
+    manager = std::make_shared<PoolManager>(l1::MakeHostMemoryApi());
+    manager->SetBackingStore(store, options);
+    Listening listening(StoreConfig(16));
+    ASSERT_TRUE(standalone::ConnectL1StoreEviction(&listening, manager));
+    EXPECT_EQ(listening.asks, names);
+    EXPECT_TRUE(listening.tells);
+    manager.reset();
+  }
 }
 
 // UMBP_L1_DRAM_LOAD_REMOVE=1 against the real store: the copy it served is given

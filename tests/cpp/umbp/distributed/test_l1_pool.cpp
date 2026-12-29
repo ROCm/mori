@@ -1870,6 +1870,18 @@ TEST_F(L1StoreTest, AdaptiveStoreDropTriggersEvenWithReleaseAndLoadRemoveDisable
   EXPECT_FALSE(store->Object("cold").empty());
 }
 
+// A store that reads a block from its SSD through its memory drops the copy there, not the block.
+TEST_F(L1StoreTest, AdaptiveGoesOnPublishingWhileTheStoreKeepsWhatItEvicts) {
+  adaptive = true;
+  Bring();
+  PublishHeld(0, "initial", 1);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("initial").empty(); }));
+  manager->StoreWillDrop(Space(), {"initial"});
+  manager->StoreDropped(Space(), {"initial"}, {false});
+  PublishHeld(0, "held", 2);
+  EXPECT_TRUE(Eventually([&] { return !store->Object("held").empty(); }));
+}
+
 // What the startup warning is about: adaptive with no write path for after the
 // switch. A block published before the store asks for space is written; one
 // published after it is written by nobody, and is lost when L1 evicts it.

@@ -233,6 +233,26 @@ granted, and only to the server that asked.
   notice comes within 10 s (another node still has the block,
   say) the writer ahead stops waiting and writes the key as this server's
   own; an eviction never waits.
+- **What a decode server generated.** The master also grants an ask when no
+  other server has ever held the block and the asker does without such
+  blocks (`UMBP_L1_DRAM_WRITE_GENERATED=0`, for decode servers). A prompt's
+  blocks come to a decode server from the prefill server, which said that it
+  holds them; what the decode server generates is its alone until a later
+  request takes it from there. Only the master sees the difference. It goes
+  by two things: whether another server has held the block at the same time,
+  and whether a store has had it, since the prefill server may have written
+  the block and let it go before the decode server has said that it holds
+  it. Where a request does not carry on from what the last one generated
+  (reasoning that is left out of the next prompt), none of these blocks is
+  ever read: in a 300-session agent trace 14 of 6,573 requests read one,
+  while they made up a tenth of a 4,400 GiB store after 15 minutes. If a
+  request does, and comes before the copy has gone, the prefill server takes
+  the block and it is one like any other. If it comes later, one answer is
+  computed again. A block held since before its server's account was
+  complete (4.3) counts as held by others: where it came from is not known.
+  The master marks the key as left, so a server that has taken it is not
+  left it in turn; when that server's copy goes, the first is made
+  responsible as by any take-back.
 - **How long a grant is believed.** Two seconds after the master's last
   answer. The server's client says the master is gone after as long, but an
   eviction reads the clock itself: a client that hangs in a call does not
@@ -347,7 +367,7 @@ nothing it cannot name (4.6), and has no key of the group under another
 generation.
 
 With the master on, every read asks it: `FetchPeers` calls it once for each
-4,096 keys its own pools lack, and then reads window by window (128 keys)
+8,192 keys its own pools lack, and then reads window by window (128 keys)
 from the peer that holds the longest run of the window. That peer is not
 probed. It is asked for the whole window, not for the run the master knows
 of, and `AcquireRead` answers with what it has: so a key published there
@@ -370,7 +390,7 @@ Probed as before are: the peers the master does not answer for (no session
 there, an older server, a session still being told, a peer that cleared), for
 what the others do not hold; and every peer when the master cannot be asked
 (200 ms deadline, then left alone for 5 s) and after a `Clear` of the asker's
-group. One question is about 4,096 keys at most: a longer read asks again each
+group. One question is about 8,192 keys at most: a longer read asks again each
 time it gets to the end of them. Peers are matched by the address they are
 listed under in `UMBP_L1_PEERS`.
 
@@ -426,14 +446,45 @@ again when its copy cools, so the store's copy is one too many until then.
 A block whose holders have all asked about it is not named: its copy goes
 soon, and was written for that.
 
+- **Only while room is short.** What is named is written a second time when
+  its copy cools, and that write makes the store drop one more block, which may
+  be a named one again: with a full store the writes grow until every block
+  that leaves a pool is written. That pays for a block that would go otherwise
+  and is still in use, not for one nobody has asked for in a while. So a store
+  asks for names only while its own coldest block has been used in the last
+  fifteen minutes (`PeerPool::NamesPay`, `UMBP_L1_STORE_EVICT_HELD_WITHIN_MS`).
+  The limit has to be longer than the pauses after which a session comes back.
+  Measured with a 300-session agent trace whose pauses last up to five minutes,
+  on 2,750 GiB of DRAM: 96.6 % of the prompts' tokens found with fifteen
+  minutes, 94.4 % with five, 93.2 % without the master.
+- **A store with an SSD below its memory.** While the SSD has room, the memory
+  moves everything down in its own order and asks for no names: the move costs
+  less than the second write. Once the SSD is full, and drops what has been
+  used lately, what is named is dropped from the memory, not
+  moved down: moved, it would take the SSD's room for a second copy, in front
+  of blocks only the store has, and the SSD, which goes by when a block came to
+  it, would later drop it as old although it had been in use all the time. The
+  rest is moved down in the memory's own order. When the moves fall so far
+  behind that the memory is all but full, it drops what is named whatever the
+  SSD has: a drop frees at once. The SSD is named, when it has to make room,
+  the duplicates it has itself (`ssd_keys` in the request; the directory keeps
+  its notes for the two apart). The walk of the server's own pools is not used
+  there: a pool does not know which medium a key is on. The two take turns on
+  one thread, so a pass over either asks for names for 200 ms at most and goes
+  by its own order from there. All this is for an SSD that lets go of one key at
+  a time (`UMBP_SSD_LAYOUT=offset_allocator`). With the segment log, the
+  default, a whole segment goes, the emptiest and coldest first: such an SSD is
+  named nothing, and no key of it is the next to go, so the memory asks for
+  names as soon as the SSD is full.
 - **How it knows.** When a server says it holds a key, or has used it again,
-  the directory looks up which nodes store the block in memory
-  (`L1Directory::Options::stored_on`, the index's `LookupBlock`); when a node
+  the directory looks up which nodes store the block, and whether in memory
+  or on an SSD (`L1Directory::Options::stored_on`, the index's
+  `LookupBlock`); when a node
   reports blocks its store has gained (`SetBlocksStoredObserver`), it looks
   up whether a pool holds them. A block with both is noted for the node, once
   it has been there for 5 s (`duplicate_after`: a store does not evict what
   was looked up or read a moment ago). The most recently noted is named
-  first. At most 262,144 notes per node; a note is only a reason to look: the
+  first. At most 262,144 notes per node and medium; a note is only a reason to look: the
   block is checked again when it is named. What no event could note (the
   node's server had no session yet, or a holder had not finished its
   account: after a restart of the master, say) is found by going through the
@@ -563,6 +614,8 @@ Per pool (`PoolStats` 54 to 57, and at the end of the `backing store pool=`
 line while the switch is on): `master_asked_keys`, `left_to_peer_slots`
 (grants), `left_to_peer_evictions` (last copies that went without a write on
 a grant), `taken_back_slots` (grants withdrawn, by the master or locally).
+The line ends in `unshared=` once a decode server has let go of blocks it
+alone had (4.2; counted for the server, part of `left_to_peer`).
 The master logs sessions as they start and end. A server logs how many
 blocks of its node's store the master has named, every 8,192.
 

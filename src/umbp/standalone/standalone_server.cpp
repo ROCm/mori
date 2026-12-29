@@ -1581,6 +1581,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
           config.l1_address);
     }
     config.peer_addresses = peer_addresses;
+    // On a decode server: the blocks it generated, which no other server has
+    // unless a later request asked for them.
+    const char* generated = std::getenv("UMBP_L1_DRAM_WRITE_GENERATED");
+    config.skips_unshared = generated != nullptr && std::string(generated) == "0";
     // The leases of this node's store: what a pool's probe found (as
     // `PeerPool` reads it) and what another node reads, half a second.
     config.duplicate_age =
@@ -1591,9 +1595,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     l1_master_->Start();
     MORI_UMBP_INFO(
         "[StandaloneServer] L1 master: the pools report to the master at {} as {} (l1 address "
-        "{}, {} peers)",
+        "{}, {} peers); a last copy no other server has ever held is {} "
+        "(UMBP_L1_DRAM_WRITE_GENERATED)",
         config.master_address, config.node_id,
-        config.l1_address.empty() ? "none" : config.l1_address, peer_addresses.size());
+        config.l1_address.empty() ? "none" : config.l1_address, peer_addresses.size(),
+        config.skips_unshared ? "not written" : "written like any other");
   }
 
   DataPathLocking DataLocking() const {
