@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI JIT v2 &mdash; MORI development (6c4f30360) documentation</title>
+  <title>MORI JIT v2 &mdash; MORI development (19fdb39e0) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=6b850ed0"></script>
+      <script src="_static/documentation_options.js?v=f8339c00"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -722,10 +722,9 @@ PULL/QUAD gather combine。</p>
 <p><strong>HIP 后端未实现</strong>（由能力门在构造期拒绝）：gfx125x 上的非量化 scatter combine、
 <code class="docutils literal notranslate"><span class="pre">max_total_recv_tokens</span></code> 截断和 StdMoE（gfx125x 上的 routing replay 与 <code class="docutils literal notranslate"><span class="pre">local_expert_count</span></code> 不在门里拒绝，
 op 不声明这两个能力，调用时报 <code class="docutils literal notranslate"><span class="pre">NotImplementedError</span></code>）；这些在 FlyDSL 后端都有。</p>
-<p>gfx942/gfx950 的 dispatch 在 grid barrier 前让每个 block 用一次 <code class="docutils literal notranslate"><span class="pre">s_waitcnt</span></code> 排空自己的对端写（HIP 与
-FlyDSL 相同），不做 L2 写回。cco 窗口是 cached 时（<code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>，或 ROCm 7.14 之前的 VMM
-路径忽略 uncached）按内存模型应改为每 block 一次 system release；但这些对端写不经 release 也已可见
-（<code class="docutils literal notranslate"><span class="pre">FRESH=1</span></code> 在 cached 窗口下同样通过），而 release 会让 dispatch 慢 6–40%，所以只做排空。
+<p>gfx942/gfx950 的 intranode dispatch 在 grid barrier 前让每个 block 先用 <code class="docutils literal notranslate"><span class="pre">s_waitcnt</span></code> 排空自己的对端写，
+再做一次 system release 写回本 XCD 的 L2（HIP 与 FlyDSL 相同）。cco 窗口是 cached 时
+（<code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>，或 ROCm 7.14 之前的 VMM 路径忽略 uncached）只排空不够，对端可能读到旧数据。
 <code class="docutils literal notranslate"><span class="pre">local_expert_count</span></code> 与 StdMoE 的两个 convert 是三个只读写本 rank 行的本地 kernel
 （<code class="docutils literal notranslate"><span class="pre">ep_local_kernels.hpp</span></code>，<code class="docutils literal notranslate"><span class="pre">ep_local_expert_count</span></code> / <code class="docutils literal notranslate"><span class="pre">ep_convert_dispatch</span></code> / <code class="docutils literal notranslate"><span class="pre">ep_convert_combine</span></code>
 三个 plan，自有的 <code class="docutils literal notranslate"><span class="pre">EpLocalCfg</span></code> / <code class="docutils literal notranslate"><span class="pre">EpLocalArgs</span></code>）；方法和输出 buffer 归父类，后端只在 <code class="docutils literal notranslate"><span class="pre">KernelSet</span></code>
@@ -815,7 +814,7 @@ kernel</strong>——独立的 JIT 模块、入口符号和缓存 key，不是�
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-28.
+      <span class="lastupdated">Last updated on 2026-12-29.
       </span></p>
   </div>
 
