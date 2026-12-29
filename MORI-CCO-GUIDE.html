@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI CCO Guide &mdash; MORI development (4a3525627) documentation</title>
+  <title>MORI CCO Guide &mdash; MORI development (24595f49b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=5754f14e"></script>
+      <script src="_static/documentation_options.js?v=2c4e3e21"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -213,7 +213,10 @@ queues each op and a host thread posts it
 transfer itself, on symmetric memory, and overlap it with its own math. The
 fused GEMM + collective operators (<code class="docutils literal notranslate"><span class="pre">mori.ops.gemm_ar</span></code>, <code class="docutils literal notranslate"><span class="pre">gemm_a2a</span></code>, <code class="docutils literal notranslate"><span class="pre">gemm_ag</span></code>,
 <code class="docutils literal notranslate"><span class="pre">ag_gemm</span></code>, <code class="docutils literal notranslate"><span class="pre">a2a_gemm</span></code>) are described in the
-<a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html"><span class="std std-doc">Fused GEMM + Collective Guide</span></a>.</p>
+<a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html"><span class="std std-doc">Fused GEMM + Collective Guide</span></a>.
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/ulysses_a2a/op.py"><code class="docutils literal notranslate"><span class="pre">mori.ops.ulysses_a2a</span></code></a>
+overlaps the two all-to-alls of Ulysses sequence parallelism with the attention
+between them.</p>
 <section id="table-of-contents">
 <h2>Table of Contents<a class="headerlink" href="#table-of-contents" title="Link to this heading"></a></h2>
 <ul class="simple">
