@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-EP User Guide &mdash; MORI development (20ab2fbaa) documentation</title>
+  <title>MORI-EP User Guide &mdash; MORI development (7ac1b6c01) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=a0215aef"></script>
+      <script src="_static/documentation_options.js?v=f1c17d3a"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -1116,6 +1116,26 @@ size where there are some, and otherwise falls back by kernel type:</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MASTER_PORT</span></code></p></td>
 <td><p>—</p></td>
 <td><p>Torch distributed master port</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_EP_SIM_ENABLE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code>: run the EP ops GPU-free on a simulated HIP runtime: one that executes no kernel and exports <code class="docutils literal notranslate"><span class="pre">mori_sim_runtime()</span></code> (<code class="docutils literal notranslate"><span class="pre">include/mori/ops/dispatch_combine/sim_runtime.h</span></code>). The op is built and launched as on a GPU, eagerly or in CUDA graphs, with the same output shapes (<code class="docutils literal notranslate"><span class="pre">EpDispatchCombineOp</span></code>; <code class="docutils literal notranslate"><span class="pre">dispatch_combine_v2</span></code> with the flydsl backend). The runtime calls mori’s host handlers for the dispatch, combine and local-expert-count kernels at every launch and graph replay: each dispatch draws this rank’s routing from <code class="docutils literal notranslate"><span class="pre">MORI_EP_SIM_ROUTING</span></code> into the caller’s top-k, and <code class="docutils literal notranslate"><span class="pre">total_recv</span></code>, <code class="docutils literal notranslate"><span class="pre">out_indices</span></code>, the token maps and <code class="docutils literal notranslate"><span class="pre">local_expert_count</span></code> are written as the IntraNode kernel writes them. The runtime times the op from the rows each rank sends to each other rank. A combine sends back the rows of the dispatch whose routing it gets. Not simulated: routing replay, the <code class="docutils literal notranslate"><span class="pre">hip</span></code> backend of <code class="docutils literal notranslate"><span class="pre">dispatch_combine_v2</span></code>. Without such a runtime the op raises at construction.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_EP_SIM_ROUTING</span></code></p></td>
+<td><p>uniform</p></td>
+<td><p>Expert distribution per MoE layer, in the order the layers dispatch; dispatch calls cycle through the layers. A YAML file: one entry per layer, <code class="docutils literal notranslate"><span class="pre">alpha</span></code> (expert popularity ~ 1 / rank^alpha, 0 = uniform) and optional <code class="docutils literal notranslate"><span class="pre">shuffle_seed</span></code> (which experts are hot; omitted = expert 0 is hottest), e.g. <code class="docutils literal notranslate"><span class="pre">-</span> <span class="pre">alpha:</span> <span class="pre">1.2</span></code> / <code class="docutils literal notranslate">&#160; <span class="pre">shuffle_seed:</span> <span class="pre">7</span></code>. A <code class="docutils literal notranslate"><span class="pre">.json</span></code> file: recorded hit counts, <code class="docutils literal notranslate"><span class="pre">{&quot;layers&quot;:</span> <span class="pre">[[hits</span> <span class="pre">of</span> <span class="pre">expert</span> <span class="pre">0,</span> <span class="pre">...,</span> <span class="pre">E-1],</span> <span class="pre">...]}</span></code>. <code class="docutils literal notranslate"><span class="pre">input</span></code>: the caller’s top-k as it is.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_EP_SIM_GPUS_PER_NODE</span></code></p></td>
+<td><p>the op’s <code class="docutils literal notranslate"><span class="pre">gpu_per_node</span></code></p></td>
+<td><p>Ranks per node for the time of an op. The op itself is still built for one node, so the ranks of one host can stand for several nodes, e.g. 16 ranks with <code class="docutils literal notranslate"><span class="pre">8</span></code>: EP16 on two nodes.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_EP_SIM_SEED</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Seed of the routing draws.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_EP_SIM_STATS_DIR</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_EP_SIM_LOG_DIR</span></code></p></td>
+<td><p>—</p></td>
+<td><p>Per-process op counters (<code class="docutils literal notranslate"><span class="pre">ep_sim.&lt;pid&gt;.json</span></code>, kept current) / one line per dispatch (<code class="docutils literal notranslate"><span class="pre">seq</span> <span class="pre">phase</span> <span class="pre">tokens</span> <span class="pre">received_rows</span> <span class="pre">lag_us</span> <span class="pre">sent_rows</span></code>).</p></td>
 </tr>
 </tbody>
 </table>
