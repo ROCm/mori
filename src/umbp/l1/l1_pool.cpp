@@ -556,9 +556,11 @@ constexpr auto kReadEpochDuration = std::chrono::seconds(60);
 constexpr auto kPeerHoldsRetry = std::chrono::seconds(30);
 // The L1 master: events that may wait for it before the session is given up
 // (a server that cannot hand them over starts again from what it holds),
-// and slots one batch looks at while a new session says what the pools hold.
+// slots one batch looks at while a new session says what the pools hold, and
+// keys one Locate asks about.
 constexpr size_t kMasterOutboxMax = size_t{1} << 22;
 constexpr size_t kMasterWalkSlots = size_t{1} << 16;
+constexpr size_t kMasterLocateKeys = 4096;
 // Bytes of keys one batch for the master carries at most, whatever the number
 // of keys asked for: a batch is one message.
 constexpr size_t kMasterBatchBytes = size_t{2} << 20;
@@ -2660,6 +2662,11 @@ MasterEvents PoolManager::TakeMasterEvents(size_t max_keys) {
   }
   out.taken = master_taken_;
   out.complete = master_state_ == MasterState::kReady;
+  // A group this server does not name to the master (pools cut in more than
+  // one way): what it holds of that group is not known there, so the master
+  // does not answer for this server when a fetch asks where a block is.
+  out.unnamed = std::any_of(groups_.begin(), groups_.end(),
+                            [](const auto& entry) { return entry.second.mixed_cut; });
   out.more = !all_said || !master_outbox_.empty() || master_state_ == MasterState::kSyncing;
   return out;
 }
@@ -4770,6 +4777,7 @@ void PoolManager::ConfigurePeers(std::vector<std::shared_ptr<PeerApi>> peers) {
     throw std::invalid_argument("invalid native L1 peer list");
   }
   peers_ = std::move(peers);
+  peer_identities_.assign(peers_.size(), PeerIdentity{});
 }
 
 std::vector<uint64_t> PoolManager::Units(const Pool& pool) {
@@ -5035,6 +5043,16 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
   }
   const std::string group = pool->group;
   const std::vector<uint64_t> units = Units(*pool);
+  // The L1 master knows which peer holds what: it is asked once, instead of
+  // every peer for each window. Not after a Clear: this group's key space is
+  // then its own, and the master knows of no other server in it.
+  std::shared_ptr<MasterApi> master;
+  std::string master_space;
+  if (master_state_ >= MasterState::kSyncing && MasterNamesLocked(pool->content_group) &&
+      pool->content_group->generation == 0) {
+    master = master_;
+    master_space = MasterSpaceLocked(*pool->content_group);
+  }
   ++pool->busy;  // Protect destination allocation/layout across local work and RPC.
   lock.unlock();
   FetchResult result = FetchLocal(pool_id, keys, options);
@@ -5054,39 +5072,116 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
                                      std::chrono::steady_clock::now() - started)
                                      .count());
   };
+  // One question for the keys this server lacks, and one more each time the
+  // read has come to the end of what it asked about: per key, the peers that
+  // hold it. Empty: the master was not asked or did not answer, and every peer
+  // is probed.
+  auto search_started = std::chrono::steady_clock::now();
+  std::vector<uint32_t> located;
+  uint32_t unknown = 0;  // peers the master does not answer for
+  size_t located_from = leading;
+  const auto locate = [&] {
+    located.clear();
+    located_from = leading;
+    const size_t asked = std::min(keys.size() - leading, kMasterLocateKeys);
+    const std::vector<std::string> rest(keys.begin() + leading, keys.begin() + leading + asked);
+    bool answered = false;
+    try {
+      answered = master->Locate(master_space, rest, &located, &unknown);
+    } catch (...) {
+    }
+    if (answered && located.size() == rest.size()) return;
+    located.clear();
+    unknown = 0;
+    master = nullptr;  // not asked again by this fetch
+  };
+  // Peers that did not answer a read made on the master's word: its word for
+  // them does not count any more in this fetch.
+  uint32_t gone = 0;
+  // The peers that hold key `at` by the master's word, a bit each.
+  const auto holders_of = [&](size_t at) -> uint32_t {
+    return at - located_from < located.size() ? located[at - located_from] & ~gone : 0;
+  };
   // Bound each read, not the whole fetch. Finish and release one window before
-  // acquiring the next, stopping at the first incomplete or failed window.
+  // acquiring the next. A failed window ends the fetch, and so does one that
+  // comes short, unless another peer may hold the next key.
   while (leading < keys.size()) {
-    const size_t count =
-        std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
+    if (master != nullptr && leading == located_from + located.size()) locate();
+    size_t count = std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
+    if (!located.empty()) count = std::min(count, located_from + located.size() - leading);
     std::vector<std::string> suffix(keys.begin() + leading, keys.begin() + leading + count);
     if (!ValidPeerShape(suffix, units)) break;
-    const auto probe_started = std::chrono::steady_clock::now();
     // Use one peer per window. Resolve and pin again for each window, preserving
     // owner-local timestamp semantics across different hosts.
     std::shared_ptr<PeerApi> chosen;
+    size_t chosen_at = 0;  // its place in `peers`
     PeerProbeResult best;
     // A hint may cover a caller-shortened request, but must never truncate a
     // larger one. Consume it once so a stale hint can retry normal discovery.
     const bool hinted = hint.peer && hint.keys.size() >= count &&
                         std::equal(suffix.begin(), suffix.end(), hint.keys.begin());
+    // On the master's word: no peer is probed for this window.
+    bool named = false;
+    int probes = 0;
     if (hinted) {
       chosen = hint.peer;
       best.incarnation = hint.incarnation;
       best.read_epoch = hint.read_epoch;
       best.available = count;
     } else {
-      for (const auto& peer : peers) {
-        PeerProbeResult probe = peer->Probe(group, suffix, units, pool->peer_layout);
-        if (probe.status.ok && probe.layout == pool->peer_layout && !probe.incarnation.empty() &&
-            probe.available <= count && probe.available > best.available) {
-          chosen = peer;
-          best = std::move(probe);
-          if (best.available == count) break;
+      // The peers to probe. With the master's answer: those it does not answer
+      // for, and only for what the ones it does answer for do not hold.
+      uint32_t probe = located_from + located.size() > leading ? unknown : ~uint32_t{0};
+      if (holders_of(leading) != 0) {
+        // The one that holds the longest run of the window.
+        size_t run = 0;
+        for (size_t p = 0; p < peers.size(); ++p) {
+          size_t held = 0;
+          while (held < count && ((holders_of(leading + held) >> p) & 1) != 0) ++held;
+          if (held <= run) continue;
+          run = held;
+          chosen_at = p;
         }
+        lock.lock();
+        const PeerIdentity peer = peer_identities_[chosen_at];
+        const bool known = !peer.incarnation.empty() && now_() - peer.at < kReadEpochDuration;
+        lock.unlock();
+        if (options.probe_only) {
+          named = true;
+          best.available = static_cast<uint32_t>(run);
+          if (run == count) probe = 0;
+        } else if (known) {
+          // Asked for the whole window: what it holds beyond what the master
+          // knows of yet comes with the rest.
+          named = true;
+          best.incarnation = peer.incarnation;
+          best.read_epoch = peer.read_epoch;
+          best.available = static_cast<uint32_t>(count);
+          probe = 0;
+        } else {
+          probe |= holders_of(leading);
+        }
+        if (named) chosen = peers[chosen_at];
+      }
+      for (size_t p = 0; p < peers.size() && best.available < count; ++p) {
+        if (((probe >> p) & 1) == 0) continue;
+        ++probes;
+        PeerProbeResult found = peers[p]->Probe(group, suffix, units, pool->peer_layout);
+        if (!found.status.ok || found.layout != pool->peer_layout || found.incarnation.empty() ||
+            found.available > count) {
+          continue;
+        }
+        lock.lock();
+        peer_identities_[p] = PeerIdentity{found.incarnation, found.read_epoch, now_()};
+        lock.unlock();
+        if (found.available <= best.available) continue;
+        chosen = peers[p];
+        chosen_at = p;
+        best = std::move(found);
+        named = false;
       }
     }
-    const uint64_t probe_micros = hinted ? 0 : micros_since(probe_started);
+    const uint64_t probe_micros = hinted ? 0 : micros_since(search_started);
     hint = {};
     lock.lock();
     // Peer discovery gave up the lock; another fetch may have quarantined
@@ -5104,7 +5199,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       break;
     }
     if (options.probe_only) {
-      if (leading == local_prefix) {
+      if (leading == local_prefix && !named) {
         pool->probe_hint = {{suffix.begin(), suffix.begin() + best.available},
                             chosen,
                             best.incarnation,
@@ -5113,7 +5208,8 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       result.available += best.available;
       leading += best.available;
       lock.unlock();
-      if (best.available < count) break;
+      if (best.available < count && holders_of(leading) == 0 && unknown == 0) break;
+      search_started = std::chrono::steady_clock::now();
       continue;
     }
     size_t reserved = 0;
@@ -5148,7 +5244,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
                  read.regions.size() == read.available * units.size();
     // A responding new incarnation rejects before creating a grant. Transport
     // failures have no incarnation and still require the conservative release.
-    const bool owner_changed = hinted && !read.status.ok && !read.incarnation.empty() &&
+    const bool owner_changed = (hinted || named) && !read.status.ok && !read.incarnation.empty() &&
                                read.incarnation != best.incarnation && read.available == 0 &&
                                read.regions.empty() && read.handles.empty();
     uint64_t bytes = 0;
@@ -5213,7 +5309,10 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     }
     // A stale hint can fail without an owner restart (for example, a layout
     // rebind). Retry discovery only after the no-copy cleanup and Release below.
-    const bool retry_probe = hinted && (owner_changed || !valid || read.available < reserved);
+    // So can a read of a peer the master named, whose epoch may be over since
+    // it was last probed; that it grants less than was asked for is no failure.
+    const bool retry_probe = (hinted && (owner_changed || !valid || read.available < reserved)) ||
+                             (named && (owner_changed || !valid));
     const auto started = std::chrono::steady_clock::now();
     CopyOutcome outcome{false, true, "remote read unavailable: " + error};
     if (valid && !retry_probe) {
@@ -5263,6 +5362,8 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     }
     lock.lock();
     for (size_t i = 0; i < reserved; ++i) --pool->slots[options.dst_slots[leading + i]].writers;
+    // Not who it was, or not there: probed before it is read from again.
+    if (named && !valid) peer_identities_[chosen_at] = PeerIdentity{};
     if (outcome.ok) {
       for (size_t i = 0; i < read.available; ++i)
         result.slots.push_back(options.dst_slots[leading + i]);
@@ -5274,19 +5375,34 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       pool->copy_micros += micros;
       // The owner logs "[L1Peer] serving" with the same operation id, naming the
       // pools and GPUs the bytes came from; this line names where they landed.
+      // `probes`: peers asked for this window; none on the master's word.
       MORI_UMBP_INFO(
           "[L1Peer] fabric completed pool={} owner={} operation={} slots={} bytes={} dst_dev={} "
-          "source_handles={} probe_us={} acquire_us={} copy_us={} release_us={}",
+          "source_handles={} probes={} probe_us={} acquire_us={} copy_us={} release_us={}",
           pool_id, best.incarnation, operation, read.available, bytes, PeerDevices(pool->parts),
-          read.handles.size(), probe_micros, acquire_micros, micros, release_micros);
+          read.handles.size(), probes, probe_micros, acquire_micros, micros, release_micros);
     }
     lock.unlock();
+    search_started = std::chrono::steady_clock::now();
     if (retry_probe && release.status.ok)
       continue;  // No copy was submitted; writers and grant are gone.
+    if (named && !valid) {
+      // It is not there, which a probe would have found out before. No copy was
+      // submitted either; what it may have granted is released later.
+      gone |= uint32_t{1} << chosen_at;
+      continue;
+    }
     // An unconfirmed release may retain the entire grant on the owner. Do not
     // acquire another window; the confirmed copy is still a usable prefix.
-    if (!release.status.ok || !outcome.ok || read.available < count) break;
+    if (!release.status.ok || !outcome.ok) break;
     leading += read.available;
+    if (read.available == count) continue;
+    // It does not hold the next key, whatever the master says. Another peer
+    // may: one the master names, or one it does not answer for.
+    if (leading - located_from < located.size()) {
+      located[leading - located_from] &= ~(uint32_t{1} << chosen_at);
+    }
+    if (holders_of(leading) == 0 && (unknown == 0 || (!named && read.available == 0))) break;
   }
   finish();
   return result;

@@ -667,6 +667,10 @@ TEST_F(L1BackingStoreTest, AFullStoreWithAnSsdDropsWhatThePoolsHoldAndMovesTheRe
 // The master is asked for the duplicates of the one that has to make room.
 TEST_F(L1BackingStoreTest, TheMemoryAndTheSsdEachAskTheMasterForWhatTheyHave) {
   struct Asked final : l1::MasterApi {
+    bool Locate(const std::string&, const std::vector<std::string>&, std::vector<uint32_t>*,
+                uint32_t*) override {
+      return false;
+    }
     bool Duplicates(size_t, l1::StoreMedium medium, std::vector<l1::MasterReply::Keys>*) override {
       (medium == l1::StoreMedium::kSsd ? ssd : memory) = true;
       return true;

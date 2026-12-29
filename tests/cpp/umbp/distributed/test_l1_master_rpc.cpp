@@ -54,6 +54,7 @@ struct Server {
   std::string name;
   std::unique_ptr<PoolManager> pools;
   std::shared_ptr<L1MasterClient> client;
+  std::vector<std::shared_ptr<LoopPeer>> peers;
 };
 
 class L1MasterRpcTest : public ::testing::Test {
@@ -97,16 +98,25 @@ class L1MasterRpcTest : public ::testing::Test {
   }
 
   // A server named `name` that tells the master it reads from `reads_from`.
+  // With `peers`, those are the servers it does read from (in that order),
+  // and its fetches ask the master which of them to probe.
   Server& Bring(const std::string& name, const std::vector<std::string>& reads_from = {},
-                bool wait_for_session = true, bool skips_unshared = false) {
+                const std::vector<Server*>& peers = {}, bool wait_for_session = true,
+                bool skips_unshared = false) {
     servers.push_back(std::make_unique<Server>());
     Server& server = *servers.back();
     server.name = name;
     server.pools = std::make_unique<PoolManager>(std::make_shared<TestMemory>(arenas));
+    std::vector<std::shared_ptr<PeerApi>> apis;
     L1MasterClient::Config config;
     config.peer_addresses = reads_from;
     config.skips_unshared = skips_unshared;
-    server.pools->ConfigurePeers({std::make_shared<NoPeer>()});
+    for (Server* peer : peers) {
+      server.peers.push_back(std::make_shared<LoopPeer>(peer->pools.get()));
+      apis.push_back(server.peers.back());
+    }
+    if (apis.empty()) apis.push_back(std::make_shared<NoPeer>());
+    server.pools->ConfigurePeers(apis);
     BackingStoreOptions store_options;
     store_options.ahead = 1.0;
     server.pools->SetBackingStore(store, store_options);
@@ -429,7 +439,7 @@ TEST_F(L1MasterRpcTest, AStoreIsNamedWhatAnotherServersPoolHolds) {
 TEST_F(L1MasterRpcTest, ADecodeServerWritesWhatItWasGivenAndNotWhatItGenerated) {
   StartMaster();
   Server& p = Bring("p", {"d"});
-  Server& d = Bring("d", {"p"}, /*wait_for_session=*/true, /*skips_unshared=*/true);
+  Server& d = Bring("d", {"p"}, {}, /*wait_for_session=*/true, /*skips_unshared=*/true);
   // The prompt is p's work, and d has it from there; the answer is d's own.
   const auto prompt = Publish(p, {"prompt"});
   ASSERT_TRUE(Synced(p));
@@ -569,6 +579,51 @@ TEST_F(L1MasterRpcTest, AMasterThatHangsHoldsNothingUp) {
   const auto stop = std::chrono::steady_clock::now();
   p.client->Stop();
   EXPECT_LT(std::chrono::steady_clock::now() - stop, std::chrono::seconds(5));
+}
+
+TEST_F(L1MasterRpcTest, APeerListedTwiceIsAnsweredForInBothPlaces) {
+  StartMaster();
+  Server& s1 = Bring("s1");
+  Server& s2 = Bring("s2");
+  Server& dst = Bring("dst", {"s1", "s2", "s1"}, {&s1, &s2, &s1});
+  Publish(s1, {"k0"});
+  Publish(s2, {"k1"});
+  ASSERT_TRUE(Synced(s1));
+  ASSERT_TRUE(Synced(s2));
+  ASSERT_TRUE(Synced(dst));
+  std::vector<uint32_t> holders;
+  uint32_t unknown = 0;
+  ASSERT_TRUE(dst.client->Locate(dst.pools->StoreSpaces()[0], {"k0", "k1"}, &holders, &unknown));
+  EXPECT_EQ(holders, (std::vector<uint32_t>{0b101, 0b010}));
+  EXPECT_EQ(unknown, 0u);
+  s1.client->Stop();
+  ASSERT_TRUE(Eventually([&] {
+    return dst.client->Locate(dst.pools->StoreSpaces()[0], {"k0"}, &holders, &unknown) &&
+           unknown == 0b101;
+  }));
+}
+
+TEST_F(L1MasterRpcTest, AFetchAsksTheMasterWhereABlockIs) {
+  StartMaster();
+  Server& s1 = Bring("s1");
+  Server& s2 = Bring("s2");
+  Server& dst = Bring("dst", {"s1", "s2"}, {&s1, &s2});
+  Publish(s2, {"k0", "k1"});
+  ASSERT_TRUE(Synced(s2));
+  ASSERT_TRUE(Synced(dst));
+  FetchOptions probe;
+  probe.probe_only = true;
+  EXPECT_EQ(dst.pools->Fetch("dst", {"k0", "k1"}, probe).available, 2u);
+  EXPECT_EQ(dst.pools->Fetch("dst", {"nobody"}, probe).available, 0u);
+  EXPECT_EQ(dst.peers[0]->probes.load() + dst.peers[1]->probes.load(), 0);
+  // A peer that stops reporting (its session ends) is one the master no
+  // longer answers for: it is probed as before.
+  s1.client->Stop();
+  ASSERT_TRUE(Eventually([&] {
+    dst.peers[0]->probes = 0;
+    dst.pools->Fetch("dst", {"nobody"}, probe);
+    return dst.peers[0]->probes.load() == 1;
+  }));
 }
 
 }  // namespace

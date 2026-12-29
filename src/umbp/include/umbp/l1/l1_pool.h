@@ -421,11 +421,19 @@ struct MasterReply {
 // What the pools tell the master and what it answers goes through
 // `PoolManager::TakeMasterEvents` and `ApplyMasterReply`, which the master's
 // client calls from one thread, one batch at a time: the pools make no call
-// for it. The one call they do make is on the path of an eviction of the
-// store, without a lock held.
+// for it. The two calls they do make are on the path of a fetch and on that
+// of an eviction of the store, neither with a lock held.
 class MasterApi {
  public:
   virtual ~MasterApi() = default;
+  // Which of the peers, in the order given to `ConfigurePeers`, hold each key
+  // of `space`: bit p of (*holders)[i] says peer p holds keys[i]. A hint: the
+  // read that follows finds out what the peer has. Bit p of `*unknown` says
+  // the master does not answer for peer p (it has no session there, or is
+  // still being told what that server holds): such a peer is probed as without
+  // the master. False: the master could not be asked, and every peer is probed.
+  virtual bool Locate(const std::string& space, const std::vector<std::string>& keys,
+                      std::vector<uint32_t>* holders, uint32_t* unknown) = 0;
   // What this node's store can give up first: at most `max_keys` keys it has
   // on `medium` that a pool of some server holds too and that server will
   // write again when its copy cools, the most recently taken or used first.
@@ -466,6 +474,8 @@ struct MasterEvents {
   bool complete = false;
   // How many events the master has had with this batch. Not sent.
   uint32_t taken = 0;
+  // The pools hold blocks of a group they cannot name to the master.
+  bool unnamed = false;
   // Which session of this manager the batch belongs to: what the master
   // answers to a batch of an earlier one is not applied.
   uint64_t session = 0;
@@ -726,9 +736,10 @@ class PoolManager {
 
   // The L1 master (doc/design-l1-master.md). Set once, before any pool is
   // attached, on a server whose store the master places. From then on the
-  // pools queue what they gain and lose for it, and the writer ahead asks it
-  // about a last copy before writing it. Until a batch has been answered the
-  // pools behave as without it: every last copy is written here.
+  // pools queue what they gain and lose for it, the writer ahead asks it
+  // about a last copy before writing it, and a fetch asks it which peers hold
+  // what this server lacks. Until a batch has been answered the pools behave
+  // as without it: every last copy is written here, every peer is probed.
   void SetMaster(std::shared_ptr<MasterApi> master);
   // The next batch for the master, of at most `max_keys` keys. The first one
   // after `SetMaster`, after `MasterLost`, and after anything that makes what
@@ -1114,6 +1125,7 @@ class PoolManager {
   StoreCall StoreCallLocked(const Pool* pool) const;
   // The key space of a group's blocks in the store, and its name at the
   // master: how the pools are cut (`Pool::space_prefix`) and the generation.
+  // `L1Directory::Locate` takes the generation off again by this form.
   static std::string SpaceName(const std::string& prefix, uint64_t generation) {
     return prefix + "/" + std::to_string(generation);
   }
@@ -1462,6 +1474,15 @@ class PoolManager {
   const std::string incarnation_;
   uint64_t next_read_ = 0;
   std::vector<std::shared_ptr<PeerApi>> peers_;
+  // What a peer said of itself when it was last probed, in the order of
+  // `peers_`: what a read of it has to name, so that one on the master's word
+  // needs no probe. Good until the peer restarts or its read epoch ends.
+  struct PeerIdentity {
+    std::string incarnation;
+    uint64_t read_epoch = 0;
+    Clock::time_point at{};
+  };
+  std::vector<PeerIdentity> peer_identities_;
   // Peer last copy: per peer, when it may be asked again after a Holds call
   // of it failed (an old or unreachable peer is not asked every round).
   std::vector<Clock::time_point> peer_holds_retry_;

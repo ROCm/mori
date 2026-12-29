@@ -49,17 +49,18 @@ namespace mori::umbp::standalone {
 // from what the pools hold. A master that does not know the call is probed
 // at a longer interval.
 //
-// One call is made on another thread: `Duplicates`, on the one the store
-// evicts on. It does not wait longer than its deadline, is not made while the
-// master does not answer, and is left alone for a while after it failed.
+// Two calls are made on other threads: `Locate` on a fetch's, and `Duplicates`
+// on the one the store evicts on. Neither waits longer than its deadline or is
+// made while the master does not answer, and each is left alone for a while
+// after it failed.
 class L1MasterClient final : public l1::MasterApi {
  public:
   struct Config {
     std::string master_address;
     std::string node_id;
     // Where the other servers reach this one's L1 service, and theirs as this
-    // server lists them (UMBP_L1_PEERS): the master knows by these who reads
-    // from whom.
+    // server lists them (UMBP_L1_PEERS, in `PoolManager::ConfigurePeers`
+    // order): the master names holders by these.
     std::string l1_address;
     std::vector<std::string> peer_addresses;
     // A last copy no other server has ever held is not written: on a decode
@@ -72,6 +73,8 @@ class L1MasterClient final : public l1::MasterApi {
     std::chrono::milliseconds probe_interval{1000};
     std::chrono::milliseconds unsupported_interval{30000};
     std::chrono::milliseconds stop_deadline{200};
+    std::chrono::milliseconds locate_deadline{200};
+    std::chrono::milliseconds locate_retry{5000};
     // How long this node's store keeps what was looked up or read in it: what
     // the master names it is at least as long in a pool, or in the store.
     std::chrono::milliseconds duplicate_age{5000};
@@ -92,6 +95,8 @@ class L1MasterClient final : public l1::MasterApi {
   // copy themselves again.
   void Stop();
 
+  bool Locate(const std::string& space, const std::vector<std::string>& keys,
+              std::vector<uint32_t>* holders, uint32_t* unknown) override;
   bool Duplicates(size_t max_keys, l1::StoreMedium medium,
                   std::vector<l1::MasterReply::Keys>* named) override;
 
@@ -108,8 +113,11 @@ class L1MasterClient final : public l1::MasterApi {
   const Config config_;
   l1::PoolManager* const pools_;
   std::shared_ptr<void> stub_;  // ::umbp::UMBPMaster::Stub
+  // By address: the places it has in `peer_addresses`, a bit each.
+  std::unordered_map<std::string, uint32_t> peer_bits_;
   std::atomic<bool> connected_{false};
   std::atomic<uint64_t> answered_{0};
+  std::atomic<int64_t> locate_not_before_ns_{0};
   std::atomic<int64_t> duplicates_not_before_ns_{0};
   std::mutex mutex_;
   std::condition_variable wake_;

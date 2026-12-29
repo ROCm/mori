@@ -360,8 +360,8 @@ message GetExternalKvHitCountsResponse {
 
 // ---- L1 directory (doc/design-l1-master.md) --------------------------------
 // What the L1 pools of every umbp_standalone_server hold, so that a server can
-// leave a block to another that holds it, and hears of a store drop on another
-// node.
+// leave a block to another that holds it, hears of a store drop on another
+// node, and finds the server to read a block from.
 
 // Keys of one key space of the pools to which the same thing happened.
 message L1KeyRun {
@@ -400,6 +400,9 @@ message L1SyncRequest {
   // Everything the server held when the session started has been said.
   bool complete          = 7;
   repeated L1KeyRun runs = 8;
+  // The server holds blocks of a group it cannot name to the master (its
+  // pools are cut in more than one way): L1Locate does not answer for it.
+  bool unnamed           = 9;
   // The last copy of a block that no other server has ever held need not be
   // written: an ASK about one is granted.  For a decode server, whose own
   // blocks are what it generated.
@@ -420,6 +423,20 @@ message L1SyncResponse {
   bool more              = 4;
   // Of `granted`, how many because no other server has ever held the block.
   uint32 unshared        = 5;
+}
+
+message L1LocateRequest {
+  string node_id      = 1;
+  string space        = 2;
+  repeated bytes keys = 3;
+}
+message L1LocateResponse {
+  // The servers the master answers for, by l1_address: alive, done saying
+  // what they held, and with no key of the group in another key space.  A
+  // server not listed is not known not to hold a key.
+  repeated string servers = 1;
+  // Per key: bit i says servers[i] holds it (the asker is never listed).
+  repeated uint32 holders = 2;  // [packed]
 }
 
 // What a node's store can give up first when it has to evict: blocks a pool of
@@ -446,6 +463,7 @@ message L1DuplicatesResponse {
   // to drop it: the store does so now.
   repeated Keys runs = 1;
 }
+
 
 // ============================================================
 //  Service
@@ -485,8 +503,9 @@ service UMBPMaster {
 
   // L1 directory (doc/design-l1-master.md).  A master that predates it answers
   // UNIMPLEMENTED, which a server reads as "no directory": it writes every
-  // last copy itself.
-  rpc L1Sync(L1SyncRequest) returns (L1SyncResponse);
+  // last copy itself and probes every peer.
+  rpc L1Sync  (L1SyncRequest)   returns (L1SyncResponse);
+  rpc L1Locate(L1LocateRequest) returns (L1LocateResponse);
   rpc L1Duplicates(L1DuplicatesRequest) returns (L1DuplicatesResponse);
 
   // Client-side metrics reporting
