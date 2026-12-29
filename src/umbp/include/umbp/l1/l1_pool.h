@@ -1135,7 +1135,8 @@ class PoolManager {
     return store_on_ && pool->backed && !pool->quarantined;
   }
   // Whether `slot`'s content is the last a fetch could reach in L1: no other
-  // pool of the group holds its key, or pools are not each other's sources.
+  // pool of the group holds its key in a copy that can be read, or pools are
+  // not each other's sources.
   bool LastCopyLocked(const Slot& slot) const;
   // How many copies of a key eviction keeps: none to speak of when no pool
   // can read another's.

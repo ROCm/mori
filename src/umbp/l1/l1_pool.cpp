@@ -1091,7 +1091,19 @@ PoolManager::StoreCall PoolManager::StoreCallLocked(const Pool* pool) const {
 }
 
 bool PoolManager::LastCopyLocked(const Slot& slot) const {
-  return slot.content != nullptr && (!peer_source_ || slot.content->second.size() <= 1);
+  if (slot.content == nullptr) return false;
+  const Holders& holders = slot.content->second;
+  if (!peer_source_ || holders.size() <= 1) return true;
+  // A copy that is still being written may never be finished: it does not
+  // stand in for one that can be read.
+  bool readable = false;
+  for (const Holder& holder : holders) {
+    const Slot& copy = holder.pool->slots[holder.slot];
+    if (!Readable(*holder.pool, copy)) continue;
+    if (&copy != &slot) return false;
+    readable = true;
+  }
+  return readable;
 }
 
 bool PoolManager::PeerHeldLocked(const Slot& slot) const {

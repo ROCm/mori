@@ -2183,6 +2183,46 @@ TEST_F(L1StoreTest, AnEvictedSlotItsOwnerIsStillWritingIsLostNotWritten) {
   EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
 }
 
+// p1 computes a block that p0 has. Until p1's has landed nobody can read it,
+// and it may never land: p0's is the last copy, and is written when it goes.
+TEST_F(L1StoreTest, ACopyThatHasNotLandedDoesNotStandInForOneThatGoes) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  const uint32_t slot = PublishHeld(1, "a", 1, /*stamp=*/900);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kRelease, slot, ""}}).ok);
+  EvictAll(1);  // before the owner's Commit reaches the stamp
+  FetchResult back = manager->Fetch("p0", {"a"});
+  ASSERT_EQ(back.slots.size(), 1u);
+  EXPECT_TRUE(Holds(0, back.slots[0], 1));
+}
+
+// The other way round: what has not landed is not missed while another copy
+// can be read, and of two that have not landed neither is counted lost before
+// the other.
+TEST_F(L1StoreTest, OfACopyThatHasNotLandedNothingIsLostWhileThereIsAnother) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  uint32_t slot = PublishHeld(1, "a", 1, /*stamp=*/900);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kRelease, slot, ""}}).ok);
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(store->write_calls, 0);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  slot = PublishHeld(0, "b", 2, /*stamp=*/900);
+  const uint32_t other = PublishHeld(1, "b", 2, /*stamp=*/900);
+  ASSERT_TRUE(manager->Apply("p0", {Op{OpKind::kRelease, slot, ""}}).ok);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  ASSERT_TRUE(manager->Commit("p1", 900).ok);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kRelease, other, ""}}).ok);
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p0", {"b"}).slots.size(), 1u);
+}
+
 TEST_F(L1StoreTest, AnEvictionThatMayNotWaitForTheStoreLosesWhatWasNotWrittenAhead) {
   Bring(/*ahead=*/0.0, /*write_at_eviction=*/false);
   Cache(0, {"a", "b"}, 1);
