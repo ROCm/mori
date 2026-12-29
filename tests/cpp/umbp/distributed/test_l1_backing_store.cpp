@@ -326,7 +326,6 @@ TEST_F(L1BackingStoreTest, TheStoresCapacityAndEvictionDecideWhatIsKept) {
   PoolStats stats = StatsOf("r0");
   EXPECT_EQ(stats.written_back_slots + stats.lost_slots, 12u);
   EXPECT_GE(stats.written_back_slots, 1u);
-  EXPECT_LE(stats.written_back_slots, 4u) << "more slots were taken than the store has pages for";
   size_t found = 0;
   for (size_t i = 0; i < 12; ++i) {
     const std::string& key = i < 6 ? first[i] : second[i - 6];
@@ -338,6 +337,8 @@ TEST_F(L1BackingStoreTest, TheStoresCapacityAndEvictionDecideWhatIsKept) {
   }
   EXPECT_GE(found, 1u);
   EXPECT_LE(found, stats.written_back_slots);
+  // (More than four may have been taken: its evictor may have made room meanwhile.)
+  EXPECT_LE(found, 4u) << "the store has more slots than it has pages for";
   // The store was left over its high watermark: its evictor makes room, and a
   // slot evicted from L1 after that is stored.
   const uint64_t before = stats.written_back_slots;

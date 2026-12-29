@@ -199,7 +199,10 @@ class L1Directory {
   // named by a later call. A key the store keeps after all is named again
   // later. A key is not named twice for one use: once dropped and written
   // again, by a server that does not ask, it stays.
-  std::vector<Run> Duplicates(const std::string& node_id, size_t max_keys);
+  // `min_age`: in place of `duplicate_after`, from a store whose leases are
+  // shorter or longer than that; 0: that.
+  std::vector<Run> Duplicates(const std::string& node_id, size_t max_keys,
+                              std::chrono::milliseconds min_age = std::chrono::milliseconds(0));
 
   struct Stats {
     size_t sessions = 0;  // alive

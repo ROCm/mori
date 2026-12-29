@@ -115,7 +115,7 @@ void L1MasterClient::Stop() {
   request.set_l1_address(config_.l1_address);
   ::umbp::L1SyncResponse response;
   grpc::ClientContext context;
-  SetDeadline(&context, config_.locate_deadline);
+  SetDeadline(&context, config_.stop_deadline);
   (void)AsStub(stub_)->L1Sync(&context, request, &response);
 }
 
@@ -299,6 +299,7 @@ bool L1MasterClient::Duplicates(size_t max_keys, std::vector<l1::MasterReply::Ke
   ::umbp::L1DuplicatesRequest request;
   request.set_node_id(config_.node_id);
   request.set_max_keys(static_cast<uint32_t>(std::min(max_keys, kDuplicateKeys)));
+  request.set_min_age_ms(static_cast<uint32_t>(config_.duplicate_age.count()));
   ::umbp::L1DuplicatesResponse response;
   grpc::ClientContext context;
   SetDeadline(&context, config_.duplicates_deadline);

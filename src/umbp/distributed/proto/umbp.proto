@@ -436,8 +436,12 @@ message L1LocateResponse {
 // What a node's store can give up first when it has to evict: blocks a pool of
 // some server holds too, and will write again when its copy cools.
 message L1DuplicatesRequest {
-  string node_id  = 1;  // the node whose store asks
-  uint32 max_keys = 2;
+  string node_id    = 1;  // the node whose store asks
+  uint32 max_keys   = 2;
+  // How long this store keeps what was looked up or read in it from eviction:
+  // a block is named no sooner after it was stored, or taken into a pool.
+  // 0: the master's own idea of it.
+  uint32 min_age_ms = 3;
 }
 message L1DuplicatesResponse {
   message Keys {

@@ -125,6 +125,7 @@ struct ServerOptions {
   bool write_at_publish = false;
   bool remove_on_load = false;
   uint32_t remove_delay_ms = 0;
+  uint32_t ahead_writers = 1;
   std::vector<Server*> peers;
   // Without `peers`: whether the server reads from anybody at all (a peer
   // that holds nothing, by default) or from nobody.
@@ -172,6 +173,7 @@ class L1MasterTest : public ::testing::Test {
     store_options.write_at_eviction = options.write_at_eviction;
     store_options.remove_on_load = options.remove_on_load;
     store_options.remove_delay_ms = options.remove_delay_ms;
+    store_options.ahead_writers = options.ahead_writers;
     server.pools->SetBackingStore(store, store_options);
     if (options.master) {
       server.master = std::make_shared<LoopMaster>(&directory, name);  // the slot, not the object
@@ -407,6 +409,35 @@ TEST_F(L1MasterTest, AKeyAnotherServerHoldsIsLeftToItAndWrittenOnceByIt) {
   EXPECT_EQ(store->Offers("a"), 1);
   EXPECT_EQ(Stats(d).lost_slots, 0u);
   EXPECT_EQ(Stats(d).left_to_peer_evictions, 0u);
+}
+
+TEST_F(L1MasterTest, SeveralWritersSideBySideWriteEachBlockOnce) {
+  ServerOptions many;
+  many.ahead_writers = 4;
+  many.session = false;
+  Server& p = Bring("p", many);
+  for (const char* pool : {"p2", "p3"}) Attach(p, pool, std::string("g-") + pool);
+  while (Pump(p)) {
+  }
+  std::vector<std::string> keys;
+  for (uint32_t i = 0; i < kSlots; ++i) keys.push_back("k" + std::to_string(i));
+  std::vector<std::string> all;
+  for (const char* pool : {"p", "p2", "p3"}) {
+    const auto slots = p.pools->Allocate(pool, kSlots).slots;
+    ASSERT_EQ(slots.size(), kSlots);
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      all.push_back(std::string(pool) + "-" + keys[i]);
+      ASSERT_TRUE(p.pools->Apply(pool, {{OpKind::kPublish, slots[i], all.back()}}).ok);
+      ASSERT_TRUE(p.pools->Apply(pool, {{OpKind::kRelease, slots[i], ""}}).ok);
+    }
+  }
+  ASSERT_TRUE(Eventually([&] {
+    return std::all_of(all.begin(), all.end(), [&](const auto& key) { return store->Has(key); });
+  }));
+  for (const std::string& key : all) EXPECT_EQ(store->Offers(key), 1) << key;
+  uint64_t lost = 0;
+  for (const auto& row : p.pools->Stats()) lost += row.lost_slots;
+  EXPECT_EQ(lost, 0u);
 }
 
 TEST_F(L1MasterTest, OfTwoServersThatHoldAKeyOneWritesIt) {
