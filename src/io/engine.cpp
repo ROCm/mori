@@ -687,8 +687,7 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   memDesc.id = nextMemUid.fetch_add(1, std::memory_order_relaxed);
   memDesc.deviceId = device;
   if (loc == MemoryLocationType::GPU) {
-    memDesc.deviceBusId =
-        sim::IsEnabled() ? "sim:" + std::to_string(device) : QueryDeviceBusId(device);
+    memDesc.deviceBusId = sim::IsEnabled() ? "sim:" + SimGpuName(device) : QueryDeviceBusId(device);
   }
   memDesc.data = reinterpret_cast<uintptr_t>(data);
   memDesc.size = size;
@@ -696,6 +695,7 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   if (loc == MemoryLocationType::CPU && data != nullptr) {
     memDesc.numaNode = DetectNumaNode(data);
   }
+  if (sim::IsEnabled()) sim::PlaceMemory(memDesc);
 
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
@@ -841,6 +841,7 @@ void IOEngine::Read(const MemoryDesc& localDest, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine read");
+  sim::PostTimeScope postTime;  // before the lock: it sleeps after the lock is released
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localDest, remoteSrc, status, backend);
@@ -857,6 +858,7 @@ void IOEngine::Write(const MemoryDesc& localSrc, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine write");
+  sim::PostTimeScope postTime;  // before the lock: it sleeps after the lock is released
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localSrc, remoteDest, status, backend);
@@ -880,6 +882,7 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  sim::PostTimeScope postTime;  // before the lock: it sleeps after the lock is released
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
@@ -978,6 +981,7 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  sim::PostTimeScope postTime;  // before the lock: it sleeps after the lock is released
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;

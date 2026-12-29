@@ -549,6 +549,11 @@ endif()
 add_test(NAME test_batch_resolve_codec COMMAND test_batch_resolve_codec)
 # Virtual storage and modeled transfers through the production control plane; no GPU needed.
 umbp_add_grpc_binary(test_umbp_sim test_sim.cpp GTest::gtest_main)
+add_library(test_sim_link_model MODULE ${CMAKE_SOURCE_DIR}/tests/cpp/utils/sim_link_model.cpp)
+target_include_directories(test_sim_link_model PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_dependencies(test_umbp_sim test_sim_link_model)
+target_compile_definitions(test_umbp_sim
+                           PRIVATE TEST_SIM_LINK_LIB="$<TARGET_FILE:test_sim_link_model>")
 add_test(NAME umbp_sim COMMAND test_umbp_sim)
 set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0")
 add_test(NAME umbp_sim_fused COMMAND test_umbp_sim
