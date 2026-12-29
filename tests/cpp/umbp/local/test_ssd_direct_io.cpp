@@ -475,10 +475,12 @@ void test_writes_from_caller_buffer(bool direct_io, UMBPIoBackend backend,
     SSDTier tier(dir, cfg.capacity_bytes, cfg);
     if (direct_io && !tier.direct_io_active()) {
       std::cout << "SKIPPED (filesystem rejects O_DIRECT)\n";
+      fs::remove_all(dir);
       return;
     }
     if (uring && !tier.native_async_io()) {
       std::cout << "SKIPPED (io_uring unavailable)\n";
+      fs::remove_all(dir);
       return;
     }
 
