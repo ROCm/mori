@@ -42,9 +42,13 @@ class UlyssesA2AOp:
     The heads are split into groups: one group's output travels while the next one
     attends, and the SDMA engines take no compute units from it.
 
-    One node, up to 16 ranks. All make the same calls, and a wait has no time limit.
-    An exception from ``attend`` leaves the ranks out of step: do not call the op again.
-    SDMA queue 0 is the whole process's: nothing else may post on it during a call.
+    One node, up to 16 ranks. All make the same calls, in stream order, and a wait has
+    no time limit. A rank whose call fails halfway is out of step: its later calls
+    raise, and its peers wait for good. Forward only: no gradient comes back from the
+    other ranks.
+
+    The whole process shares SDMA queue 0. Other ops' puts on it only slow a call down,
+    but those of MegaMoeOp, SdmaAllGatherOp, EP v1, mori.ccl and mori.shmem can hang it.
     """
 
     def __init__(self, comm, *, operand_bytes: int):
@@ -62,18 +66,27 @@ class UlyssesA2AOp:
                 "UlyssesA2AOp needs every rank on one node and an SDMA queue per peer: "
                 "build mori with BUILD_CCO_SDMA=ON and set MORI_ENABLE_SDMA=1"
             )
-        self.mem = comm.alloc_mem(self.window_bytes_for(operand_bytes))
-        self.win = comm.register_window(self.mem.ptr, self.mem.size)
-        self._push_inputs, self._push_output, self._wait = map(
-            PinnedLaunch, build_kernels(self.world_size, self.rank)
-        )
         self._side = torch.cuda.Stream()
         self._landed = 0  # each peer's signals so far: two per group, inputs and output
-        self._launch(self._wait, 0, 0)  # a compile or load failure surfaces here
+        self._inflight = False  # stays set if a call raises
+        self.mem = self.win = None
+        try:
+            self.mem = comm.alloc_mem(self.window_bytes_for(operand_bytes))
+            self.win = comm.register_window(self.mem.ptr, self.mem.size)
+            self._push_inputs, self._push_output, self._wait = map(
+                PinnedLaunch, build_kernels(self.world_size, self.rank)
+            )
+            # Launches that post nothing: a compile or load failure surfaces here.
+            self._launch(self._push_inputs, self.win.handle, *[0] * 9)
+            self._launch(self._push_output, self.win.handle, *[0] * 5)
+            self._launch(self._wait, 0, 0)
+        except Exception:
+            self.close()
+            raise
 
     @staticmethod
     def window_bytes_for(operand_bytes: int) -> int:
-        """Window bytes the constructor allocates, to size the communicator's VMM."""
+        """Window bytes the constructor allocates; give ``per_rank_vmm`` twice that."""
         return 4 * operand_bytes  # q, k, v and the result
 
     def __call__(
@@ -85,6 +98,10 @@ class UlyssesA2AOp:
         new memory. Do not keep its arguments, they are views of the window. It runs for
         two groups at once on two streams: scratch it keeps must be per stream.
         """
+        if self._inflight:
+            raise RuntimeError("an earlier call failed: every rank needs a new op")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("UlyssesA2AOp does not support graph capture")
         world, rank = self.world_size, self.rank
         rows, heads, head_dim = q.shape
         if heads % (world * groups):
@@ -93,8 +110,11 @@ class UlyssesA2AOp:
             t.is_cuda and t.shape == q.shape and t.dtype == q.dtype for t in (q, k, v)
         ):
             raise ValueError("q, k and v must be GPU tensors of one shape and dtype")
+        if q.element_size() == 1:
+            raise ValueError(f"{q.dtype} q, k and v would need a scale for the result")
         if q.nbytes > self.operand_bytes:
             raise ValueError(f"q has {q.nbytes} bytes, more than {self.operand_bytes}")
+        self._inflight = True
         # Rows may be apart, as in slices of a fused projection.
         qkv = [t if t[0].is_contiguous() else t.contiguous() for t in (q, k, v)]
         addrs = [t.data_ptr() for t in qkv]
@@ -125,6 +145,8 @@ class UlyssesA2AOp:
             with torch.cuda.stream(self._side if g % 2 else main):
                 self._launch(self._wait, self._landed + g + 1, 0)
                 out = attend(*recv[g].flatten(1, 2)).to(q.dtype).contiguous()
+                if out.shape != (world * rows, group_heads, head_dim):
+                    raise ValueError(f"attend returned {tuple(out.shape)}")
                 outs.append(out.unflatten(0, (world, rows)))
                 dst_off = result[:, rank, g].data_ptr() - self.mem.ptr
                 self._launch(self._push_output, win, out.data_ptr(), dst_off, *rect)
@@ -133,7 +155,10 @@ class UlyssesA2AOp:
             result[:, rank, g].copy_(out[rank])
         self._landed += 2 * groups
         self._launch(self._wait, self._landed, 1)  # and drains this rank's queues
-        return result.flatten(1, 3).clone()
+        self._side.wait_stream(main)  # before the odd groups' outs are reused there
+        x = result.flatten(1, 3).clone()
+        self._inflight = False
+        return x
 
     def _launch(self, kernel, *args) -> None:
         stream = fx.Stream(torch.cuda.current_stream())
@@ -141,11 +166,12 @@ class UlyssesA2AOp:
 
     def close(self) -> None:
         torch.cuda.synchronize()
-        # After an exception from ``attend``, this rank's copies may still run.
-        self._launch(self._wait, self._landed, 1)
-        torch.cuda.synchronize()
-        self.win.close()
-        self.mem.close()
+        if self._inflight and self.win.is_valid:  # a failed call's copies may still run
+            self._launch(self._wait, self._landed, 1)
+            torch.cuda.synchronize()
+        for handle in (self.win, self.mem):
+            if handle is not None:
+                handle.close()
 
     def __enter__(self) -> UlyssesA2AOp:
         return self

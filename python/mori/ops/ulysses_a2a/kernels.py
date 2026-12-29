@@ -30,9 +30,7 @@ from flydsl.expr.typing import Int32, Int64
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
-from mori.cco.device.flydsl.signals import signal_ptr
-
-from ..gemm_ar.kernels_sdma import PIPE_KICK_TICKS, _spin_reach
+from mori.cco.device.flydsl.signals import signal_ptr, spin_reach
 
 QUEUE = 0
 
@@ -122,14 +120,12 @@ def build_kernels(world_size: int, rank: int):
         if (lane == 0) & (peer != rank):
             # A doorbell can be lost (cco.hpp, ccoSdmaKickQueue) and only its sender can
             # ring it again, so a stalled wait rings this rank's own queues in turn.
-            _spin_reach(
+            spin_reach(
                 [signal_ptr(sdma.signal_slot(peer, QUEUE))],
                 [count],
-                kick=lambda nth: sdma.kick_queue(
-                    (rank + 1 + nth % (world_size - 1)) % world_size, QUEUE
-                ),
-                kicker=True,
-                kick_ticks=PIPE_KICK_TICKS,
+                kick=lambda to: sdma.kick_queue(to, QUEUE),
+                rank=rank,
+                world_size=world_size,
             )
             if drain != 0:
                 sdma.quiet_queue(peer, QUEUE)
