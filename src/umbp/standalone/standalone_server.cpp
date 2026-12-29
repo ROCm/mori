@@ -1543,8 +1543,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // UMBP_L1_MASTER=1: the master keeps a directory of what the L1 pools of
   // every server hold (doc/design-l1-master.md). This server tells it what
   // its pools gain and lose, leaves a last copy unwritten when the master
-  // says a peer holds the key and writes it, and hears from it of a store
-  // drop on another node. Off by default.
+  // says a peer holds the key and writes it, hears from it of a store drop on
+  // another node, and asks it where to read a block from. Off by default.
   void ConnectL1Master(const std::vector<std::string>& peer_addresses) {
     if (!EnvSwitchOn("UMBP_L1_MASTER")) return;
     const bool has_master = backend_config_.distributed.has_value() &&
@@ -1907,7 +1907,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (!RegisterBackendMemory(
             buffer.ptr, buffer.mapped_size,
             gpu ? mori::io::MemoryLocationType::GPU : mori::io::MemoryLocationType::CPU,
-            request.device_id(),
+            gpu ? SimClientGpus::Add(request.sim_gpu().empty() ? std::to_string(request.device_id())
+                                                               : request.sim_gpu(),
+                                     request.sim_place())
+                : -1,
             gpu ? MemoryRegistration::kLocalCopyOnly : MemoryRegistration::kPinned)) {
       munmap(buffer.ptr, buffer.mapped_size);
       SetBool(response, false, "simulated backend registration failed");

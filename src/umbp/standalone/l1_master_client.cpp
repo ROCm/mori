@@ -81,6 +81,9 @@ L1MasterClient::L1MasterClient(Config config, l1::PoolManager* pools)
       grpc::CreateCustomChannel(config_.master_address, grpc::InsecureChannelCredentials(), args);
   stub_ = std::shared_ptr<void>(::umbp::UMBPMaster::NewStub(channel).release(),
                                 [](void* stub) { delete static_cast<Stub*>(stub); });
+  for (size_t peer = 0; peer < config_.peer_addresses.size() && peer < 32; ++peer) {
+    peer_bits_[config_.peer_addresses[peer]] |= uint32_t{1} << peer;
+  }
 }
 
 L1MasterClient::~L1MasterClient() { Stop(); }
@@ -147,7 +150,8 @@ void L1MasterClient::Run() {
           said_unsupported = true;
           MORI_UMBP_WARN(
               "[L1Master] the master at {} keeps no L1 directory (it predates the call): this "
-              "server writes every last copy itself; asked again every {} s",
+              "server writes every last copy itself and probes every peer; asked again every "
+              "{} s",
               config_.master_address,
               std::chrono::duration_cast<std::chrono::seconds>(config_.unsupported_interval)
                   .count());
@@ -176,6 +180,7 @@ void L1MasterClient::Run() {
     for (const std::string& peer : config_.peer_addresses) request.add_peers(peer);
     request.set_takes_keys(batch.takes_keys);
     request.set_complete(batch.complete);
+    request.set_unnamed(batch.unnamed);
     for (const l1::MasterEvents::Run& run : batch.runs) {
       auto* out = request.add_runs();
       out->set_kind(ToProto(run.kind));
@@ -235,13 +240,56 @@ void L1MasterClient::Run() {
     }
     MORI_UMBP_WARN(
         "[L1Master] no answer from the master at {} ({}): this server writes every last copy "
-        "itself until it answers again",
+        "itself and probes every peer until it answers again",
         config_.master_address, status.error_message());
     pools_->MasterLost();
     connected_.store(false);
     pending = false;
     up = false;
   }
+}
+
+bool L1MasterClient::Locate(const std::string& space, const std::vector<std::string>& keys,
+                            std::vector<uint32_t>* holders, uint32_t* unknown) {
+  if (!connected_.load(std::memory_order_relaxed)) return false;
+  const int64_t now = NowNanos();
+  if (now < locate_not_before_ns_.load(std::memory_order_relaxed)) return false;
+  ::umbp::L1LocateRequest request;
+  request.set_node_id(config_.node_id);
+  request.set_space(space);
+  for (const std::string& key : keys) request.add_keys(key);
+  ::umbp::L1LocateResponse response;
+  grpc::ClientContext context;
+  SetDeadline(&context, config_.locate_deadline);
+  const grpc::Status status = AsStub(stub_)->L1Locate(&context, request, &response);
+  if (!status.ok() || static_cast<size_t>(response.holders_size()) != keys.size()) {
+    // A fetch does not wait for the master twice in a row.
+    locate_not_before_ns_.store(
+        now + std::chrono::duration_cast<std::chrono::nanoseconds>(config_.locate_retry).count(),
+        std::memory_order_relaxed);
+    return false;
+  }
+  // The master names servers by their L1 address; this server reads from the
+  // ones it lists as peers, under the name it lists them by. A peer the
+  // master does not answer for is one it may hold anything: probed as before.
+  std::vector<uint32_t> bits(static_cast<size_t>(response.servers_size()), 0);
+  uint32_t answered = 0;
+  for (int i = 0; i < response.servers_size(); ++i) {
+    const auto peer = peer_bits_.find(response.servers(i));
+    if (peer == peer_bits_.end()) continue;  // not a server this one reads from
+    bits[static_cast<size_t>(i)] = peer->second;
+    answered |= peer->second;
+  }
+  *unknown = 0;
+  for (const auto& peer : peer_bits_) *unknown |= peer.second & ~answered;
+  holders->assign(keys.size(), 0);
+  for (size_t k = 0; k < keys.size(); ++k) {
+    uint32_t named = response.holders(static_cast<int>(k));
+    for (size_t i = 0; named != 0 && i < bits.size(); ++i, named >>= 1) {
+      if ((named & 1) != 0) (*holders)[k] |= bits[i];
+    }
+  }
+  return true;
 }
 
 bool L1MasterClient::Duplicates(size_t max_keys, std::vector<l1::MasterReply::Keys>* named) {

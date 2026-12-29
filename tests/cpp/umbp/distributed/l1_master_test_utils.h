@@ -209,4 +209,31 @@ class NoPeer final : public PeerApi {
   }
 };
 
+// Another server of this process, and how often it was called.
+class LoopPeer final : public PeerApi {
+ public:
+  explicit LoopPeer(PoolManager* owner) : owner(owner) {}
+  PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& units,
+                        const std::string& layout = "") override {
+    ++probes;
+    if (down) return {Status::Error("unreachable")};
+    return owner->Probe(group, keys, units, layout);
+  }
+  PeerReadResult AcquireRead(const PeerReadRequest& request) override {
+    ++reads;
+    if (down) return {Status::Error("unreachable")};
+    return owner->AcquireRead(request);
+  }
+  PeerReleaseResult ReleaseRead(const std::string& op, const std::string& incarnation,
+                                bool drained) override {
+    if (down) return {Status::Error("unreachable"), {}};
+    return {owner->ReleaseRead(op, incarnation, drained), owner->Incarnation()};
+  }
+  PoolManager* owner;
+  std::atomic<int> probes{0};
+  std::atomic<int> reads{0};
+  std::atomic<bool> down{false};
+};
+
 }  // namespace mori::umbp::l1

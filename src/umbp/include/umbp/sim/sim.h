@@ -24,12 +24,16 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "mori/utils/sim_links.hpp"
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 #include "umbp/local/host_mem_allocator.h"
@@ -54,6 +58,15 @@ class SimPageMemorySource final : public PageMemorySource {
   mori::io::MemoryLocationType loc_;
   int device_;
   std::vector<Buffer> buffers_;
+};
+
+// The GPUs that the clients of a simulated standalone server copy with. An ordinal means nothing
+// outside the client's process, so each GPU gets a number of its own here.
+class SimClientGpus {
+ public:
+  static constexpr int kFirst = 1 << 16;  // above the ordinals of this process
+  static int Add(const std::string& name, uint64_t place);
+  static uint64_t PlaceOf(int gpu);  // 0: not placed, or not one of these
 };
 
 // Local copies finish in Submit; remote direct copies finish in Wait, like mori-io.
@@ -100,6 +113,7 @@ class SimTransferEngine final : public TransferEngine, public PeerDirectory {
     double large_size_ns_per_byte;
     bool serialize_latency;
     bool interleave_copies;
+    bool per_gpu = false;  // only copies between host and GPU use the channel: a queue per GPU
   };
   struct Reservation {
     Clock::time_point finish;
@@ -108,10 +122,20 @@ class SimTransferEngine final : public TransferEngine, public PeerDirectory {
   std::optional<Reservation> Reserve(const std::vector<TransferPlan>& plans,
                                      Clock::time_point submitted);
   static constexpr size_t kModelCount = 16;
-  using Bytes = std::array<long double, kModelCount>;
-  using Copies = std::array<size_t, kModelCount>;
-  std::optional<Reservation> ReserveCosts(const Bytes& bytes, const Copies& copies,
-                                          Clock::time_point submitted, bool serial_cpu = false);
+  struct Cost {
+    long double bytes = 0;
+    size_t copies = 0;
+  };
+  // By path and, for a copy between host and GPU, the GPU; else -1.
+  using Costs = std::map<std::pair<size_t, int>, Cost>;
+  std::optional<Reservation> ReserveCosts(const Costs& costs, Clock::time_point submitted,
+                                          bool serial_cpu = false);
+  using Queue = std::pair<size_t, int>;  // channel; GPU, or -1 when the channel is one queue
+  static Queue QueueOf(const Path& path, int gpu) {
+    return {path.channel, path.per_gpu ? gpu : -1};
+  }
+  // Bytes per second that the links leave of `bandwidth` for a copy between host and `gpu`.
+  double LinkBandwidth(size_t path, int gpu, double bandwidth);
   void AdvanceGds(Clock::time_point now);  // mutex_ held; work is full-bandwidth nanoseconds.
   bool WaitGds(long double service_ns);
   bool SimulateGds(const std::vector<TransferPlan>& plans, long double bytes, size_t copies,
@@ -121,7 +145,9 @@ class SimTransferEngine final : public TransferEngine, public PeerDirectory {
   std::mutex file_mutex_;
   std::unordered_map<int, size_t> file_refs_;
   std::mutex mutex_;
-  std::array<Clock::time_point, kModelCount> available_{};
+  std::map<Queue, Clock::time_point> available_;
+  std::shared_ptr<SimLinks> links_;  // null without MORI_SIM_LINK_LIB
+  std::atomic<bool> warned_miss_{false};
   struct GdsWork {
     long double remaining_ns;
     bool done = false;
