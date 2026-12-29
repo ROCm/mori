@@ -554,6 +554,34 @@ constexpr size_t kPendingReleases = 1024;
 constexpr auto kReadEpochDuration = std::chrono::seconds(60);
 // Peer last copy: how long a peer whose Holds call failed is not asked again.
 constexpr auto kPeerHoldsRetry = std::chrono::seconds(30);
+// The L1 master: events that may wait for it before the session is given up
+// (a server that cannot hand them over starts again from what it holds),
+// slots one batch looks at while a new session says what the pools hold, and
+// keys one Locate asks about.
+constexpr size_t kMasterOutboxMax = size_t{1} << 22;
+constexpr size_t kMasterWalkSlots = size_t{1} << 16;
+constexpr size_t kMasterLocateKeys = 4096;
+// Bytes of keys one batch for the master carries at most, whatever the number
+// of keys asked for: a batch is one message.
+constexpr size_t kMasterBatchBytes = size_t{2} << 20;
+// How long after the master's last answer a grant is still believed: its
+// client says the master is gone after as long, and an eviction does not
+// depend on the client having noticed.
+constexpr auto kMasterTrust = std::chrono::seconds(2);
+// How long the writer ahead passes over a key this server took back when a
+// store copy went here, waiting for the master's notice of that drop to ask
+// again: twice the default interval of a node's heartbeat, which is what
+// tells the master. Without a notice by then (another node still has the
+// block; a master whose index reports no drops) it is written as any other.
+constexpr uint32_t kMasterDropNoticeMs = 10000;
+// And how long after that notice it asks. The other servers that hold the
+// block were told at the same moment, and the master leaves a key to nobody
+// on the account of a server that has not called since it was told: asked at
+// once, the answer would as a rule be "write it yourself". A few calls' time.
+constexpr uint32_t kMasterReaskMs = 200;
+// Slots one eviction passes over, at most, for a store drop that has not been
+// told of yet (`TakeFreeLocked`): the pool's lock is held meanwhile.
+constexpr size_t kMaxPassedOver = 64;
 uint64_t OperationEpoch(const std::string& operation) {
   const size_t colon = operation.find(':');
   if (colon == std::string::npos || colon == 0 || colon + 1 == operation.size()) return 0;
@@ -709,6 +737,8 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
   options.ahead = EnvFraction("UMBP_L1_DRAM_AHEAD", 0.0);
   options.write_at_eviction = EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 1) != 0;
   options.threads = std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_THREADS", options.threads));
+  options.ahead_writers = std::min<uint32_t>(
+      16, std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_AHEAD_WRITERS", options.ahead_writers)));
   options.release_held = EnvCount("UMBP_L1_STORE_EVICT_HELD", 1) != 0;
   options.remove_on_load = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE", 0) != 0;
   options.remove_delay_ms = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS", options.remove_delay_ms);
@@ -783,9 +813,15 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
           store_options_.ahead, peers_.size(), peer_source_ ? 1 : 0);
     }
   }
-  if ((store_options_.ahead > 0 || WriteAtPublishLocked()) && !store_worker_.joinable()) {
+  if ((store_options_.ahead > 0 || WriteAtPublishLocked()) && store_workers_.empty()) {
     stopping_ = false;
-    store_worker_ = std::thread(&PoolManager::StoreWorker, this);
+    for (uint32_t i = 0; i < std::max<uint32_t>(1, store_options_.ahead_writers); ++i) {
+      store_workers_.emplace_back(&PoolManager::StoreWorker, this);
+    }
+    if (store_workers_.size() > 1) {
+      MORI_UMBP_INFO("[L1Pool] {} writers ahead side by side (UMBP_L1_DRAM_AHEAD_WRITERS)",
+                     store_workers_.size());
+    }
   }
   if (store_options_.remove_on_load && !store_options_.write_at_eviction) {
     MORI_UMBP_WARN(
@@ -819,7 +855,8 @@ void PoolManager::StopStoreWorker() {
   store_wake_.notify_all();
   remove_wake_.notify_all();
   reservation_wake_.notify_all();
-  if (store_worker_.joinable()) store_worker_.join();
+  for (std::thread& worker : store_workers_) worker.join();
+  store_workers_.clear();
   if (reservation_worker_.joinable()) reservation_worker_.join();
   if (remove_worker_.joinable()) {
     if (std::this_thread::get_id() == remove_worker_.get_id()) {
@@ -1046,7 +1083,7 @@ PoolManager::StoreCall PoolManager::StoreCallLocked(const Pool* pool) const {
   if (!BackedLocked(pool) || pool->content_group == nullptr) return call;
   call.store = store_;
   call.generation = pool->content_group->generation;
-  call.space = pool->space_prefix + "/" + std::to_string(call.generation);
+  call.space = SpaceName(pool->space_prefix, call.generation);
   call.threads = store_options_.threads;
   return call;
 }
@@ -1091,6 +1128,14 @@ bool PoolManager::NeedsWriteBackLocked(const Pool* pool, const Slot& slot) const
   // another holder's copy of a key about to be in the store.
   return BackedLocked(pool) && LastCopyLocked(slot) && !slot.content->second.stored &&
          !slot.content->second.writing;
+}
+
+uint64_t PoolManager::SlotBytes(const Pool& pool) {
+  uint64_t bytes = 0;
+  for (const Part& part : pool.parts) {
+    for (const Region& region : part.layout.regions) bytes += region.unit_bytes;
+  }
+  return bytes;
 }
 
 void PoolManager::AppendFragments(const Pool& pool, uint32_t slot,
@@ -1208,7 +1253,11 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
       // already have an independent write-ahead in progress.
       if (ahead) entry->second.writing = false;
       const bool kept = i >= dropped.size() || !dropped[i];
-      if (stored[i] && current && kept) MarkStoredLocked(&entry->second);
+      // Nor while the master is still to tell of a drop here: the store may
+      // have been asked after it, and the index have said "already there".
+      if (stored[i] && current && kept && DutyLocked(entry->second) != Duty::kDropped) {
+        MarkStoredLocked(&entry->second);
+      }
     }
   }
   if (written != slots.size() && !ahead) {
@@ -1229,6 +1278,13 @@ void PoolManager::LogStoreLocked(const Pool* pool) const {
            " peer_holds_calls=" + std::to_string(pool->peer_holds_calls) +
            " peer_holds_keys=" + std::to_string(pool->peer_holds_keys);
   }
+  // So does the L1 master.
+  if (master_state_ != MasterState::kOff) {
+    peer += " master_asked=" + std::to_string(pool->master_asked_keys) +
+            " left_to_peer=" + std::to_string(pool->left_to_peer_slots) +
+            " left_to_peer_evictions=" + std::to_string(pool->left_to_peer_evictions) +
+            " taken_back=" + std::to_string(pool->taken_back_slots);
+  }
   MORI_UMBP_INFO(
       "[L1Pool] backing store pool={} published={} offered={} written_at_eviction={} "
       "written_ahead={} unstored={} loaded={} lost={} micros={} named_to_store={} "
@@ -1248,8 +1304,8 @@ void PoolManager::HolderLostLocked(Pool* pool, const Holders& holders) {
 }
 
 void PoolManager::MarkStoredLocked(Holders* holders) {
-  // Not a key the store is about to drop, whatever it has just answered.
-  if (holders->stored || holders->dropping) return;
+  // Not a key a store is about to drop, whatever it has just answered.
+  if (holders->stored || holders->dropping || holders->drop_told) return;
   for (const Holder& holder : *holders) --holder.pool->unstored;
   holders->stored = true;
 }
@@ -1395,12 +1451,46 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
     // with the copy that is going. What it said before does not stand. The
     // writer is woken by StoreDropped: until then the key is not offered.
     if (peer_last_copy) WithdrawPeerAnswerLocked(holders, at);
+    // The L1 master, likewise: another server that holds the block may
+    // count on the copy that is going, and hears of it later than this one.
+    DroppedHereLocked(&holders);
   }
 }
 
 void PoolManager::StoreDropped(const std::string& space, const std::vector<std::string>& keys,
                                const std::vector<bool>& gone) {
+  StoreDroppedAt(/*here=*/true, space, keys, gone);
+}
+
+void PoolManager::StoreDroppedAt(bool here, const std::string& space,
+                                 const std::vector<std::string>& keys,
+                                 const std::vector<bool>& gone) {
   bool unstored = false;
+  if (!here) {
+    // Told by the master: no node has the key any more. The mark goes, and a
+    // write or a load in flight does not set it. Nothing else: the drops this
+    // node's own store has announced are its to report (`dropping`), its
+    // counters are of its own drops, and the server the key may have been
+    // left to was told with this one.
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const std::string& key : keys) NoteStoreDropLocked(space, &key);
+    Group* group = GroupOfSpaceLocked(space);
+    if (group == nullptr) return;
+    for (const std::string& key : keys) {
+      const auto entry = group->content.find(key);
+      if (entry == group->content.end()) continue;
+      Holders& holders = entry->second;
+      // A drop of this node's own that is still to be reported may have seen
+      // the copy before it went: its "kept" is not to be believed.
+      if (holders.dropping != 0) holders.drop_gone = true;
+      if (holders.stored) {
+        ClearStoredLocked(&holders);
+        unstored = true;
+      }
+    }
+    if (unstored) store_wake_.notify_one();
+    return;
+  }
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -1433,6 +1523,8 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
       unstored = true;
       // Peer last copy: as in StoreWillDrop, for an answer given since.
       if (peer_last_copy) WithdrawPeerAnswerLocked(holders, at);
+      // The L1 master: as in StoreWillDrop.
+      DroppedHereLocked(&holders);
       // Held in L1: nothing is lost with it. Counted once, for the pool whose
       // copy is the newest.
       if (!holders.empty()) {
@@ -1465,6 +1557,9 @@ void PoolManager::StoreCleared() {
       // Peer last copy: whatever a peer wrote for a key it held is gone too.
       WithdrawPeerAnswersLocked(&entry.second);
     }
+    // The L1 master: so is whatever a server a key was left to had stored
+    // here. Every grant is given up, and a new session asks again.
+    MasterLostLocked();
   }
   MORI_UMBP_INFO("[L1Pool] the backing store was cleared: nothing the pools hold counts as stored");
   store_wake_.notify_one();
@@ -1601,6 +1696,8 @@ std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, 
   NoteStorePressureLocked();
   uint64_t wanted_bytes = bytes;
   size_t wanted_keys = max_keys;
+  AskDuplicatesLocked(lock, &wanted_bytes, &wanted_keys, &out);
+  if (!store_on_) return out;
   struct Source {
     std::string id;
     uint64_t serial = 0;
@@ -1617,10 +1714,7 @@ std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, 
       if (pool->release.active && now - pool->release.at >= release_rest_) {
         pool->release.active = false;
       }
-      uint64_t slot_bytes = 0;
-      for (const Part& part : pool->parts) {
-        for (const Region& region : part.layout.regions) slot_bytes += region.unit_bytes;
-      }
+      const uint64_t slot_bytes = SlotBytes(*pool);
       if (slot_bytes != 0) sources.push_back(Source{pool->id, pool->serial, slot_bytes, true});
     }
   }
@@ -1782,7 +1876,9 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
   // Peer last copy: a slot a peer was found to hold is passed over until that
   // answer is half as old as an eviction would still believe, then asked
   // about again, so the answer an eviction finds is rarely too old.
-  const bool ask_peers = PeerLastCopyLocked();
+  // With the L1 master the peers are not asked: the master answers for all
+  // of them, and without a session every last copy is written here.
+  const bool ask_peers = PeerLastCopyLocked() && master_state_ == MasterState::kOff;
   const auto peer_now = ask_peers ? now_() : Clock::time_point{};
   const auto peer_fresh = std::chrono::milliseconds(store_options_.peer_last_copy_ttl_ms) / 2;
   for (Pool* pool : PoolsAfter(pools_, ahead_last_serial_)) {
@@ -1808,6 +1904,12 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
         continue;
       }
     }
+    // The L1 master: a last copy is asked about before it is written. The
+    // question rides in the next batch for the master; the slot is passed
+    // over until the answer is in, and for good if the key was left to
+    // another server.
+    const bool ask_master = MasterAsksLocked(pool);
+    const uint32_t master_ms = master_state_ == MasterState::kOff ? 0 : MasterMillisLocked();
     std::vector<StoreSlot> slots;
     size_t walked = 0;
     while (walked < kAheadSlice && slots.size() < kAheadBatch) {
@@ -1832,10 +1934,43 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
         break;
       }
       --pass.budget;
-      if (s.pins != 0 || s.writers != 0 || !Readable(*pool, s) ||
-          !OfferableLocked(s.content->second))
+      if (s.pins != 0 || s.writers != 0 || !Readable(*pool, s)) continue;
+      if (!OfferableLocked(s.content->second)) {
+        // Stored already: nothing to write. The master is asked all the same,
+        // once: it hears that the copy goes soon, and does not name the block
+        // to a store on its account any more (`MasterApi::Duplicates`).
+        Holders& stored = s.content->second;
+        if (ask_master && stored.stored && !stored.writing && stored.dropping == 0 &&
+            DutyLocked(stored) == Duty::kUnasked) {
+          AskMasterLocked(pool, s.content->first, &stored);
+        }
         continue;
+      }
       if (ask_peers && s.peer_held && peer_now - s.peer_held_at < peer_fresh) continue;
+      // A store copy went here: not written before the master has told of that
+      // drop, session or none, or a node's heartbeat has had its time. Until
+      // then the index may have the copy, and answers "already there".
+      Holders& holders = s.content->second;
+      Duty duty = DutyLocked(holders);
+      if (duty == Duty::kDropped && master_ms - holders.ask < kMasterDropNoticeMs) continue;
+      if (ask_master) {
+        if (duty == Duty::kLeft || duty == Duty::kAsking) continue;
+        // Once the master has told of the drop the key is asked about again, a
+        // moment later. If it never does, the block is written as this
+        // server's own: but not before the master knows that it is held here,
+        // or a drop of what is written now would be told to nobody.
+        if (duty == Duty::kDropped && !HeardLocked(holders)) continue;
+        holders.drop_told = false;  // over, never carried out, or of an earlier session
+        if (duty == Duty::kTold) {
+          if (master_ms - holders.ask < kMasterReaskMs) continue;
+          duty = Duty::kUnasked;
+        }
+        if (duty == Duty::kUnasked && AskMasterLocked(pool, s.content->first, &holders)) continue;
+      }
+      if (duty == Duty::kDropped) {
+        SetDutyLocked(&holders, Duty::kMine);
+        holders.drop_told = false;
+      }
       slots.push_back(StoreSlot{slot, s.content->first});
     }
     const auto walked_for = std::chrono::steady_clock::now() - started;
@@ -2080,6 +2215,9 @@ void PoolManager::RemoveWorker() {
           if (entry != group->content.end() && WithdrawPeerAnswerLocked(entry->second)) {
             unstored = true;
           }
+          // The L1 master: another server that holds the block may have had
+          // its own write answered with the copy just freed.
+          if (entry != group->content.end()) DroppedHereLocked(&entry->second);
         }
       } else if (RemoveOnLoadLocked() && pinned[i].tries + 1 < kRemoveTries) {
         pending_removes_.push_back(PendingRemove{space, std::move(keys[i]), retry_at,
@@ -2125,6 +2263,512 @@ void PoolManager::StoreWorker() {
       store_wake_.wait_until(lock, ahead_not_before_);
     }
   }
+}
+
+// ------------------------------ the L1 master ----------------------------- //
+
+void PoolManager::SetMaster(std::shared_ptr<MasterApi> master) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!pools_.empty()) throw std::logic_error("set the L1 master before attaching pools");
+  master_ = std::move(master);
+  master_state_ = master_ == nullptr ? MasterState::kOff : MasterState::kDown;
+  master_outbox_.clear();
+  if (master_ == nullptr) return;
+  MORI_UMBP_INFO(
+      "[L1Pool] L1 master: a last copy the master leaves to another server that holds the key is "
+      "neither written ahead nor at its eviction; without an answer from the master every last "
+      "copy is written here");
+  if (store_on_ &&
+      (store_options_.ahead <= 0 || peers_.empty() || !store_options_.write_at_eviction)) {
+    MORI_UMBP_WARN(
+        "[L1Pool] L1 master: nothing is ever left to another server from here. The master is "
+        "asked by the writer ahead (UMBP_L1_DRAM_AHEAD={}), leaves a key only on the account of "
+        "a peer this server reads from (UMBP_L1_PEERS: {}), and is asked only by a server that "
+        "writes at eviction (UMBP_L1_DRAM_WRITE_AT_EVICTION={}). What this server holds is still "
+        "told to the master",
+        store_options_.ahead, peers_.size(), store_options_.write_at_eviction ? 1 : 0);
+  }
+}
+
+bool PoolManager::MasterAsksLocked(const Pool* pool) const {
+  // Only what another server could be reading from here and writing itself:
+  // pools that are fetch sources, and a group the master can name. And only a
+  // server that can do without writing: one that writes at eviction (the
+  // slots asked about are passed over by the writer ahead until the answer is
+  // in, and an eviction in that time is then the only write). So also one
+  // that reads from no peer, or is alone in the key space of a Clear, and is
+  // never left a key: its question tells the master that the copy is among
+  // the next to go, and that the block's copy in a store is not one too many.
+  return master_state_ == MasterState::kReady && peer_source_ && store_options_.write_at_eviction &&
+         MasterNamesLocked(pool->content_group);
+}
+
+bool PoolManager::AskMasterLocked(Pool* pool, const std::string& key, Holders* holders) {
+  if (master_outbox_.size() >= kMasterOutboxMax) return false;
+  if (!SaidLocked(*holders)) {  // landed since the last batch for the master
+    MasterNoteLocked(MasterEvents::Kind::kHold, pool, key);
+    holders->said_session = static_cast<uint32_t>(master_session_);
+    holders->said_event = master_events_;
+  }
+  SetDutyLocked(holders, Duty::kAsking);
+  holders->ask = ++master_asks_;
+  ++master_events_;
+  master_outbox_.push_back(
+      MasterEvent{MasterEvents::Kind::kAsk, pool->content_group, key, holders->ask});
+  ++pool->master_asked_keys;
+  return true;
+}
+
+bool PoolManager::MasterTakesKeysLocked() const {
+  // What `Holds` promised a peer: a block left here is written when its last
+  // copy goes, and can be read from here until then.
+  if (!store_on_ || !store_options_.write_at_eviction || !peer_source_) return false;
+  return std::all_of(pools_.begin(), pools_.end(), [this](const auto& entry) {
+    const Pool& pool = *entry.second;
+    // A pool on its way out holds nothing any more: its keys were dropped
+    // before its memory is taken apart.
+    if (!pool.bound || pool.unmapping) return true;
+    return BackedLocked(&pool) &&
+           std::all_of(pool.parts.begin(), pool.parts.end(),
+                       [](const Part& part) { return part.external_kind == "hip_fabric"; });
+  });
+}
+
+bool PoolManager::LeftLocked(const Holders& holders) const {
+  return DutyLocked(holders) == Duty::kLeft && now_() - master_heard_at_ <= kMasterTrust;
+}
+
+bool PoolManager::TakeBackLocked(Holders* holders) {
+  if (master_state_ < MasterState::kSyncing) return false;
+  const Duty duty = DutyLocked(*holders);
+  // This server's already. A store drop here the master is still to tell of
+  // keeps its wait: until then the index may have the copy that went, and a
+  // write would be answered "already there".
+  if (duty == Duty::kMine || duty == Duty::kDropped || duty == Duty::kTold) return false;
+  SetDutyLocked(holders, holders->drop_told ? Duty::kDropped : Duty::kMine);
+  if (holders->drop_told) holders->ask = MasterMillisLocked();
+  if (duty == Duty::kLeft && !holders->empty()) {
+    ++(*holders)[holders->size() - 1].pool->taken_back_slots;
+  }
+  // Not asked yet: the writer ahead was not passing it over.
+  return duty != Duty::kUnasked;
+}
+
+void PoolManager::UsedAgainLocked(Pool* pool, uint32_t slot) {
+  const Slot& s = pool->slots[slot];
+  if (s.content == nullptr || !SaidLocked(s.content->second)) return;
+  Holders& holders = s.content->second;
+  const Duty duty = DutyLocked(holders);
+  if (duty == Duty::kUnasked) return;  // the master has it as in use
+  // A store drop here the master is still to tell of keeps its wait. An
+  // answer on its way is to a question that no longer stands: the master gets
+  // the two in this order.
+  if (duty != Duty::kDropped && duty != Duty::kTold) SetDutyLocked(&holders, Duty::kUnasked);
+  MasterNoteLocked(MasterEvents::Kind::kHold, pool, s.content->first);
+}
+
+void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64_t* wanted_bytes,
+                                      size_t* wanted_keys, std::vector<StoreKeys>* out) {
+  if (master_state_ != MasterState::kReady) return;
+  // What a key of each key space weighs, as the pools here cut their slots.
+  std::unordered_map<std::string, uint64_t> weights;
+  uint64_t heaviest = 0;
+  for (const auto& entry : pools_) {
+    const Pool& pool = *entry.second;
+    if (!pool.bound || !BackedLocked(&pool) || pool.content_group == nullptr) continue;
+    const uint64_t slot_bytes = SlotBytes(pool);
+    if (slot_bytes == 0) continue;
+    weights[StoreCallLocked(&pool).space] = slot_bytes;
+    heaviest = std::max(heaviest, slot_bytes);
+  }
+  if (heaviest == 0) return;
+  // No more than the store will drop: whoever holds a block that is named is
+  // told that it goes. Where slots differ in size what is still wanting is
+  // the store's to ask for again.
+  const uint64_t need = std::min<uint64_t>((*wanted_bytes + heaviest - 1) / heaviest, *wanted_keys);
+  const auto master = master_;
+  lock.unlock();
+  std::vector<MasterReply::Keys> named;
+  const bool answered = master->Duplicates(static_cast<size_t>(need), &named);
+  lock.lock();
+  if (!answered) return;
+  const uint64_t before = master_duplicates_;
+  for (MasterReply::Keys& run : named) {
+    if (run.keys.empty()) continue;
+    // Of a key space no pool here writes under the size is the store's to say.
+    const auto weight = weights.find(run.space);
+    const uint64_t key_bytes = weight == weights.end() ? 0 : weight->second;
+    *wanted_bytes -= std::min<uint64_t>(*wanted_bytes,
+                                        run.keys.size() * (key_bytes == 0 ? heaviest : key_bytes));
+    *wanted_keys -= std::min(*wanted_keys, run.keys.size());
+    master_duplicates_ += run.keys.size();
+    out->push_back(StoreKeys{std::move(run.space), key_bytes, std::move(run.keys)});
+  }
+  if (master_duplicates_ / kStoreLogEvery != before / kStoreLogEvery) {
+    MORI_UMBP_INFO(
+        "[L1Pool] L1 master: {} blocks of this node's store named to go first, a pool of some "
+        "server holding each",
+        master_duplicates_);
+  }
+}
+
+void PoolManager::DroppedHereLocked(Holders* holders) {
+  // Also while there is no session: the next one would otherwise ask about
+  // the key at once, before the master has heard of this drop.
+  if (master_state_ == MasterState::kOff) return;
+  // Whatever it was: left, being asked about, this server's, or not asked
+  // yet. Asked now, the master would leave the key to a server whose own mark
+  // is as stale as the copy that went. The master hears of the drop with the
+  // node's next heartbeat and then tells every server that holds the block,
+  // this one included: from that notice on it can be asked again.
+  if (DutyLocked(*holders) == Duty::kLeft && !holders->empty()) {
+    ++(*holders)[holders->size() - 1].pool->taken_back_slots;
+  }
+  SetDutyLocked(holders, Duty::kDropped);
+  holders->ask = MasterMillisLocked();
+}
+
+void PoolManager::MasterNoteLocked(MasterEvents::Kind kind, const Pool* pool,
+                                   const std::string& key) {
+  if (master_state_ < MasterState::kSyncing || !MasterNamesLocked(pool->content_group)) return;
+  if (master_outbox_.size() >= kMasterOutboxMax) {
+    MORI_UMBP_WARN(
+        "[L1Pool] L1 master: {} events are waiting for the master; the session is given up and "
+        "the next one starts from what the pools hold",
+        master_outbox_.size());
+    MasterLostLocked();
+    return;
+  }
+  ++master_events_;
+  master_outbox_.push_back(MasterEvent{kind, pool->content_group, key, 0});
+}
+
+void PoolManager::SayHeldLocked(Pool* pool, uint32_t slot) {
+  if (master_state_ < MasterState::kSyncing || !MasterNamesLocked(pool->content_group)) return;
+  const Slot& s = pool->slots[slot];
+  if (!Readable(*pool, s)) {
+    SayOnceLandedLocked(pool, slot);
+    return;
+  }
+  Holders& holders = s.content->second;
+  if (SaidLocked(holders)) return;
+  holders.said_session = static_cast<uint32_t>(master_session_);
+  MasterNoteLocked(MasterEvents::Kind::kHold, pool, s.content->first);
+  holders.said_event = master_events_;
+}
+
+void PoolManager::SayOnceLandedLocked(Pool* pool, uint32_t slot) {
+  const uint64_t stamp = pool->slots[slot].written;
+  if (stamp <= pool->committed) return;  // (a quarantined pool: never)
+  // No more than this for an owner that never says how far it has got. What is
+  // forgotten here is said with the question about it, if one is asked.
+  if (pool->unsaid.size() >= 2 * size_t{pool->num_slots}) pool->unsaid.pop_front();
+  pool->unsaid.emplace_back(slot, stamp);
+}
+
+bool PoolManager::SayLandedLocked(size_t max_slots) {
+  for (auto& entry : pools_) {
+    Pool* pool = entry.second.get();
+    while (!pool->unsaid.empty()) {
+      const auto [slot, stamp] = pool->unsaid.front();
+      // Slots land in the order they were published.
+      if (stamp > pool->committed) break;
+      if (max_slots-- == 0) return false;
+      pool->unsaid.pop_front();
+      const Slot& s = pool->slots[slot];
+      // Evicted since, or published again: that has a place of its own.
+      if (s.content != nullptr && s.written == stamp) SayHeldLocked(pool, slot);
+      if (master_state_ < MasterState::kSyncing) return true;  // no room: the session is over
+    }
+  }
+  return true;
+}
+
+void PoolManager::SayGoneLocked(const Pool* pool, const std::string& key, Holders* holders) {
+  if (!SaidLocked(*holders)) return;
+  for (const Holder& holder : *holders) {
+    if (Readable(*holder.pool, holder.pool->slots[holder.slot])) return;
+  }
+  holders->said_session = 0;
+  // What is left of it here is said anew once it has landed, and asked about
+  // then. A store drop the master is still to tell of keeps its wait.
+  const Duty duty = DutyLocked(*holders);
+  if (duty != Duty::kDropped && duty != Duty::kTold) SetDutyLocked(holders, Duty::kUnasked);
+  MasterNoteLocked(MasterEvents::Kind::kDrop, pool, key);
+}
+
+void PoolManager::MasterLostLocked() {
+  if (master_state_ == MasterState::kOff || master_state_ == MasterState::kDown) return;
+  // Without a session every key's duty reads as unasked (`DutyLocked`): this
+  // server writes its last copies. What was queued for the session goes with
+  // it; the next one starts from what the pools hold. A DROP that goes with it
+  // costs nobody time: the call that would have carried it starts the new
+  // session, and the master takes this server out of every entry first.
+  master_state_ = MasterState::kDown;
+  master_outbox_.clear();
+  master_taken_ = master_events_;
+  for (auto& entry : pools_) entry.second->unsaid.clear();
+  store_wake_.notify_one();
+}
+
+void PoolManager::MasterLost() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (master_state_ > MasterState::kDown) {
+    MORI_UMBP_WARN(
+        "[L1Pool] L1 master: no session with the master; every last copy is written here until "
+        "there is one again");
+  }
+  MasterLostLocked();
+}
+
+void PoolManager::NameGroupLocked(Group* group) {
+  std::string prefix;
+  bool mixed = false;
+  for (const auto& entry : pools_) {
+    const Pool& pool = *entry.second;
+    if (!pool.bound || pool.content_group != group) continue;
+    if (prefix.empty()) {
+      prefix = pool.space_prefix;
+    } else if (prefix != pool.space_prefix) {
+      mixed = true;
+    }
+  }
+  if (prefix.empty() || (prefix == group->space_prefix && mixed == group->mixed_cut)) return;
+  const bool had_name = !group->space_prefix.empty();
+  group->space_prefix = std::move(prefix);
+  group->mixed_cut = mixed;
+  if (master_state_ == MasterState::kOff) return;
+  if (mixed) {
+    MORI_UMBP_WARN(
+        "[L1Pool] L1 master: the pools of a group are cut in more than one way, so its keys have "
+        "no one name: the group is left out of the master's directory and every last copy of it "
+        "is written here");
+  }
+  // What the master was told of this group was under another name, or was
+  // not told at all: a new session says what the pools hold.
+  if (had_name) MasterLostLocked();
+}
+
+MasterEvents PoolManager::TakeMasterEvents(size_t max_keys) {
+  MasterEvents out;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (master_state_ == MasterState::kOff) return out;
+  // Whether keys can be left to this server is what the session said of it:
+  // a change is said with a new one.
+  const bool takes_keys = MasterTakesKeysLocked();
+  if (master_state_ != MasterState::kDown && takes_keys != master_takes_keys_) MasterLostLocked();
+  if (master_state_ == MasterState::kDown) {
+    ++master_session_;
+    master_state_ = MasterState::kSyncing;
+    master_takes_keys_ = takes_keys;
+    master_forget_pending_ = true;
+    master_outbox_.clear();
+    master_walk_serial_ = 0;
+    master_walk_slot_ = 0;
+    out.restart = true;
+    MORI_UMBP_INFO(
+        "[L1Pool] L1 master: a new session ({}); keys {} be left to this server (it writes its "
+        "last copies at their eviction and its pools can be read: {})",
+        master_session_, takes_keys ? "can" : "cannot", takes_keys ? "yes" : "no");
+  }
+  out.session = master_session_;
+  out.takes_keys = master_takes_keys_;
+  size_t taken = 0;
+  size_t bytes = 0;
+  const Group* run_group = nullptr;
+  const auto add = [&](MasterEvents::Kind kind, const Group* group, std::string key,
+                       uint32_t ask = 0) {
+    if (out.runs.empty() || out.runs.back().kind != kind || run_group != group) {
+      out.runs.push_back(MasterEvents::Run{kind, MasterSpaceLocked(*group), {}, {}});
+      run_group = group;
+    }
+    bytes += key.size() + 8;
+    out.runs.back().keys.push_back(std::move(key));
+    if (kind == MasterEvents::Kind::kAsk) out.runs.back().asks.push_back(ask);
+    // A full batch by bytes is a full batch.
+    taken = bytes >= kMasterBatchBytes ? max_keys : taken + 1;
+  };
+  const bool all_said = SayLandedLocked(max_keys);
+  while (!master_outbox_.empty() && taken < max_keys) {
+    MasterEvent& event = master_outbox_.front();
+    add(event.kind, event.group, std::move(event.key), event.ask);
+    master_outbox_.pop_front();
+    ++master_taken_;
+  }
+  if (master_state_ == MasterState::kSyncing && taken < max_keys) {
+    // What the pools hold, a slice of slots per batch, behind the events of
+    // the meantime: the master applies a batch in order, so a key that came
+    // and went while its slot was not yet reached is not said to be held. One
+    // whose content has not landed yet is said when it has.
+    std::vector<Pool*> order;
+    order.reserve(pools_.size());
+    for (auto& entry : pools_) order.push_back(entry.second.get());
+    std::sort(order.begin(), order.end(),
+              [](const Pool* a, const Pool* b) { return a->serial < b->serial; });
+    size_t looked = 0;
+    bool done = true;
+    for (Pool* pool : order) {
+      if (pool->serial < master_walk_serial_) continue;
+      if (pool->serial > master_walk_serial_) {
+        master_walk_serial_ = pool->serial;
+        master_walk_slot_ = 0;
+      }
+      if (pool->bound && MasterNamesLocked(pool->content_group)) {
+        for (; master_walk_slot_ < pool->slots.size(); ++master_walk_slot_) {
+          if (taken >= max_keys || looked >= kMasterWalkSlots) {
+            done = false;
+            break;
+          }
+          ++looked;
+          const Slot& slot = pool->slots[master_walk_slot_];
+          if (slot.content == nullptr || SaidLocked(slot.content->second)) continue;
+          if (Readable(*pool, slot)) {
+            slot.content->second.said_session = static_cast<uint32_t>(master_session_);
+            slot.content->second.said_event = master_taken_;
+            add(MasterEvents::Kind::kHold, pool->content_group, slot.content->first);
+          } else {
+            SayOnceLandedLocked(pool, master_walk_slot_);
+          }
+        }
+        if (!done) break;
+      }
+      master_walk_serial_ = pool->serial + 1;
+      master_walk_slot_ = 0;
+    }
+    if (done) master_state_ = MasterState::kReady;
+  }
+  out.taken = master_taken_;
+  out.complete = master_state_ == MasterState::kReady;
+  // A group this server does not name to the master (pools cut in more than
+  // one way): what it holds of that group is not known there, so the master
+  // does not answer for this server when a fetch asks where a block is.
+  out.unnamed = std::any_of(groups_.begin(), groups_.end(),
+                            [](const auto& entry) { return entry.second.mixed_cut; });
+  out.more = !all_said || !master_outbox_.empty() || master_state_ == MasterState::kSyncing;
+  return out;
+}
+
+void PoolManager::ApplyMasterReply(const MasterEvents& sent, const MasterReply& reply) {
+  bool wake = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (master_state_ == MasterState::kOff) return;
+    // Grants are of the session they were asked in: a Clear, or a lost
+    // master, since the batch was taken has made every key unasked again.
+    if (sent.session == master_session_ && master_state_ >= MasterState::kSyncing) {
+      master_heard_at_ = now_();
+      master_answered_ = sent.taken;
+      // The holders of `key` of `space` as the pools name it now, or null.
+      const auto holders_of = [&](Group* group, const std::string& key) -> Holders* {
+        if (group == nullptr) return nullptr;
+        const auto entry = group->content.find(key);
+        return entry == group->content.end() || entry->second.empty() ? nullptr : &entry->second;
+      };
+      size_t answer = 0;
+      for (const MasterEvents::Run& run : sent.runs) {
+        if (run.kind != MasterEvents::Kind::kAsk) continue;
+        Group* group = GroupOfSpaceLocked(run.space);
+        for (size_t k = 0; k < run.keys.size(); ++k) {
+          const bool granted = answer < reply.granted.size() && reply.granted[answer];
+          ++answer;
+          Holders* holders = holders_of(group, run.keys[k]);
+          // Evicted and published again since it was asked about: that copy
+          // has not been asked about, or is being asked about in a question
+          // of its own, whatever the master said of the old one.
+          if (holders == nullptr || DutyLocked(*holders) != Duty::kAsking || k >= run.asks.size() ||
+              holders->ask != run.asks[k]) {
+            continue;
+          }
+          SetDutyLocked(holders, granted ? Duty::kLeft : Duty::kMine);
+          Pool* pool = (*holders)[holders->size() - 1].pool;
+          if (granted) {
+            if (++pool->left_to_peer_slots % kStoreLogEvery == 0) LogStoreLocked(pool);
+          } else {
+            wake = true;  // the writer ahead writes it
+          }
+        }
+      }
+      // After the grants: a key granted and taken back in one answer was
+      // left to a server whose copy went before the answer was sent. Written
+      // here when its last copy goes, as content never asked about is.
+      for (const MasterReply::Keys& run : reply.taken_back) {
+        Group* group = GroupOfSpaceLocked(run.space);
+        for (const std::string& key : run.keys) {
+          Holders* holders = holders_of(group, key);
+          if (holders != nullptr && TakeBackLocked(holders)) wake = true;
+        }
+      }
+      // A store is about to drop the block, for one of its holders still uses
+      // its copy. Until the report of the drop has come back through the
+      // master the index has the block, and a write of it would be answered
+      // "already there": it is not offered before that, unless the copy goes.
+      for (const MasterReply::Keys& run : reply.store_dropping) {
+        Group* group = GroupOfSpaceLocked(run.space);
+        for (const std::string& key : run.keys) {
+          Holders* holders = holders_of(group, key);
+          if (holders == nullptr) continue;
+          holders->drop_told = true;
+          if (DutyLocked(*holders) == Duty::kLeft) continue;
+          SetDutyLocked(holders, Duty::kDropped);
+          holders->ask = MasterMillisLocked();
+        }
+      }
+      // A drop this server took a key back for (its own node's store, its
+      // own load and remove): the master has heard of it now and has told
+      // every server that holds the block, so the key can be asked about
+      // again, once they have had the time to hear. Whether they have is the
+      // master's to check when it is asked. So also for a key that was this
+      // server's to write and that it had written: a server whose copy is
+      // still in use may hold it, which is what the store dropped it for.
+      for (const MasterReply::Keys& run : reply.store_dropped) {
+        Group* group = GroupOfSpaceLocked(run.space);
+        for (const std::string& key : run.keys) {
+          Holders* holders = holders_of(group, key);
+          if (holders == nullptr) continue;
+          holders->drop_told = false;
+          const Duty duty = DutyLocked(*holders);
+          if (duty == Duty::kDropped || duty == Duty::kMine) {
+            SetDutyLocked(holders, Duty::kTold);
+            holders->ask = MasterMillisLocked();
+          }
+        }
+      }
+      // The master now knows everything the pools hold, and tells of every
+      // store drop of it from here on. What was dropped before that, while
+      // it did not know, was not heard of: nothing counts as stored until it
+      // has been offered again.
+      if (sent.complete && master_forget_pending_) {
+        master_forget_pending_ = false;
+        // The marks alone: what this node's own store is dropping right now
+        // is still its to report. Nor does a write or a load in flight set one
+        // now, whose answer may be from before the drop. Write-through: what
+        // was written at its publish is offered again as after a Clear, since
+        // nothing else would before its eviction.
+        NoteStoreDropLocked("", nullptr);
+        const bool again = WriteAtPublishLocked();
+        for (auto& group : groups_) {
+          for (auto& entry : group.second.content) {
+            ClearStoredLocked(&entry.second);
+            if (!again) continue;
+            for (const Holder& holder : entry.second) {
+              if (BackedLocked(holder.pool)) holder.pool->ready.push_back(holder.slot);
+            }
+          }
+        }
+        wake = true;
+      }
+    }
+  }
+  // A drop is a fact in any session, and one to come as good as one. As this
+  // node's own store's, except that the server a key was left to has been told
+  // as well.
+  for (const MasterReply::Keys& run : reply.store_dropping) {
+    StoreDroppedAt(/*here=*/false, run.space, run.keys, std::vector<bool>(run.keys.size(), true));
+  }
+  for (const MasterReply::Keys& run : reply.store_dropped) {
+    StoreDroppedAt(/*here=*/false, run.space, run.keys, std::vector<bool>(run.keys.size(), true));
+  }
+  if (wake) store_wake_.notify_one();
 }
 
 // ------------------------------- diagnostics ------------------------------ //
@@ -2319,6 +2963,7 @@ void PoolManager::UnindexLocked(Pool* pool, uint32_t slot) {
       break;
     }
   }
+  SayGoneLocked(pool, s.content->first, &list);
   if (list.empty()) {
     // By iterator: the key passed to a lookup must outlive it.
     Content& content = pool->content_group->content;
@@ -2344,6 +2989,7 @@ void PoolManager::ResetSlotsLocked(Pool* pool) {
   for (Part& part : pool->parts) part.committed = 0;
   pool->fresh.clear();
   pool->ready.clear();
+  pool->unsaid.clear();
   pool->ahead = Pool::AheadPass{};
 }
 
@@ -2399,6 +3045,24 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   const auto copies = [&](const Slot& s) -> size_t {
     return s.content == nullptr ? 0 : s.content->second.size();
   };
+  // The L1 master: a last copy whose copy in a store is being dropped just now
+  // (the master is to tell of it) is passed over while another slot can be
+  // had. The index may have the block still: a write would be answered
+  // "already there", and then neither has it. Tens of milliseconds as a rule.
+  size_t passed_over = 0;
+  uint32_t waits_for_drop = kNoSlot;
+  const auto pass_over = [&](uint32_t id) {
+    const Slot& s = pool->slots[id];
+    if (passed_over == kMaxPassedOver || s.content == nullptr || !LastCopyLocked(s)) return false;
+    const Holders& holders = s.content->second;
+    if (holders.stored || DutyLocked(holders) != Duty::kDropped ||
+        MasterMillisLocked() - holders.ask >= kMasterDropNoticeMs) {
+      return false;
+    }
+    ++passed_over;
+    if (waits_for_drop == kNoSlot) waits_for_drop = id;
+    return true;
+  };
   // Move protected slots to kept in age order to avoid rescanning long prefixes. Use them only
   // after exhausting eligible LRU slots.
   bool found = false;
@@ -2411,6 +3075,10 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
       continue;
     }
     if (KeepCopiesLocked() == 0 || IsSpareLocked(pool, it)) {
+      if (pass_over(it)) {
+        it = next;
+        continue;
+      }
       victim = it;
       found = true;
       break;
@@ -2423,12 +3091,16 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
   if (!found) {
     for (uint32_t candidate = pool->kept.head; candidate != kNoSlot;
          candidate = pool->slots[candidate].next) {
-      if (takeable(pool->slots[candidate])) {
+      if (takeable(pool->slots[candidate]) && !pass_over(candidate)) {
         victim = candidate;
         found = true;
         break;
       }
     }
+  }
+  if (!found && waits_for_drop != kNoSlot) {
+    victim = waits_for_drop;
+    found = true;
   }
   if (!found) return take_unsettled();
   Slot& s = pool->slots[victim];
@@ -2446,8 +3118,12 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
       // Nobody is asked now: only the answer the writer ahead left counts.
       // The other way round, what this branch writes is what `Holds` promises
       // a peer (`WritesLastCopyLocked`): a change here has to change that.
+      // The L1 master: content it left to another server is that server's
+      // to write, for as long as the master has not taken the key back.
       if (PeerHeldLocked(s)) {
         if (++pool->peer_held_evictions % kStoreLogEvery == 0) LogStoreLocked(pool);
+      } else if (LeftLocked(s.content->second)) {
+        if (++pool->left_to_peer_evictions % kStoreLogEvery == 0) LogStoreLocked(pool);
       } else if (store_options_.write_at_eviction && Readable(*pool, s) &&
                  !s.content->second.dropping) {
         victims->push_back(StoreSlot{victim, s.content->first});
@@ -2543,8 +3219,10 @@ Status PoolManager::DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool
   idle_.notify_all();
   if (!status.ok) return Status::Error("detach: " + status.error + "; retain allocation");
   // Retire the layout, but preserve the group's backing-store generation.
+  Group* retired = nullptr;
   if (auto it = groups_.find(pool->group); it != groups_.end()) {
     Group& group = it->second;
+    retired = &group;
     group.slots -= pool->num_slots;
     if (!group.slots) group.schema.clear();
     for (const Part& part : pool->parts) {
@@ -2553,6 +3231,7 @@ Status PoolManager::DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool
     if (!group.positional_parts) group.unit_bytes.clear();
   }
   pools_.erase(pool_id);
+  if (retired != nullptr) NameGroupLocked(retired);
   MORI_UMBP_INFO("[L1Pool] destroyed pool={} bytes={}", pool_id, bytes);
   return {};
 }
@@ -2883,6 +3562,7 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   pool->space_prefix = pool->group + "/" +
                        (named ? "named-v1-" : std::to_string(pool->parts.size()) + "x") +
                        shape_text;
+  NameGroupLocked(&current);
   pool->peer_layout.clear();
   if (named) {
     pool->peer_layout = "named-v1:";
@@ -3254,6 +3934,7 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         if (s.state == SlotState::kCached) {
           UncacheLocked(pool, op.slot);
           HolderUsedLocked(pool, op.slot);
+          UsedAgainLocked(pool, op.slot);
         } else {
           UnvacateLocked(pool, op.slot);
         }
@@ -3301,6 +3982,8 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
         s.peer_held = false;
         s.written = stamp;
         holders.push_back(Holder{pool, op.slot});
+        SayGoneLocked(pool, op.key, &holders);  // the older copy, if it was the one said
+        SayHeldLocked(pool, op.slot);
         HolderGainedLocked(pool, holders);
         HolderAddedLocked(&holders);
         ++pool->published_slots;
@@ -3579,10 +4262,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       return result;
     }
   }
-  uint64_t slot_bytes = 0;
-  for (const Part& part : pool->parts) {
-    for (const Region& region : part.layout.regions) slot_bytes += region.unit_bytes;
-  }
+  const uint64_t slot_bytes = SlotBytes(*pool);
   // The steps the store supplies: it reads each key into its destination slot.
   std::vector<size_t> store_steps;
   std::vector<BackingStore::Block> store_blocks;
@@ -3798,6 +4478,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       d.state = SlotState::kCached;
       PushBack(pool, &pool->lru, step.dst_slot);
       entry->second.push_back(Holder{pool, step.dst_slot});
+      SayHeldLocked(pool, step.dst_slot);
       HolderGainedLocked(pool, entry->second);
       HolderAddedLocked(&entry->second);
       // What was just read from the store is there: evicting this copy, the
@@ -3899,6 +4580,9 @@ Status PoolManager::Clear(const std::string& pool_id) {
     // Peer last copy: what the group's other pools were told a peer holds was
     // said for the key space left behind, where the peer goes on writing.
     if (WithdrawPeerAnswersLocked(group)) store_wake_.notify_one();
+    // The L1 master named this group's keys by the key space it has left:
+    // a new session says what the pools hold under the new one.
+    MasterLostLocked();
     if (store_options_.peer_last_copy) {
       MORI_UMBP_WARN(
           "[L1Pool] peer last copy: a Clear of pool {} moved group {} to a key space of its own; "
@@ -3969,6 +4653,10 @@ std::vector<PoolStats> PoolManager::Stats() const {
     stats.peer_held_evictions = pool.peer_held_evictions;
     stats.peer_holds_calls = pool.peer_holds_calls;
     stats.peer_holds_keys = pool.peer_holds_keys;
+    stats.master_asked_keys = pool.master_asked_keys;
+    stats.left_to_peer_slots = pool.left_to_peer_slots;
+    stats.left_to_peer_evictions = pool.left_to_peer_evictions;
+    stats.taken_back_slots = pool.taken_back_slots;
     out.push_back(std::move(stats));
   }
   std::sort(out.begin(), out.end(),
@@ -4065,6 +4753,7 @@ void PoolManager::ConfigurePeers(std::vector<std::shared_ptr<PeerApi>> peers) {
     throw std::invalid_argument("invalid native L1 peer list");
   }
   peers_ = std::move(peers);
+  peer_identities_.assign(peers_.size(), PeerIdentity{});
 }
 
 std::vector<uint64_t> PoolManager::Units(const Pool& pool) {
@@ -4168,8 +4857,11 @@ PeerHoldsResult PoolManager::Holds(const std::string& group, const std::vector<s
         "this server until both are in one generation again ({} such calls)",
         group, generation, found->second.generation, holds_other_generation_);
   }
+  // Nor with the L1 master: what this server writes is then the master's to
+  // say, and a key it left to another server is not written here.
   const bool writes = store_options_.store_shared && store_options_.write_at_eviction &&
-                      !store_options_.peer_last_copy && same_space;
+                      !store_options_.peer_last_copy && same_space &&
+                      master_state_ == MasterState::kOff;
   result.held.reserve(keys.size());
   for (const std::string& key : keys)
     result.held.push_back(writes && WritesLastCopyLocked(group, key, layout));
@@ -4327,6 +5019,16 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
   }
   const std::string group = pool->group;
   const std::vector<uint64_t> units = Units(*pool);
+  // The L1 master knows which peer holds what: it is asked once, instead of
+  // every peer for each window. Not after a Clear: this group's key space is
+  // then its own, and the master knows of no other server in it.
+  std::shared_ptr<MasterApi> master;
+  std::string master_space;
+  if (master_state_ >= MasterState::kSyncing && MasterNamesLocked(pool->content_group) &&
+      pool->content_group->generation == 0) {
+    master = master_;
+    master_space = MasterSpaceLocked(*pool->content_group);
+  }
   ++pool->busy;  // Protect destination allocation/layout across local work and RPC.
   lock.unlock();
   FetchResult result = FetchLocal(pool_id, keys, options);
@@ -4346,39 +5048,116 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
                                      std::chrono::steady_clock::now() - started)
                                      .count());
   };
+  // One question for the keys this server lacks, and one more each time the
+  // read has come to the end of what it asked about: per key, the peers that
+  // hold it. Empty: the master was not asked or did not answer, and every peer
+  // is probed.
+  auto search_started = std::chrono::steady_clock::now();
+  std::vector<uint32_t> located;
+  uint32_t unknown = 0;  // peers the master does not answer for
+  size_t located_from = leading;
+  const auto locate = [&] {
+    located.clear();
+    located_from = leading;
+    const size_t asked = std::min(keys.size() - leading, kMasterLocateKeys);
+    const std::vector<std::string> rest(keys.begin() + leading, keys.begin() + leading + asked);
+    bool answered = false;
+    try {
+      answered = master->Locate(master_space, rest, &located, &unknown);
+    } catch (...) {
+    }
+    if (answered && located.size() == rest.size()) return;
+    located.clear();
+    unknown = 0;
+    master = nullptr;  // not asked again by this fetch
+  };
+  // Peers that did not answer a read made on the master's word: its word for
+  // them does not count any more in this fetch.
+  uint32_t gone = 0;
+  // The peers that hold key `at` by the master's word, a bit each.
+  const auto holders_of = [&](size_t at) -> uint32_t {
+    return at - located_from < located.size() ? located[at - located_from] & ~gone : 0;
+  };
   // Bound each read, not the whole fetch. Finish and release one window before
-  // acquiring the next, stopping at the first incomplete or failed window.
+  // acquiring the next. A failed window ends the fetch, and so does one that
+  // comes short, unless another peer may hold the next key.
   while (leading < keys.size()) {
-    const size_t count =
-        std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
+    if (master != nullptr && leading == located_from + located.size()) locate();
+    size_t count = std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
+    if (!located.empty()) count = std::min(count, located_from + located.size() - leading);
     std::vector<std::string> suffix(keys.begin() + leading, keys.begin() + leading + count);
     if (!ValidPeerShape(suffix, units)) break;
-    const auto probe_started = std::chrono::steady_clock::now();
     // Use one peer per window. Resolve and pin again for each window, preserving
     // owner-local timestamp semantics across different hosts.
     std::shared_ptr<PeerApi> chosen;
+    size_t chosen_at = 0;  // its place in `peers`
     PeerProbeResult best;
     // A hint may cover a caller-shortened request, but must never truncate a
     // larger one. Consume it once so a stale hint can retry normal discovery.
     const bool hinted = hint.peer && hint.keys.size() >= count &&
                         std::equal(suffix.begin(), suffix.end(), hint.keys.begin());
+    // On the master's word: no peer is probed for this window.
+    bool named = false;
+    int probes = 0;
     if (hinted) {
       chosen = hint.peer;
       best.incarnation = hint.incarnation;
       best.read_epoch = hint.read_epoch;
       best.available = count;
     } else {
-      for (const auto& peer : peers) {
-        PeerProbeResult probe = peer->Probe(group, suffix, units, pool->peer_layout);
-        if (probe.status.ok && probe.layout == pool->peer_layout && !probe.incarnation.empty() &&
-            probe.available <= count && probe.available > best.available) {
-          chosen = peer;
-          best = std::move(probe);
-          if (best.available == count) break;
+      // The peers to probe. With the master's answer: those it does not answer
+      // for, and only for what the ones it does answer for do not hold.
+      uint32_t probe = located_from + located.size() > leading ? unknown : ~uint32_t{0};
+      if (holders_of(leading) != 0) {
+        // The one that holds the longest run of the window.
+        size_t run = 0;
+        for (size_t p = 0; p < peers.size(); ++p) {
+          size_t held = 0;
+          while (held < count && ((holders_of(leading + held) >> p) & 1) != 0) ++held;
+          if (held <= run) continue;
+          run = held;
+          chosen_at = p;
         }
+        lock.lock();
+        const PeerIdentity peer = peer_identities_[chosen_at];
+        const bool known = !peer.incarnation.empty() && now_() - peer.at < kReadEpochDuration;
+        lock.unlock();
+        if (options.probe_only) {
+          named = true;
+          best.available = static_cast<uint32_t>(run);
+          if (run == count) probe = 0;
+        } else if (known) {
+          // Asked for the whole window: what it holds beyond what the master
+          // knows of yet comes with the rest.
+          named = true;
+          best.incarnation = peer.incarnation;
+          best.read_epoch = peer.read_epoch;
+          best.available = static_cast<uint32_t>(count);
+          probe = 0;
+        } else {
+          probe |= holders_of(leading);
+        }
+        if (named) chosen = peers[chosen_at];
+      }
+      for (size_t p = 0; p < peers.size() && best.available < count; ++p) {
+        if (((probe >> p) & 1) == 0) continue;
+        ++probes;
+        PeerProbeResult found = peers[p]->Probe(group, suffix, units, pool->peer_layout);
+        if (!found.status.ok || found.layout != pool->peer_layout || found.incarnation.empty() ||
+            found.available > count) {
+          continue;
+        }
+        lock.lock();
+        peer_identities_[p] = PeerIdentity{found.incarnation, found.read_epoch, now_()};
+        lock.unlock();
+        if (found.available <= best.available) continue;
+        chosen = peers[p];
+        chosen_at = p;
+        best = std::move(found);
+        named = false;
       }
     }
-    const uint64_t probe_micros = hinted ? 0 : micros_since(probe_started);
+    const uint64_t probe_micros = hinted ? 0 : micros_since(search_started);
     hint = {};
     lock.lock();
     // Peer discovery gave up the lock; another fetch may have quarantined
@@ -4396,7 +5175,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       break;
     }
     if (options.probe_only) {
-      if (leading == local_prefix) {
+      if (leading == local_prefix && !named) {
         pool->probe_hint = {{suffix.begin(), suffix.begin() + best.available},
                             chosen,
                             best.incarnation,
@@ -4405,7 +5184,8 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       result.available += best.available;
       leading += best.available;
       lock.unlock();
-      if (best.available < count) break;
+      if (best.available < count && holders_of(leading) == 0 && unknown == 0) break;
+      search_started = std::chrono::steady_clock::now();
       continue;
     }
     size_t reserved = 0;
@@ -4440,7 +5220,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
                  read.regions.size() == read.available * units.size();
     // A responding new incarnation rejects before creating a grant. Transport
     // failures have no incarnation and still require the conservative release.
-    const bool owner_changed = hinted && !read.status.ok && !read.incarnation.empty() &&
+    const bool owner_changed = (hinted || named) && !read.status.ok && !read.incarnation.empty() &&
                                read.incarnation != best.incarnation && read.available == 0 &&
                                read.regions.empty() && read.handles.empty();
     uint64_t bytes = 0;
@@ -4505,7 +5285,10 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     }
     // A stale hint can fail without an owner restart (for example, a layout
     // rebind). Retry discovery only after the no-copy cleanup and Release below.
-    const bool retry_probe = hinted && (owner_changed || !valid || read.available < reserved);
+    // So can a read of a peer the master named, whose epoch may be over since
+    // it was last probed; that it grants less than was asked for is no failure.
+    const bool retry_probe = (hinted && (owner_changed || !valid || read.available < reserved)) ||
+                             (named && (owner_changed || !valid));
     const auto started = std::chrono::steady_clock::now();
     CopyOutcome outcome{false, true, "remote read unavailable: " + error};
     if (valid && !retry_probe) {
@@ -4555,6 +5338,8 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     }
     lock.lock();
     for (size_t i = 0; i < reserved; ++i) --pool->slots[options.dst_slots[leading + i]].writers;
+    // Not who it was, or not there: probed before it is read from again.
+    if (named && !valid) peer_identities_[chosen_at] = PeerIdentity{};
     if (outcome.ok) {
       for (size_t i = 0; i < read.available; ++i)
         result.slots.push_back(options.dst_slots[leading + i]);
@@ -4566,19 +5351,34 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       pool->copy_micros += micros;
       // The owner logs "[L1Peer] serving" with the same operation id, naming the
       // pools and GPUs the bytes came from; this line names where they landed.
+      // `probes`: peers asked for this window; none on the master's word.
       MORI_UMBP_INFO(
           "[L1Peer] fabric completed pool={} owner={} operation={} slots={} bytes={} dst_dev={} "
-          "source_handles={} probe_us={} acquire_us={} copy_us={} release_us={}",
+          "source_handles={} probes={} probe_us={} acquire_us={} copy_us={} release_us={}",
           pool_id, best.incarnation, operation, read.available, bytes, PeerDevices(pool->parts),
-          read.handles.size(), probe_micros, acquire_micros, micros, release_micros);
+          read.handles.size(), probes, probe_micros, acquire_micros, micros, release_micros);
     }
     lock.unlock();
+    search_started = std::chrono::steady_clock::now();
     if (retry_probe && release.status.ok)
       continue;  // No copy was submitted; writers and grant are gone.
+    if (named && !valid) {
+      // It is not there, which a probe would have found out before. No copy was
+      // submitted either; what it may have granted is released later.
+      gone |= uint32_t{1} << chosen_at;
+      continue;
+    }
     // An unconfirmed release may retain the entire grant on the owner. Do not
     // acquire another window; the confirmed copy is still a usable prefix.
-    if (!release.status.ok || !outcome.ok || read.available < count) break;
+    if (!release.status.ok || !outcome.ok) break;
     leading += read.available;
+    if (read.available == count) continue;
+    // It does not hold the next key, whatever the master says. Another peer
+    // may: one the master names, or one it does not answer for.
+    if (leading - located_from < located.size()) {
+      located[leading - located_from] &= ~(uint32_t{1} << chosen_at);
+    }
+    if (holders_of(leading) == 0 && (unknown == 0 || (!named && read.available == 0))) break;
   }
   finish();
   return result;
