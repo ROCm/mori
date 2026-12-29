@@ -2930,7 +2930,8 @@ TEST(PeerPoolFabricDirect, OwnerPushStopsBetweenRoundsOnceTheReaderCancelled) {
   }
   // Six keys, two per round: cancelled after the first round.
   const auto begin = std::chrono::steady_clock::now();
-  const auto pushed = node.pool->PushToReader(keys, ranges, node.other, [] { return true; });
+  const auto pushed =
+      node.pool->PushToReader(keys, ranges, node.other, [&] { return node.Landed(0); });
   EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(10));
   EXPECT_EQ(pushed, (std::vector<bool>{true, true, false, false, false, false}));
   for (size_t k = 0; k < SsdPushNode::kKeys; ++k) EXPECT_EQ(node.Landed(k), k < 2) << k;
@@ -2947,18 +2948,19 @@ TEST(PeerPoolFabricDirect, OwnerPushStopsAfterAPauseOnceTheReaderCancelled) {
                                              false, ResolveReader::kLocal);
   ASSERT_TRUE(first_half[0].resolved.found && first_half[1].resolved.found);
   ASSERT_TRUE(second_half[0].resolved.found && second_half[1].resolved.found);
-  // Asked after the round that moved nothing, and again after its pause: by
-  // then the other readers have let go of the arena and this one has gone.
+  // Asked before and after the round that moves nothing, and again after its
+  // pause: by then the other readers have let go of the arena and this one has gone.
   int asked = 0;
   const auto pushed =
       node.pool->PushToReader({SsdPushNode::Key(4)}, {node.Whole(4)}, node.other, [&] {
-        if (++asked > 1) return true;
-        first_half.clear();
-        second_half.clear();
-        return false;
+        if (++asked == 2) {
+          first_half.clear();
+          second_half.clear();
+        }
+        return asked > 2;
       });
   EXPECT_EQ(pushed, (std::vector<bool>{false}));
-  EXPECT_EQ(asked, 2);
+  EXPECT_EQ(asked, 3);
   EXPECT_FALSE(node.Landed(4));
 }
 

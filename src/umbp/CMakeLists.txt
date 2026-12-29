@@ -462,6 +462,7 @@ add_library(
   distributed/pool/pool_rules.cpp
   distributed/pool/tier_transition.cpp
   distributed/pool/peer_pool.cpp
+  distributed/peer/direct_ranges.cpp
   distributed/peer/peer_service.cpp
   distributed/pool_client.cpp
   distributed/pool_platform.cpp

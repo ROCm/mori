@@ -73,6 +73,18 @@ pushes of other callers do not wait for it. An abort or a repeated commit of
 a slot still waits for the copy in flight before answering, and while an
 abort is waiting no new copy starts.
 
+**When the owner dies or stalls.** The caller waits until the owner's GPU is
+done with its memory, and then takes the call for failed: a node that goes
+away costs the others misses, and nothing else. It asks the owner, over a new
+connection. `BatchAbortSlots` answers once the copies under way are over, and
+a request that the owner gets to only later finds no slot, or is a push that
+its reader has ended (`pushes_up_to`). An owner that stops closes its port
+after its last copy, so one that refuses connections is through with them, or
+has crashed; its GPU gets two seconds for what it had queued. An owner that
+cannot be reached at all, as when its tray loses power, may still be copying:
+after a minute the call ends in `TransferCompletionUnknown`, and an L1 pool it
+was made for is quarantined for good.
+
 **Ranged I/O.** In `fabric_strict` a ranged read or write routed to another
 node goes straight between the caller's registered ranges and the owner, with
 no scratch arena. In `auto` ranged calls keep the arena, whose remote leg

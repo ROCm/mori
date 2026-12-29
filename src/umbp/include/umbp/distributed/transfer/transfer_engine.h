@@ -35,8 +35,9 @@
 
 namespace mori::umbp {
 
-// The caller's buffers may still be used by a peer. This must never become a
-// cache miss: keep their registrations and ownership until the peer is drained.
+// The caller's buffers may still be used by a peer, which could not be asked
+// (DirectCopiesEnded). This must never become a cache miss: keep their
+// registrations and ownership until the peer is drained.
 class TransferCompletionUnknown : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;

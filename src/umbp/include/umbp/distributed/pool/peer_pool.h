@@ -187,9 +187,9 @@ class PeerPool {
   // whose copy failed. A key its medium reports busy (an SSD read waiting for
   // staging pages) is asked for again once the rest of the batch is copied,
   // and is false only if the rounds that moved nothing have taken
-  // UMBP_RESOLVE_BUSY_TIMEOUT_MS in all, or `cancelled` (asked between
-  // rounds: the reader gave up) says so. Returns only when every posted copy
-  // has finished.
+  // UMBP_RESOLVE_BUSY_TIMEOUT_MS in all, or `cancelled` (asked before every
+  // round, with aborts kept out: the reader gave up) says so. Returns only when
+  // every posted copy has finished.
   std::vector<bool> PushToReader(const std::vector<std::string>& keys,
                                  const std::vector<std::vector<FabricDirectRange>>& ranges,
                                  const FabricDirectPeer& reader,

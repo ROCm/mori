@@ -3228,26 +3228,28 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
         });
     if (!commit_status.ok() ||
         commit_resp.success_size() != static_cast<int>(commit_indices.size())) {
-      if (any_pull && commit_status.error_code() != grpc::StatusCode::UNIMPLEMENTED &&
-          commit_status.error_code() != grpc::StatusCode::INVALID_ARGUMENT) {
-        // Pushes are drained and abort is idempotent after commit. Leave
-        // pulls alone: the owner may still be reading their sources.
-        for (size_t idx : commit_indices) {
-          if (!entries[idx].plan.owner_pull) abort_slots.push_back(entries[idx].slot_id);
-        }
-        AbortRemoteSlots(stub, abort_slots);
-        throw TransferCompletionUnknown("owner pull completion unknown: " +
-                                        commit_status.error_message());
-      }
-      const std::string& node_id = entries[commit_indices.front()].item->route.node_id;
-      MORI_UMBP_WARN("[PoolClient] BatchCommitSlots failed on {}: {}", node_id,
-                     commit_status.error_message());
       for (size_t idx : commit_indices) {
         abort_slots.push_back(entries[idx].slot_id);
         (*results)[entries[idx].result_index] = PutEntryOutcome::kFailed;
         entries[idx].failed = true;
       }
+      if (any_pull && commit_status.error_code() != grpc::StatusCode::UNIMPLEMENTED &&
+          commit_status.error_code() != grpc::StatusCode::INVALID_ARGUMENT) {
+        // The owner may still be reading the sources of its pulls. Once it has
+        // answered the abort it is not: a commit that it gets to later finds no slot.
+        ::umbp::BatchAbortSlotsRequest end;
+        for (uint64_t slot : abort_slots) end.add_slot_ids(slot);
+        abort_slots.clear();
+        if (!DirectCopiesEnded(stub, peer.peer_address, end, &peer.closed_since,
+                               [this] { return !initialized_; }))
+          throw TransferCompletionUnknown("owner pull completion unknown: " +
+                                          commit_status.error_message());
+      }
+      const std::string& node_id = entries[commit_indices.front()].item->route.node_id;
+      MORI_UMBP_WARN("[PoolClient] BatchCommitSlots failed on {}: {}", node_id,
+                     commit_status.error_message());
     } else {
+      peer.closed_since = 0;
       for (size_t i = 0; i < commit_indices.size(); ++i) {
         auto idx = commit_indices[i];
         auto& entry = entries[idx];
@@ -5160,6 +5162,7 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
   request.set_reader_id(config_.master_config.node_id);
   const auto engine_desc = peer_directory_->PackedLocalEngineDesc();
   request.set_engine_desc(engine_desc.data(), engine_desc.size());
+  request.set_number(++owner_pushes_);
 
   // No deadline: the owner's GPU writes this node's memory until it replies.
   ::umbp::BatchPushKeysResponse response;
@@ -5175,8 +5178,18 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
     if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED ||
         status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
       return false;
-    throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
+    ::umbp::BatchAbortSlotsRequest end;
+    end.set_reader_id(request.reader_id());
+    end.set_pushes_up_to(request.number());
+    if (!DirectCopiesEnded(stub, peer.peer_address, end, &peer.closed_since,
+                           [this] { return !initialized_; }))
+      throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
+    MORI_UMBP_WARN("[PoolClient] a push of {} keys from node '{}' broke off and is over: {}",
+                   items.size(), peer.node_id, status.error_message());
+    for (const auto& item : items) (*results)[item.index] = false;
+    return true;
   }
+  peer.closed_since = 0;
   std::vector<BatchGetItem> unpushed;
   for (size_t i = 0; i < items.size(); ++i) {
     if (!response.success(static_cast<int>(i))) {

@@ -419,12 +419,17 @@ class PoolClient {
     std::mutex conn_mutex;
     // The peer takes direct ranges without a descriptor of their own.
     std::atomic<bool> ranges_share_desc{false};
+    std::atomic<int64_t> closed_since{0};  // see DirectCopiesEnded
   };
   std::mutex peers_mutex_;
   std::unordered_map<std::string, std::unique_ptr<PeerConnection>> peers_;
 
   // Caller MUST NOT hold peers_mutex_; this helper acquires it.
   PeerConnection& GetOrConnectPeer(const std::string& node_id, const std::string& peer_address);
+  // Numbers the pushes it asks for. From the clock: a node that starts again under
+  // the same name must not come below what it has ended before.
+  std::atomic<uint64_t> owner_pushes_{
+      static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count())};
 
   bool EnsurePeerServiceConnection(PeerConnection& peer);
 

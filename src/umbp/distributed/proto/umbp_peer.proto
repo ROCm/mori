@@ -215,6 +215,9 @@ message BatchPushKeysRequest {
   string reader_id   = 1;
   bytes  engine_desc = 2;
   repeated PushKey keys = 3;
+  // Grows with every request of the reader, also when it starts again, for
+  // BatchAbortSlotsRequest.pushes_up_to.
+  uint64 number      = 4;
 }
 message BatchPushKeysResponse {
   // Per key: every requested byte has landed. False covers a miss, a tier
@@ -226,11 +229,18 @@ message BatchCommitSlotsResponse {
   repeated bool success = 1;
 }
 
+// The reply also says that this peer's GPU copies nothing any more, for anybody,
+// that was under way when the request came.
 message BatchAbortSlotsRequest {
   repeated uint64 slot_ids = 1;
+  // From a reader whose pushes broke off: those up to this number copy nothing
+  // from now on, also one that this peer gets to only later.
+  string reader_id    = 2;
+  uint64 pushes_up_to = 3;
 }
 message BatchAbortSlotsResponse {
   repeated bool success = 1;
+  bool pushes_ended     = 2;  // an older peer knows nothing of pushes_up_to
 }
 
 message BatchResolveKeysRequest {
