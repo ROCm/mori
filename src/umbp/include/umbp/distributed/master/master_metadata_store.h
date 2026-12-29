@@ -137,8 +137,9 @@ class IMasterMetadataStore {
 
   // Keys whose last block location went: by a REMOVE, by a full sync that no
   // longer names them, or with a node that unregistered or expired. Called
-  // after the index has lost them, with none of the store's locks held, on
-  // the thread that applied the change; a key removed and added again in one
+  // after the index has lost them, on the thread that applied the change. It
+  // may read the store, but not register, unregister or expire a node, or apply
+  // a heartbeat: those can be waiting for it. A key removed and added again in one
   // heartbeat is named too. Set once, before the store is used. The master's
   // L1 directory hears of the store's drops through this
   // (doc/design-l1-master.md): an implementation that never calls it leaves

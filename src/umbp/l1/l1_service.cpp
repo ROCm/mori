@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "umbp/common/grpc_limits.h"
 #include "umbp_l1.grpc.pb.h"
 
 namespace mori::umbp::l1 {
@@ -345,8 +346,8 @@ Status FromResponse(const grpc::Status& rpc, const Response& response) {
 class L1Peer final : public PeerApi {
  public:
   explicit L1Peer(const std::string& address)
-      : stub_(pb::UMBPL1Pool::NewStub(
-            grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
+      : stub_(pb::UMBPL1Pool::NewStub(grpc::CreateCustomChannel(
+            address, grpc::InsecureChannelCredentials(), GrpcChannelArgs()))) {}
 
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
                         const std::vector<uint64_t>& unit_bytes,
@@ -532,8 +533,8 @@ bool L1Server::ok() const { return impl_->server_ != nullptr; }
 class L1Client::Impl {
  public:
   explicit Impl(const std::string& address)
-      : stub_(pb::UMBPL1Pool::NewStub(
-            grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
+      : stub_(pb::UMBPL1Pool::NewStub(grpc::CreateCustomChannel(
+            address, grpc::InsecureChannelCredentials(), GrpcChannelArgs()))) {}
 
   static void Bound(grpc::ClientContext* context) {
     context->set_deadline(std::chrono::system_clock::now() + kCallDeadline);

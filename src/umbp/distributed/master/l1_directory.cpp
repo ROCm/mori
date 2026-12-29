@@ -163,10 +163,7 @@ L1Directory::Session* L1Directory::SessionOf(const std::string& node_id, bool cr
     session->node_id = node_id;
     session->session = 0;
     session->seq = 0;
-    {
-      std::lock_guard<std::mutex> own(session->mutex);
-      for (Notes& notes : session->notes) notes = Notes{};
-    }
+    ForgetStore(session);
     node_index_.emplace(node_id, static_cast<uint16_t>(i));
     return session;
   }
@@ -397,8 +394,22 @@ void L1Directory::EndSession(Session* session) {
   // Nobody waits for it to hear what went with the session.
   session->confirming = session->notices;
   session->heard.store(session->notices, std::memory_order_relaxed);
-  // What its store has outlives the session; a server that gets the slot has
-  // a store of its own (`SessionOf`).
+  // What its store has outlives the session, but not the node (`NodeLeft`); a
+  // server that gets the slot has a store of its own (`SessionOf`).
+}
+
+void L1Directory::ForgetStore(Session* session) {
+  std::lock_guard<std::mutex> lock(session->mutex);
+  for (Notes& notes : session->notes) notes = Notes{};
+}
+
+void L1Directory::NodeLeft(const std::string& node_id) {
+  Session* session = SessionOf(node_id, /*create=*/false);
+  if (session == nullptr) return;
+  std::lock_guard<std::mutex> call(session->call_mutex);
+  if (session->node_id != node_id) return;  // the slot is another server's by now
+  EndSession(session);
+  ForgetStore(session);
 }
 
 void L1Directory::ExpireStale() {

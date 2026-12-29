@@ -1449,6 +1449,30 @@ TEST_F(L1DirectoryTest, ThePlaceOfAServerThatIsGoneIsGivenToANewOneOnceAllAreTak
   }
 }
 
+TEST_F(L1DirectoryTest, TheSessionOfANodeThatLeftEndsAtOnce) {
+  Server a(&directory, "a"), b(&directory, "b");
+  a.Hold({"k"});
+  b.Hold({"k"});
+  ASSERT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
+  directory.NodeLeft("b");
+  directory.NodeLeft("never-seen");
+  EXPECT_EQ(Of(a.Call(), Kind::kTakenBack), Keys{"k"});
+  EXPECT_EQ(directory.HeldBy(kSpace, "k"), Keys{"a"});
+  // It starts again as another node, at the same address, and is relied on again.
+  Server next(&directory, "b-2", /*takes_keys=*/true, /*settled=*/false);
+  next.address = b.address;
+  next.Call();
+  next.Hold({"k"});
+  a.Hold({"k"});
+  EXPECT_EQ(a.Ask({"k"}), (std::vector<bool>{true}));
+  // One that was given up on by mistake starts a new session.
+  directory.NodeLeft("a");
+  EXPECT_TRUE(a.Call().restart);
+  a.NewSession();
+  EXPECT_FALSE(a.Hold({"k"}).restart);
+  EXPECT_EQ(directory.HeldBy(kSpace, "k"), (Keys{"a", "b-2"}));
+}
+
 TEST_F(L1DirectoryTest, WhenTheLastServerHasGoneSilentItsSessionEndsWithoutAnotherCall) {
   Server a(&directory, "a");
   a.Hold({"k"});

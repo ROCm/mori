@@ -75,10 +75,8 @@ void SetDeadline(grpc::ClientContext* context, std::chrono::milliseconds within)
 
 L1MasterClient::L1MasterClient(Config config, l1::PoolManager* pools)
     : config_(std::move(config)), pools_(pools) {
-  grpc::ChannelArguments args;
-  ApplyGrpcLimits(&args);
-  auto channel =
-      grpc::CreateCustomChannel(config_.master_address, grpc::InsecureChannelCredentials(), args);
+  auto channel = grpc::CreateCustomChannel(config_.master_address,
+                                           grpc::InsecureChannelCredentials(), MasterChannelArgs());
   stub_ = std::shared_ptr<void>(::umbp::UMBPMaster::NewStub(channel).release(),
                                 [](void* stub) { delete static_cast<Stub*>(stub); });
   for (size_t peer = 0; peer < config_.peer_addresses.size() && peer < 32; ++peer) {

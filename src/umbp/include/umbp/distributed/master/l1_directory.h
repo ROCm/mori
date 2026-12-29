@@ -197,6 +197,10 @@ class L1Directory {
   // TTL; the master's reaper calls it too, for when no server calls any
   // more.
   void ExpireStale();
+  // The node left the master, so its server is gone, and comes back as another node: the
+  // session ends now, and what its store had is forgotten. One that was given up on by
+  // mistake is told to start a new session.
+  void NodeLeft(const std::string& node_id);
   // No node stores `store_keys` any more (as the pools name a block to the
   // store; other keys are passed over): every server that holds one of them
   // in L1 is told.
@@ -401,6 +405,8 @@ class L1Directory {
   // Take `session`'s node out of every entry. With its call lock held.
   void DropNode(Session* session);
   void EndSession(Session* session);
+  // What the node's store has, as noted for `Duplicates`. With its call lock held.
+  static void ForgetStore(Session* session);
   void TakeNotices(Session* session, SyncReply* reply);
   bool SplitStoreKey(const std::string& store_key, uint32_t* space, std::string* key);
   // Whether a store copy of `holder`'s key is one too many: the server writes
