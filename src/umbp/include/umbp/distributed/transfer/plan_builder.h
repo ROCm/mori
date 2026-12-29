@@ -138,9 +138,23 @@ std::unique_ptr<TransferPlanBuilder> MakeFilePlanBuilder(const Engine& engine,
   return std::make_unique<FilePlanBuilder<Engine>>(engine, expected_items);
 }
 
+// Which batches go to the GPU gather kernel in one launch rather than one blocking hipMemcpy after
+// another. A hipMemcpy takes 6 us (gfx1250) to 9 us (MI355X) before its first byte moves, the
+// kernel some 20 us once, so small fragments pay off from the second on and larger ones from a few
+// on: 1024 fragments of 128 KiB to the GPU take 7.7 ms one by one and 1.5 ms in one launch on
+// gfx1250, 11.7 ms and 2.4 ms on MI355X. The lead shrinks to 3x at 256 KiB and 2x at 512 KiB. From
+// there on it no longer makes up for the compute units the kernel takes from a model that runs at
+// the same time.
+inline constexpr size_t kGatherFragmentThreshold = 128ULL << 10;
+inline constexpr size_t kGatherManyFragments = 8;
+inline constexpr size_t kGatherManyFragmentsThreshold = 512ULL << 10;
+
 // Real and simulated GPU copies share the registration boundaries and gather cutoff.
 inline bool GatherShapeEligible(size_t fragments, size_t bytes) {
-  return fragments >= 2 && bytes / fragments < (128ULL << 10);
+  if (fragments < 2) return false;
+  const size_t mean = bytes / fragments;
+  return mean < kGatherFragmentThreshold ||
+         (fragments >= kGatherManyFragments && mean < kGatherManyFragmentsThreshold);
 }
 
 // Merges adjacent ranges, but a segment never crosses a host registration piece.

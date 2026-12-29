@@ -726,6 +726,90 @@ TEST(HbmCopyEngine, SameGpuFragmentsTakeOneGatherLaunch) {
   pair.ExpectCopied(items);
 }
 
+// Where the kernel's one launch beats a hipMemcpy for each fragment.
+TEST(GatherShapeEligible, SmallFragmentsFromTheSecondOnLargerOnesFromAFewOn) {
+  constexpr size_t kKiB = 1024;
+  EXPECT_FALSE(GatherShapeEligible(0, 0));
+  EXPECT_FALSE(GatherShapeEligible(1, 4 * kKiB)) << "one copy is hipMemcpy's best case";
+  EXPECT_TRUE(GatherShapeEligible(2, 2 * 4 * kKiB));
+  EXPECT_TRUE(GatherShapeEligible(2, 2 * (128 * kKiB - 1)));
+  EXPECT_FALSE(GatherShapeEligible(2, 2 * 128 * kKiB));
+  EXPECT_FALSE(
+      GatherShapeEligible(kGatherManyFragments - 1, (kGatherManyFragments - 1) * 128 * kKiB));
+  for (const size_t fragment : {128 * kKiB, 256 * kKiB, 512 * kKiB - 1}) {
+    EXPECT_TRUE(GatherShapeEligible(kGatherManyFragments, kGatherManyFragments * fragment));
+    EXPECT_TRUE(GatherShapeEligible(4096, 4096 * fragment));
+  }
+  EXPECT_TRUE(GatherShapeEligible(990, size_t{1000} * 256 * kKiB))
+      << "neighbours that merged into one fragment lift the mean a little";
+  EXPECT_FALSE(GatherShapeEligible(4096, size_t{4096} * 512 * kKiB));
+}
+
+// A page of KV that holds 128 KiB or more for a layer, read for many pages at once: one launch in
+// either direction, and the bytes between the fragments stay as they were. A few such fragments are
+// still copied one by one.
+TEST(HbmCopyEngine, ManyLargeFragmentsTakeOneGatherLaunch) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  if (HsaBatchCopyEnabled()) GTEST_SKIP() << "the SDMA batch copy takes these first";
+
+  for (const size_t fragment : {size_t{128} << 10, size_t{256} << 10}) {
+    const size_t span = 2 * fragment * kGatherManyFragments;
+    AlignedBuffer host(span);
+    for (size_t i = 0; i < span; ++i) host.data()[i] = static_cast<char>(i * 131 + (i >> 12));
+    const std::vector<char> original(host.data(), host.data() + span);
+    HbmCopyEngine engine;
+    engine.AddHostGatherRegion(host.data(), host.size());
+    void* device = nullptr;
+    ASSERT_EQ(hipSetDevice(0), hipSuccess);
+    ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
+    ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    const auto on_host = TransferRef::HostBytes(host.data(), span);
+    const auto on_gpu = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 0);
+    const auto every_other = [&](const TransferRef& src, const TransferRef& dst, size_t count) {
+      std::vector<TransferItem> items;
+      for (size_t i = 0; i < count; ++i) {
+        items.push_back(MakeItem(src, i * 2 * fragment, dst, i * 2 * fragment, fragment, i));
+      }
+      return items;
+    };
+    std::vector<char> expected(span, 0);
+    for (size_t i = 0; i < kGatherManyFragments; ++i) {
+      std::memcpy(expected.data() + i * 2 * fragment, original.data() + i * 2 * fragment, fragment);
+    }
+
+    // Small fragments take the kernel wherever this host region can be gathered at all. They lie
+    // inside the first large one, which writes over them.
+    const uint64_t at_start = DeviceGatherLaunchCount();
+    std::vector<TransferItem> small;
+    for (size_t i = 0; i < 4; ++i)
+      small.push_back(MakeItem(on_host, i << 13, on_gpu, i << 13, 4096, i));
+    EXPECT_TRUE(SubmitAndWait(engine, small).empty());
+    if (DeviceGatherLaunchCount() == at_start) {
+      (void)hipFree(device);
+      GTEST_SKIP() << "host region not gatherable on this device";
+    }
+
+    const uint64_t before = DeviceGatherLaunchCount();
+    EXPECT_TRUE(SubmitAndWait(engine, every_other(on_host, on_gpu, kGatherManyFragments)).empty());
+    EXPECT_EQ(DeviceGatherLaunchCount(), before + 1);
+    std::vector<char> copied(span);
+    ASSERT_EQ(hipMemcpy(copied.data(), device, span, hipMemcpyDeviceToHost), hipSuccess);
+    EXPECT_EQ(std::memcmp(copied.data(), expected.data(), span), 0) << "to the GPU, " << fragment;
+
+    std::memset(host.data(), 0, span);
+    EXPECT_TRUE(SubmitAndWait(engine, every_other(on_gpu, on_host, kGatherManyFragments)).empty());
+    EXPECT_EQ(DeviceGatherLaunchCount(), before + 2);
+    EXPECT_EQ(std::memcmp(host.data(), expected.data(), span), 0) << "from the GPU, " << fragment;
+
+    EXPECT_TRUE(SubmitAndWait(engine, every_other(on_gpu, on_host, 4)).empty());
+    EXPECT_EQ(DeviceGatherLaunchCount(), before + 2) << "a few large fragments keep hipMemcpy";
+    (void)hipFree(device);
+  }
+}
+
 TEST(HbmCopyEngine, PagedGatherCopiesShuffledPagesAndPreservesGaps) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";

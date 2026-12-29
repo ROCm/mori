@@ -461,7 +461,7 @@ class EngineL1MemoryApi final : public l1::MemoryApi {
     }
     std::vector<TransferFailure> failures;
     if (auto handle = engine_.Submit(std::move(plans))) handle->Wait(&failures);
-    // A plan the gather kernel declines (128 KiB a fragment or more) is copied
+    // A plan the gather kernel declines (a few large fragments) is copied
     // with hipMemcpy. Between two devices that returns once the bytes have
     // landed; within one device it returns as soon as the copy is queued, so
     // those need the device synchronized before anything is handed on -- also

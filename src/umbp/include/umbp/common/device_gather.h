@@ -61,8 +61,8 @@ bool LaunchDevicePagedGather(const size_t* object_page_offsets, size_t object_co
 // A kernel is insensitive to both: measured ~0.57 us per fragment, and flat
 // across fragment sizes from 8 KiB to 221 KiB.
 //
-// Only worth it below roughly 128 KiB per fragment. Above that the copy engine
-// wins, because one large hipMemcpyAsync already amortizes its submission.
+// Not worth it for a few large fragments, which a copy engine moves at link speed
+// on its own: see GatherShapeEligible for where the line is.
 //
 // A host side must be inside a HostTierRegistration-covered range: a kernel
 // cannot dereference plain mmap memory at all, it faults. Fragments are copied

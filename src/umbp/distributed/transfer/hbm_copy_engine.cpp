@@ -75,9 +75,8 @@ inline hipMemcpyKind KindFor(const TransferRef& src, const TransferRef& dst) {
 //  worst at: each call costs a fixed submission (~5.4 us with 8 ranks active)
 //  that a 4 KiB copy cannot amortize.  One kernel doing all of them measures
 //  ~0.57 us per fragment and is flat in fragment size — see the rationale on
-//  LaunchDeviceGather.  Above roughly 128 KiB per fragment the copy engine wins
-//  again, because one large hipMemcpyAsync already amortizes its own
-//  submission.
+//  LaunchDeviceGather.  A few large fragments are the copy engine's best case
+//  again; GatherShapeEligible draws the line.
 // ---------------------------------------------------------------------------
 
 // Staging each prewarmed stream starts with.  A long prefix read across every
@@ -842,7 +841,7 @@ const char* HbmCopyEngine::GatherSkipName(GatherSkip reason) {
     case GatherSkip::kTooFewFragments:
       return "too-few-fragments";
     case GatherSkip::kFragmentAtOrAboveThreshold:
-      return "mean-seg-at-or-above-threshold";
+      return "few-large-segments";
     case GatherSkip::kSetDeviceFailed:
       return "hipSetDevice-failed";
     case GatherSkip::kNoStream:
@@ -981,9 +980,8 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     auto note_bucket = [&bucket_plans, &note](GatherSkip reason) {
       for (size_t p : bucket_plans) note(p, reason);
     };
-    // One fragment is a plain hipMemcpy's best case; above the threshold the
-    // copy engine wins because a single large async copy amortizes its own
-    // submission.
+    // One fragment is a plain hipMemcpy's best case, and so are a few large ones:
+    // the fallback below copies a batch one blocking hipMemcpy after another.
     if (bucket.fragments.size() < 2) {
       note_bucket(GatherSkip::kTooFewFragments);
       continue;
