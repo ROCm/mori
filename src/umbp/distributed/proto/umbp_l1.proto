@@ -364,6 +364,15 @@ message PoolStats {
   uint64 peer_held_evictions = 51;
   uint64 peer_holds_calls = 52;
   uint64 peer_holds_keys = 53;
+  // The L1 master (UMBP_L1_MASTER; 0 without it): last copies the master was
+  // asked about, those it left to another server that holds the key (not
+  // written ahead), evictions of a last copy that went without a write on
+  // such a grant (not in lost_slots), and keys the master gave back to this
+  // server because the other server's copy went.
+  uint64 master_asked_keys = 54;
+  uint64 left_to_peer_slots = 55;
+  uint64 left_to_peer_evictions = 56;
+  uint64 taken_back_slots = 57;
 }
 
 message StatsResponse {
