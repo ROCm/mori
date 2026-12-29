@@ -113,6 +113,15 @@ struct MemoryStates {
 // shmem::ShmemRdmaEndpoint spelling for existing shmem code.
 using ShmemRdmaEndpoint = core::RdmaEndpointDevice;
 
+// Largest RDMA message shmem posts as one work request. The mlx5 QPs are created with
+// log_msg_max = 30, and a work request's length field is 32 bits wide.
+constexpr uint32_t MAX_RDMA_MSG_SIZE = 1U << 30;
+
+// `limit` lowered to a port's max_msg_sz; a port that reports 0 does not change it.
+inline uint32_t CapToPortMsgSize(uint32_t limit, uint32_t portMaxMsgSize) {
+  return (portMaxMsgSize != 0 && portMaxMsgSize < limit) ? portMaxMsgSize : limit;
+}
+
 // GpuStates must be declared before ModuleStates and ShmemStates which embed it.
 struct GpuStates {
   int rank{-1};
@@ -121,6 +130,9 @@ struct GpuStates {
   application::TransportType* transportTypes{nullptr};
   ShmemRdmaEndpoint* rdmaEndpoints{nullptr};
   uint32_t* endpointLock{nullptr};
+  // MAX_RDMA_MSG_SIZE capped at the smallest max_msg_sz of any PE's ports. Longer transfers go
+  // out as several work requests.
+  uint32_t maxRdmaMsgSize{MAX_RDMA_MSG_SIZE};
 
   // Heap information (supports both static and VMM modes)
   bool useVMMHeap{false};                     // Whether using VMM-based heap

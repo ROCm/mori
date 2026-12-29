@@ -608,6 +608,23 @@ static void FinalizeInternalSync(const ShmemStates* states) {
 
 // CopyGpuStatesToDevice is in runtime.cpp
 
+// Collective. The largest message every PE's ports accept, up to MAX_RDMA_MSG_SIZE.
+static uint32_t AgreeMaxRdmaMsgSize(ShmemStates* states) {
+  const application::Context* ctx = states->rdmaStates->commContext;
+  uint32_t limit = MAX_RDMA_MSG_SIZE;
+  auto capToDevice = [&](application::RdmaDeviceContext* dev) {
+    const ibv_port_attr* port =
+        dev->GetRdmaDevice()->GetPortAttr(ctx->GetRdmaEndpointConfig().portId);
+    if (port != nullptr) limit = CapToPortMsgSize(limit, port->max_msg_sz);
+  };
+  if (ctx->RdmaTransportEnabled()) capToDevice(ctx->GetRdmaDeviceContext());
+  for (const auto& dev : ctx->GetAllRdmaDeviceContexts()) capToDevice(dev.get());
+
+  std::vector<uint32_t> all(states->bootStates->worldSize);
+  states->bootStates->bootNet->Allgather(&limit, all.data(), sizeof(limit));
+  return *std::min_element(all.begin(), all.end());
+}
+
 // Returns false on every PE when any PE could not set up its GPU states.
 static bool GpuStateInit(ShmemStates* states) {
   // Initialize basic GPU states (in-place, no heap alloc)
@@ -615,6 +632,7 @@ static bool GpuStateInit(ShmemStates* states) {
   states->gpuStates.rank = states->bootStates->rank;
   states->gpuStates.worldSize = states->bootStates->worldSize;
   states->gpuStates.numQpPerPe = states->rdmaStates->commContext->GetNumQpPerPe();
+  states->gpuStates.maxRdmaMsgSize = AgreeMaxRdmaMsgSize(states);
 
   // Check if IBGDA proxy mode is requested
   if (states->rdmaStates->commContext->IsProxyEnabled()) {

@@ -124,7 +124,13 @@ inline __device__ uint32_t WarpActivePsnPrefix(uint32_t psnCnt, uint64_t activem
 /* ---------------------------------------------------------------------------------------------- */
 /*                                    VMM Heap Helper Functions                                   */
 /* ---------------------------------------------------------------------------------------------- */
-// Query VMM local key with chunk boundary calculation
+// Bytes of a transfer that fit in one RDMA work request.
+inline __device__ size_t CapToRdmaMsgSize(size_t bytes) {
+  const size_t limit = GetGlobalGpuStatesPtr()->maxRdmaMsgSize;
+  return bytes < limit ? bytes : limit;
+}
+
+// Query VMM local key with chunk boundary calculation. out_chunk_size also fits one work request.
 inline __device__ void VmmQueryLocalKey(uintptr_t addr, size_t max_size, uint32_t& out_lkey,
                                         size_t& out_chunk_size) {
   GpuStates* globalGpuStates = GetGlobalGpuStatesPtr();
@@ -137,6 +143,7 @@ inline __device__ void VmmQueryLocalKey(uintptr_t addr, size_t max_size, uint32_
   application::VMMChunkKey chunkKey = heapObj->vmmLkeyInfo[chunkIdx];
 
   out_lkey = chunkKey.key;
+  max_size = CapToRdmaMsgSize(max_size);
   size_t chunk_remaining = chunkKey.next_addr - addr;
   out_chunk_size = chunk_remaining < max_size ? chunk_remaining : max_size;
   MORI_PRINTF(
@@ -187,13 +194,14 @@ inline __device__ void VmmLookupRemote(uintptr_t addr, int pe, uintptr_t& out_ra
 
 // Keys for a region of a SymmMemObj. VMM heap objects carry the heap's per-chunk key tables and
 // are looked up per chunk; static heap and registered objects have one key for the whole region.
+// The local query also keeps outSize within one RDMA work request.
 inline __device__ void ObjQueryLocalKey(const application::SymmMemObjPtr& obj, size_t offset,
                                         size_t maxSize, uintptr_t& outAddr, uint32_t& outLkey,
                                         size_t& outSize) {
   outAddr = reinterpret_cast<uintptr_t>(obj->localPtr) + offset;
   if (obj->vmmLkeyInfo == nullptr) {
     outLkey = obj->lkey;
-    outSize = maxSize;
+    outSize = CapToRdmaMsgSize(maxSize);
   } else {
     VmmQueryLocalKey(outAddr, maxSize, outLkey, outSize);
   }
@@ -718,7 +726,7 @@ inline __device__ void ShmemPutMemNbiThreadKernelImpl(const application::SymmMem
     }
     __threadfence_system();
 
-    // Move to next chunk (for VMM heap) or exit loop (for Isolation/Static heap)
+    // Move to next chunk
     currentOffset += transfer_size;
     remaining -= transfer_size;
   }
@@ -982,19 +990,22 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelImpl(
     // Each thread checks if this is its last chunk
     bool my_is_last_chunk = (transfer_size == remaining);
 
-    // Synchronize: only send signal if ALL active threads are on their last chunk
-    // This ensures warp-uniform decision on num_wqes
-    uint64_t all_last_mask = __ballot(my_is_last_chunk);
-    bool isLastChunk = (all_last_mask == activemask);
+    // The warp's one signal waits until ALL active threads are on their last chunk. A signal per
+    // thread follows that thread's own last chunk: threads can need different numbers of chunks.
+    uint64_t last_mask = __ballot(my_is_last_chunk);
+    bool isLastChunk = onlyOneSignal ? (last_mask == activemask) : my_is_last_chunk;
 
     uint32_t warp_sq_counter{0};
     uint32_t warp_msntbl_counter{0}, warp_psn_counter{0};
     uint32_t my_sq_counter{0}, my_msntbl_counter{0}, my_psn_counter{0};
     uint32_t psnCnt = 0;
     uint32_t warp_total_psn = 0, my_psn_excl = 0;
-    // For last chunk: add 1 WQE for signal; for other chunks: just put
-    uint32_t num_wqes = isLastChunk ? (onlyOneSignal ? num_active_lanes + 1 : num_active_lanes * 2)
-                                    : num_active_lanes;
+    // One WQE per put, plus the signals that go out with this chunk
+    uint32_t num_wqes = num_active_lanes + (onlyOneSignal ? (isLastChunk ? 1 : 0)
+                                                          : core::GetActiveLaneCount(last_mask));
+    // This thread's first WQE: after the puts, and any signals, of the lanes before it
+    uint32_t my_wqe_offset =
+        my_logical_lane_id + (onlyOneSignal ? 0 : core::GetActiveLaneNum(last_mask));
 
     if constexpr (PrvdType == core::ProviderType::BNXT) {
       psnCnt = (transfer_size + wq->mtuSize - 1) / wq->mtuSize;
@@ -1021,20 +1032,15 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelImpl(
     }
     warp_sq_counter = __shfl(warp_sq_counter, leader_phys_lane_id);
     if constexpr (PrvdType == core::ProviderType::MLX5) {
-      my_sq_counter = warp_sq_counter +
-                      (isLastChunk && !onlyOneSignal ? my_logical_lane_id * 2 : my_logical_lane_id);
+      my_sq_counter = warp_sq_counter + my_wqe_offset;
     } else if constexpr (PrvdType == core::ProviderType::BNXT) {
       warp_msntbl_counter = __shfl(warp_msntbl_counter, leader_phys_lane_id);
       warp_psn_counter = __shfl(warp_psn_counter, leader_phys_lane_id);
-      my_sq_counter = warp_sq_counter +
-                      (isLastChunk && !onlyOneSignal ? my_logical_lane_id * 2 : my_logical_lane_id);
-      my_msntbl_counter =
-          warp_msntbl_counter +
-          (isLastChunk && !onlyOneSignal ? my_logical_lane_id * 2 : my_logical_lane_id);
+      my_sq_counter = warp_sq_counter + my_wqe_offset;
+      my_msntbl_counter = warp_msntbl_counter + my_wqe_offset;
       my_psn_counter = warp_psn_counter + my_psn_excl;
     } else if constexpr (PrvdType == core::ProviderType::PSD) {
-      my_sq_counter = warp_sq_counter +
-                      (isLastChunk && !onlyOneSignal ? my_logical_lane_id * 2 : my_logical_lane_id);
+      my_sq_counter = warp_sq_counter + my_wqe_offset;
     } else {
       static_assert(false);
     }
@@ -1663,7 +1669,7 @@ inline __device__ void ShmemPutMemNbiThreadKernelAddrImpl(const void* dest, cons
   core::CompletionQueueHandle* cq = &ep[epIndex].cqHandle;
   uint32_t qpn = ep[epIndex].qpn;
 
-  // Determine if chunking is needed (VMM heap mode)
+  // The VMM heap has a key per chunk
   bool needsChunking = globalGpuStates->useVMMHeap;
 
   uintptr_t srcStartAddr = reinterpret_cast<uintptr_t>(source);
@@ -1702,8 +1708,8 @@ inline __device__ void ShmemPutMemNbiThreadKernelAddrImpl(const void* dest, cons
     size_t transfer_size;
 
     if (!needsChunking) {
-      // Static Heap: single transfer, direct rkey access
-      transfer_size = remaining;
+      // Static Heap: direct rkey access
+      transfer_size = CapToRdmaMsgSize(remaining);
       size_t offset = dstAddr - globalGpuStates->heapBaseAddr;
       raddr = globalGpuStates->heapObj->peerPtrs[pe] + offset;
       rkey = globalGpuStates->heapObj->peerRkeys[pe];
@@ -2008,7 +2014,7 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelAddrImpl(
   core::CompletionQueueHandle* cq = &ep[epIndex].cqHandle;
   uint32_t qpn = ep[epIndex].qpn;
 
-  // Determine if chunking is needed (VMM heap mode)
+  // The VMM heap has a key per chunk
   bool needsChunking = globalGpuStates->useVMMHeap;
 
   // Query signal destination address once (signal always goes to same address)
@@ -2052,8 +2058,8 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelAddrImpl(
     size_t transfer_size;
 
     if (!needsChunking) {
-      // Static Heap: single transfer, direct rkey access
-      transfer_size = remaining;
+      // Static Heap: direct rkey access
+      transfer_size = CapToRdmaMsgSize(remaining);
       size_t offset = dstAddr - globalGpuStates->heapBaseAddr;
       raddr = globalGpuStates->heapObj->peerPtrs[pe] + offset;
       rkey = globalGpuStates->heapObj->peerRkeys[pe];
@@ -2068,19 +2074,22 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelAddrImpl(
     // Each thread checks if this is its last chunk
     bool my_is_last_chunk = (transfer_size == remaining);
 
-    // Synchronize: only send signal if ALL active threads are on their last chunk
-    // This ensures warp-uniform decision on num_wqes
-    uint64_t all_last_mask = __ballot(my_is_last_chunk);
-    bool isLastChunk = (all_last_mask == activemask);
+    // The warp's one signal waits until ALL active threads are on their last chunk. A signal per
+    // thread follows that thread's own last chunk: threads can need different numbers of chunks.
+    uint64_t last_mask = __ballot(my_is_last_chunk);
+    bool isLastChunk = onlyOneSignal ? (last_mask == activemask) : my_is_last_chunk;
 
     uint32_t warp_sq_counter{0};
     uint32_t warp_msntbl_counter{0}, warp_psn_counter{0};
     uint32_t my_sq_counter{0}, my_msntbl_counter{0}, my_psn_counter{0};
     uint32_t psnCnt = 0;
     uint32_t warp_total_psn = 0, my_psn_excl = 0;
-    // For last chunk: add 1 WQE for signal; for other chunks: just put
-    uint32_t num_wqes = isLastChunk ? (onlyOneSignal ? num_active_lanes + 1 : num_active_lanes * 2)
-                                    : num_active_lanes;
+    // One WQE per put, plus the signals that go out with this chunk
+    uint32_t num_wqes = num_active_lanes + (onlyOneSignal ? (isLastChunk ? 1 : 0)
+                                                          : core::GetActiveLaneCount(last_mask));
+    // This thread's first WQE: after the puts, and any signals, of the lanes before it
+    uint32_t my_wqe_offset =
+        my_logical_lane_id + (onlyOneSignal ? 0 : core::GetActiveLaneNum(last_mask));
 
     if constexpr (PrvdType == core::ProviderType::BNXT) {
       psnCnt = (transfer_size + wq->mtuSize - 1) / wq->mtuSize;
@@ -2107,20 +2116,15 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelAddrImpl(
     }
     warp_sq_counter = __shfl(warp_sq_counter, leader_phys_lane_id);
     if constexpr (PrvdType == core::ProviderType::MLX5) {
-      my_sq_counter = warp_sq_counter +
-                      (isLastChunk && !onlyOneSignal ? my_logical_lane_id * 2 : my_logical_lane_id);
+      my_sq_counter = warp_sq_counter + my_wqe_offset;
     } else if constexpr (PrvdType == core::ProviderType::BNXT) {
       warp_msntbl_counter = __shfl(warp_msntbl_counter, leader_phys_lane_id);
       warp_psn_counter = __shfl(warp_psn_counter, leader_phys_lane_id);
-      my_sq_counter = warp_sq_counter +
-                      (isLastChunk && !onlyOneSignal ? my_logical_lane_id * 2 : my_logical_lane_id);
-      my_msntbl_counter =
-          warp_msntbl_counter +
-          (isLastChunk && !onlyOneSignal ? my_logical_lane_id * 2 : my_logical_lane_id);
+      my_sq_counter = warp_sq_counter + my_wqe_offset;
+      my_msntbl_counter = warp_msntbl_counter + my_wqe_offset;
       my_psn_counter = warp_psn_counter + my_psn_excl;
     } else if constexpr (PrvdType == core::ProviderType::PSD) {
-      my_sq_counter = warp_sq_counter +
-                      (isLastChunk && !onlyOneSignal ? my_logical_lane_id * 2 : my_logical_lane_id);
+      my_sq_counter = warp_sq_counter + my_wqe_offset;
     } else {
       static_assert(false);
     }
@@ -2887,7 +2891,7 @@ inline __device__ void ShmemGetMemNbiThreadKernelAddrImpl(void* dest, const void
     size_t transfer_size;
 
     if (!needsChunking) {
-      transfer_size = remaining;
+      transfer_size = CapToRdmaMsgSize(remaining);
       size_t offset = srcAddr - globalGpuStates->heapBaseAddr;
       raddr = globalGpuStates->heapObj->peerPtrs[pe] + offset;
       rkey = globalGpuStates->heapObj->peerRkeys[pe];

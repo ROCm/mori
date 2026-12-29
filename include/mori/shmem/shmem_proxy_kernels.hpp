@@ -177,11 +177,8 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernel<application::TransportTy
   GpuStates* gs = GetGlobalGpuStatesPtr();
   int epIndex = pe * gs->numQpPerPe + (qpId % gs->numQpPerPe);
   volatile core::ProxyRing* ring = ProxyRingForEp(gs, epIndex);
-  uint32_t lkey = source->lkey;
-  uintptr_t srcAddr = reinterpret_cast<uintptr_t>(source->localPtr) + sourceOffset;
-  uintptr_t raddr = dest->peerPtrs[pe] + destOffset;
-  uint32_t rkey = dest->peerRkeys[pe];
-  core::ProxyPostWrite(ring, epIndex, srcAddr, lkey, raddr, rkey, bytes);
+  ShmemPutMemNbiThreadKernel<application::TransportType::PROXY>(dest, destOffset, source,
+                                                                sourceOffset, bytes, pe, qpId);
   uintptr_t sigRaddr = signalDest->peerPtrs[pe] + signalDestOffset;
   uint32_t sigRkey = signalDest->peerRkeys[pe];
   core::IbufHandle& ibuf = gs->rdmaEndpoints[epIndex].atomicIbuf;

@@ -66,6 +66,23 @@ if(BUILD_SHMEM AND WITH_MPI)
     set_target_properties(test_block_copy_alignment PROPERTIES HIP_ARCHITECTURES
                                                      "${GPU_TARGETS}")
   endif()
+
+  # Two-GPU puts and gets longer than one RDMA message, through the NIC
+  add_executable(test_shmem_large_transfer shmem/test_shmem_large_transfer.cpp)
+  set_source_files_properties(shmem/test_shmem_large_transfer.cpp PROPERTIES LANGUAGE HIP)
+  target_include_directories(
+    test_shmem_large_transfer PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}
+                            ${MPI_CXX_INCLUDE_DIRS})
+  target_compile_definitions(test_shmem_large_transfer PRIVATE MORI_PROXY_ENABLED)
+  target_link_libraries(test_shmem_large_transfer mori_shmem hip::host hip::device
+                        ${MPI_CXX_LIBRARIES})
+  if(MORI_DEVICE_NIC_DEFINE)
+    target_compile_definitions(test_shmem_large_transfer PRIVATE ${MORI_DEVICE_NIC_DEFINE})
+  endif()
+  if(DEFINED GPU_TARGETS)
+    set_target_properties(test_shmem_large_transfer PROPERTIES HIP_ARCHITECTURES
+                                                     "${GPU_TARGETS}")
+  endif()
 endif()
 
 # Core logging is header-only (spdlog); test its thread-safety independently of
