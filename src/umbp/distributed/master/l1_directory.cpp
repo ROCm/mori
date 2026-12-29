@@ -615,9 +615,9 @@ L1Directory::SyncReply L1Directory::Sync(const SyncRequest& request) {
     }
   }
   // Everything it held is in: answered for from here on (`Locate`), unless
-  // it holds what it cannot name.
-  if (request.complete) session->complete.store(true, std::memory_order_relaxed);
+  // it holds what it cannot name, which has to be seen first.
   session->unnamed.store(request.unnamed, std::memory_order_relaxed);
+  if (request.complete) session->complete.store(true, std::memory_order_release);
   TakeNotices(session, &reply);
   session->last_reply = reply;
   return reply;
@@ -643,6 +643,7 @@ L1Directory::Located L1Directory::Locate(const std::string& node_id, const std::
     std::lock_guard<std::mutex> lock(asker->mutex);
     peers = asker->peers;
   }
+  // (`PoolManager::SpaceName`: "<group>/<generation>".)
   const auto group_of = [](const std::string& name) { return name.substr(0, name.rfind('/')); };
   std::vector<uint16_t> nodes;
   {
@@ -655,7 +656,7 @@ L1Directory::Located L1Directory::Locate(const std::string& node_id, const std::
       }
       Session* session = sessions_[peer].get();
       if (!session->alive.load(std::memory_order_relaxed) ||
-          !session->complete.load(std::memory_order_relaxed) ||
+          !session->complete.load(std::memory_order_acquire) ||
           session->unnamed.load(std::memory_order_relaxed)) {
         continue;
       }

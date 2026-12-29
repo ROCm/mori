@@ -346,32 +346,33 @@ answers for a server that is alive, has finished saying what it held, holds
 nothing it cannot name (4.6), and has no key of the group under another
 generation.
 
-With the master on, every read asks it: `FetchPeers` calls it once, for the
-first 4,096 keys its own pools lack, and then reads window by window (128
-keys) from the peer that holds the longest run of the window. That peer is
-not probed. It is asked for the whole window, not for the run the master
-knows of, and `AcquireRead` answers with what it has: so a key published
-there since its last call to the master (5 to 50 ms) comes along with the
-rest. What the peer does not have is looked for at the next peer that holds
-it by the master's word. A read costs one call to the master and, per window,
-the read itself, whatever the number of servers; without the master it is a
+With the master on, every read asks it: `FetchPeers` calls it once for each
+4,096 keys its own pools lack, and then reads window by window (128 keys)
+from the peer that holds the longest run of the window. That peer is not
+probed. It is asked for the whole window, not for the run the master knows
+of, and `AcquireRead` answers with what it has: so a key published there
+since its last call to the master (5 to 50 ms) comes along with the rest.
+What the peer does not have is looked for at the next peer that holds it by
+the master's word. A read costs one call to the master and, per window, the
+read itself, whatever the number of servers; without the master it is a
 probe of each peer in turn for every window, until one has the window whole.
 A `probe_only` fetch is answered from the master's word alone.
 
-What `AcquireRead` has to name (the peer's incarnation and its read epoch, of
-60 s) a probe used to bring. It is remembered from the last probe of the
+What `AcquireRead` has to name (the peer's incarnation and its read epoch,
+of 60 s) a probe used to bring. It is remembered from the last probe of the
 peer, so a peer is probed the first time it is read from and once a minute
 after. A peer that refuses a read (it has restarted, or its epoch has ended)
-is probed for that window, and the read goes on; one that does not answer is
-probed before it is read from again, so it holds up no more than it does
-without the master.
+is probed for that window, and the read goes on. When one does not answer,
+the fetch goes on at another holder, and it is probed before it is read from
+again: it holds up no more than it does without the master.
 
 Probed as before are: the peers the master does not answer for (no session
 there, an older server, a session still being told, a peer that cleared), for
 what the others do not hold; and every peer when the master cannot be asked
-(200 ms deadline, then left alone for 5 s), for the keys past the first
-4,096, and after a `Clear` of the asker's group. Peers are matched by the
-address they are listed under in `UMBP_L1_PEERS`.
+(200 ms deadline, then left alone for 5 s) and after a `Clear` of the asker's
+group. One question is about 4,096 keys at most: a longer read asks again each
+time it gets to the end of them. Peers are matched by the address they are
+listed under in `UMBP_L1_PEERS`.
 
 The directory is a hint in both directions. A holder that has gone since
 costs a read that grants nothing. A key published since the peer's last call

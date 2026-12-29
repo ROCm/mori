@@ -5068,14 +5068,19 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     }
     if (answered && located.size() == rest.size()) return;
     located.clear();
+    unknown = 0;
     master = nullptr;  // not asked again by this fetch
   };
+  // Peers that did not answer a read made on the master's word: its word for
+  // them does not count any more in this fetch.
+  uint32_t gone = 0;
   // The peers that hold key `at` by the master's word, a bit each.
   const auto holders_of = [&](size_t at) -> uint32_t {
-    return at - located_from < located.size() ? located[at - located_from] : 0;
+    return at - located_from < located.size() ? located[at - located_from] & ~gone : 0;
   };
   // Bound each read, not the whole fetch. Finish and release one window before
-  // acquiring the next, stopping at the first incomplete or failed window.
+  // acquiring the next. A failed window ends the fetch, and so does one that
+  // comes short, unless another peer may hold the next key.
   while (leading < keys.size()) {
     if (master != nullptr && leading == located_from + located.size()) locate();
     size_t count = std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
@@ -5357,6 +5362,12 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     search_started = std::chrono::steady_clock::now();
     if (retry_probe && release.status.ok)
       continue;  // No copy was submitted; writers and grant are gone.
+    if (named && !valid) {
+      // It is not there, which a probe would have found out before. No copy was
+      // submitted either; what it may have granted is released later.
+      gone |= uint32_t{1} << chosen_at;
+      continue;
+    }
     // An unconfirmed release may retain the entire grant on the owner. Do not
     // acquire another window; the confirmed copy is still a usable prefix.
     if (!release.status.ok || !outcome.ok) break;

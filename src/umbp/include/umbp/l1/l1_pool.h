@@ -1115,6 +1115,7 @@ class PoolManager {
   StoreCall StoreCallLocked(const Pool* pool) const;
   // The key space of a group's blocks in the store, and its name at the
   // master: how the pools are cut (`Pool::space_prefix`) and the generation.
+  // `L1Directory::Locate` takes the generation off again by this form.
   static std::string SpaceName(const std::string& prefix, uint64_t generation) {
     return prefix + "/" + std::to_string(generation);
   }

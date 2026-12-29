@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -61,8 +62,7 @@ class LoopMaster final : public MasterApi {
       : directory_(directory), node_(node) {}
   bool Locate(const std::string& space, const std::vector<std::string>& keys,
               std::vector<uint32_t>* holders, uint32_t* unknown) override {
-    ++locates;
-    if (down) return false;
+    if (++locates > answers || down) return false;
     const auto located = (*directory_)->Locate(node_, space, keys);
     // As the server's client does it: by the name each peer is listed under.
     *unknown = 0;
@@ -93,6 +93,7 @@ class LoopMaster final : public MasterApi {
   }
   std::vector<std::string> peers;  // names, in ConfigurePeers order
   std::atomic<int> locates{0};
+  int answers = std::numeric_limits<int>::max();  // so many questions, and then no more
   std::atomic<int> duplicates{0};
   std::atomic<bool> down{false};
 
@@ -2549,6 +2550,31 @@ TEST_F(L1MasterReadTest, APromptLongerThanOneQuestionIsFoundToItsEnd) {
   EXPECT_EQ(Calls(1).first, 1);
 }
 
+// Nothing of the first answer counts once the second question has failed: the
+// rest is read as without the master, and ends where that would.
+TEST_F(L1MasterReadTest, WhenALaterQuestionFailsTheRestIsReadAsWithoutTheMaster) {
+  ServerOptions off;
+  off.master = false;  // the master does not answer for s1
+  s1 = &Bring("s1", off);
+  s2 = &Bring("s2");
+  ServerOptions reader;
+  reader.peers = {s1, s2};
+  dst = &Bring("dst", reader);
+  const Layout wide{4500, {{0, 16}, {72000, 4}}};
+  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 90000);
+  std::vector<std::string> keys;
+  for (int i = 0; i < 4500; ++i) keys.push_back("w" + std::to_string(i));
+  Hold(*s2, {keys.begin(), keys.begin() + 4200}, "s2+");
+  PumpAll();
+  dst->master->answers = 1;
+  EXPECT_EQ(Read(keys, "dst+"), 4200u);
+  EXPECT_EQ(Locates(), 2);
+  // Both once at the start, until s2 is known, and once for the window after
+  // the first 4,096 keys, which comes short.
+  EXPECT_EQ(Calls(0).first, 2);
+  EXPECT_EQ(Calls(1).first, 2);
+}
+
 TEST_F(L1MasterReadTest, WhatAPeerHasGainedSinceItLastCalledComesAlong) {
   BringThree();
   Hold(*s1, {"k0", "k1"});
@@ -2680,6 +2706,24 @@ TEST_F(L1MasterReadTest, APeerThatDoesNotAnswerIsProbedBeforeItIsReadFromAgain) 
   dst->peers[0]->down = false;
   EXPECT_EQ(Read({"k0"}), 1u);
   EXPECT_EQ(Calls(0), C(1, 1));
+}
+
+// The master names a server until its session has run out. The read that finds
+// it gone goes on at another holder, as it would after a probe.
+TEST_F(L1MasterReadTest, WhatAPeerThatIsGoneHeldIsReadFromAnotherHolder) {
+  BringThree();
+  Hold(*s1, {"k0", "k1"});
+  Hold(*s2, {"k0", "k1"});
+  PumpAll();
+  EXPECT_EQ(Read({"k0"}), 1u);  // from s1, the first of the two
+  EXPECT_EQ(Calls(0), C(1, 1));
+  dst->peers[0]->down = true;
+  EXPECT_EQ(Read({"k0", "k1"}), 2u);
+  EXPECT_EQ(Calls(0), C(0, 1));
+  EXPECT_EQ(Calls(1), C(1, 1));
+  // From then on it is probed first, and not read from.
+  EXPECT_EQ(Read({"k0", "k1"}), 2u);
+  EXPECT_EQ(Calls(0).second, 0);
 }
 
 TEST_F(L1MasterReadTest, WithoutAnAnswerEveryPeerIsProbedAsBefore) {
