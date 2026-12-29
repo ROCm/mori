@@ -223,6 +223,9 @@ class StandaloneProcessClient : public IUMBPClient {
   // too long; WatchServer has the time. With op_mutex_ held.
   void SetPatience(std::optional<int> timeout_ms);
   GiveUp give_up_;
+  // op_mutex_ for what no call may overlap. Not taken if Attach() has it for longer than
+  // `patience_ms`: it keeps it for as long as the server takes.
+  std::unique_lock<std::shared_timed_mutex> LockAlone(int patience_ms);
 
   std::atomic<bool> attached_{true};
   mutable std::mutex calls_mu_;
@@ -246,7 +249,7 @@ class StandaloneProcessClient : public IUMBPClient {
   std::unique_ptr<::umbp::UMBPStandalone::Stub> stub_;
   std::unique_ptr<MemoryExporter> memory_exporter_;
 
-  mutable std::shared_mutex op_mutex_;
+  mutable std::shared_timed_mutex op_mutex_;
   std::atomic<bool> closing_{false};
   bool closed_ = false;
   int lifeline_fd_ = -1;  // see EnsureLifeline
