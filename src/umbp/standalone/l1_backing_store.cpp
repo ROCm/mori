@@ -305,11 +305,13 @@ bool ConnectL1StoreEviction(IUMBPClient* client, const std::shared_ptr<l1::PoolM
   if (client == nullptr || pools == nullptr) return false;
   const std::weak_ptr<l1::PoolManager> weak = pools;
   LocalEvictionHooks hooks;
-  hooks.candidates = [weak](uint64_t bytes) {
+  hooks.candidates = [weak](TierType tier, uint64_t bytes) {
     std::vector<EvictionOffer> offers;
     const auto manager = weak.lock();
     if (manager == nullptr) return offers;
-    for (const l1::PoolManager::StoreKeys& released : manager->ReleaseToStore(bytes)) {
+    const auto medium = tier == TierType::SSD ? l1::StoreMedium::kSsd : l1::StoreMedium::kMemory;
+    for (const l1::PoolManager::StoreKeys& released :
+         manager->ReleaseToStore(bytes, l1::PoolManager::kReleaseKeys, medium)) {
       offers.reserve(offers.size() + released.keys.size());
       for (const std::string& key : released.keys) {
         offers.push_back(EvictionOffer{L1StoreKey(released.space, key), released.key_bytes});

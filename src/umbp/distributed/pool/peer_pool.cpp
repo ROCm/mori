@@ -102,6 +102,13 @@ constexpr size_t kLocalEvictBatch = 64;
 constexpr double kWeightedRoundShare = 8.0;
 // Wakes are the main signal; the poll catches growth no wake reported.
 constexpr auto kLocalEvictPollInterval = std::chrono::milliseconds(100);
+// How far under its eviction's low watermark a tier counts as full for the one
+// above it.
+constexpr double kRoomBelowMargin = 0.01;
+// How long a pass over one of several tiers goes on asking a cache above what it
+// holds. The tiers take turns: while one waits for names the others fill up, so
+// from there on it goes by its own order.
+constexpr auto kNamedPerPass = std::chrono::milliseconds(200);
 constexpr auto kLocalEvictMinGap = std::chrono::milliseconds(1);  // between passes
 // Per backend, between candidate-source queries.
 constexpr auto kRankedCandidatesMinInterval = std::chrono::milliseconds(200);
@@ -150,7 +157,9 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
           std::min(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
                                       /*min_allowed=*/0),
                    kMaxLookupLeaseTtl)),
-      rules_(&operation_mutex_, &placements_) {
+      rules_(&operation_mutex_, &placements_),
+      named_while_used_within_(GetEnvMilliseconds("UMBP_L1_STORE_EVICT_HELD_WITHIN_MS",
+                                                  std::chrono::minutes(15), /*min_allowed=*/0)) {
   if (backends_ != nullptr) {
     uint64_t keys = 0;
     for (uint32_t id = 0; id < BackendRegistry::kMaxBackends; ++id) {
@@ -371,7 +380,8 @@ void PeerPool::MaybeEnqueueWatermarkOffloadLocked() {
     const auto& tier = tier_graph_->NodeAt(tier_index);
     if (tier.trigger != PoolOffloadTrigger::kWatermark || tier.offload_to.empty() ||
         now < tier_scan_backoff_[tier_index] ||
-        !tier_graph_->AtOrAbove(tier_index, tier_watermarks_[tier_index].high)) {
+        !tier_graph_->AtOrAbove(tier_index, tier_watermarks_[tier_index].high) ||
+        LeftToLocalEviction(tier_index)) {
       continue;
     }
     {
@@ -384,6 +394,15 @@ void PeerPool::MaybeEnqueueWatermarkOffloadLocked() {
       tier_scan_backoff_[tier_index] = now + kWatermarkScanInterval;
     }
   }
+}
+
+bool PeerPool::LeftToLocalEviction(LogicalTierGraph::TierIndex tier) const {
+  const auto& members = tier_graph_->NodeAt(tier).members;
+  std::lock_guard<std::mutex> lock(local_evict_mutex_);
+  return candidate_source_held_ && std::all_of(members.begin(), members.end(), [&](const auto& m) {
+           auto* backend = backends_->Get(m.backend_name);
+           return backend != nullptr && local_evict_.count(backends_->BackendId(backend)) != 0;
+         });
 }
 
 bool PeerPool::WatermarkDrivenLocked(const TransitionJob& job) const {
@@ -2000,8 +2019,9 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
       demote = placement != placements_.end() && placement->second.backend_id == source_id &&
                tier_index.has_value() && !tier_graph_->NodeAt(*tier_index).offload_to.empty();
       // Move decision: the key's pool rule may say its class is dropped, not
-      // written to the next tier (PoolRule::demote, retain_s).
-      if (demote && !rules_.ShouldDemote(*placement)) demote = false;
+      // written to the next tier (PoolRule::demote, retain_s), and so may the
+      // request.
+      if (demote && (request.drop || !rules_.ShouldDemote(*placement))) demote = false;
     }
     if (demote) {
       demotions.emplace_back(i, source_id);
@@ -2345,6 +2365,11 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     return in_use > spoken_for ? in_use - spoken_for : 0;
   };
   bool nothing_left = false;  // the medium has nothing more for this pass to take
+  bool named_are_held = false;
+  {
+    std::lock_guard<std::mutex> lock(local_evict_mutex_);
+    named_are_held = candidate_source_held_;
+  }
 
   // Evicts the coldest of offers[*next...] the budget still needs, at most one
   // batch.  False if none of them freed or moved anything.
@@ -2382,7 +2407,8 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
         }
       }
       taken += bytes;
-      requests.push_back(PoolEvictRequest{offer.key, tier, backend_id, bytes});
+      requests.push_back(
+          PoolEvictRequest{offer.key, tier, backend_id, bytes, named && named_are_held});
     }
     const auto results = Evict(requests, PoolEvictMode::kReclaim);  // in request order
     bool progressed = false;
@@ -2414,8 +2440,13 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // frees space (the file SSD tier: a whole segment at a time) skips the
   // master: its per-key recency would leave every segment partly live.
   using Ranking = std::optional<std::vector<EvictionOffer>>;
+  // All but full: over the high watermark by half of what is left.
+  const bool all_but_full = static_cast<double>(used) >= (1.0 + watermarks.high) / 2.0 * total;
+  const bool own_keys_only = named_are_held && !NamesPay(backend_id, all_but_full);
+  const auto names_until = std::chrono::steady_clock::now() + kNamedPerPass;
+  const bool bounded = named_are_held && tier_graph_ != nullptr && tier_graph_->TierCount() > 1;
   const auto ranked_for = [&](uint64_t bytes, std::chrono::milliseconds wait) -> Ranking {
-    if (own_order) return std::nullopt;
+    if (own_order || own_keys_only) return std::nullopt;
     return RankedCandidates(backend_id, tier, bytes, wait);
   };
   auto ranked = ranked_for(budget, kRankedCandidatesWait);
@@ -2431,6 +2462,10 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   PoolRules::WeighCursor resume;
   while (covered < budget && !nothing_left && !drained()) {
     if (stopping()) break;
+    if (bounded && ranked_next >= (ranked.has_value() ? ranked->size() : 0) &&
+        std::chrono::steady_clock::now() >= names_until) {
+      ranking_spent = true;
+    }
     if (!ranking_spent && (!ranked.has_value() || ranked_next >= ranked->size())) {
       ranked = ranked_for(budget - covered, std::chrono::milliseconds(0));
       ranked_next = 0;
@@ -2509,6 +2544,32 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   return evicted_keys;
 }
 
+bool PeerPool::NamesPay(uint32_t backend_id, bool all_but_full) const {
+  std::vector<uint32_t> below;
+  if (tier_graph_ != nullptr) {
+    const auto tier = tier_graph_->TierIndexForBackendId(backend_id);
+    if (tier.has_value()) below = tier_graph_->TransitionTargetOrder(*tier, "");
+  }
+  if (below.empty()) {
+    const auto* backend = backends_->Get(backend_id);
+    const auto idle = backend == nullptr ? std::nullopt : backend->ColdestIdle();
+    std::lock_guard<std::mutex> lock(local_evict_mutex_);
+    return !idle.has_value() || *idle < named_while_used_within_;
+  }
+  // The moves fall behind: a drop frees at once.
+  if (all_but_full) return true;
+  return std::all_of(below.begin(), below.end(), [&](uint32_t target) {
+    // One that evicts is full from about where its evictions leave it.
+    double full = 1.0;
+    {
+      std::lock_guard<std::mutex> lock(local_evict_mutex_);
+      const auto evicts = local_evict_.find(target);
+      if (evicts != local_evict_.end()) full = evicts->second.low - kRoomBelowMargin;
+    }
+    return tier_graph_->MemberAtOrAbove(target, full) && NamesPay(target, false);
+  });
+}
+
 std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
     uint32_t backend_id, TierType tier, uint64_t bytes, std::chrono::milliseconds wait) {
   EvictionCandidateSource source;
@@ -2561,10 +2622,17 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
   return offers;
 }
 
-void PeerPool::SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process) {
+void PeerPool::SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process,
+                                          bool held) {
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   candidate_source_ = std::move(source);
   candidate_source_in_process_ = in_process;
+  candidate_source_held_ = held;
+}
+
+void PeerPool::SetNamedWhileUsedWithinForTest(std::chrono::milliseconds within) {
+  std::lock_guard<std::mutex> lock(local_evict_mutex_);
+  named_while_used_within_ = within;
 }
 
 void PeerPool::SetDropObserver(DropObserver observer) {

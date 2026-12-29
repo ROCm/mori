@@ -59,10 +59,13 @@ class LoopMaster final : public MasterApi {
  public:
   LoopMaster(std::unique_ptr<L1Directory>* directory, std::string node)
       : directory_(directory), node_(node) {}
-  bool Duplicates(size_t max_keys, std::vector<MasterReply::Keys>* named) override {
+  bool Duplicates(size_t max_keys, StoreMedium medium,
+                  std::vector<MasterReply::Keys>* named) override {
     ++duplicates;
     if (down) return false;
-    for (auto& run : (*directory_)->Duplicates(node_, max_keys)) {
+    for (auto& run : (*directory_)
+                         ->Duplicates(node_, max_keys, std::chrono::milliseconds(0),
+                                      medium == StoreMedium::kSsd)) {
       named->push_back({run.space, run.keys});
     }
     return true;
@@ -85,6 +88,7 @@ struct Server {
   uint64_t session = 0;
   uint64_t seq = 0;
   bool takes_keys_said = false;  // what the last batch told the master
+  bool skips_unshared = false;
 };
 
 struct ServerOptions {
@@ -100,6 +104,7 @@ struct ServerOptions {
   bool remove_on_load = false;
   uint32_t remove_delay_ms = 0;
   uint32_t ahead_writers = 1;
+  bool skips_unshared = false;  // a decode server: what it alone has ever had is not written
   // Whether the server reads from anybody at all (a peer that holds nothing,
   // by default) or from nobody.
   bool reads_from_somebody = true;
@@ -124,6 +129,7 @@ class L1MasterTest : public ::testing::Test {
     Server& server = *servers.back();
     server.name = name;
     server.reads_from = options.reads_from;
+    server.skips_unshared = options.skips_unshared;
     // On the test's clock, which only the test moves.
     server.memory = std::make_shared<TestMemory>(arenas);
     server.pools = std::make_unique<PoolManager>(server.memory, [this] {
@@ -220,6 +226,7 @@ class L1MasterTest : public ::testing::Test {
     request.peers = server.reads_from;
     request.takes_keys = batch.takes_keys;
     request.complete = batch.complete;
+    request.skips_unshared = server.skips_unshared;
     for (const auto& run : batch.runs) {
       const auto kind = run.kind == MasterEvents::Kind::kHold   ? L1Directory::RunKind::kHold
                         : run.kind == MasterEvents::Kind::kDrop ? L1Directory::RunKind::kDrop
@@ -235,6 +242,7 @@ class L1MasterTest : public ::testing::Test {
     }
     MasterReply answer;
     answer.granted = reply.granted;
+    answer.unshared = reply.unshared;
     for (const auto& run : reply.runs) {
       (run.kind == L1Directory::RunKind::kTakenBack       ? answer.taken_back
        : run.kind == L1Directory::RunKind::kStoreDropping ? answer.store_dropping
@@ -290,9 +298,9 @@ class L1MasterTest : public ::testing::Test {
     options.session_ttl = std::chrono::hours(1);
     options.duplicate_after = std::chrono::milliseconds(0);
     options.duplicate_wait = std::chrono::milliseconds(0);  // the test hands the batches over
-    options.stored_on = [this](const std::string& store_key) -> std::vector<std::string> {
+    options.stored_on = [this](const std::string& store_key) -> std::vector<L1Directory::StoredAt> {
       if (!store->Has(store_key.substr(store_key.rfind('/') + 1))) return {};
-      return {store_node};
+      return {{store_node, store_ssd}};
     };
     return std::make_unique<L1Directory>(options);
   }
@@ -315,6 +323,7 @@ class L1MasterTest : public ::testing::Test {
   std::shared_ptr<Arenas> arenas;
   std::shared_ptr<SharedStore> store;
   std::string store_node = "p";
+  bool store_ssd = false;  // on its SSD, or in memory
   std::unique_ptr<L1Directory> directory = NewDirectory();
   std::vector<std::unique_ptr<Server>> servers;
   std::map<std::string, std::string> handles;
@@ -1348,6 +1357,34 @@ TEST_F(L1MasterTest, AStoreDropsFirstWhatAPoolOfAnotherServerHolds) {
   EXPECT_EQ(Stats(d).lost_slots, 0u);
   // Cold there and stored here: not one too many.
   EXPECT_EQ(Victims(p, 10), std::vector<std::string>{});
+}
+
+TEST_F(L1MasterTest, AnSsdIsNamedWhatTheMasterSaysItHasAndNothingElse) {
+  ServerOptions options;
+  options.ahead = 0.0;
+  Server& p = Bring("p", options);
+  // In p's pool and in the memory of its node.
+  store->Seed("a");
+  ASSERT_EQ(p.pools->Fetch("p", {"a"}).slots.size(), 1u);
+  PumpAll();
+  const auto named = [&](StoreMedium medium) {
+    std::vector<std::string> keys;
+    for (int turn = 0; turn < 2; ++turn) {
+      for (const auto& run : p.pools->ReleaseToStore(20, PoolManager::kReleaseKeys, medium)) {
+        keys.insert(keys.end(), run.keys.begin(), run.keys.end());
+      }
+      PumpAll();
+    }
+    return keys;
+  };
+  // p's pool does not know that; the master does.
+  EXPECT_EQ(named(StoreMedium::kSsd), std::vector<std::string>{});
+  // Without the master's answer it is named all the same: the store passes
+  // over what is not on the medium it asked for.
+  p.master->down = true;
+  EXPECT_EQ(named(StoreMedium::kSsd), std::vector<std::string>{"a"});
+  p.master->down = false;
+  EXPECT_EQ(named(StoreMedium::kMemory).front(), "a");
 }
 
 TEST_F(L1MasterTest, ABlockNamedToTheStoreIsWrittenAgainThoughTheStoreHasNotReportedItYet) {
@@ -2417,6 +2454,128 @@ TEST_P(L1MasterRandomTest, ABlockIsGoneOnlyWhenTheStoreDropsItWhileNoPoolHoldsIt
         static_cast<unsigned long long>(ahead), static_cast<unsigned long long>(evict),
         static_cast<unsigned long long>(loaded), alive.size(), chases, evicted, reservations,
         pending);
+  }
+}
+
+TEST_P(L1MasterRandomTest, OnlyWhatADecodeServerAloneHasEverHadGoesUnwritten) {
+  // As prefill and decode servers do it: a prompt's blocks come to d from a
+  // server that has said it holds them; what d generates is d's alone, until a
+  // later request takes it from there. Whatever two servers have had is lost
+  // only when the store drops it while no pool holds it.
+  std::mt19937 random(seed + 500);
+  const auto pick = [&](uint32_t n) { return static_cast<uint32_t>(random() % n); };
+  const double aheads[] = {1.0, 0.5, 0.0};
+  ServerOptions prefill, decode;
+  prefill.ahead = aheads[pick(3)];
+  const uint32_t mode = pick(3);
+  prefill.write_at_publish = mode == 0;
+  prefill.adaptive = mode == 1;
+  decode.ahead = aheads[pick(2)];
+  decode.skips_unshared = true;
+  Server& d = Bring("d", decode);
+  std::vector<Server*> givers = {&Bring("p", prefill)};
+  if (pick(2) == 0) givers.push_back(&Bring("q", prefill));
+  const std::string space = Space(d);
+  std::set<std::string> kept, own;
+  int generated = 0;
+  const auto any = [&](const std::set<std::string>& of) {
+    return *std::next(of.begin(), pick(static_cast<uint32_t>(of.size())));
+  };
+  const auto give = [&](Server& giver, const std::string& key) {
+    Note(giver.name + " has " + key);
+    if (!Holds(giver, key)) Cache(giver, {key});
+    while (Pump(giver)) {
+    }
+    kept.insert(key);
+  };
+  const auto push = [&](const std::string& key) {
+    Note("d gets " + key);
+    if (!Holds(d, key)) Cache(d, {key});
+    while (Pump(d)) {
+    }
+  };
+  // The store drops `key` on the node of `node`, or on one without a server.
+  const auto drop = [&](const std::string& key, Server* node) {
+    Note("the store drops " + key + (node == nullptr ? "" : " on the node of " + node->name));
+    store->Erase(key);
+    if (node != nullptr) {
+      node->pools->StoreWillDrop(space, {key});
+      node->pools->StoreDropped(space, {key}, {true});
+    }
+    directory->StoreDropped({standalone::L1StoreKey(space, key)});
+    if (Where(key) == "nowhere") kept.erase(key);
+    PumpAll();
+  };
+  for (int step = 0; step < 500; ++step) {
+    Server& giver = *givers[pick(static_cast<uint32_t>(givers.size()))];
+    const uint32_t op = pick(100);
+    if (op < 25) {
+      const std::string key = "k" + std::to_string(pick(12));
+      give(giver, key);
+      // d may say that it has it when the giver has written it and let it go.
+      if (pick(3) == 0) {
+        Note(giver.name + " evicts all it caches");
+        Evict(giver);
+        while (Pump(giver)) {
+        }
+      }
+      if (pick(4) != 0) push(key);
+    } else if (op < 45) {
+      const std::string key = "g" + std::to_string(generated++);
+      Note("d generates " + key);
+      Cache(d, {key});
+      own.insert(key);
+    } else if (op < 55 && !own.empty()) {
+      const std::string key = any(own);
+      if (Holds(d, key)) {
+        while (Pump(d)) {
+        }
+        own.erase(key);
+        give(giver, key);
+      }
+    } else if (op < 65) {
+      Server& server = pick(2) == 0 ? d : giver;
+      Note(server.name + " evicts all it caches");
+      Evict(server);
+    } else if (op < 75 && !kept.empty()) {
+      const std::string key = any(kept);
+      if (store->Has(key)) {
+        drop(key, pick(3) == 0 ? nullptr : pick(2) == 0 && Holds(d, key) ? &d : &giver);
+      }
+    } else if (op < 82) {
+      std::vector<std::string> named;
+      for (const auto& run : giver.pools->ReleaseToStore((1 + pick(4)) * 20)) {
+        named.insert(named.end(), run.keys.begin(), run.keys.end());
+      }
+      for (const std::string& key : named) {
+        if (store->Has(key) && Where(key) != "store ") drop(key, &giver);
+      }
+    } else if (op < 90) {
+      const int moves[] = {5, 50, 250, 1200, 11000};
+      clock_ms += moves[pick(5)];
+      PumpAll();
+    } else if (op < 95) {
+      Note("every server calls the master");
+      PumpAll();
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1 + pick(3)));
+    }
+    for (auto key = own.begin(); key != own.end();) {
+      key = Where(*key) == "nowhere" ? own.erase(key) : std::next(key);
+    }
+    for (const std::string& key : kept) {
+      ASSERT_NE(Where(key), "nowhere")
+          << "seed " << seed << ", step " << step << ": " << key << Log();
+    }
+  }
+  for (int round = 0; round < 3; ++round) {
+    PumpAll();
+    clock_ms += 300;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  for (auto& server : servers) Evict(*server);
+  for (const std::string& key : kept) {
+    EXPECT_TRUE(store->Has(key)) << "seed " << seed << ": " << key << Log();
   }
 }
 

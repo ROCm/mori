@@ -62,6 +62,9 @@ class L1MasterClient final : public l1::MasterApi {
     // from whom.
     std::string l1_address;
     std::vector<std::string> peer_addresses;
+    // A last copy no other server has ever held is not written: on a decode
+    // server, what it generated.
+    bool skips_unshared = false;
     std::chrono::milliseconds interval{50};
     std::chrono::milliseconds busy_interval{5};
     std::chrono::milliseconds call_deadline{1000};
@@ -89,7 +92,8 @@ class L1MasterClient final : public l1::MasterApi {
   // copy themselves again.
   void Stop();
 
-  bool Duplicates(size_t max_keys, std::vector<l1::MasterReply::Keys>* named) override;
+  bool Duplicates(size_t max_keys, l1::StoreMedium medium,
+                  std::vector<l1::MasterReply::Keys>* named) override;
 
   // Whether the last batch was answered, and how many have been: for tests
   // and logs.

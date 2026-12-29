@@ -394,6 +394,9 @@ class PeerApi {
   }
 };
 
+// Which medium of a node's store has to make room (`ReleaseToStore`).
+enum class StoreMedium : uint8_t { kMemory, kSsd };
+
 // The master's answer to a batch (`PoolManager::ApplyMasterReply`).
 struct MasterReply {
   struct Keys {
@@ -401,6 +404,7 @@ struct MasterReply {
     std::vector<std::string> keys;
   };
   std::vector<bool> granted;  // one per kAsk key of the batch, in its order
+  uint32_t unshared = 0;      // of those granted, the ones no other server has ever held
   // Keys left to another server that are this one's again. Applied after
   // `granted`: a key granted and taken back in one answer is taken back.
   std::vector<Keys> taken_back;
@@ -423,12 +427,13 @@ class MasterApi {
  public:
   virtual ~MasterApi() = default;
   // What this node's store can give up first: at most `max_keys` keys it has
-  // that a pool of some server holds too and that server will write again
-  // when its copy cools, the most recently taken or used first. Every server
-  // that holds one has been told that the store is about to drop it, so a key
-  // named here is to be dropped now. Waits for them, a fraction of a second at
-  // most. False: the master could not be asked.
-  virtual bool Duplicates(size_t max_keys, std::vector<MasterReply::Keys>* named) = 0;
+  // on `medium` that a pool of some server holds too and that server will
+  // write again when its copy cools, the most recently taken or used first.
+  // Every server that holds one has been told that the store is about to drop
+  // it, so a key named here is to be dropped now. Waits for them, a fraction
+  // of a second at most. False: the master could not be asked.
+  virtual bool Duplicates(size_t max_keys, StoreMedium medium,
+                          std::vector<MasterReply::Keys>* named) = 0;
 };
 
 // What happened in the pools since the last batch, in order
@@ -656,8 +661,11 @@ class PoolManager {
   // any copy but its newest. Nothing with `release_held` off.
   // With the L1 master the pools of every server are asked first, through it
   // (`MasterApi::Duplicates`); the walk of this server's own follows for what
-  // that leaves wanting.
-  std::vector<StoreKeys> ReleaseToStore(uint64_t bytes, size_t max_keys = 65536);
+  // that leaves wanting. Not for an SSD: the pools do not know what medium a
+  // key is on, the master does.
+  static constexpr size_t kReleaseKeys = 65536;
+  std::vector<StoreKeys> ReleaseToStore(uint64_t bytes, size_t max_keys = kReleaseKeys,
+                                        StoreMedium medium = StoreMedium::kMemory);
   // How long a pool whose walk has reached its end is left alone before it is
   // walked again from its most recently used slot. 5 s; settable for tests.
   void SetReleaseRest(std::chrono::milliseconds rest);
@@ -1269,9 +1277,10 @@ class PoolManager {
   // asked again once it has cooled.
   void UsedAgainLocked(Pool* pool, uint32_t slot);
   // `ReleaseToStore`: what the master names, which is what the pools of every
-  // server hold. Gives the lock up for the call.
-  void AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64_t* wanted_bytes,
-                           size_t* wanted_keys, std::vector<StoreKeys>* out);
+  // server hold. Gives the lock up for the call. False: it was not answered.
+  bool AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, StoreMedium medium,
+                           uint64_t* wanted_bytes, size_t* wanted_keys,
+                           std::vector<StoreKeys>* out);
   // A store copy another server may count on is going, on this node or at
   // this server's request (load and remove): the key is this server's until
   // the master, which hears of the drop later, has told every server that
@@ -1476,6 +1485,7 @@ class PoolManager {
   uint32_t master_answered_ = 0;
   uint32_t master_asks_ = 0;        // questions put so far: the next one's number
   uint64_t master_duplicates_ = 0;  // keys the master named to `ReleaseToStore`
+  uint64_t master_unshared_ = 0;    // keys left unwritten that no other server has ever held
   // Where the current session has got to in sending what the pools hold: the
   // pool being walked (by serial) and the next slot of it.
   uint64_t master_walk_serial_ = 0;

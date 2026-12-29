@@ -176,6 +176,7 @@ void L1MasterClient::Run() {
     for (const std::string& peer : config_.peer_addresses) request.add_peers(peer);
     request.set_takes_keys(batch.takes_keys);
     request.set_complete(batch.complete);
+    request.set_skips_unshared(config_.skips_unshared);
     for (const l1::MasterEvents::Run& run : batch.runs) {
       auto* out = request.add_runs();
       out->set_kind(ToProto(run.kind));
@@ -189,6 +190,7 @@ void L1MasterClient::Run() {
     if (status.ok() && !response.restart()) {
       l1::MasterReply reply;
       reply.granted.assign(response.granted().begin(), response.granted().end());
+      reply.unshared = response.unshared();
       for (const auto& run : response.runs()) {
         l1::MasterReply::Keys keys{run.space(), {run.keys().begin(), run.keys().end()}};
         if (run.kind() == ::umbp::L1KeyRun::TAKEN_BACK) {
@@ -244,7 +246,8 @@ void L1MasterClient::Run() {
   }
 }
 
-bool L1MasterClient::Duplicates(size_t max_keys, std::vector<l1::MasterReply::Keys>* named) {
+bool L1MasterClient::Duplicates(size_t max_keys, l1::StoreMedium medium,
+                                std::vector<l1::MasterReply::Keys>* named) {
   if (!connected_.load(std::memory_order_relaxed)) return false;
   const int64_t now = NowNanos();
   if (now < duplicates_not_before_ns_.load(std::memory_order_relaxed)) return false;
@@ -252,6 +255,7 @@ bool L1MasterClient::Duplicates(size_t max_keys, std::vector<l1::MasterReply::Ke
   request.set_node_id(config_.node_id);
   request.set_max_keys(static_cast<uint32_t>(std::min(max_keys, kDuplicateKeys)));
   request.set_min_age_ms(static_cast<uint32_t>(config_.duplicate_age.count()));
+  request.set_ssd(medium == l1::StoreMedium::kSsd);
   ::umbp::L1DuplicatesResponse response;
   grpc::ClientContext context;
   SetDeadline(&context, config_.duplicates_deadline);

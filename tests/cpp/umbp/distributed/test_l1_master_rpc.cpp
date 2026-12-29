@@ -98,13 +98,14 @@ class L1MasterRpcTest : public ::testing::Test {
 
   // A server named `name` that tells the master it reads from `reads_from`.
   Server& Bring(const std::string& name, const std::vector<std::string>& reads_from = {},
-                bool wait_for_session = true) {
+                bool wait_for_session = true, bool skips_unshared = false) {
     servers.push_back(std::make_unique<Server>());
     Server& server = *servers.back();
     server.name = name;
     server.pools = std::make_unique<PoolManager>(std::make_shared<TestMemory>(arenas));
     L1MasterClient::Config config;
     config.peer_addresses = reads_from;
+    config.skips_unshared = skips_unshared;
     server.pools->ConfigurePeers({std::make_shared<NoPeer>()});
     BackingStoreOptions store_options;
     store_options.ahead = 1.0;
@@ -368,9 +369,18 @@ TEST_F(L1MasterRpcTest, AStoreIsNamedWhatAnotherServersPoolHolds) {
   // The node of p's store. d loads "a" from it before the node has reported
   // the block, "b" after, and works with both; nobody holds "c".
   StoreNode node = BringStoreNode("p");
+  const auto on_ssd = [&] {
+    std::set<std::string> keys;
+    for (const auto& run :
+         p.pools->ReleaseToStore(10 * 20, PoolManager::kReleaseKeys, StoreMedium::kSsd)) {
+      keys.insert(run.keys.begin(), run.keys.end());
+    }
+    return keys;
+  };
   // (Asked with nothing to name, the master goes through all it has, and does
   // not again for 30 s: what follows it knows from what it is told.)
   EXPECT_TRUE(p.pools->ReleaseToStore(10 * 20).empty());
+  EXPECT_TRUE(on_ssd().empty());
   std::vector<uint32_t> held;
   const auto load = [&](const std::string& key) {
     store->Seed(key);
@@ -397,16 +407,51 @@ TEST_F(L1MasterRpcTest, AStoreIsNamedWhatAnotherServersPoolHolds) {
     return named.size() >= 2;
   }));
   EXPECT_EQ(named, (std::multiset<std::string>{"a", "b"}));
+  // The node's SSD has to make room as well: it is named what it has.
+  std::set<std::string> ssd_named;
+  ASSERT_TRUE(Eventually([&] {
+    ssd_named.merge(on_ssd());
+    return !ssd_named.empty();
+  }));
+  EXPECT_EQ(ssd_named, std::set<std::string>{"on-ssd"});
   // d has heard by then, whatever the node's heartbeat takes: neither counts
   // as stored any more. It offers both again once they have cooled and the
   // node has reported the drops, before its copies go.
-  EXPECT_EQ(Stats(d).unstored_slots, 2u);
+  EXPECT_EQ(Stats(d).unstored_slots, 3u);
   Release(d, held);
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   EXPECT_EQ(store->Offers("a") + store->Offers("b"), 0);
   Heartbeat(node, ::umbp::KvEvent::REMOVE, {StoreKey(p, "a"), StoreKey(p, "b")});
   ASSERT_TRUE(Eventually([&] { return store->Offers("a") == 1 && store->Offers("b") == 1; }));
   EXPECT_TRUE(p.pools->ReleaseToStore(10 * 20).empty());
+}
+
+TEST_F(L1MasterRpcTest, ADecodeServerWritesWhatItWasGivenAndNotWhatItGenerated) {
+  StartMaster();
+  Server& p = Bring("p", {"d"});
+  Server& d = Bring("d", {"p"}, /*wait_for_session=*/true, /*skips_unshared=*/true);
+  // The prompt is p's work, and d has it from there; the answer is d's own.
+  const auto prompt = Publish(p, {"prompt"});
+  ASSERT_TRUE(Synced(p));
+  const auto both = Publish(d, {"prompt", "answer"});
+  ASSERT_TRUE(Synced(d));
+  Release(p, prompt);
+  ASSERT_TRUE(Eventually([&] { return Stats(p).left_to_peer_slots == 1; }));
+  EvictAll(p);  // d holds it, and will write it
+  EXPECT_FALSE(store->Has("prompt"));
+  ASSERT_TRUE(Synced(p));
+  // d's request is over: both copies cool, and go.
+  Release(d, both);
+  ASSERT_TRUE(Eventually([&] { return store->Has("prompt") && Stats(d).left_to_peer_slots == 1; }));
+  EvictAll(d);
+  EXPECT_FALSE(store->Has("answer"));
+  EXPECT_EQ(store->Offers("answer"), 0);
+  EXPECT_EQ(store->Offers("prompt"), 1);
+  EXPECT_EQ(Stats(d).lost_slots, 0u);
+  EXPECT_EQ(Stats(p).lost_slots, 0u);
+  // p, which has not been told to do without its own, writes it.
+  Cache(p, {"own"});
+  ASSERT_TRUE(Eventually([&] { return store->Has("own"); }));
 }
 
 TEST_F(L1MasterRpcTest, AKeyTakenBackAtAStoreDropHereIsAskedAboutAgainOnceTheHeartbeatHasToldOfIt) {

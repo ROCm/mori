@@ -400,6 +400,10 @@ message L1SyncRequest {
   // Everything the server held when the session started has been said.
   bool complete          = 7;
   repeated L1KeyRun runs = 8;
+  // The last copy of a block that no other server has ever held need not be
+  // written: an ASK about one is granted.  For a decode server, whose own
+  // blocks are what it generated.
+  bool skips_unshared    = 10;
 }
 
 message L1SyncResponse {
@@ -414,6 +418,8 @@ message L1SyncResponse {
   // The master has more for this server than one reply carries: worth calling
   // again at once.
   bool more              = 4;
+  // Of `granted`, how many because no other server has ever held the block.
+  uint32 unshared        = 5;
 }
 
 // What a node's store can give up first when it has to evict: blocks a pool of
@@ -425,6 +431,9 @@ message L1DuplicatesRequest {
   // a block is named no sooner after it was stored, or taken into a pool.
   // 0: the master's own idea of it.
   uint32 min_age_ms = 3;
+  // It is the node's SSD that has to make room: blocks it has there.  Not
+  // set: its memory.
+  bool ssd          = 4;
 }
 message L1DuplicatesResponse {
   message Keys {

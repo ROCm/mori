@@ -403,6 +403,17 @@ TEST_F(SsdBackendTest, TouchCountsTheKeysTheTierHolds) {
   EXPECT_FALSE(backend->Contains("missing"));
 }
 
+TEST_F(SsdBackendTest, TheColdestKeySaysHowLongItHasBeenIdle) {
+  SsdBackend* backend = Start();
+  EXPECT_FALSE(backend->ColdestIdle().has_value());
+  ASSERT_TRUE(Put(backend, "key-a", Payload(4096, 1)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  ASSERT_TRUE(Put(backend, "key-b", Payload(4096, 2)));
+  EXPECT_GE(backend->ColdestIdle(), std::chrono::milliseconds(100));
+  EXPECT_EQ(backend->Touch({"key-a", "key-b"}), 2u);
+  EXPECT_LT(backend->ColdestIdle(), std::chrono::milliseconds(100));
+}
+
 TEST_F(SsdBackendTest, GetOfAnUnknownKeyMisses) {
   SsdBackend* backend = Start();
   auto resolved = backend->BatchResolve({"never-written"}, false);

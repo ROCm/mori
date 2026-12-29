@@ -1282,6 +1282,7 @@ void PoolManager::LogStoreLocked(const Pool* pool) const {
             " left_to_peer=" + std::to_string(pool->left_to_peer_slots) +
             " left_to_peer_evictions=" + std::to_string(pool->left_to_peer_evictions) +
             " taken_back=" + std::to_string(pool->taken_back_slots);
+    if (master_unshared_ != 0) peer += " unshared=" + std::to_string(master_unshared_);
   }
   MORI_UMBP_INFO(
       "[L1Pool] backing store pool={} published={} offered={} written_at_eviction={} "
@@ -1433,7 +1434,6 @@ void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std:
   for (const std::string& key : keys) NoteStoreDropLocked(space, &key);
   Group* group = GroupOfSpaceLocked(space);
   if (group == nullptr) return;
-  if (!keys.empty()) NoteStorePressureLocked();
   const bool peer_last_copy = store_options_.peer_last_copy;
   const auto at = peer_last_copy ? now_() : Clock::time_point{};
   for (const std::string& key : keys) {
@@ -1501,7 +1501,12 @@ void PoolManager::StoreDroppedAt(bool here, const std::string& space,
     const uint64_t before = group->store_dropped_keys;
     for (size_t i = 0; i < keys.size(); ++i) {
       const bool dropped = i >= gone.size() || gone[i];
-      if (dropped) ++group->store_dropped_keys;
+      if (dropped) {
+        ++group->store_dropped_keys;
+        // Room is short. Not so when only a copy went: the one a read brought
+        // up from the store's SSD, say.
+        NoteStorePressureLocked();
+      }
       const auto entry = group->content.find(keys[i]);
       if (entry == group->content.end()) continue;
       Holders& holders = entry->second;
@@ -1687,15 +1692,16 @@ size_t PoolManager::ReleaseSliceLocked(Pool* pool, size_t want,
 // `release_call_slices_` slices, a store that wants more asks again; only a
 // call that has found nothing yet goes on, up to eight times as far, since a
 // store answered with nothing evicts in its own order meanwhile.
-std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, size_t max_keys) {
+std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, size_t max_keys,
+                                                                StoreMedium medium) {
   std::vector<StoreKeys> out;
   std::unique_lock<std::mutex> lock(mutex_);
   if (!store_on_ || !store_options_.release_held || bytes == 0 || max_keys == 0) return out;
   NoteStorePressureLocked();
   uint64_t wanted_bytes = bytes;
   size_t wanted_keys = max_keys;
-  AskDuplicatesLocked(lock, &wanted_bytes, &wanted_keys, &out);
-  if (!store_on_) return out;
+  const bool answered = AskDuplicatesLocked(lock, medium, &wanted_bytes, &wanted_keys, &out);
+  if (!store_on_ || (answered && medium == StoreMedium::kSsd)) return out;
   struct Source {
     std::string id;
     uint64_t serial = 0;
@@ -2371,9 +2377,10 @@ void PoolManager::UsedAgainLocked(Pool* pool, uint32_t slot) {
   MasterNoteLocked(MasterEvents::Kind::kHold, pool, s.content->first);
 }
 
-void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64_t* wanted_bytes,
-                                      size_t* wanted_keys, std::vector<StoreKeys>* out) {
-  if (master_state_ != MasterState::kReady) return;
+bool PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, StoreMedium medium,
+                                      uint64_t* wanted_bytes, size_t* wanted_keys,
+                                      std::vector<StoreKeys>* out) {
+  if (master_state_ != MasterState::kReady) return false;
   // What a key of each key space weighs, as the pools here cut their slots.
   std::unordered_map<std::string, uint64_t> weights;
   uint64_t heaviest = 0;
@@ -2385,7 +2392,7 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
     weights[StoreCallLocked(&pool).space] = slot_bytes;
     heaviest = std::max(heaviest, slot_bytes);
   }
-  if (heaviest == 0) return;
+  if (heaviest == 0) return false;
   // No more than the store will drop: whoever holds a block that is named is
   // told that it goes. Where slots differ in size what is still wanting is
   // the store's to ask for again.
@@ -2393,9 +2400,9 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
   const auto master = master_;
   lock.unlock();
   std::vector<MasterReply::Keys> named;
-  const bool answered = master->Duplicates(static_cast<size_t>(need), &named);
+  const bool answered = master->Duplicates(static_cast<size_t>(need), medium, &named);
   lock.lock();
-  if (!answered) return;
+  if (!answered) return false;
   const uint64_t before = master_duplicates_;
   for (MasterReply::Keys& run : named) {
     if (run.keys.empty()) continue;
@@ -2414,6 +2421,7 @@ void PoolManager::AskDuplicatesLocked(std::unique_lock<std::mutex>& lock, uint64
         "server holding each",
         master_duplicates_);
   }
+  return true;
 }
 
 void PoolManager::DroppedHereLocked(Holders* holders) {
@@ -2657,6 +2665,7 @@ void PoolManager::ApplyMasterReply(const MasterEvents& sent, const MasterReply& 
     if (sent.session == master_session_ && master_state_ >= MasterState::kSyncing) {
       master_heard_at_ = now_();
       master_answered_ = sent.taken;
+      master_unshared_ += reply.unshared;
       // The holders of `key` of `space` as the pools name it now, or null.
       const auto holders_of = [&](Group* group, const std::string& key) -> Holders* {
         if (group == nullptr) return nullptr;

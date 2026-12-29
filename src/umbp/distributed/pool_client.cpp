@@ -5903,16 +5903,17 @@ bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
     PeerPool::EvictionCandidateSource source;
     if (hooks.candidates) {
       source = [candidates = std::move(hooks.candidates)](
-                   TierType, const std::string&,
+                   TierType tier, const std::string&,
                    uint64_t bytes) -> std::optional<std::vector<EvictionOffer>> {
-        auto offers = candidates(bytes);
+        auto offers = candidates(tier, bytes);
         // None: the pool goes by its own order at once, not after the wait
         // an empty answer would cost it.
         if (offers.empty()) return std::nullopt;
         return offers;
       };
     }
-    default_pool_->SetEvictionCandidateSource(std::move(source), /*in_process=*/true);
+    default_pool_->SetEvictionCandidateSource(std::move(source), /*in_process=*/true,
+                                              /*held=*/true);
   } else if (hooks.candidates) {
     MORI_UMBP_INFO(
         "[PoolClient] local eviction candidates ignored: this node's victims are ranked by the "

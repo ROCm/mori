@@ -318,14 +318,17 @@ struct KeyClasses {
 /// Every hook is called from the store's eviction threads with none of the
 /// store's locks held, and may be called from several threads at once.
 struct LocalEvictionHooks {
-  /// Keys the store should evict first when it has to free `bytes`: objects
-  /// the caller still holds in its own cache, so nothing is lost with them.
+  /// Keys the store should drop first when it has to free `bytes` of `tier`:
+  /// objects the caller still holds in its own cache, so nothing is lost with
+  /// them.  They are dropped, not moved to a lower tier, and not asked for while
+  /// that has room and the moves keep up.  One that is on another medium is
+  /// passed over.
   /// The hottest first; fewer than asked for, or none, is fine -- the store's
   /// own order covers the rest.  Empty function: the store's own order only.
   /// Asked on the store's eviction thread, each time the last answer runs out:
   /// it must answer in bounded time, a fraction of a second at most (the L1
   /// pools may ask the master what other servers hold).
-  std::function<std::vector<EvictionOffer>(uint64_t bytes)> candidates;
+  std::function<std::vector<EvictionOffer>(TierType tier, uint64_t bytes)> candidates;
   /// The store is about to drop `keys` from this node (they may still be
   /// readable until `dropped` comes).
   std::function<void(const std::vector<std::string>& keys)> will_drop;

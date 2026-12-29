@@ -1325,6 +1325,20 @@ std::vector<std::string> OfferedOrder(PageBackend& backend) {
 
 }  // namespace
 
+TEST(PageBackendTouch, TheColdestKeySaysHowLongItHasBeenIdle) {
+  auto backend = MakeOrderedBackend();
+  EXPECT_FALSE(backend->ColdestIdle().has_value());
+  PutKey(*backend, "a");
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  PutKey(*backend, "b");
+  EXPECT_GE(backend->ColdestIdle(), std::chrono::milliseconds(60));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(backend->Touch({"a"}), 1u);
+  // Now "b" is, put 20 ms ago.
+  EXPECT_GE(backend->ColdestIdle(), std::chrono::milliseconds(20));
+  EXPECT_LT(backend->ColdestIdle(), std::chrono::milliseconds(60));
+}
+
 TEST(PageBackendTouch, MovesRecencyWithoutALease) {
   auto backend = MakeOrderedBackend();
   PutKey(*backend, "a");

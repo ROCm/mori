@@ -4825,6 +4825,165 @@ TEST(PeerPoolLocalEviction, AScanForWhatToMoveDownPassesOverWhatIsDownAlready) {
   EXPECT_FALSE(t.hot->Contains("k0"));
 }
 
+// A tier that moves its keys down drops those a cache above still holds, once the next tier is
+// full: moved, they would take the room of keys nobody else has.
+TEST(PeerPoolLocalEviction, WithTheNextTierFullAKeyHeldAboveIsDroppedAndTheRestIsMovedDown) {
+  std::mutex mutex;
+  std::vector<std::string> will_drop, gone;
+  std::vector<std::string> held = {"k8", "k7", "k6"};  // most recently used first
+  Tiers<> t({10, 40});
+  for (int i = 0; i < 38; ++i) CommitKey(t.pool.get(), "old" + std::to_string(i), "cold", "cold");
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.cold_id, 1.0, 0.95));  // full: it holds 38
+  PeerPool::DropObserver observer;
+  observer.will_drop = [&](const std::vector<std::string>& keys) {
+    std::lock_guard<std::mutex> lock(mutex);
+    will_drop.insert(will_drop.end(), keys.begin(), keys.end());
+  };
+  observer.dropped = [&](const std::vector<std::string>& keys, const std::vector<bool>& is_gone) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (is_gone[i]) gone.push_back(keys[i]);
+    }
+  };
+  t.pool->SetDropObserver(std::move(observer));
+  t.pool->SetEvictionCandidateSource(
+      [&](TierType tier, const std::string&,
+          uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        EXPECT_EQ(tier, TierType::DRAM);
+        std::vector<EvictionOffer> offers;
+        for (const std::string& key : held) offers.push_back({key, kHostPage});
+        held.clear();
+        if (offers.empty()) return std::nullopt;
+        return offers;
+      },
+      /*in_process=*/true, /*held=*/true);
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.hot_id, 0.9, 0.5));
+  for (int i = 0; i < 9; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  ASSERT_TRUE(WaitUntil([&] { return t.hot->OwnedKeyCount() <= 5 && t.Idle(); }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // Four had to go: the three that are held above, and the medium's coldest, which moved.
+  EXPECT_EQ(t.hot->OwnedKeyCount(), 5u);
+  EXPECT_EQ(t.cold->OwnedKeyCount(), 39u);
+  EXPECT_TRUE(t.cold->Contains("k0"));
+  for (const char* key : {"k8", "k7", "k6"}) {
+    EXPECT_FALSE(t.hot->Contains(key)) << key;
+    EXPECT_FALSE(t.cold->Contains(key)) << key;
+  }
+  // Whoever holds them has heard: they are its to write again.
+  std::lock_guard<std::mutex> lock(mutex);
+  EXPECT_EQ(will_drop, (std::vector<std::string>{"k8", "k7", "k6"}));
+  EXPECT_EQ(gone, will_drop);
+}
+
+// While the next tier has room a move costs less than the second write of a key that is dropped.
+TEST(PeerPoolLocalEviction, WithRoomInTheNextTierNothingIsDroppedForBeingHeldAbove) {
+  std::atomic<int> asked{0};
+  Tiers<> t({10, 40});
+  for (int i = 0; i < 20; ++i) CommitKey(t.pool.get(), "old" + std::to_string(i), "cold", "cold");
+  t.pool->SetEvictionCandidateSource(
+      [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        ++asked;
+        return std::vector<EvictionOffer>{{"k8", kHostPage}};
+      },
+      /*in_process=*/true, /*held=*/true);
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.hot_id, 0.9, 0.5));
+  for (int i = 0; i < 9; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  ASSERT_TRUE(WaitUntil([&] { return t.hot->OwnedKeyCount() <= 5 && t.Idle(); }));
+  EXPECT_EQ(asked.load(), 0);
+  EXPECT_EQ(t.cold->OwnedKeyCount(), 24u);
+  EXPECT_TRUE(t.hot->Contains("k8"));
+}
+
+// Unless the moves fall behind: a tier that is all but full gets room at once from a drop.
+TEST(PeerPoolLocalEviction, ATierThatIsAllButFullDropsWhatIsHeldAboveThoughTheNextHasRoom) {
+  std::vector<std::string> held = {"k9", "k8"};
+  Tiers<> t({10, 40});
+  for (int i = 0; i < 10; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  t.pool->SetEvictionCandidateSource(
+      [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        std::vector<EvictionOffer> offers;
+        for (const std::string& key : held) offers.push_back({key, kHostPage});
+        held.clear();
+        if (offers.empty()) return std::nullopt;
+        return offers;
+      },
+      /*in_process=*/true, /*held=*/true);
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.hot_id, 0.9, 0.5));
+  ASSERT_TRUE(WaitUntil([&] { return t.hot->OwnedKeyCount() <= 5 && t.Idle(); }));
+  EXPECT_EQ(t.cold->OwnedKeyCount(), 3u);  // five had to go: two are held above
+  for (const char* key : {"k9", "k8"}) {
+    EXPECT_FALSE(t.hot->Contains(key)) << key;
+    EXPECT_FALSE(t.cold->Contains(key)) << key;
+  }
+}
+
+// A block that nobody has used for long is hardly asked for again: it goes, and what is held above
+// is not written a second time for it.
+TEST(PeerPoolLocalEviction, WhatIsHeldAboveIsNotDroppedInPlaceOfWhatIsNoLongerUsed) {
+  for (const bool lately : {true, false}) {
+    for (const uint64_t below : {0, 40}) {
+      std::atomic<int> asked{0};
+      Tiers<> t({10, below});
+      t.pool->SetNamedWhileUsedWithinForTest(lately ? std::chrono::minutes(5)
+                                                    : std::chrono::milliseconds(50));
+      for (uint64_t i = 0; i + 2 < below; ++i) {
+        CommitKey(t.pool.get(), "old" + std::to_string(i), "cold", "cold");
+      }
+      if (below != 0) ASSERT_TRUE(t.pool->EnableLocalEviction(t.cold_id, 1.0, 0.95));
+      ASSERT_TRUE(t.pool->EnableLocalEviction(t.hot_id, 0.9, 0.5));
+      CommitKey(t.pool.get(), "k0");
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      t.pool->SetEvictionCandidateSource(
+          [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+            ++asked;
+            return std::vector<EvictionOffer>{{"k8", kHostPage}};
+          },
+          /*in_process=*/true, /*held=*/true);
+      for (int i = 1; i < 9; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+      ASSERT_TRUE(WaitUntil([&] { return t.hot->OwnedKeyCount() <= 5 && t.Idle(); }));
+      EXPECT_EQ(asked.load() > 0, lately) << below;
+      EXPECT_EQ(t.hot->Contains("k8"), !lately) << below;
+      EXPECT_FALSE(t.hot->Contains("k0")) << below;
+    }
+  }
+}
+
+// Local eviction alone makes room then: an offload at the watermark would not ask what is held
+// above.
+TEST(PeerPoolLocalEviction, WithACacheAboveNothingIsMovedDownAtTheOffloadsWatermark) {
+  Tiers<> t({10, 40, kNoExpiry, PoolOffloadTrigger::kWatermark});  // one key is over that
+  t.pool->SetEvictionCandidateSource(
+      [](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        return std::nullopt;
+      },
+      /*in_process=*/true, /*held=*/true);
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.hot_id, 0.9, 0.5));
+  for (int i = 0; i < 8; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(t.hot->OwnedKeyCount(), 8u);
+  CommitKey(t.pool.get(), "k8");
+  ASSERT_TRUE(WaitUntil([&] { return t.hot->OwnedKeyCount() == 5 && t.Idle(); }));
+  EXPECT_EQ(t.cold->OwnedKeyCount(), 4u);
+}
+
+// The tiers take turns, so one pass does not wait for names without end.
+TEST(PeerPoolLocalEviction, ACacheAboveThatAnswersSlowlyIsAskedForAWhileOnly) {
+  std::atomic<int> asked{0};
+  Tiers<> t({200, 800});
+  for (int i = 0; i < 200; ++i) CommitKey(t.pool.get(), "k" + std::to_string(i));
+  t.pool->SetEvictionCandidateSource(
+      [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        return std::vector<EvictionOffer>{{"k" + std::to_string(199 - asked++), kHostPage}};
+      },
+      /*in_process=*/true, /*held=*/true);
+  ASSERT_TRUE(t.pool->EnableLocalEviction(t.hot_id, 0.9, 0.5));  // a hundred have to go
+  ASSERT_TRUE(WaitUntil([&] { return t.hot->OwnedKeyCount() <= 100 && t.Idle(); }));
+  EXPECT_GT(asked.load(), 0);
+  EXPECT_LT(asked.load(), 30);
+  EXPECT_GT(t.cold->OwnedKeyCount(), 70u);
+}
+
 // The ranking includes the 100 keys already in flight. Only 100 more need to go.
 TEST(PeerPoolReview1217, QueuedBytesNamedAgainByARankingAreNotCountedTwice) {
   Tiers<GatedEngine> t({1000, 4000, kShortLease});  // copies are held: what is sent stays

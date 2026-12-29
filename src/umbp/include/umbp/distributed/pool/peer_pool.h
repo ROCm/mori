@@ -136,6 +136,8 @@ struct PoolEvictRequest {
   uint32_t backend_id = BackendRegistry::kMaxBackends;  // overrides tier when set
   // Capacity charge for queued demotions of unclassified keys.
   uint64_t bytes = 0;
+  // Dropped also where the tier would move it to the next one.
+  bool drop = false;
 };
 
 // The implicit peer-local default Pool. It owns logical key placement and
@@ -326,7 +328,16 @@ class PeerPool {
   // its answer used at once, each time one runs out, so the medium's own order
   // only covers what the source has nothing for; an empty answer is not asked
   // for again for kRankedCandidatesMinInterval.
-  void SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process = false);
+  // `held`: whoever answers has what it names in a cache of its own, and writes
+  // it here again when it lets go of it. That is dropped, not moved to the next
+  // tier, where it would take the place of keys only this pool has. It is asked
+  // for only while that is worth the second write (`NamesPay`): when a key
+  // would go for good that was used lately (fifteen minutes;
+  // UMBP_L1_STORE_EVICT_HELD_WITHIN_MS), or a tier's moves to the next fall
+  // behind.
+  void SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process = false,
+                                  bool held = false);
+  void SetNamedWhileUsedWithinForTest(std::chrono::milliseconds within);
 
   // Told what this pool drops of its own accord, with no pool lock held: the
   // drops of Evict() (before each batch, then what became of it), a demotion
@@ -454,6 +465,15 @@ class PeerPool {
   void StopLocalEviction();
   size_t LocalEvictionPass();  // lowest tier first; returns keys evicted
   size_t ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermarks& watermarks);
+  // Whether to drop what the caches above hold rather than the medium's own
+  // coldest. The one costs a second write later. It pays where the other would
+  // cost a key that was in use lately: the medium's coldest in the lowest tier,
+  // and in a tier over one that is full, the coldest of that. In a tier that is
+  // `all_but_full` although the next has room, it frees at once.
+  bool NamesPay(uint32_t backend_id, bool all_but_full) const;
+  // Whether local eviction alone makes room in the tier: a cache above names
+  // what it holds, which an offload at the watermark would not ask for.
+  bool LeftToLocalEviction(LogicalTierGraph::TierIndex tier) const;
   std::optional<std::vector<EvictionOffer>> RankedCandidates(uint32_t backend_id, TierType tier,
                                                              uint64_t bytes,
                                                              std::chrono::milliseconds wait);
@@ -617,8 +637,12 @@ class PeerPool {
   std::atomic<uint64_t> local_evict_no_candidate_{0};
   std::atomic<uint64_t> local_evict_stalled_{0};
   std::atomic<uint64_t> local_evict_master_keys_{0};
-  EvictionCandidateSource candidate_source_;           // guarded by local_evict_mutex_
-  bool candidate_source_in_process_ = false;           // guarded by local_evict_mutex_
+  EvictionCandidateSource candidate_source_;  // guarded by local_evict_mutex_
+  bool candidate_source_in_process_ = false;  // guarded by local_evict_mutex_
+  bool candidate_source_held_ = false;        // guarded by local_evict_mutex_
+  // `NamesPay`: what has not been used for longer is hardly asked for again,
+  // and the second write is certain. Guarded by local_evict_mutex_.
+  std::chrono::milliseconds named_while_used_within_;
   std::shared_ptr<const DropObserver> drop_observer_;  // guarded by local_evict_mutex_
   std::shared_ptr<const DropObserver> DropObserverNow() const;
   // At most one source query in flight per backend; pass thread only.  Last

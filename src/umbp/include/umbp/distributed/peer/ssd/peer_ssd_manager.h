@@ -131,6 +131,8 @@ class PeerSsdManager {
   // order is this class's LRU and an offer carries what the tier charges for the
   // key (ChargedBytes of its size).
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count);
+  // How long ago the least recently used key was written, read or touched.
+  std::optional<std::chrono::milliseconds> ColdestIdle() const;
 
   // True when only the tier's own order frees space (the segment-log SSD tier
   // returns disk a whole segment at a time), so no other ranking should be
@@ -239,6 +241,7 @@ class PeerSsdManager {
   struct OwnedEntry {
     uint64_t size = 0;
     std::list<std::string>::iterator lru_it;  // position of this key in lru_
+    std::chrono::steady_clock::time_point used = std::chrono::steady_clock::now();
   };
 
   // Splice |key| to the MRU (front) of the recency list.  Caller holds mutex_
