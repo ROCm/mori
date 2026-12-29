@@ -23,12 +23,12 @@
 
 #include <dlfcn.h>
 
-#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -39,25 +39,39 @@
 
 namespace mori {
 
+// The GPU behind a HIP ordinal, by a name that the processes of a node share: its number or UUID in
+// the visible-devices variables.
+inline std::string SimGpuName(int ordinal) {
+  std::string name = std::to_string(ordinal);
+  const char* hip =
+      env::GetString("HIP_VISIBLE_DEVICES") ? "HIP_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
+  for (const char* var : {hip, "ROCR_VISIBLE_DEVICES"}) {
+    if (name.find_first_not_of("0123456789") != std::string::npos) break;
+    std::stringstream list(env::GetString(var).value_or(""));
+    std::string token;
+    // As in HIP, the list ends at a negative entry.
+    for (int i = std::stoi(name); std::getline(list, token, ',') && token[0] != '-'; --i) {
+      if (i > 0) continue;
+      name = token;
+      break;
+    }
+  }
+  return name;
+}
+
 // The link model of MORI_SIM_LINK_LIB (sim_link_model.h).
 class SimLinks {
  public:
-  // Null without the variable; throws when the library does not load.
-  static std::unique_ptr<SimLinks> Load() {
+  // The one of this process: null without the variable; throws when the library does not load.
+  static std::shared_ptr<SimLinks> Get() {
     const auto path = env::GetString("MORI_SIM_LINK_LIB");
     if (!path) return nullptr;
-    // Never closed: the library may have threads of its own.
-    void* lib = dlopen(path->c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (lib == nullptr) throw std::runtime_error("MORI_SIM_LINK_LIB: " + std::string(dlerror()));
-    using Entry = decltype(&mori_sim_link_model);
-    const auto entry = reinterpret_cast<Entry>(dlsym(lib, "mori_sim_link_model"));
-    const mori_sim_link_model_t* model = entry ? entry() : nullptr;
-    if (model == nullptr || model->version != MORI_SIM_LINK_MODEL_VERSION ||
-        model->size < sizeof(mori_sim_link_model_t) || !model->place || !model->rate) {
-      throw std::runtime_error("MORI_SIM_LINK_LIB: " + *path + " has no link model of version " +
-                               std::to_string(MORI_SIM_LINK_MODEL_VERSION));
-    }
-    return std::unique_ptr<SimLinks>(new SimLinks(*path, *model));
+    static std::mutex mu;
+    static std::map<std::string, std::shared_ptr<SimLinks>> loaded;
+    std::lock_guard<std::mutex> lock(mu);
+    auto& links = loaded[*path];
+    if (!links) links = Load(*path);
+    return links;
   }
 
   const std::string& Path() const { return path_; }
@@ -65,26 +79,37 @@ class SimLinks {
     return model_.place(memory, index, addr);
   }
 
-  // Bytes per ns from src to dst; infinite when no link limits the transfer, nullopt when the
-  // model has no path or a place is unknown.
+  // Bytes per ns from src to dst, infinite when no link limits the transfer; nullopt when the model
+  // has no path.
   std::optional<double> Rate(uint64_t src, uint64_t dst, int transport) {
-    if (src == 0 || dst == 0) return std::nullopt;
     std::lock_guard<std::mutex> lock(mu_);
     auto [it, fresh] = rates_.try_emplace({src, dst, transport}, 0.0);
     if (fresh) it->second = model_.rate(src, dst, transport) / 1e9;
     if (!(it->second > 0)) return std::nullopt;
     return it->second;
   }
-  // True once: for the caller's warning that Rate gave nothing.
-  bool FirstMiss() { return !missed_.exchange(true); }
 
  private:
+  static std::shared_ptr<SimLinks> Load(const std::string& path) {
+    // Never closed: the library may have threads of its own.
+    void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (lib == nullptr) throw std::runtime_error("MORI_SIM_LINK_LIB: " + std::string(dlerror()));
+    using Entry = decltype(&mori_sim_link_model);
+    const auto entry = reinterpret_cast<Entry>(dlsym(lib, "mori_sim_link_model"));
+    const mori_sim_link_model_t* model = entry ? entry() : nullptr;
+    if (model == nullptr || model->version != MORI_SIM_LINK_MODEL_VERSION ||
+        model->size < sizeof(mori_sim_link_model_t) || !model->place || !model->rate) {
+      throw std::runtime_error("MORI_SIM_LINK_LIB: " + path + " has no link model of version " +
+                               std::to_string(MORI_SIM_LINK_MODEL_VERSION));
+    }
+    return std::shared_ptr<SimLinks>(new SimLinks(path, *model));
+  }
+
   SimLinks(std::string path, const mori_sim_link_model_t& model)
       : path_(std::move(path)), model_(model) {}
 
   std::string path_;
   mori_sim_link_model_t model_;
-  std::atomic<bool> missed_{false};
   std::mutex mu_;
   std::map<std::tuple<uint64_t, uint64_t, int>, double> rates_;
 };

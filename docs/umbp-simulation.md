@@ -115,8 +115,10 @@ finish = max(submitted + private_ns, channel_available)
 
 Shared paths sum service costs; zero bytes add no delay and missing paths abort normally.
 The copies between host and each GPU count as one path `p` per GPU: give the bandwidth that one
-GPU gets, whatever the number of GPUs behind a server. GPUs are told apart by the device ordinal
-that a caller registers.
+GPU gets, whatever the number of GPUs behind a server. GPUs are told apart by their number on the
+node: a rank maps the ordinal it registers through its `HIP_VISIBLE_DEVICES` (or
+`CUDA_VISIBLE_DEVICES`) and `ROCR_VISIBLE_DEVICES`. Ranks in containers that each see only their own
+GPU, as number 0 and without these variables, share one queue.
 For independent SSD reads, `service_ns` includes only the byte cost so request
 latency can overlap, unless `serialize_latency` is true. Writes and mixed read/write
 submits retain the full service cost.
@@ -137,9 +139,9 @@ The basic model reserves that combined cost on the SSD channel; it does not mode
 preparation or cleanup overlap between callers separately.
 
 With `MORI_SIM_LINK_LIB` set, the bandwidth of a copy between host and GPU is at most what that
-[link model](MORI-IO-GUIDE.md#link-model) gives for the PCIe path of the GPU. A standalone server
-needs the variable in its own environment. The library places GPUs by the ordinal alone there: it
-runs in the server's process, not in that of the caller.
+[link model](MORI-IO-GUIDE.md#link-model) gives for the PCIe path of the GPU. With a standalone
+server, both sides need the variable: each rank places the GPU memory that it registers, and the
+server places its host memory and asks for the rate.
 
 ## Cross-peer sharing
 

@@ -175,6 +175,34 @@ double AtThreads(const std::vector<double>& curve, size_t threads) {
 }
 }  // namespace
 
+namespace {
+struct ClientGpus {
+  std::mutex mutex;
+  std::unordered_map<std::string, int> numbers;
+  std::vector<uint64_t> places;
+};
+ClientGpus& AllClientGpus() {
+  static ClientGpus gpus;
+  return gpus;
+}
+}  // namespace
+
+int SimClientGpus::Add(const std::string& name, uint64_t place) {
+  auto& gpus = AllClientGpus();
+  std::lock_guard<std::mutex> lock(gpus.mutex);
+  const int index = gpus.numbers.try_emplace(name, gpus.places.size()).first->second;
+  if (static_cast<size_t>(index) == gpus.places.size()) gpus.places.push_back(0);
+  if (place != 0) gpus.places[index] = place;
+  return kFirst + index;
+}
+
+uint64_t SimClientGpus::PlaceOf(int gpu) {
+  auto& gpus = AllClientGpus();
+  std::lock_guard<std::mutex> lock(gpus.mutex);
+  const size_t index = static_cast<size_t>(gpu - kFirst);
+  return gpu >= kFirst && index < gpus.places.size() ? gpus.places[index] : 0;
+}
+
 HostBufferHandle AllocateSimMemory(size_t size) {
   HostBufferHandle handle;
   if (size == 0) return handle;
@@ -311,7 +339,7 @@ SimTransferEngine::SimTransferEngine(const std::string& profile_path, std::strin
   for (auto& path : paths_) {
     if (path) path->per_gpu = per_gpu[path->channel];
   }
-  links_ = SimLinks::Load();
+  links_ = SimLinks::Get();
   if (bounce_bytes > 0 && (paths_[4] || paths_[5])) {
     std::vector<PageMemorySource::Buffer> buffers;
     if (!bounce_memory_.Allocate({bounce_bytes}, &buffers)) throw std::bad_alloc();
@@ -531,14 +559,17 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
 double SimTransferEngine::LinkBandwidth(size_t path, int gpu, double bandwidth) {
   if (!links_ || !IsHostGpu(path)) return bandwidth;
   const uint64_t host = links_->Place(MORI_SIM_HOST, -1, nullptr);
-  const uint64_t device = links_->Place(MORI_SIM_GPU, gpu, nullptr);
+  const uint64_t device = gpu >= SimClientGpus::kFirst ? SimClientGpus::PlaceOf(gpu)
+                                                       : links_->Place(MORI_SIM_GPU, gpu, nullptr);
   const bool load = path == 1 || path == 8;
-  const auto rate = links_->Rate(load ? host : device, load ? device : host, MORI_SIM_PCIE);
-  if (!rate && links_->FirstMiss()) {
-    MORI_UMBP_WARN(
-        "[UMBP sim] the link model has no path between host and GPU {}: the profile's "
-        "bandwidth",
-        gpu);
+  std::optional<double> rate;
+  if (host != 0 && device != 0) {
+    rate = links_->Rate(load ? host : device, load ? device : host, MORI_SIM_PCIE);
+  }
+  if (!rate && !warned_miss_.exchange(true)) {
+    MORI_UMBP_WARN("[UMBP sim] {}: the profile's bandwidth",
+                   device == 0 ? "a GPU has no place (a rank needs MORI_SIM_LINK_LIB too)"
+                               : "the link model has no path between host and GPU");
   }
   return rate ? std::min(bandwidth, *rate * 1e9) : bandwidth;
 }

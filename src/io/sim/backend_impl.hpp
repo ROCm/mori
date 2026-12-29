@@ -81,6 +81,15 @@ LinkProfile LoadLinkProfile(BackendType type);
 // per_segment_ns, per_op_us.
 std::map<std::string, double> ProfileValues(BackendType type);
 
+// Writes the link model's place of this process's memory into its descriptor, for the peers.
+void PlaceMemory(MemoryDesc& desc);
+
+// With post_on_host, the calling thread sleeps at the end of the scope until it would have posted
+// its work requests on hardware.
+struct PostTimeScope {
+  ~PostTimeScope();
+};
+
 }  // namespace sim
 
 class SimBackend;
@@ -185,9 +194,8 @@ class SimBackend : public Backend {
   // drop it, so the next transfer connects again. Only a peer nothing listens for is dead.
   void DropPeerConnectionLocked(Peer& peer, const std::string& detail);
   void ReportPeerUnreachable(const Peer& peer, const std::string& detail);
-  // Where the link model puts this memory; 0 when it does not say.
-  uint64_t PlaceOf(const MemoryDesc& desc) const;
   // GB/s of a transfer between these two: the profile's, but not above what the links give.
+  // Infinite when nothing limits it.
   double Bandwidth(const MemoryDesc& local, const MemoryDesc& remote, bool isRead);
   std::chrono::steady_clock::time_point ReserveLink(const MemoryDesc& local,
                                                     const MemoryDesc& remote, bool isRead,
@@ -218,21 +226,13 @@ class SimBackend : public Backend {
   std::mutex memsMu_;
   std::unordered_map<MemoryUniqueId, MemoryDesc> mems_;
 
-  std::unique_ptr<SimLinks> links_;  // null without MORI_SIM_LINK_LIB
+  std::shared_ptr<SimLinks> links_;  // null without MORI_SIM_LINK_LIB
+  std::atomic<unsigned> warnedMisses_{0};
 
-  // Each direction of a link is a FIFO pipe: transfers queue behind each other. The link: over
-  // RDMA the NIC of the local memory, over XGMI the one between the two GPUs, over TCP the host's.
-  struct Link {
-    bool isRead;
-    MemoryLocationType loc{MemoryLocationType::Unknown};
-    int device{-1};  // the NUMA node for host memory
-    EngineKey peer{};
-    int peerDevice{-1};
-    bool operator<(const Link& o) const {
-      return std::tie(isRead, loc, device, peer, peerDevice) <
-             std::tie(o.isRead, o.loc, o.device, o.peer, o.peerDevice);
-    }
-  };
+  // Transfers queue on a link in order. The link: over RDMA the NIC of the local memory, each
+  // direction on its own; over XGMI from one GPU to the other; over TCP the NIC of the host, each
+  // direction on its own.
+  using Link = std::tuple<bool, std::string, std::string>;
   Link LinkOf(const MemoryDesc& local, const MemoryDesc& remote, bool isRead) const;
   std::mutex linkMu_;
   std::map<Link, std::chrono::steady_clock::time_point> linkFreeAt_;

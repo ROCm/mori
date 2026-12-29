@@ -1907,7 +1907,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (!RegisterBackendMemory(
             buffer.ptr, buffer.mapped_size,
             gpu ? mori::io::MemoryLocationType::GPU : mori::io::MemoryLocationType::CPU,
-            request.device_id(),
+            gpu ? SimClientGpus::Add(request.sim_gpu().empty() ? std::to_string(request.device_id())
+                                                               : request.sim_gpu(),
+                                     request.sim_place())
+                : -1,
             gpu ? MemoryRegistration::kLocalCopyOnly : MemoryRegistration::kPinned)) {
       munmap(buffer.ptr, buffer.mapped_size);
       SetBool(response, false, "simulated backend registration failed");

@@ -375,11 +375,15 @@ real inference processes, for example sglang PD disaggregation, through their MO
 
 A transfer of `n` segments and `b` bytes holds its link for
 `b / bandwidth + n * per_segment + per_op` and completes `latency` after that. Transfers of one
-engine queue on a link in order, each direction on its own. The link is
+engine queue on a link in order. The link is
 
-- over RDMA the NIC of the local memory: one per GPU, and one per NUMA node for host memory;
-- over XGMI the one between the two GPUs;
-- over TCP the NIC of the host.
+- over RDMA the NIC of the local memory, writes and reads on their own: one per GPU, and one per
+  NUMA node for host memory;
+- over XGMI the one from the source GPU to the destination GPU, for writes and reads alike;
+- over TCP the NIC of the host, writes and reads on their own.
+
+GPUs are told apart by their number on the node: a simulated engine maps its ordinals through
+`HIP_VISIBLE_DEVICES` (or `CUDA_VISIBLE_DEVICES`) and `ROCR_VISIBLE_DEVICES`.
 
 On hardware the per-segment and per-op costs are mostly CPU time: the calling thread builds and
 posts the work requests inside `batch_write`, while the NIC moves the bytes of earlier requests.
@@ -462,7 +466,8 @@ functions:
 
 /* Two racks with 400 Gb/s inside and 100 Gb/s between them; RACK is set per process. */
 static uint64_t place(int memory, int index, const void* addr) {
-  return 1 + atoi(getenv("RACK"));
+  const char* rack = getenv("RACK");
+  return rack ? 1 + atoi(rack) : 0;
 }
 static double rate(uint64_t src, uint64_t dst, int transport) {
   return src == dst ? 50e9 : 12.5e9;
@@ -476,8 +481,8 @@ const mori_sim_link_model_t* mori_sim_link_model(void) {
 A transfer then runs at the lower of this rate and the bandwidth from the catalog or
 `MORI_IO_SIM_<BACKEND>_BW_GBPS`, or at this rate when neither gives one. The other costs stay those
 of the profile, and so does the backend: an RDMA transfer inside a node asks for the RDMA rate. Set
-the variable on both sides; without a place for one end, the profile's bandwidth is used and a
-warning is logged. The rate is that of a transfer alone: the queues above are the only contention.
+the variable on both sides; without a place for one end, or without a path between them, the
+profile's bandwidth is used and a warning names the reason. The rate is that of a transfer alone: the queues above are the only contention.
 UMBP reads the same variable for its copies between host and GPU, see
 [UMBP simulation](umbp-simulation.md).
 

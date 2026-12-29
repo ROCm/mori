@@ -980,34 +980,40 @@ TEST_F(SimTest, StandaloneRanksCopyOverTheirOwnGpuLinks) {
   Profile(R"({"cpu_gpu":{"channel":"load","latency_ns":0,"bandwidth_bytes_per_second":409600},
     "gpu_cpu":{"channel":"store","latency_ns":0,"bandwidth_bytes_per_second":409600}})");
   auto config = Config();
-  config.dram.capacity_bytes = 64 * kPage;
+  config.dram.capacity_bytes = 128 * kPage;
   auto rank = RankConfig();
   standalone::StandaloneServer server(config, rank.standalone_process->address);
   ASSERT_TRUE(server.Start());
-  const auto elapsed = [&](std::vector<int> devices) {
+  int run = 0;
+  // Each rank puts 10 pages, 100 ms on the link of its GPU: (HIP_VISIBLE_DEVICES, ordinal).
+  const auto put_ms = [&](std::vector<std::pair<const char*, int>> ranks) {
+    ++run;
     std::vector<std::unique_ptr<IUMBPClient>> clients;
     std::vector<uintptr_t> buffers;
-    for (size_t i = 0; i < devices.size(); ++i) {
+    for (size_t i = 0; i < ranks.size(); ++i) {
       rank.sim.trace_path = dir_ + "/rank" + std::to_string(i) + ".jsonl";
       clients.push_back(CreateUMBPClient(rank));
       buffers.push_back(Buffer(10 * kPage));
-      EXPECT_TRUE(clients.back()->RegisterMemory(buffers[i], 10 * kPage, MemLoc::GPU, devices[i]));
+      ScopedEnv visible("HIP_VISIBLE_DEVICES", ranks[i].first);
+      EXPECT_TRUE(
+          clients.back()->RegisterMemory(buffers[i], 10 * kPage, MemLoc::GPU, ranks[i].second));
     }
     const auto start = Clock::now();
     std::vector<std::future<bool>> pending;
-    for (size_t i = 0; i < devices.size(); ++i) {
+    for (size_t i = 0; i < ranks.size(); ++i) {
       pending.push_back(std::async(std::launch::async, [&, i] {
-        const auto key = "rank" + std::to_string(devices.back()) + "-" + std::to_string(i);
+        const auto key = std::to_string(run) + "-" + std::to_string(i);
         return clients[i]->Put(key, buffers[i], 10 * kPage);
       }));
     }
     for (auto& result : pending) EXPECT_TRUE(result.get());
-    return Clock::now() - start;
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
   };
-  const auto two_gpus = elapsed({0, 1});
-  EXPECT_GE(two_gpus, 100ms);
-  EXPECT_LT(two_gpus, 180ms);
-  EXPECT_GE(elapsed({0, 0}), 200ms);
+  EXPECT_NEAR(put_ms({{"", 0}, {"", 1}}), 130, 40);
+  EXPECT_NEAR(put_ms({{"", 0}, {"", 0}}), 230, 40);
+  // An ordinal is the rank's own: both see one GPU as 0, or one GPU under two ordinals.
+  EXPECT_NEAR(put_ms({{"2", 0}, {"3", 0}}), 130, 40);
+  EXPECT_NEAR(put_ms({{"2", 0}, {"", 2}}), 230, 40);
 }
 
 TEST_F(SimTest, LinkModelLimitsTheHostLinkOfEachGpu) {
@@ -1028,6 +1034,25 @@ TEST_F(SimTest, LinkModelLimitsTheHostLinkOfEachGpu) {
   EXPECT_NEAR(run(0, false), 60, 10);
   EXPECT_NEAR(run(3, true), 60, 10);  // The profile is the slower one.
   EXPECT_NEAR(run(9, true), 60, 10);  // The model does not know GPU 9.
+
+  // The ranks of a standalone server place their GPUs themselves.
+  auto rank = RankConfig();
+  auto config = Config();
+  config.dram.capacity_bytes = 256 * kPage;
+  standalone::StandaloneServer server(config, rank.standalone_process->address);
+  ASSERT_TRUE(server.Start());
+  for (const int gpu : {0, 1}) {
+    rank.sim.trace_path = dir_ + "/placed" + std::to_string(gpu) + ".jsonl";
+    auto client = CreateUMBPClient(rank);
+    const auto ptr = Buffer(bytes);
+    ASSERT_TRUE(client->RegisterMemory(ptr, bytes, MemLoc::GPU, gpu));
+    const auto key = "placed" + std::to_string(gpu);
+    ASSERT_TRUE(client->Put(key, ptr, bytes));
+    const auto start = Clock::now();
+    ASSERT_TRUE(client->Get(key, ptr, bytes));
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    EXPECT_NEAR(ms, gpu == 0 ? 115 : 65, 15);
+  }
 
   ScopedEnv missing("MORI_SIM_LINK_LIB", "/nonexistent.so");
   EXPECT_THROW(SimTransferEngine(Config().sim.profile_path), std::runtime_error);

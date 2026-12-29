@@ -60,6 +60,15 @@ class SimPageMemorySource final : public PageMemorySource {
   std::vector<Buffer> buffers_;
 };
 
+// The GPUs that the clients of a simulated standalone server copy with. An ordinal means nothing
+// outside the client's process, so each GPU gets a number of its own here.
+class SimClientGpus {
+ public:
+  static constexpr int kFirst = 1 << 16;  // above the ordinals of this process
+  static int Add(const std::string& name, uint64_t place);
+  static uint64_t PlaceOf(int gpu);  // 0: not placed, or not one of these
+};
+
 // Local copies finish in Submit; remote direct copies finish in Wait, like mori-io.
 class SimTransferEngine final : public TransferEngine, public PeerDirectory {
  public:
@@ -137,7 +146,8 @@ class SimTransferEngine final : public TransferEngine, public PeerDirectory {
   std::unordered_map<int, size_t> file_refs_;
   std::mutex mutex_;
   std::map<Queue, Clock::time_point> available_;
-  std::unique_ptr<SimLinks> links_;  // null without MORI_SIM_LINK_LIB
+  std::shared_ptr<SimLinks> links_;  // null without MORI_SIM_LINK_LIB
+  std::atomic<bool> warned_miss_{false};
   struct GdsWork {
     long double remaining_ns;
     bool done = false;

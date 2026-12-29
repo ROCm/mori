@@ -259,6 +259,10 @@ message RegisterMemoryRequest {
   uint64 ipc_offset = 10;
   uint64 alloc_base = 11;
   reserved 12;
+  // VIRTUAL GPU memory: the GPU by a name that all ranks of the node share, and where the rank's
+  // link model places it (mori/utils/sim_link_model.h; 0 = not placed).
+  string sim_gpu = 13;
+  uint64 sim_place = 14;
 }
 
 message DeregisterMemoryRequest {

@@ -361,6 +361,57 @@ std::map<std::string, double> ProfileValues(BackendType type) {
           {"post_on_host", p.postOnHost ? 1.0 : 0.0}};
 }
 
+namespace {
+
+// backendDescs key of the place, which belongs to no backend.
+constexpr BackendType kPlace = BackendType::Unknown;
+
+uint64_t PlaceOf(const MemoryDesc& desc) {
+  uint64_t place = 0;
+  auto it = desc.backendDescs.find(kPlace);
+  if (it != desc.backendDescs.end() && it->second.size() == sizeof(place)) {
+    std::memcpy(&place, it->second.data(), sizeof(place));
+  }
+  return place;
+}
+
+// The posting time that the calling thread has not slept off yet.
+struct PostClock {
+  std::chrono::steady_clock::time_point until{};  // posted by then, on hardware
+  std::chrono::nanoseconds late{0};               // how much too long the last sleep took
+};
+thread_local PostClock tPost;
+
+}  // namespace
+
+void PlaceMemory(MemoryDesc& desc) {
+  const auto links = SimLinks::Get();
+  if (!links) return;
+  const bool gpu = desc.loc == MemoryLocationType::GPU;
+  const uint64_t place =
+      links->Place(gpu ? MORI_SIM_GPU : MORI_SIM_HOST, gpu ? desc.deviceId : desc.numaNode,
+                   reinterpret_cast<const void*>(desc.data));
+  if (place == 0) return;
+  DescBlob blob(sizeof(place));
+  std::memcpy(blob.data(), &place, sizeof(place));
+  desc.backendDescs[kPlace] = std::move(blob);
+}
+
+PostTimeScope::~PostTimeScope() {
+  // Short calls return at once: the time adds up until it is worth a system call.
+  constexpr std::chrono::nanoseconds kSleepMin = std::chrono::microseconds(200);
+  if (tPost.until == std::chrono::steady_clock::time_point{} ||
+      tPost.until - std::chrono::steady_clock::now() <= kSleepMin) {
+    return;
+  }
+  const int slack = prctl(PR_GET_TIMERSLACK);
+  prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+  std::this_thread::sleep_until(tPost.until);
+  if (slack > 0) prctl(PR_SET_TIMERSLACK, static_cast<unsigned long>(slack), 0UL, 0UL, 0UL);
+  tPost.late = std::clamp<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tPost.until,
+                                                    std::chrono::nanoseconds(0), kSleepMin);
+}
+
 }  // namespace sim
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -368,12 +419,14 @@ std::map<std::string, double> ProfileValues(BackendType type) {
 /* ---------------------------------------------------------------------------------------------- */
 void SimBackendSession::ReadWrite(size_t localOffset, size_t remoteOffset, size_t size,
                                   TransferStatus* status, TransferUniqueId id, bool isRead) {
+  sim::PostTimeScope postTime;
   backend_->Submit(local_, {localOffset}, remote_, {remoteOffset}, {size}, status, id, isRead);
 }
 
 void SimBackendSession::BatchReadWrite(const SizeVec& localOffsets, const SizeVec& remoteOffsets,
                                        const SizeVec& sizes, TransferStatus* status,
                                        TransferUniqueId id, bool isRead) {
+  sim::PostTimeScope postTime;
   backend_->Submit(local_, localOffsets, remote_, remoteOffsets, sizes, status, id, isRead);
 }
 
@@ -391,7 +444,7 @@ SimBackend::SimBackend(BackendType type, const EngineDesc& self, const IOEngineC
       profile_(sim::LoadLinkProfile(type)) {
   // Runs this many times faster.
   env::Override("MORI_IO_SIM_TIME_SCALE", timeScale_, ParsePositiveDouble);
-  links_ = SimLinks::Load();
+  links_ = SimLinks::Get();
 
   if (HasControlPlane()) {
     ctx_ = std::make_unique<application::TCPContext>(engConfig.host, engConfig.port);
@@ -494,12 +547,6 @@ std::vector<std::shared_ptr<SimBackend::Peer>> SimBackend::PeerIncarnations(
 }
 
 void SimBackend::RegisterMemory(MemoryDesc& desc) {
-  // Only its owner can place memory, so the place travels with the descriptor.
-  if (const uint64_t place = PlaceOf(desc)) {
-    DescBlob blob(sizeof(place));
-    std::memcpy(blob.data(), &place, sizeof(place));
-    desc.backendDescs[type_] = std::move(blob);
-  }
   std::lock_guard<std::mutex> lock(memsMu_);
   mems_[desc.id] = desc;
   // As XgmiBackend, which only handles GPU memory.
@@ -846,32 +893,16 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
   status->SetCode(StatusCode::IN_PROGRESS);
   auto deadline = ReserveLink(local, remote, isRead, bytes, sizes.size());
   if (profile_.postOnHost) {
-    // Posting the work requests is the caller's time on hardware, spent inside batch_write, so it
-    // adds to the caller's own time between calls. Each calling thread accumulates the modeled
-    // post time as a debt and sleeps it off (GIL released by the binding) once it exceeds
-    // kPostSleepMin: exact in aggregate, few syscalls, no spinning that would slow the host's
-    // own threads. The link reserved above carries the bytes meanwhile.
-    constexpr auto kPostSleepMin = std::chrono::microseconds(200);
-    thread_local std::chrono::nanoseconds postDebt{0};
-    thread_local bool slackSet = false;
-    if (!slackSet) {
-      prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
-      slackSet = true;
-    }
-    postDebt += ToNs(
-        (static_cast<double>(sizes.size()) * profile_.perSegment.count() + profile_.perOp.count()) /
-        timeScale_);
-    if (postDebt > kPostSleepMin) {
-      auto t0 = std::chrono::steady_clock::now();
-      std::this_thread::sleep_for(postDebt);
-      // Oversleep is credited to the next calls, at most kPostSleepMin.
-      postDebt = std::max(postDebt - std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now() - t0),
-                          -std::chrono::nanoseconds(kPostSleepMin));
-    }
-    deadline = std::max(deadline, std::chrono::steady_clock::now() +
-                                      std::max(postDebt, std::chrono::nanoseconds(0)) +
-                                      ToNs(profile_.latency.count() / timeScale_));
+    // The caller builds and posts the work requests, while the link reserved above moves the bytes.
+    // PostTimeScope makes it wait; a call after a wait of its own starts from now again.
+    auto& post = sim::tPost;
+    const auto start = std::chrono::steady_clock::now() - post.late;
+    post.late = std::chrono::nanoseconds(0);
+    post.until = std::max(post.until, start) +
+                 ToNs((static_cast<double>(sizes.size()) * profile_.perSegment.count() +
+                       profile_.perOp.count()) /
+                      timeScale_);
+    deadline = std::max(deadline, post.until + ToNs(profile_.latency.count() / timeScale_));
   }
   {
     std::lock_guard<std::mutex> lock(timerMu_);
@@ -892,49 +923,44 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
                 remote.engineKey);
 }
 
-uint64_t SimBackend::PlaceOf(const MemoryDesc& desc) const {
-  if (!links_) return 0;
-  uint64_t place = 0;
-  auto it = desc.backendDescs.find(type_);
-  if (it != desc.backendDescs.end() && it->second.size() == sizeof(place)) {
-    std::memcpy(&place, it->second.data(), sizeof(place));
-  } else if (desc.engineKey == self_.key) {
-    const bool gpu = desc.loc == MemoryLocationType::GPU;
-    place = links_->Place(gpu ? MORI_SIM_GPU : MORI_SIM_HOST, gpu ? desc.deviceId : desc.numaNode,
-                          reinterpret_cast<const void*>(desc.data));
-  }
-  return place;
-}
-
 double SimBackend::Bandwidth(const MemoryDesc& local, const MemoryDesc& remote, bool isRead) {
   if (!links_) return profile_.bytesPerNs;
-  const uint64_t here = PlaceOf(local), there = PlaceOf(remote);
+  const uint64_t here = sim::PlaceOf(local), there = sim::PlaceOf(remote);
   const int transport = type_ == BackendType::XGMI  ? MORI_SIM_XGMI
                         : type_ == BackendType::TCP ? MORI_SIM_TCP
                                                     : MORI_SIM_RDMA;
-  const auto rate = links_->Rate(isRead ? there : here, isRead ? here : there, transport);
-  if (!rate) {
-    if (links_->FirstMiss()) {
-      MORI_IO_WARN(
-          "SimBackend({}): the link model has no path between {} device {} and {} device {}"
-          ": the profile's bandwidth",
-          sim::BackendTypeName(type_), self_.key, local.deviceId, remote.engineKey,
-          remote.deviceId);
-    }
-    return profile_.bytesPerNs;
+  std::optional<double> rate;
+  if (here != 0 && there != 0) {
+    rate = links_->Rate(isRead ? there : here, isRead ? here : there, transport);
   }
-  if (profile_.bandwidthGiven || std::isinf(*rate)) return std::min(profile_.bytesPerNs, *rate);
-  return *rate;
+  if (rate) return profile_.bandwidthGiven ? std::min(profile_.bytesPerNs, *rate) : *rate;
+  const auto warn = [&](unsigned reason, const std::string& what) {
+    if (warnedMisses_.fetch_or(reason) & reason) return;
+    MORI_IO_WARN("SimBackend({}): {}: the profile's bandwidth", sim::BackendTypeName(type_), what);
+  };
+  if (here == 0) warn(1, "the link model does not place memory of " + self_.key);
+  if (there == 0) {
+    warn(2, "memory of " + remote.engineKey +
+                " has no place: no MORI_SIM_LINK_LIB in its process, or a library that does not "
+                "place it");
+  }
+  if (here != 0 && there != 0) {
+    warn(4, "the link model has no path between " + self_.key + " and " + remote.engineKey);
+  }
+  return profile_.bytesPerNs;
 }
 
 SimBackend::Link SimBackend::LinkOf(const MemoryDesc& local, const MemoryDesc& remote,
                                     bool isRead) const {
-  if (type_ == BackendType::TCP) return {isRead};
+  if (type_ == BackendType::TCP) return {isRead, "", ""};
   if (type_ == BackendType::XGMI) {
-    return {isRead, local.loc, local.deviceId, remote.engineKey, remote.deviceId};
+    return {false, isRead ? remote.deviceBusId : local.deviceBusId,
+            isRead ? local.deviceBusId : remote.deviceBusId};
   }
-  return {isRead, local.loc,
-          local.loc == MemoryLocationType::GPU ? local.deviceId : local.numaNode};
+  return {isRead,
+          local.loc == MemoryLocationType::GPU ? local.deviceBusId
+                                               : "numa" + std::to_string(local.numaNode),
+          ""};
 }
 
 std::chrono::steady_clock::time_point SimBackend::ReserveLink(const MemoryDesc& local,
