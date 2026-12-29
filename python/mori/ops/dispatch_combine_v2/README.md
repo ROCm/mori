@@ -182,7 +182,12 @@ rebuilt handle that was not given it (pass `None` for a dispatch without one).
 
 - `max_tok` is the per-rank token limit of the shape's LL128 plans
   (`_LL128_TABLE` in `hip_tuning_configs.py`, 16 to 256). A capacity at or
-  below it runs every call on LL128, since no rank can pass more.
+  below it runs every call on LL128, since no rank can pass more. A shape the
+  table does not list takes the row of its world size when the LL128 kernels
+  build for it: hidden size 1024 to 8192, topk up to 16 and, for a quantized
+  combine, a hidden size that is a multiple of 256. From 16 ranks and topk 12 the
+  fp8 landing rings of a large hidden size do not fit in LDS; those run the
+  schedule.
 - LL128 and the schedule's kernels keep separate call counters, so every rank
   must take the same one in a call. A call whose ranks fall on both sides of
   `max_tok` hangs, which is why the choice follows
@@ -326,9 +331,10 @@ Both intra and inter follow the same path:
    combine of its handle, with `quant_type` `fp4_blockwise`,
    `fp4_blockwise_fp32` or `fp8_blockwise` stay on the schedule's plans.
    A gfx1250 intranode op with a bf16 combine and an entry in
-   `_BF16_PUSH_TABLE` (`hip_tuning_configs.py`; gfx1250-strict parts have
-   none) also builds bf16 push combine plans, and every combine that is not on
-   the LL128 plans runs one, picked by the call's token count from that entry.
+   `_BF16_PUSH_TABLE` (`hip_tuning_configs.py`, for its shape or for its world
+   size; gfx1250-strict parts have none) also builds bf16 push combine plans, and
+   every combine that is not on the LL128 plans runs one, picked by the call's token
+   count from that entry.
    A combine with weights, of a `snapshot=True` handle, or of an input in
    `combine_in_view()` runs the schedule's combine that `kernel_config()`
    reports; where the bf16 card fold is on (EP8 on 96-CU gfx1250 partitions),
@@ -350,6 +356,26 @@ print(selected.combine)
 Intra manual geometry retains its existing fallback behavior; inter supports
 per-field tuning overrides as described above.
 
+### Shapes without a tuned row
+
+On gfx1250 (not gfx1250-strict) the hip tables also hold general rows for 4, 8, 16
+and 32 ranks: the geometry, bf16 push buckets and LL128 limit of every topk and every
+hidden size from 1024 to 8192 that has no row of its own. The first that matches
+serves a shape:
+
+1. `(world_size, hidden_dim, None, None)`: one hidden size.
+2. `(world_size, range(first, last + 1), None, None)`: a range of hidden sizes. The
+   fastest warp count moves with the row length: at EP4 the fp4 push combine gains
+   from 24 warps past 640 tokens at hidden 7168, and not up to 4096 tokens at 2048.
+3. `(world_size, None, None, None)`: every hidden size.
+
+A shape's own row always wins, so add one only where a sweep shows it beating the
+general row, at token counts that are not powers of two as well. The bf16 push combine
+also needs a hidden size that is a multiple of 256, and LL128 the limits under
+[Low latency](#low-latency).
+Other world sizes, and other GPUs, run the default geometry (dispatch 64 × 16,
+combine 64 × 8).
+
 ### Tuning profiles: peak and capped
 
 An intra auto schedule on the hip backend comes from one of two profiles:
@@ -357,10 +383,11 @@ An intra auto schedule on the hip backend comes from one of two profiles:
 - `peak`: the tuned tables, each bucket the smallest geometry within ~3% of the
   fastest.
 - `capped`: no grid wider than 64 blocks, which leaves CUs to expert GEMMs sharing
-  the GPU. A shape takes its `_CAPPED_*` rows, else its peak rows with every bucket
-  wider than 64 blocks put on 64 blocks of the larger of its warp count and the
-  default's (16 dispatch, 8 combine), with a warning that the shape has no capped
-  rows.
+  the GPU. A shape keeps its peak rows if none is wider than 64 blocks, else it takes
+  the general rows above, which were tuned within 64 blocks. Without a general row,
+  its buckets wider than 64 blocks go on 64 blocks of the larger of their warp count
+  and the default's (16 dispatch, 8 combine), with a warning that the shape has no
+  capped rows.
 
 The op takes `EpDispatchCombineConfig.tuning_profile`, else
 `MORI_EP_TUNING_PROFILE`, else `capped` on gfx125x and `peak` elsewhere, and
@@ -422,6 +449,7 @@ Tests/bench live under `tests/python/ops/dispatch_combine_v2/`:
 | `test_bf16_push_select.py` | a bf16 op with a push-table entry picks its combine per call: calls crossing LL128's `max_tok` and every push bucket edge both ways, first with one token count on every rank, then above `max_tok` with a different count on each rank, every call passing the largest as `max_num_inp_token_across_ranks`. Each call passes its input as a plain tensor, from `combine_in_view()`, with weights, and through a `snapshot=True` handle. Checks which combine ran (only a push lands rows in `push_landing()`; an input from `combine_in_view()`, weights and snapshot handles pull, a plain tensor pushes), the bf16 sum, every result equal to the plain one bit for bit, and back to back eager. Then the calls at or below `max_tok` again without `max_num_inp_token_across_ranks`, which must choose the same way. Where the bf16 card fold is on (EP8 on 96-CU gfx1250 partitions), an input from `combine_in_view()` pushes too and the `snapshot=True` call must be refused instead. Under `MORI_EP_BF16_PUSH=0` it checks that no push plan is built. hip, gfx1250. `torchrun --standalone --nproc_per_node=4` (or 8) |
 | `test_jit_binding.py` | JIT plan binding: schemas, request/args round-trip, cache behaviour. No GPU peers needed |
 | `test_tuning_profile.py` | peak and capped profiles: capped keeps every gfx125x lookup within 64 blocks, reuses the peak rows that fit and falls back to the default (with a warning) elsewhere; peak is `lookup()`'s default; precedence of the config field, `MORI_EP_TUNING_PROFILE` and the device default. CPU only |
+| `test_any_shape_rows.py` | gfx1250 shapes in no tuning table: each gets a schedule within 64 blocks, an LL128 plan and bf16 push buckets from its world size's row; a listed shape keeps its own row; no LL128 where its kernels do not build; gfx1250-strict and other world sizes keep the default. CPU only |
 | `test_graph_capture.py` | captures dispatch → identity expert → combine as one HIP graph and replays it |
 | `test_asym_dtype.py` | asymmetric dtype legs (fp8/fp4 dispatch + bf16 combine) |
 | `bench_ep.py` | the perf bench, for every backend. Alternating dispatch/combine pairs, eager + CUDA graph, each point gated on an identity-expert check and non-zero exit on failure (except the scatter combines on gfx942/gfx950, which `test_op.py` checks). Every rank sends the point's token count and passes it as `max_num_inp_token_across_ranks`. Envs: `BACKENDS=flydsl,hip` (an entry `hip@128` / `hip@256x8` times that dispatch grid, combine and bucket edges kept; not with AsyncLL or a gfx1250 LL128 plan; on gfx1250 the grid can also change the combine layout), `MODES=eager,graph`, `SWEEP`, `ITERS`, `DISP=bf16\|fp8\|fp4`, `COMB_MODE=push\|pull\|scatter` (default `push`: the quantized combine `PUSH_QUANT`, the push on gfx125x and the scatter on gfx942/gfx950; `scatter`: the unquantized scatter), `COMBINE_IN=inplace\|staged`, `CHECK=0`, `DBN`/`DWPB`/`CBN`/`CWPB` to pin geometry, `HIDDEN`/`TOPK`/`EPR`, `ROUTE=rand\|ring\|noself`, `LATE_US` (rank 0 reaches every timed dispatch that many µs after the others) |

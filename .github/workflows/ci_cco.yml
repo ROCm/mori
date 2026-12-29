@@ -175,6 +175,7 @@ jobs:
               tests/python/ops/dispatch_combine_v2/test_asyncll_options.py \
               tests/python/ops/dispatch_combine_v2/test_v2_sdma_options.py \
               tests/python/ops/dispatch_combine_v2/test_tuning_profile.py \
+              tests/python/ops/dispatch_combine_v2/test_any_shape_rows.py \
               tests/python/ops/dispatch_combine_v2/test_quant_types.py"
 
       - name: Run CCO unit tests (fork mode, 4 ranks)
