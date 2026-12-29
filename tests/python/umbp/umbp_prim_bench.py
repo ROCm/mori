@@ -30,7 +30,7 @@ the Python that assembles its arguments.  Six primitives:
     exists      batch_exists                    presence probe, moves no bytes
     put_ranges  batch_put_ranges_from_ptr       write R ranges of one object
     get_ranges  batch_get_ranges_into_ptr       read R ranges of one object
-    get_arrays  batch_get_ranges_from_arrays    get_ranges, from NumPy arrays
+    get_arrays  batch_get_ranges_into_ptr       NumPy inputs (opt in with --ops)
 
 Each runs at every rank count in --ranks, which is the axis that matters most
 here: a shared-lock control plane and an exclusive-lock one look identical at
@@ -55,13 +55,11 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 
-import numpy as np
-
 # ---------------------------------------------------------------------------
 #  Configuration
 # ---------------------------------------------------------------------------
 
-OPS = ("put", "get", "exists", "put_ranges", "get_ranges", "get_arrays")
+DEFAULT_OPS = ("put", "get", "exists", "put_ranges", "get_ranges")
 
 
 @dataclass(frozen=True)
@@ -429,7 +427,7 @@ class ExistsOp(Op):
 
 
 class RangedOp(Op):
-    """Shared geometry for the two ranged primitives.
+    """Shared geometry for ranged primitives.
 
     The ranges tile the object exactly, which the write side requires -- a put
     that left a hole would be read back as garbage rather than as a miss.
@@ -474,9 +472,6 @@ class PutRangesOp(RangedOp):
 class GetRangesOp(RangedOp):
     name = "get_ranges"
 
-    def call(self, keys, ptrs, sizes, offsets) -> Callable:
-        return lambda: self.client.batch_get_ranges_into_ptr(keys, ptrs, sizes, offsets)
-
     def prepare(self, generation: int) -> list[Batch]:
         cfg, out = self.cfg, []
         keys = cfg.keys(self.name, self.ranks, self.rank, generation)
@@ -485,7 +480,9 @@ class GetRangesOp(RangedOp):
             ptrs, sizes, offsets = self.tables(len(kb))
             out.append(
                 Batch(
-                    self.call(kb, ptrs, sizes, offsets),
+                    lambda k=kb, p=ptrs, s=sizes, f=offsets: (
+                        self.client.batch_get_ranges_into_ptr(k, p, s, f)
+                    ),
                     len(kb),
                     len(kb) * cfg.object_bytes,
                     key_names=tuple(kb),
@@ -497,9 +494,16 @@ class GetRangesOp(RangedOp):
 class GetArraysOp(GetRangesOp):
     name = "get_arrays"
 
-    def call(self, keys, ptrs, sizes, offsets) -> Callable:
-        p, s, f = (np.array(t, dtype=np.uint64) for t in (ptrs, sizes[0], offsets[0]))
-        return lambda: self.client.batch_get_ranges_from_arrays(keys, p, s, f)
+    def tables(self, count: int):
+        import numpy as np
+
+        ptrs, sizes, offsets = super().tables(count)
+        # Every object shares the same range layout. Only the pointers vary by key.
+        return (
+            np.asarray(ptrs, dtype=np.uint64),
+            np.asarray(sizes[0], dtype=np.uint64),
+            np.asarray(offsets[0], dtype=np.uint64),
+        )
 
 
 OP_TYPES: dict[str, type[Op]] = {
@@ -809,7 +813,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
         help="standalone server address, e.g. unix:///run/umbp/standalone/a.sock "
         "(umbp-server only)",
     )
-    p.add_argument("--ops", nargs="+", choices=OPS, default=list(OPS))
+    p.add_argument("--ops", nargs="+", choices=tuple(OP_TYPES), default=DEFAULT_OPS)
     p.add_argument(
         "--ranks",
         nargs="+",
