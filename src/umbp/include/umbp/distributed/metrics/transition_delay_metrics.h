@@ -21,7 +21,6 @@
 // SOFTWARE.
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <utility>
@@ -29,6 +28,7 @@
 
 #include "umbp/distributed/master/master_metrics.h"
 #include "umbp/distributed/metrics/component_metrics.h"
+#include "umbp/distributed/types.h"
 
 // Backend queue delay: how long a queued tier transition sits before its first
 // byte moves. The transition worker, not the caller, runs the job: it waits in
@@ -52,44 +52,36 @@ inline const char* TransitionDelayStageName(TransitionDelayStage stage) {
   return kNames[static_cast<int>(stage)];
 }
 
-// Cumulative integer units for one stage: nanoseconds, so the accumulation
-// stays integral and atomic, scaled to seconds once on the way out.
-struct TransitionDelayCounters {
-  std::atomic<uint64_t> nanos{0};
-  std::atomic<uint64_t> count{0};
-};
-
-using TransitionDelayCounterArray = TransitionDelayCounters[kTransitionDelayStageCount];
-
-// Times one job's three stages. Nothing is accumulated until Record(), which
-// the caller reaches only on the success path, so a job whose plan went stale
-// or whose copy failed reports no delay: its wait ended somewhere that is not
-// "the transfer started", and what is left out stays visible in
-// mori_umbp_client_tier_transitions_total.
+// Times one job's three stages and adds them to the pool's transition
+// metrics. Built once per job the transition worker pops, so `queued_at` is
+// always the stamp EnqueueTransition — or a retry — put on it; the inline
+// paths never queue and never build one.
 class TransitionDelayTimer {
  public:
-  // A default-constructed `queued_at` — an inline promotion, which never
-  // queues — makes the timer inert.
   explicit TransitionDelayTimer(std::chrono::steady_clock::time_point queued_at)
-      : active_(queued_at != std::chrono::steady_clock::time_point{}), mark_(queued_at) {
+      : mark_(queued_at) {
     Split(TransitionDelayStage::kQueue);
   }
 
   void Locked() { Split(TransitionDelayStage::kLock); }
-  void EnteringExecutor() {
-    Split(TransitionDelayStage::kExecutor);
-    reached_executor_ = true;
-  }
+  void EnteringExecutor() { Split(TransitionDelayStage::kExecutor); }
 
-  // Call once, and only for a job that moved its bytes. This runs under the
-  // pool lock, because that is where the outcome is published, so it must not
-  // extend that critical section: six relaxed adds, no lock of its own.
-  void Record(TransitionDelayCounterArray& stages) const {
-    if (!active_ || !reached_executor_) return;
-    for (int stage = 0; stage < kTransitionDelayStageCount; ++stage) {
-      stages[stage].nanos.fetch_add(nanos_[stage], std::memory_order_relaxed);
-      stages[stage].count.fetch_add(1, std::memory_order_relaxed);
-    }
+  // Call once, and only for a job that moved its bytes: the caller reaches
+  // this only past EnteringExecutor() and only on the success path, so a job
+  // whose plan went stale or whose copy failed charges nothing — its wait
+  // ended somewhere that is not "the transfer started", and what is left out
+  // stays visible in mori_umbp_client_tier_transitions_total.
+  //
+  // `metrics` is the pool's own TierTransitionMetrics, so this runs under the
+  // pool lock: the one FinishTransitionLocked has just published the outcome
+  // under, and the one the metrics tick copies the snapshot under. Charging
+  // the delay there is what keeps `delayed` and `succeeded` consistent within
+  // a tick.
+  void Record(TierTransitionMetrics& metrics) const {
+    metrics.queue_delay_nanos += nanos_[static_cast<int>(TransitionDelayStage::kQueue)];
+    metrics.lock_delay_nanos += nanos_[static_cast<int>(TransitionDelayStage::kLock)];
+    metrics.executor_delay_nanos += nanos_[static_cast<int>(TransitionDelayStage::kExecutor)];
+    ++metrics.delayed;
   }
 
  private:
@@ -103,30 +95,33 @@ class TransitionDelayTimer {
     mark_ = now;
   }
 
-  bool active_;
-  bool reached_executor_ = false;
   std::chrono::steady_clock::time_point mark_;
   uint64_t nanos_[kTransitionDelayStageCount]{};
 };
 
-// Called only while publishing, never on the transition path, and under no
-// pool lock: that lock is one of the things being timed. Stages still at zero
-// are emitted too, so the series exist before the node's first transition.
-inline std::vector<MetricSample> SampleTransitionDelayMetrics(
-    const TransitionDelayCounterArray& stages) {
+// Called only while publishing, off the TierTransitionMetrics snapshot the
+// outcome series come from, so one tick cannot report more delayed
+// transitions than successful ones. Stages still at zero are emitted too, so
+// the series exist before the node's first transition.
+//
+// The seconds are split by `stage`; the count is not. A delayed transition
+// passes through all three stages, so a per-stage count would be three
+// identical series. One unlabelled counter divides any of them.
+inline std::vector<MetricSample> SampleTransitionDelayMetrics(const TierTransitionMetrics& tiers) {
+  const uint64_t nanos[kTransitionDelayStageCount] = {
+      tiers.queue_delay_nanos, tiers.lock_delay_nanos, tiers.executor_delay_nanos};
   std::vector<MetricSample> samples;
-  samples.reserve(kTransitionDelayStageCount * 2);
+  samples.reserve(kTransitionDelayStageCount + 1);
   for (int stage = 0; stage < kTransitionDelayStageCount; ++stage) {
     MetricLabels labels{
         {"stage", TransitionDelayStageName(static_cast<TransitionDelayStage>(stage))}};
     samples.push_back({MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS,
-                       MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS_HELP, labels,
-                       stages[stage].nanos.load(std::memory_order_relaxed), MetricKind::kCounter,
-                       1e-9});
-    samples.push_back({MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL,
-                       MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL_HELP, std::move(labels),
-                       stages[stage].count.load(std::memory_order_relaxed)});
+                       MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS_HELP, std::move(labels),
+                       nanos[stage], MetricKind::kCounter, 1e-9});
   }
+  samples.push_back({MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL,
+                     MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL_HELP, MetricLabels{},
+                     tiers.delayed});
   return samples;
 }
 

@@ -61,22 +61,52 @@ int64_t ValueOf(const std::vector<MetricSample>& samples, const char* name, cons
   return -1;
 }
 
+// The value of the one unlabelled `name` series, or -1 if it was not emitted.
+int64_t ValueOf(const std::vector<MetricSample>& samples, const char* name) {
+  for (const MetricSample& sample : samples) {
+    if (std::string(sample.name) == name && sample.labels.empty()) {
+      return static_cast<int64_t>(sample.value);
+    }
+  }
+  return -1;
+}
+
+// How many series `name` was emitted as.
+size_t SeriesOf(const std::vector<MetricSample>& samples, const char* name) {
+  size_t count = 0;
+  for (const MetricSample& sample : samples) {
+    if (std::string(sample.name) == name) ++count;
+  }
+  return count;
+}
+
 // Zero stages go out too: a dashboard needs the series before the node's first
 // transition, and rate() needs a baseline to count the first one against.
-TEST(TransitionDelaySamples, CoverEveryStageAndCarryItsNanosAndCount) {
-  TransitionDelayCounterArray stages{};
-  stages[static_cast<int>(TransitionDelayStage::kQueue)].nanos.store(1500);
-  stages[static_cast<int>(TransitionDelayStage::kQueue)].count.store(2);
+TEST(TransitionDelaySamples, SplitTheSecondsByStageAndCountTheTransitionsOnce) {
+  TierTransitionMetrics tiers;
+  tiers.queue_delay_nanos = 1500;
+  tiers.delayed = 2;
 
-  const auto samples = SampleTransitionDelayMetrics(stages);
-  EXPECT_EQ(samples.size(), 2u * kTransitionDelayStageCount);
+  const auto samples = SampleTransitionDelayMetrics(tiers);
+  EXPECT_EQ(samples.size(), kTransitionDelayStageCount + 1u);
+
+  // The seconds: one series per stage, zeros included.
+  EXPECT_EQ(SeriesOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS),
+            static_cast<size_t>(kTransitionDelayStageCount));
   for (const char* stage : {"queue", "lock", "executor"}) {
     EXPECT_GE(ValueOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS, stage), 0) << stage;
-    EXPECT_GE(ValueOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL, stage), 0) << stage;
   }
   EXPECT_EQ(ValueOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS, "queue"), 1500);
-  EXPECT_EQ(ValueOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL, "queue"), 2);
-  EXPECT_EQ(ValueOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL, "lock"), 0);
+  EXPECT_EQ(ValueOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS, "lock"), 0);
+
+  // The count: one series, no `stage` to split it by, since a delayed
+  // transition is timed in all three and three equal series say nothing.
+  EXPECT_EQ(SeriesOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL), 1u);
+  EXPECT_EQ(ValueOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL), 2);
+  for (const char* stage : {"queue", "lock", "executor"}) {
+    EXPECT_EQ(ValueOf(samples, MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL, stage), -1) << stage;
+  }
+
   // Accumulated in nanoseconds and scaled once, so the metric keeps the
   // seconds its name promises.
   for (const MetricSample& sample : samples) {
@@ -162,11 +192,14 @@ struct HotColdPool {
     return pool->TransitionsIdleForTest();
   }
 
-  uint64_t Count(TransitionDelayStage stage) const {
-    return pool->TransitionDelays()[static_cast<int>(stage)].count.load(std::memory_order_relaxed);
-  }
+  // One count covers all three stages now, so there is one accessor for it.
+  uint64_t Delayed() const { return pool->TransitionMetrics().delayed; }
+
   uint64_t Nanos(TransitionDelayStage stage) const {
-    return pool->TransitionDelays()[static_cast<int>(stage)].nanos.load(std::memory_order_relaxed);
+    const TierTransitionMetrics tiers = pool->TransitionMetrics();
+    const uint64_t nanos[kTransitionDelayStageCount] = {
+        tiers.queue_delay_nanos, tiers.lock_delay_nanos, tiers.executor_delay_nanos};
+    return nanos[static_cast<int>(stage)];
   }
 };
 
@@ -221,15 +254,17 @@ TEST(PeerPoolTransitionDelays, AreEmptyUntilAQueuedTransitionMovesBytes) {
 
   fixture.Commit("a");
   // A commit is not a transition: nothing has been queued yet.
-  EXPECT_EQ(fixture.Count(TransitionDelayStage::kQueue), 0u);
+  EXPECT_EQ(fixture.Delayed(), 0u);
 
   fixture.Demote("a");
   ASSERT_TRUE(fixture.WaitForCold("a"));
   ASSERT_TRUE(fixture.WaitForIdle());
 
-  EXPECT_EQ(fixture.Count(TransitionDelayStage::kQueue), 1u);
-  EXPECT_EQ(fixture.Count(TransitionDelayStage::kLock), 1u);
-  EXPECT_EQ(fixture.Count(TransitionDelayStage::kExecutor), 1u);
+  EXPECT_EQ(fixture.Delayed(), 1u);
+  // All three stages were stamped, so none of the sums was skipped.
+  EXPECT_GT(fixture.Nanos(TransitionDelayStage::kQueue), 0u);
+  EXPECT_GT(fixture.Nanos(TransitionDelayStage::kLock), 0u);
+  EXPECT_GT(fixture.Nanos(TransitionDelayStage::kExecutor), 0u);
 }
 
 // The point of the queue stage: a job charged for what ran ahead of it, and the
@@ -254,7 +289,7 @@ TEST(PeerPoolTransitionDelays, ChargeTheQueueStageForTheJobAheadInTheQueue) {
   ASSERT_TRUE(fixture.WaitForCold("second"));
   ASSERT_TRUE(fixture.WaitForIdle());
 
-  EXPECT_EQ(fixture.Count(TransitionDelayStage::kQueue), 2u);
+  EXPECT_EQ(fixture.Delayed(), 2u);
   const auto hold = static_cast<uint64_t>(std::chrono::nanoseconds(kHold).count());
   const uint64_t queued = fixture.Nanos(TransitionDelayStage::kQueue);
   // "second" waited out the hold...
@@ -280,14 +315,15 @@ TEST(PeerPoolTransitionDelays, DoNotChargeATransitionThatFailed) {
 
   EXPECT_GT(fixture.pool->TransitionMetrics().attempted, 0u) << "the attempt was not counted";
   EXPECT_EQ(fixture.pool->TransitionMetrics().succeeded, 0u);
-  EXPECT_EQ(fixture.Count(TransitionDelayStage::kQueue), 0u);
-  EXPECT_EQ(fixture.Count(TransitionDelayStage::kLock), 0u);
-  EXPECT_EQ(fixture.Count(TransitionDelayStage::kExecutor), 0u);
+  EXPECT_EQ(fixture.Delayed(), 0u);
+  EXPECT_EQ(fixture.Nanos(TransitionDelayStage::kQueue), 0u);
+  EXPECT_EQ(fixture.Nanos(TransitionDelayStage::kLock), 0u);
+  EXPECT_EQ(fixture.Nanos(TransitionDelayStage::kExecutor), 0u);
 }
 
-// Every successful queued transition is timed in all three, so the counts move
-// together and a dashboard can add the stages.
-TEST(PeerPoolTransitionDelays, CountTheThreeStagesOncePerSuccessfulTransition) {
+// Every queued transition that moved bytes is counted once, so a queue-only
+// workload has delayed == succeeded.
+TEST(PeerPoolTransitionDelays, CountOneDelayPerSuccessfulQueuedTransition) {
   LocalCopyEngine engine;
   HotColdPool fixture(&engine, 8);
 
@@ -297,12 +333,60 @@ TEST(PeerPoolTransitionDelays, CountTheThreeStagesOncePerSuccessfulTransition) {
   for (int i = 0; i < kKeys; ++i) ASSERT_TRUE(fixture.WaitForCold("k" + std::to_string(i)));
   ASSERT_TRUE(fixture.WaitForIdle());
 
-  const uint64_t succeeded = fixture.pool->TransitionMetrics().succeeded;
-  EXPECT_EQ(succeeded, static_cast<uint64_t>(kKeys));
-  for (int stage = 0; stage < kTransitionDelayStageCount; ++stage) {
-    const auto as_stage = static_cast<TransitionDelayStage>(stage);
-    EXPECT_EQ(fixture.Count(as_stage), succeeded) << TransitionDelayStageName(as_stage);
+  const TierTransitionMetrics tiers = fixture.pool->TransitionMetrics();
+  EXPECT_EQ(tiers.succeeded, static_cast<uint64_t>(kKeys));
+  EXPECT_EQ(tiers.delayed, tiers.succeeded);
+}
+
+// ---------------------------------------------------------------------------
+//  The snapshot
+// ---------------------------------------------------------------------------
+
+// `delayed` counts the queued transitions among `succeeded`, so no reader may
+// ever see more of the first than the second. That holds only because both are
+// charged under the pool lock and leave in one locked copy; reading the delay
+// counters separately from the outcome counters lets a transition land between
+// the two reads and publishes delayed > succeeded for that tick.
+TEST(PeerPoolTransitionDelays, SnapshotNeverShowsMoreDelayedThanSucceeded) {
+  constexpr int kKeys = 4000;
+  LocalCopyEngine engine;
+  HotColdPool fixture(&engine, kKeys + 64);
+
+  std::atomic<bool> done{false};
+  std::atomic<uint64_t> reads{0};
+  std::atomic<uint64_t> torn{0};
+  uint64_t torn_delayed = 0;
+  uint64_t torn_succeeded = 0;
+
+  // What one metrics tick does: PoolClient::PublishComponentMetrics takes this
+  // snapshot once and derives both the outcome series and the delay series
+  // from it.
+  std::thread reader([&] {
+    while (!done.load(std::memory_order_relaxed)) {
+      const TierTransitionMetrics tiers = fixture.pool->TransitionMetrics();
+      reads.fetch_add(1, std::memory_order_relaxed);
+      if (tiers.delayed > tiers.succeeded && torn.fetch_add(1, std::memory_order_relaxed) == 0) {
+        torn_delayed = tiers.delayed;
+        torn_succeeded = tiers.succeeded;
+      }
+    }
+  });
+
+  for (int i = 0; i < kKeys; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    fixture.Commit(key);
+    fixture.Demote(key);
   }
+  const bool idle = fixture.WaitForIdle();
+  done.store(true);
+  reader.join();
+
+  ASSERT_TRUE(idle);
+  // A run that never read while the worker was busy would prove nothing.
+  ASSERT_GT(reads.load(), 1000u) << "the reader did not get enough snapshots in";
+  EXPECT_EQ(fixture.pool->TransitionMetrics().succeeded, static_cast<uint64_t>(kKeys));
+  EXPECT_EQ(torn.load(), 0u) << "saw delayed_total=" << torn_delayed
+                             << " with succeeded=" << torn_succeeded;
 }
 
 }  // namespace

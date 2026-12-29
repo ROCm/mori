@@ -178,8 +178,9 @@
 // How long a queued tier transition sits before its first byte moves, summed
 // per stage=<queue|lock|executor>. The three are consecutive and disjoint, so
 // one job's three observations add up to its whole delay. Counters, like
-// everything else on this path: divide the seconds by the transitions for the
-// mean.
+// everything else on this path: divide a stage's seconds by the transition
+// count for that stage's mean. Only the seconds carry `stage` — a delayed
+// transition goes through all three, so the count is one unlabelled series.
 
 #define MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS \
   "mori_umbp_client_tier_transition_delay_seconds_total"
@@ -193,11 +194,14 @@
   "went stale before it ran is in neither. The copy itself is not included"
 
 #define MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL "mori_umbp_client_tier_transition_delayed_total"
-#define MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL_HELP                                   \
-  "Queued tier transitions whose delay was summed into "                                  \
-  "mori_umbp_client_tier_transition_delay_seconds_total. Equal across the three stages: " \
-  "one successful transition is timed in all three, so a gap between this and "           \
-  "tier_transitions_total{outcome=\"succeeded\"} is inline promotions, which never queue"
+#define MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL_HELP                                 \
+  "Queued tier transitions whose delay was summed into "                                \
+  "mori_umbp_client_tier_transition_delay_seconds_total. One per transition, not per "  \
+  "stage: a transition is timed in all three, so this divides any stage's seconds. A "  \
+  "retried job is counted once, for its last attempt. The gap between this and "        \
+  "tier_transitions_total{outcome=\"succeeded\"} is the moves that never went through " \
+  "the queue: inline promote-on-read, and the prefetch copies PeerPool::Prefetch runs " \
+  "straight on the executor"
 
 // Labelled by logical tier, so which tier served a read stays visible even
 // though the per-backend labels collapse every instance of a medium into one

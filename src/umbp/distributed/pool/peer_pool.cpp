@@ -613,7 +613,7 @@ TierTransitionResult PeerPool::RunTransition(std::unique_lock<std::mutex>& lock,
   FinishTransitionLocked(job, result);
   // Only a move that landed: a failure stopped partway through the copy, and
   // the time before it is not the delay ahead of a transfer this pool made.
-  if (result.success) delay.Record(transition_delays_);
+  if (result.success) delay.Record(transition_metrics_);
   return result;
 }
 

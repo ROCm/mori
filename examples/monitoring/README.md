@@ -104,19 +104,31 @@ the masterless node's sink. Without either destination, lookup timing is disable
 
 A tier transition — a watermark offload or an eviction demotion — is queued, not run
 by the thread that asked for it. `mori_umbp_client_tier_transition_delay_seconds_total`
-sums how long one sat before its first byte moved and
-`mori_umbp_client_tier_transition_delayed_total` counts them, both by `stage`:
+sums how long one sat before its first byte moved, by `stage`:
 
 - `queue`: enqueued -> the worker took the job; depth, plus what it was still copying.
 - `lock`: there -> the pool lock every commit, resolve and evict also holds.
 - `executor`: there -> inside the copy; the re-check and the planning, which is
   dispatch rather than contention, since nothing queues in front of the executor.
 
+`mori_umbp_client_tier_transition_delayed_total` counts the transitions those sums
+cover. It carries no `stage` label and must not be split by one: a delayed transition
+passes through all three stages, so a per-stage count would be three identical series
+and tell you nothing. The one count divides any stage's seconds.
+
 The three are consecutive and disjoint, so they add up to the whole delay; the copy
 itself is in `mori_umbp_transfer_seconds_total`. Only successful transitions are
 summed — a failed move is in `mori_umbp_client_tier_transitions_total` with no delay
-charged, a job whose placement went stale is in neither, and promote-on-read never
-queues — so `delayed_total` sits below `tier_transitions_total{outcome="succeeded"}`.
+charged, and a job whose placement went stale is in neither — so `delayed_total`
+sits below `tier_transitions_total{outcome="succeeded"}`.
+
+The difference between the two is the successful moves that never went through the
+queue, and there are two kinds: inline promote-on-read, and the prefetch copies
+`PeerPool::Prefetch` makes for `BatchPrefetch`, which run straight on the executor.
+Reading the gap as inline promotions alone overstates them on any node that
+prefetches. A retried job is on the other side of that line but counted only once,
+for its last attempt: re-queueing re-stamps the job, so the backoff between attempts
+is not charged to anyone.
 
 Where the delay goes, as a share of the whole, over five minutes:
 
@@ -124,4 +136,13 @@ Where the delay goes, as a share of the whole, over five minutes:
 sum by (node, stage) (rate(mori_umbp_client_tier_transition_delay_seconds_total[5m]))
 / ignoring(stage) group_left
 sum by (node) (rate(mori_umbp_client_tier_transition_delay_seconds_total[5m]))
+```
+
+Mean seconds a transition waits in each stage. The count has no `stage`, so the join
+matches on `node` alone and fans the one count out across the three stages:
+
+```promql
+sum by (node, stage) (rate(mori_umbp_client_tier_transition_delay_seconds_total[5m]))
+/ on (node) group_left
+sum by (node) (rate(mori_umbp_client_tier_transition_delayed_total[5m]))
 ```
