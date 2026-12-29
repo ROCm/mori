@@ -341,14 +341,15 @@ std::unique_ptr<DeathNotice> DeathNotice::Create() {
   pthread_mutex_init(notice->mutex_, &attributes);
   pthread_mutexattr_destroy(&attributes);
   // A thread of its own, since the one that locks a mutex has to unlock it.
-  std::promise<void> held;
-  notice->holder_ = std::thread([&notice = *notice, &held] {
+  std::promise<void> locked;
+  const auto held = locked.get_future();
+  notice->holder_ = std::thread([&notice = *notice, locked = std::move(locked)]() mutable {
     pthread_mutex_lock(notice.mutex_);
-    held.set_value();
+    locked.set_value();
     notice.released_.get_future().wait();
     pthread_mutex_unlock(notice.mutex_);
   });
-  held.get_future().wait();
+  held.wait();
   return notice;
 }
 

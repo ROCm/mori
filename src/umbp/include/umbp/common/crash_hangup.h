@@ -26,7 +26,10 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <initializer_list>
+
+#include "umbp/common/fd_limit.h"
 
 namespace mori::umbp {
 
@@ -41,9 +44,8 @@ inline void HangUpOnCrash() {
   struct sigaction hang_up{};
   hang_up.sa_flags = SA_SIGINFO | SA_RESETHAND;
   hang_up.sa_sigaction = [](int signal, siginfo_t* info, void*) {
-    // The lowest free number is taken for each new fd, so this covers them all. What
-    // is not a socket is left alone.
-    for (int fd = 3; fd < 65536; ++fd) shutdown(fd, SHUT_RDWR);
+    // What is not a socket is left alone.
+    ForEachFd([](int fd) { return shutdown(fd, SHUT_RDWR) == 0 || errno != EBADF; });
     // The default is back in place, and ends the process on return. The fault may not
     // happen again by itself; sent like this, the core shows it all the same.
     if (syscall(SYS_rt_tgsigqueueinfo, getpid(), syscall(SYS_gettid), signal, info) != 0)

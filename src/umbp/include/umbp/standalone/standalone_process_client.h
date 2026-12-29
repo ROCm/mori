@@ -253,6 +253,7 @@ class StandaloneProcessClient : public IUMBPClient {
   std::atomic<bool> closing_{false};
   bool closed_ = false;
   int lifeline_fd_ = -1;  // see EnsureLifeline
+  std::string lifeline_error_;
   std::atomic<UMBPDeploymentMode> backend_mode_{UMBPDeploymentMode::StandaloneProcess};
   std::atomic<bool> supports_ranged_io_{false};
 

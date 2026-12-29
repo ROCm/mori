@@ -46,6 +46,7 @@
 #include "server_env.h"
 #include "umbp/common/connection_watch.h"
 #include "umbp/common/device_copy.h"
+#include "umbp/common/fd_limit.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/common/range_utils.h"
 #include "umbp/distributed/tier_proto.h"
@@ -365,7 +366,10 @@ void StandaloneProcessClient::EnsureLifeline() {
     std::lock_guard<std::mutex> lock(calls_mu_);
     death_notice_ = death_notice >= 0 ? DeathNotice::Open(death_notice) : nullptr;
   }
-  if (lifeline_fd_ < 0) {
+  if (lifeline_fd_ >= 0) {
+    lifeline_error_.clear();
+  } else if (error != lifeline_error_) {  // a server from before lifelines refuses every time
+    lifeline_error_ = error;
     MORI_UMBP_WARN(
         "[StandaloneProcessClient] the server at {} will not release this process's memory if it "
         "exits without Close(): {}",
@@ -420,7 +424,7 @@ void StandaloneProcessClient::MaybeAutoStart() {
     setsid();
     // The engine's files and sockets are not the server's to keep open, or to shut
     // down when it crashes (HangUpOnCrash).
-    for (int fd = 3; fd < 65536; ++fd) close(fd);
+    ForEachFd([](int fd) { return close(fd) == 0; });
     ExportServerEnv(config_, address_);
     execlp(bin.c_str(), "umbp_standalone_server", address_.c_str(), static_cast<char*>(nullptr));
     fprintf(stderr, "[UMBP ERROR] execlp('%s') failed: %s\n", bin.c_str(), std::strerror(errno));
