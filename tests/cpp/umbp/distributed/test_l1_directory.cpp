@@ -718,7 +718,9 @@ TEST(L1DirectoryThreadsTest, StoresAskWhileServersCallAndNodesReport) {
   for (int s = 0; s < kServers; ++s) {
     threads.emplace_back([&, s] {
       std::mt19937 random(static_cast<uint32_t>(s) + 1);
-      for (int step = 0; step < kSteps; ++step) {
+      // Until the stores have had their turn as well: on a busy machine they
+      // may not run before all of this is over.
+      for (int step = 0; step < kSteps || (named.load() == 0 && step < 100 * kSteps); ++step) {
         const std::string key = "k" + std::to_string(random() % kKeys);
         const uint32_t op = random() % 10;
         if (op < 5) {
