@@ -997,7 +997,9 @@ void RunDirectCopies(TransferEngine* engine, TransferPlanSet planned, std::vecto
 // when a piece has another one than the piece before it.
 class PeerPool::DirectPlan {
  public:
-  DirectPlan(TransferEngine* engine, bool to_remote) : engine_(engine), to_remote_(to_remote) {}
+  // `expected`: about how many pieces the request will have, as a hint.
+  DirectPlan(TransferEngine* engine, bool to_remote, size_t expected)
+      : engine_(engine), to_remote_(to_remote), expected_(expected) {}
 
   // The pieces of one object: checked as they come, planned once they are all
   // there. Nothing of a refused object is planned.
@@ -1012,7 +1014,7 @@ class PeerPool::DirectPlan {
     return true;
   }
   void Commit(size_t tag) {
-    if (builder_ == nullptr) builder_ = engine_->CreatePlanBuilder(pieces_.size());
+    if (builder_ == nullptr) builder_ = engine_->CreatePlanBuilder(expected_);
     TransferRef& tier = to_remote_ ? item_.src : item_.dst;
     TransferRef& remote = to_remote_ ? item_.dst : item_.src;
     uint64_t& tier_offset = to_remote_ ? item_.src_offset : item_.dst_offset;
@@ -1055,6 +1057,7 @@ class PeerPool::DirectPlan {
 
   TransferEngine* const engine_;
   const bool to_remote_;
+  const size_t expected_;
   std::unique_ptr<TransferPlanBuilder> builder_;
   std::vector<PieceOf> pieces_;
   std::map<std::pair<MediumBackend*, uint32_t>, TransferRef> buffers_;
@@ -1148,7 +1151,9 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
         std::lock_guard<std::mutex> gate(fabric_direct_gate_);
       }  // behind a waiting abort
       std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_);
-      DirectPlan plan(transfer_engine_, /*to_remote=*/true);
+      size_t expected = 0;
+      for (const size_t i : at) expected += ranges[i].size();
+      DirectPlan plan(transfer_engine_, /*to_remote=*/true, expected);
       std::vector<char> failed(at.size(), 1);
       std::vector<uint64_t> bytes(at.size(), 0);
       for (size_t j = 0; j < at.size() && j < resolved.size(); ++j) {
@@ -1369,7 +1374,9 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
     order.reserve(to_pull.size());
     std::vector<char> failed(to_pull.size(), 0);
     std::vector<char> unsettled(to_pull.size(), 0);
-    DirectPlan plan(transfer_engine_, /*to_remote=*/false);
+    size_t expected = 0;
+    for (const auto& [index, slot] : to_pull) expected += requests[index].pull.size();
+    DirectPlan plan(transfer_engine_, /*to_remote=*/false, expected);
     for (const auto& [index, slot] : to_pull) {
       const size_t tag = order.size();
       order.push_back(index);

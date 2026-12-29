@@ -456,6 +456,8 @@ class PoolClient {
   // Names ranges of caller memory in a request to a peer whose GPU will read
   // or write them. See the .cpp.
   class DirectRangeWriter;
+  // HBM that a peer's GPU can read and write.
+  static bool Exportable(const RegisteredRegion& region);
   // Whether caller host memory is made GPU-addressable so the UALink fabric
   // can carry it.
   bool FabricHostEndpoints() const;
@@ -1138,7 +1140,7 @@ class PoolClient {
                                std::vector<TransferItem>* items);
   void FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
                                 std::vector<uint64_t>& abort_slots,
-                                std::vector<PutEntryOutcome>* results, const PeerConnection& peer,
+                                std::vector<PutEntryOutcome>* results, PeerConnection& peer,
                                 ::umbp::UMBPPeer::Stub* stub);
 
   bool PrepareRemoteGetEntries(const std::vector<BatchGetItem>& items, PeerConnection& peer,
@@ -1158,7 +1160,7 @@ class PoolClient {
   // exportable HBM. True when the batch was settled that way (results
   // written); false when owner push does not apply and the caller should
   // resolve and pull as usual.
-  bool TryOwnerPush(const std::vector<BatchGetItem>& items, const PeerConnection& peer,
+  bool TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnection& peer,
                     std::vector<bool>* results);
   // Remote ranged reads that land straight in the caller's ranges. Returns the
   // subset of `missed` it did not take, for the arena path.

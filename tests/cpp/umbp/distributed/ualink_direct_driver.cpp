@@ -247,6 +247,8 @@ struct Geometry {
     cuts = {0, page + 48, 3 * page + 16, object};
     if (pieces == 0) return;
     Require(pieces % 2 == 0 && object % pieces == 0, "--pieces must be even and divide the object");
+    // Whole objects lie one after the other in the same two halves.
+    Require(keys % 2 == 0, "--pieces needs an even number of --keys");
     cuts.clear();
     for (size_t r = 0; r <= pieces; ++r) cuts.push_back(r * (object / pieces));
   }

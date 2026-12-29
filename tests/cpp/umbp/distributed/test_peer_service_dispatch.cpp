@@ -26,6 +26,7 @@
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -39,6 +40,7 @@
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/peer/backend/mock_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
+#include "umbp/distributed/peer/direct_ranges.h"
 #include "umbp/distributed/peer/peer_service.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/transfer/plan_builder.h"
@@ -955,6 +957,104 @@ TEST_F(PeerServiceDirectRanges, ARangeThatNamesNoMemoryIsRefused) {
   EXPECT_EQ(push(Hbm(x), 1024 - 299), grpc::StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(x, std::vector<char>(kMemory, 7)) << "a refused request writes nothing";
   EXPECT_EQ(push(Hbm(x), 1024 - 300), grpc::StatusCode::OK);
+}
+
+// A peer that has been replaced by an older build since it said it takes ranges
+// without a descriptor: it refuses the request, and gets the ranges spelled out.
+TEST_F(PeerServiceDirectRanges, AnOlderPeerInTheSamePlaceGetsTheDescriptorsSpelledOut) {
+  bool stored = false;
+  ASSERT_TRUE(Store("a", &stored, Hbm(first_), Hbm(second_)).ok());
+  ASSERT_TRUE(Store("b", &stored, Hbm(second_), Hbm(first_)).ok());
+  ASSERT_TRUE(stored);
+  std::vector<char> x(kMemory, 7), y(kMemory, 7), again_x(kMemory, 7), again_y(kMemory, 7);
+  const auto request = [&](std::vector<char>& in_x, std::vector<char>& in_y) {
+    ::umbp::BatchPushKeysRequest push;
+    push.set_reader_id("requester");
+    push.set_engine_desc(Engine());
+    auto* key = push.add_keys();
+    key->set_key("a");
+    Add(key->mutable_ranges(), 0, 40, 500, Hbm(in_x));
+    Add(key->mutable_ranges(), 40, 260, 0);
+    Add(key->mutable_ranges(), 300, 100, 600, Hbm(in_y));
+    key = push.add_keys();
+    key->set_key("b");
+    Add(key->mutable_ranges(), 0, 300, 0);
+    return push;
+  };
+  ::umbp::BatchPushKeysResponse pushed;
+  size_t calls = 0;
+  const auto to_this_peer = [&](const ::umbp::BatchPushKeysRequest& push) {
+    ++calls;
+    grpc::ClientContext context;
+    return stub_->BatchPushKeys(&context, push, &pushed);
+  };
+  const auto to_an_older_one = [&](const ::umbp::BatchPushKeysRequest& push) {
+    for (const auto& key : push.keys())
+      for (const auto& range : key.ranges())
+        if (range.desc().empty()) {
+          ++calls;
+          return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
+        }
+    return to_this_peer(push);
+  };
+
+  std::atomic<bool> shares{true};
+  auto push = request(x, y);
+  ASSERT_TRUE(SendDirectRanges(&shares, true, &push, to_this_peer).ok());
+  EXPECT_EQ(calls, 1u);
+  EXPECT_TRUE(shares);
+
+  calls = 0;
+  push = request(again_x, again_y);
+  ASSERT_TRUE(SendDirectRanges(&shares, true, &push, to_an_older_one).ok());
+  EXPECT_EQ(calls, 2u);
+  EXPECT_FALSE(shares) << "the next requests are spelled out from the start";
+  ASSERT_EQ(pushed.success_size(), 2);
+  EXPECT_TRUE(pushed.success(0) && pushed.success(1));
+  EXPECT_EQ(again_x, x) << "spelled out, the ranges name the same memory";
+  EXPECT_EQ(again_y, y);
+
+  // The writes' request has the same rule.
+  ::umbp::BatchCommitSlotsRequest commit;
+  Add(commit.add_entries()->mutable_pull(), 0, 100, 0, "first");
+  auto* pull = commit.add_entries()->mutable_pull();
+  Add(pull, 0, 100, 0);
+  Add(pull, 100, 100, 0, "second");
+  Add(pull, 200, 100, 0);
+  SpellOutDescriptors(&commit);
+  EXPECT_EQ(commit.entries(1).pull(0).desc(), "first");
+  EXPECT_EQ(commit.entries(1).pull(1).desc(), "second");
+  EXPECT_EQ(commit.entries(1).pull(2).desc(), "second");
+}
+
+// A refusal that has another reason stays one, and says nothing about the peer.
+TEST_F(PeerServiceDirectRanges, ARefusalForAnotherReasonLeavesThePeerAsItWas) {
+  ::umbp::BatchPushKeysRequest push;
+  Add(push.add_keys()->mutable_ranges(), 0, 100, 0, "a descriptor");
+  size_t calls = 0;
+  std::atomic<bool> shares{true};
+  const auto refuse = [&](grpc::StatusCode code) {
+    return [&calls, code](const auto&) {
+      ++calls;
+      return grpc::Status(code, "no");
+    };
+  };
+  EXPECT_EQ(SendDirectRanges(&shares, true, &push, refuse(grpc::StatusCode::INVALID_ARGUMENT))
+                .error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(calls, 2u);
+  EXPECT_TRUE(shares);
+  // Nothing is sent twice when the peer may have started, or had every
+  // descriptor already.
+  calls = 0;
+  EXPECT_EQ(
+      SendDirectRanges(&shares, true, &push, refuse(grpc::StatusCode::UNAVAILABLE)).error_code(),
+      grpc::StatusCode::UNAVAILABLE);
+  EXPECT_EQ(calls, 1u);
+  EXPECT_EQ(SendDirectRanges(&shares, false, &push, refuse(grpc::StatusCode::INVALID_ARGUMENT))
+                .error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(calls, 2u);
 }
 
 // Disable SO_REUSEPORT so two peer services cannot silently split requests on a single address.

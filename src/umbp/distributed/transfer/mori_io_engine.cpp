@@ -29,6 +29,7 @@
 #include <limits>
 #include <msgpack.hpp>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -692,7 +693,7 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
                                          : host_views_->find(address);
       last_view_ = found.get();
       last_peer_device_ = peer_device;
-      if (found != nullptr) views_.push_back(std::move(found));
+      if (found != nullptr) views_.insert(std::move(found));
     }
     return last_view_;
   }
@@ -806,7 +807,7 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
   const TransferRef& bounce_ref_;
   const bool fabric_strict_;
   const HostFabricViews* const host_views_;
-  std::vector<std::shared_ptr<const HostFabricView>> views_;
+  std::unordered_set<std::shared_ptr<const HostFabricView>> views_;
   const HostFabricView* last_view_ = nullptr;
   int last_peer_device_ = -1;
   // The parts of the item at hand, one per registered piece it touches.
