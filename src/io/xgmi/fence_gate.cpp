@@ -160,14 +160,19 @@ int ReceiveGate(int sock) {
       static_cast<ssize_t>(sizeof(ok))) {
     return -1;
   }
-  cmsghdr* header = CMSG_FIRSTHDR(&msg);
-  if (header == nullptr || header->cmsg_type != SCM_RIGHTS ||
-      header->cmsg_len != CMSG_LEN(sizeof(int))) {
-    return -1;
+  // Every handle that came along is ours to close, also those of a reply that is not understood.
+  std::vector<int> fds;
+  for (cmsghdr* header = CMSG_FIRSTHDR(&msg); header != nullptr;
+       header = CMSG_NXTHDR(&msg, header)) {
+    if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS) continue;
+    const size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    const size_t before = fds.size();
+    fds.resize(before + count);
+    std::memcpy(fds.data() + before, CMSG_DATA(header), count * sizeof(int));
   }
-  int fd = -1;
-  std::memcpy(&fd, CMSG_DATA(header), sizeof(int));
-  return fd;
+  if (fds.size() == 1 && (msg.msg_flags & MSG_CTRUNC) == 0) return fds[0];
+  for (int fd : fds) close(fd);
+  return -1;
 }
 
 }  // namespace
@@ -455,7 +460,6 @@ std::shared_ptr<GatePage> AttachGate(const GateId& server, const GateId& self,
     *error = "the peer's gate cannot be used";
     return nullptr;
   }
-  page->attached.store(1);
   return page;
 }
 

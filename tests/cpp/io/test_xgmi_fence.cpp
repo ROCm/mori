@@ -551,26 +551,106 @@ void CaseGateOnceUsedIsNeverGoneAround() {
   CHECK(after.Succeeded() && p.owner.Holds(1));
 }
 
+// Takes connections and never answers, like a stopped owner.
+class SilentServer {
+ public:
+  SilentServer() {
+    id_[0] = 0x42;
+    const std::string name = "mori-io-xgmi-gate-42" + std::string(30, '0');
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path + 1, name.data(), name.size());
+    fd_ = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    CHECK(fd_ >= 0);
+    CHECK(bind(fd_, reinterpret_cast<sockaddr*>(&addr),
+               static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size())) == 0);
+    CHECK(listen(fd_, 8) == 0);
+  }
+  ~SilentServer() { close(fd_); }
+  std::vector<uint8_t> Blob() const { return xgmi::EncodeGateBlob(id_); }
+
+ private:
+  xgmi::GateId id_{};
+  int fd_{-1};
+};
+
+// While one peer does not answer, this engine still registers others, deregisters them, and
+// copies to and from them, also to the peer itself as far as it could before.
+void CaseStoppedPeerHoldsUpNobodyElse() {
+  Pair p;
+  Node other("other", 0), plain("plain", 0);
+  EngineDesc early = plain.desc;
+  early.backendDescs.clear();
+  p.writer.backend.RegisterRemoteEngine(early);
+  SilentServer silent;
+  EngineDesc stopped = plain.desc;
+  stopped.backendDescs[BackendType::XGMI] = silent.Blob();
+  std::atomic<bool> registered{false};
+  std::thread slow([&] {
+    p.writer.backend.RegisterRemoteEngine(stopped);
+    registered = true;
+  });
+  std::this_thread::sleep_for(100ms);
+  int rounds = 0, failed = 0;
+  auto longest = std::chrono::steady_clock::duration::zero();
+  while (!registered) {
+    const auto start = std::chrono::steady_clock::now();
+    p.writer.backend.RegisterRemoteEngine(other.desc);
+    for (Node* to : {&other, &p.owner, &plain}) {
+      TransferStatus status;
+      p.writer.Write(*to, &status);
+      status.Wait();
+      failed += !status.Succeeded() && !registered;
+    }
+    p.writer.backend.DeregisterRemoteEngine(other.desc);
+    longest = std::max(longest, std::chrono::steady_clock::now() - start);
+    ++rounds;
+  }
+  slow.join();
+  CHECK(failed == 0);
+  CHECK(rounds > 10);
+  CHECK(longest < 1s);
+  // It never gave its gate, so it is not used now, and the reason given is the right one.
+  CHECK(!p.writer.backend.CanHandle(p.writer.mem, plain.mem));
+  TransferStatus status;
+  p.writer.Write(plain, &status);
+  CHECK(status.Failed());
+  CHECK(status.Message().find("did not hand out its transfer gate") != std::string::npos);
+  CHECK(status.Message().find("deregistered") == std::string::npos);
+  // Registered with a description that asks for none, it is used again.
+  p.writer.backend.RegisterRemoteEngine(early);
+  CHECK(p.writer.backend.CanHandle(p.writer.mem, plain.mem));
+}
+
+// Copies made without the gate finish while the writer registers the owner again: it waits for
+// them and takes the gate, with nothing to repeat.
+void CaseGateIsTakenWhenCopiesFinishMeanwhile() {
+  Node owner("owner", 0), writer("writer", 1);
+  EngineDesc early = owner.desc;
+  early.backendDescs.clear();
+  writer.backend.RegisterRemoteEngine(early);
+  owner.backend.RegisterRemoteEngine(writer.desc);
+  shared->gpuHeld = true;
+  TransferStatus status;
+  writer.Write(owner, &status);
+  std::thread release([] {
+    std::this_thread::sleep_for(20ms);
+    shared->gpuHeld = false;
+  });
+  writer.backend.RegisterRemoteEngine(owner.desc);
+  release.join();
+  CHECK(owner.backend.FenceRemoteEngine("writer").Ok());
+}
+
 // The owner does not answer a writer that asks for its gate again. While the writer waits, its
 // other threads must not copy without one.
 void CaseNothingPassesWhileTheGateIsAskedForAgain() {
   Pair p;
   p.writer.Fill(1);
   p.writer.backend.DeregisterRemoteEngine(p.owner.desc);
-  // Takes connections and never answers, like a stopped owner.
-  xgmi::GateId id{};
-  id[0] = 0x42;
-  std::string name = "mori-io-xgmi-gate-42" + std::string(30, '0');
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  std::memcpy(addr.sun_path + 1, name.data(), name.size());
-  const int silent = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  CHECK(silent >= 0);
-  CHECK(bind(silent, reinterpret_cast<sockaddr*>(&addr),
-             static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size())) == 0);
-  CHECK(listen(silent, 8) == 0);
+  SilentServer silent;
   EngineDesc stopped = p.owner.desc;
-  stopped.backendDescs[BackendType::XGMI] = xgmi::EncodeGateBlob(id);
+  stopped.backendDescs[BackendType::XGMI] = silent.Blob();
   p.writer.backend.RegisterRemoteEngine(stopped);
   CHECK(!p.writer.backend.CanHandle(p.writer.mem, p.owner.mem));
 
@@ -589,7 +669,6 @@ void CaseNothingPassesWhileTheGateIsAskedForAgain() {
     std::this_thread::sleep_for(1ms);
   }
   again.join();
-  close(silent);
   CHECK(passed == 0);
   CHECK(tried > 100);  // refused at once, not held up either
   CHECK(p.owner.Holds(0));
@@ -1234,6 +1313,8 @@ int main() {
       {"gate_once_used_is_never_gone_around", CaseGateOnceUsedIsNeverGoneAround},
       {"nothing_passes_while_the_gate_is_asked_for_again",
        CaseNothingPassesWhileTheGateIsAskedForAgain},
+      {"stopped_peer_holds_up_nobody_else", CaseStoppedPeerHoldsUpNobodyElse},
+      {"gate_is_taken_when_copies_finish_meanwhile", CaseGateIsTakenWhenCopiesFinishMeanwhile},
       {"memory_of_another_engine_with_the_same_key", CaseMemoryOfAnotherEngineWithTheSameKey},
       {"recreated_backend_knows_its_peers", CaseRecreatedBackendKnowsItsPeers},
       {"gate_does_not_vouch_for_earlier_copies", CaseGateDoesNotVouchForEarlierCopies},

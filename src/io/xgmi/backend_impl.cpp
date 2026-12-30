@@ -266,6 +266,9 @@ namespace {
 
 constexpr const char* kDeregisteredText =
     "XGMI: the remote engine was deregistered; create a new session after registering it again";
+constexpr const char* kGateLostText =
+    "XGMI: the remote engine did not hand out its transfer gate; register it again to use XGMI "
+    "with it";
 
 // Held while a transfer is issued, so a deregistration of the engine waits for it before
 // closing the mapping it copies to or from.
@@ -326,10 +329,12 @@ void XgmiInFlightMonitor::Remove(Ticket* ticket) {
   over.splice(over.end(), entries_, ticket->entry);
 }
 
-void XgmiInFlightMonitor::Poll(const XgmiPeerState* peer) {
+bool XgmiInFlightMonitor::Poll(const XgmiPeerState* peer) {
   std::list<Entry> over;
   std::lock_guard<std::mutex> lock(mu_);
-  PollLocked([&](const Entry& e) { return e.admission->Peer().get() == peer; }, &over);
+  const auto ofPeer = [&](const Entry& e) { return e.admission->Peer().get() == peer; };
+  PollLocked(ofPeer, &over);
+  return std::any_of(entries_.begin(), entries_.end(), ofPeer);
 }
 
 void XgmiInFlightMonitor::PollLocked(const std::function<bool(const Entry&)>& which,
@@ -740,7 +745,7 @@ XgmiBackend::~XgmiBackend() {
     state->deregistered = true;
     if (!state->ownGate.Drained()) {
       streamPool->SynchronizeAll();
-      inFlight_.Poll(state.get());
+      (void)inFlight_.Poll(state.get());
     }
     if (state->peerGate && state->peerGate->Drained()) state->peerGate->detached.store(1);
     if (!state->ownGate.Drained()) record_->retiring[key].push_back(state);
@@ -1254,13 +1259,41 @@ DescBlob XgmiBackend::GetEngineDescBlob() const {
 
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
   // Not while the key is being deregistered: its old mappings are closed first.
-  std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
+  const auto lifecycle = LockLifecycle(desc.key);
   if (desc.key != myEngKey && record_->NotePeer(desc, myNodeId, myHostname, myPid)) {
     AttachToPeer(desc);
   }
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
   MORI_IO_TRACE("XGMI: Registered remote engine {} hostname {}", desc.key, desc.hostname);
+}
+
+std::unique_lock<std::mutex> XgmiBackend::LockLifecycle(const EngineKey& key) {
+  std::mutex* mu;
+  {
+    std::lock_guard<std::mutex> lock(peerLifecycleMapMu_);
+    mu = &peerLifecycleMu_[key];  // stays where it is, and is never erased
+  }
+  return std::unique_lock<std::mutex>(*mu);
+}
+
+bool XgmiBackend::DrainUngated(const std::vector<std::shared_ptr<XgmiPeerState>>& states) {
+  const auto deadline = std::chrono::steady_clock::now() + record_->fenceTimeout;
+  while (true) {
+    bool drained = true;
+    bool mayDrain = true;
+    for (const auto& state : states) {
+      if (state->peerGate || state->ownGate.Drained()) continue;
+      const bool listed = inFlight_.Poll(state.get());
+      if (state->ownGate.Drained()) continue;
+      drained = false;
+      // One that is not listed any more has an outcome that will never be known.
+      mayDrain = mayDrain && listed;
+    }
+    if (drained) return true;
+    if (!mayDrain || std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
 }
 
 void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
@@ -1273,32 +1306,26 @@ void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
   // pass only where no gate can be had at all, and never for an engine whose gate this one has
   // used, as that engine relies on it.
   bool required = false;
-  // Copies made without a gate under an earlier registration of the key.
-  bool ungatedLeft = false;
-  // The application may have dropped their status, and the monitor not looked since.
+  // Of earlier registrations of the key, with copies that are not known to have finished.
   std::vector<std::shared_ptr<XgmiPeerState>> earlier;
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
-    auto current = record_->peerStates.find(desc.key);
-    if (current != record_->peerStates.end()) earlier.push_back(current->second);
     auto retiring = record_->retiring.find(desc.key);
-    if (retiring != record_->retiring.end()) {
-      earlier.insert(earlier.end(), retiring->second.begin(), retiring->second.end());
-    }
+    if (retiring != record_->retiring.end()) earlier = retiring->second;
   }
-  for (const auto& old : earlier) {
-    if (!old->ownGate.Drained()) inFlight_.Poll(old.get());
-  }
+  // The application may have dropped their status, and the monitor not looked since.
+  for (const auto& old : earlier) (void)inFlight_.Poll(old.get());
+  earlier.clear();
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
     SweepRetiring(desc.key);
     auto retiring = record_->retiring.find(desc.key);
-    if (retiring != record_->retiring.end()) {
-      ungatedLeft = std::any_of(retiring->second.begin(), retiring->second.end(),
-                                [](const auto& old) { return !old->peerGate; });
-    }
+    if (retiring != record_->retiring.end()) earlier = retiring->second;
     required = record_->gatedIncarnations.count(desc.incarnation) != 0;
-    if (!id && !required) return;
+    if (!id && !required) {
+      gateLost_.erase(desc.key);
+      return;
+    }
     auto& slot = record_->peerStates[desc.key];
     if (!slot) {
       slot = std::make_shared<XgmiPeerState>();
@@ -1306,20 +1333,38 @@ void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
     }
     state = slot;
   }
+  {
+    // Registered again without being deregistered.
+    std::shared_lock<std::shared_mutex> lock(state->mu);
+    if (state->peerGate && (!id || state->peerGateId == *id)) return;
+    if (required && !state->peerGate) {
+      // Nothing may pass without a gate in the meantime.
+      std::lock_guard<std::mutex> enginesLock(remoteEnginesMu);
+      gateLost_.insert(desc.key);
+    }
+  }
   std::string error;
   bool unreachable = false;
+  std::shared_ptr<xgmi::GatePage> gate;
+  // Takes seconds if the peer is stopped. So no transfer waits for it, nor any other peer.
+  if (id) {
+    gate = xgmi::AttachGate(*id, record_->gateServer.Id(), myEngKey, &error, &unreachable);
+  } else {
+    error = "its description names none";
+  }
+  bool ungatedLeft = false;
   {
+    // Only this function sets peerGate, and not twice at a time for a key.
     std::unique_lock<std::shared_mutex> lock(state->mu);
-    // Registered again without being deregistered.
-    if (state->peerGate && (!id || state->peerGateId == *id)) return;
-    if (!id) {
-      error = "its description names none";
-    } else if (!state->peerGate && (ungatedLeft || !state->ownGate.Drained())) {
-      // Those are not counted on the gate, so it could not vouch for them.
-      error = "transfers without one are in flight";
-      unreachable = true;
-    } else if (auto gate = xgmi::AttachGate(*id, record_->gateServer.Id(), myEngKey, &error,
-                                            &unreachable)) {
+    if (gate && !state->peerGate) {
+      // Copies made without a gate, until now or under an earlier registration, are not counted
+      // on it, so it could not vouch for them. No new ones start while the lock is held.
+      earlier.push_back(state);
+      ungatedLeft = !DrainUngated(earlier);
+    }
+    if (gate && !ungatedLeft) {
+      // From here on the peer counts on the gate.
+      gate->attached.store(1);
       state->peerGate = std::move(gate);
       state->peerGateId = *id;
       std::lock_guard<std::mutex> enginesLock(remoteEnginesMu);
@@ -1327,13 +1372,23 @@ void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
       record_->gatedIncarnations.insert(desc.incarnation);
       gateLost_.erase(desc.key);
       return;
-    } else if (state->peerGate) {
+    }
+    if (!ungatedLeft && state->peerGate) {
       MORI_IO_WARN("XGMI: no new transfer gate from engine {}: {}. Keeping the one it gave before",
                    desc.key, error);
       return;
     }
   }
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
+  if (ungatedLeft && !required) {
+    MORI_IO_WARN(
+        "XGMI: not using the transfer gate of engine {}: copies made without it are not known to "
+        "have finished. Transfers work, but a fence of this engine by that one will fail until it "
+        "is registered here again with those copies finished",
+        desc.key);
+    gateLost_.erase(desc.key);
+    return;
+  }
   if (unreachable && !required) {
     MORI_IO_WARN(
         "XGMI: engine {} hands out transfer gates, but not within reach: {}. Transfers work, but a "
@@ -1342,6 +1397,7 @@ void XgmiBackend::AttachToPeer(const EngineDesc& desc) {
     gateLost_.erase(desc.key);
     return;
   }
+  if (ungatedLeft) error = "copies made without one are not known to have finished";
   MORI_IO_WARN(
       "XGMI: no transfer gate from engine {}: {}. Not using XGMI with it until it is "
       "registered again",
@@ -1398,15 +1454,17 @@ std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engine
   return state;
 }
 
-bool XgmiBackend::IsDeregistered(const EngineKey& engineKey) const {
-  if (engineKey == myEngKey) return false;
+const char* XgmiBackend::NoSessionText(const EngineKey& engineKey) const {
+  constexpr const char* kFailedText = "XGMI: Failed to create session";
+  if (engineKey == myEngKey) return kFailedText;
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
-  return remoteEngines.count(engineKey) == 0;
+  if (remoteEngines.count(engineKey) == 0) return kDeregisteredText;
+  return gateLost_.count(engineKey) != 0 ? kGateLostText : kFailedText;
 }
 
 void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   const EngineKey& ekey = desc.key;
-  std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
+  const auto lifecycle = LockLifecycle(ekey);
   std::shared_ptr<XgmiPeerState> state;
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
@@ -1465,7 +1523,7 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   if (closed > 0) {
     MORI_IO_DEBUG("XGMI: Closed {} IPC mapping(s) of deregistered engine {}", closed, ekey);
   }
-  inFlight_.Poll(state.get());
+  (void)inFlight_.Poll(state.get());
   std::lock_guard<std::mutex> enginesLock(remoteEnginesMu);
   SweepRetiring(ekey);
 }
@@ -1638,9 +1696,7 @@ void XgmiBackend::ReadWrite(const MemoryDesc& localDest, size_t localOffset,
                             TransferStatus* status, TransferUniqueId id, bool isRead) {
   std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
-                                                  ? kDeregisteredText
-                                                  : "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, NoSessionText(remoteSrc.engineKey));
     return;
   }
 
@@ -1653,9 +1709,7 @@ void XgmiBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
                                  bool isRead) {
   std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
-                                                  ? kDeregisteredText
-                                                  : "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, NoSessionText(remoteSrc.engineKey));
     return;
   }
 
@@ -1668,8 +1722,7 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
   std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
   auto peerLock = LockPeer(peer);
   if (peer && peer->deregistered) {
-    MORI_IO_WARN("XGMI: Engine {} was deregistered while a session to it was created",
-                 remote.engineKey);
+    MORI_IO_WARN("No session to engine {}. {}", remote.engineKey, NoSessionText(remote.engineKey));
     return nullptr;
   }
   if (!GateGuards(peer, remote)) return nullptr;
@@ -1715,7 +1768,11 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
   if (!IsOwn(local)) return nullptr;
   SessionCacheKey key{remote.engineKey, local.id, remote.id};
 
+  // As in CreateSession; a session of a deregistered engine is not cached. Before sessionCacheMu,
+  // so that a peer whose lock is held for long does not hold up transfers with others.
   std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
+  auto peerLock = LockPeer(peer);
+  if (peer && peer->deregistered) return nullptr;
 
   std::lock_guard<std::mutex> lock(sessionCacheMu);
   auto it = sessionCache.find(key);
@@ -1729,9 +1786,6 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
     }
     return it->second.session;
   }
-  // As in CreateSession; a session of a deregistered engine is not cached.
-  auto peerLock = LockPeer(peer);
-  if (peer && peer->deregistered) return nullptr;
   if (!GateGuards(peer, remote)) return nullptr;
 
   void* localAddr = reinterpret_cast<void*>(local.data);

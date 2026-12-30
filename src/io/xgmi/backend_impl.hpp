@@ -128,8 +128,8 @@ class XgmiInFlightMonitor {
   void Add(std::shared_ptr<XgmiAdmission> admission, std::function<bool()> poll, Ticket* ticket);
   // The transfer need not be looked at any more. May drop the last reference to its `poll`.
   void Remove(Ticket* ticket);
-  // Looks at every transfer of `peer` now.
-  void Poll(const XgmiPeerState* peer);
+  // Looks at every transfer of `peer` now. Whether there are any it would look at again.
+  bool Poll(const XgmiPeerState* peer);
 
  private:
   struct Entry {
@@ -328,13 +328,22 @@ class XgmiBackend : public Backend {
                                                                const MemoryDesc& remote);
   void InvalidateSessionsForMemory(MemoryUniqueId id);
   // The state of the engine's current registration, made on first use. Null for this
-  // engine; a dead one for an engine deregistered and not registered again.
+  // engine; a dead one for an engine deregistered and not registered again, or whose gate was
+  // not to be had.
   std::shared_ptr<XgmiPeerState> PeerStateFor(const EngineKey& engineKey);
-  bool IsDeregistered(const EngineKey& engineKey) const;
+  // Why there is no session to that engine.
+  const char* NoSessionText(const EngineKey& engineKey) const;
+  // Held through a deregistration and a registration of `key`: it is not registered again, so no
+  // new mapping of its memory is opened, while the old ones are being closed. Of one key only, as
+  // a registration may have to wait for the peer.
+  std::unique_lock<std::mutex> LockLifecycle(const EngineKey& key);
   // Gets the gate of a peer on this node before anything of it is mapped.
   void AttachToPeer(const EngineDesc& desc);
+  // Waits for the copies of `states` that are not counted on a gate, as long as a fence would.
+  // False if some are not known to have finished. No new ones may start.
+  bool DrainUngated(const std::vector<std::shared_ptr<XgmiPeerState>>& states);
   // Forgets what `key` left in record_->retiring once it has finished. The caller holds
-  // peerLifecycleMu_ and remoteEnginesMu, and is not about to add to it.
+  // LockLifecycle(key) and remoteEnginesMu, and is not about to add to it.
   void SweepRetiring(const EngineKey& key);
   // Whether `local` is this engine's. A transfer only goes through the gate of the engine that
   // the remote side belongs to.
@@ -399,10 +408,9 @@ class XgmiBackend : public Backend {
 
   std::unordered_map<EngineKey, EngineDesc> remoteEngines;
   const std::shared_ptr<XgmiFenceRecord> record_;
-  std::mutex& remoteEnginesMu;  // that of record_
-  // Held through a deregistration and a registration: the key is not registered again, so
-  // no new mapping of its memory is opened, while the old ones are being closed.
-  std::mutex peerLifecycleMu_;
+  std::mutex& remoteEnginesMu;                                 // that of record_
+  std::mutex peerLifecycleMapMu_;                              // guards the map, not its locks
+  std::unordered_map<EngineKey, std::mutex> peerLifecycleMu_;  // see LockLifecycle
   // Peers that must be reached some other way, as they did not hand out their gate. Guarded by
   // remoteEnginesMu.
   std::unordered_set<EngineKey> gateLost_;

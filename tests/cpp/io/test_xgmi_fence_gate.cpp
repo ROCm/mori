@@ -24,14 +24,18 @@
 // resumed and killed, and a directory stands in for KFD's list of processes.
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <new>
@@ -147,6 +151,7 @@ std::shared_ptr<GatePage> MustAttach(const GateServer& server, const GateId& sel
   std::string error;
   auto page = AttachGate(server.Id(), self, kPeer, &error);
   if (!page) throw std::runtime_error("attach: " + error);
+  page->attached.store(1);
   return page;
 }
 
@@ -235,8 +240,9 @@ void CaseUngatedIncarnationIsNotSafe() {
   auto second = MustAttach(server, MakeId(2));
   CHECK(server.Check(kPeer, {id, MakeId(2)}).safe);
   // A gate the peer was handed but does not take vouches for nothing.
-  auto third = MustAttach(server, MakeId(3));
-  third->attached.store(0);
+  std::string error;
+  auto third = AttachGate(server.Id(), MakeId(3), kPeer, &error);
+  CHECK(third && third->attached.load() == 0);
   CHECK(!server.Check(kPeer, {MakeId(3)}).safe);
 }
 
@@ -280,6 +286,69 @@ void CaseAttachFailsWithoutAServer() {
   CHECK(!error.empty() && !unreachable);
   close(ids[0]);
   close(ids[1]);
+}
+
+size_t OpenHandles() {
+  size_t count = 0;
+  for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    ++count;
+  }
+  return count;
+}
+
+// A server that answers with another number of handles than one is refused, and none of them is
+// left open here.
+void CaseMalformedReplyLeaksNoHandles() {
+  const GateId id = MakeId(0x5a);
+  std::string name = "mori-io-xgmi-gate-";
+  for (size_t i = 0; i < id.size(); ++i) name += "5a";
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path + 1, name.data(), name.size());
+  const int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  CHECK(listener >= 0);
+  CHECK(bind(listener, reinterpret_cast<sockaddr*>(&addr),
+             static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size())) == 0);
+  CHECK(listen(listener, 8) == 0);
+  constexpr int kMaxHandles = 3;
+  constexpr int kRounds = 10;
+  std::thread server([&] {
+    for (int i = 0; i < (kMaxHandles + 1) * kRounds; ++i) {
+      const int handles = i / kRounds;
+      const int conn = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+      char hello[1024];
+      (void)!recv(conn, hello, sizeof(hello), 0);
+      char ok = 1;
+      iovec iov{&ok, sizeof(ok)};
+      alignas(cmsghdr) char control[CMSG_SPACE(kMaxHandles * sizeof(int))] = {};
+      msghdr msg{};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      if (handles > 0) {
+        msg.msg_control = control;
+        msg.msg_controllen = CMSG_SPACE(handles * sizeof(int));
+        cmsghdr* header = CMSG_FIRSTHDR(&msg);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(handles * sizeof(int));
+        const int fds[kMaxHandles] = {listener, listener, listener};
+        std::memcpy(CMSG_DATA(header), fds, handles * sizeof(int));
+      }
+      (void)!sendmsg(conn, &msg, MSG_NOSIGNAL);
+      close(conn);
+    }
+  });
+  const size_t before = OpenHandles();
+  int attached = 0;
+  for (int i = 0; i < (kMaxHandles + 1) * kRounds; ++i) {
+    std::string error;
+    attached += AttachGate(id, MakeId(1), kPeer, &error) != nullptr;
+  }
+  server.join();
+  const size_t after = OpenHandles();
+  close(listener);
+  CHECK(attached == 0);
+  CHECK(after == before);
 }
 
 void CaseKfdWatch() {
@@ -481,6 +550,7 @@ int main() {
       {"ungated_incarnation_is_not_safe", CaseUngatedIncarnationIsNotSafe},
       {"detached_gate_is_safe_and_stays_known", CaseDetachedGateIsSafeAndStaysKnown},
       {"attach_fails_without_a_server", CaseAttachFailsWithoutAServer},
+      {"malformed_reply_leaks_no_handles", CaseMalformedReplyLeaksNoHandles},
       {"kfd_watch", CaseKfdWatch},
       {"stopped_peer_with_a_transfer_in_flight", CaseStoppedPeerWithATransferInFlight},
       {"stopped_idle_peer_is_cut_off", CaseStoppedIdlePeerIsCutOff},

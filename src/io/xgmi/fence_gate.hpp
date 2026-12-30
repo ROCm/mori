@@ -186,8 +186,10 @@ std::vector<uint8_t> EncodeGateBlob(const GateId& id);
 std::optional<GateId> DecodeGateBlob(const std::vector<uint8_t>& blob);
 
 // The peer's side: asks the owner `server` for a gate, for the backend `self` of engine
-// `selfKey`. On success every later transfer to the owner must go through the gate. Null, with
-// the reason in `error`, when there is none. `unreachable` then tells whether no such server
+// `selfKey`. Waits for the owner to answer, so call it with no lock held. The owner counts on the
+// gate once the caller sets `attached`, which it does when every later transfer to the owner goes
+// through it; a gate that is not taken may just be dropped. Null, with the reason in `error`,
+// when there is none. `unreachable` then tells whether no such server
 // exists in this network namespace, as opposed to one that did not answer this time.
 std::shared_ptr<GatePage> AttachGate(const GateId& server, const GateId& self,
                                      const std::string& selfKey, std::string* error,
