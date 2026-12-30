@@ -179,6 +179,8 @@ class StandaloneProcessClient : public IUMBPClient {
     RegionKind kind = RegionKind::kHostShm;
     int device_id = -1;  // -1 for host memory
   };
+  // With registration_mu_ held, as its last one: what is registered last counts.
+  void AddRegionLocked(const RegisteredRegion& region);
 
   // ---- A server that restarts under this client ----
   //
@@ -218,6 +220,7 @@ class StandaloneProcessClient : public IUMBPClient {
   // Whether the server has died and no other one has answered yet. Ends the calls
   // that still wait for it.
   bool ServerDied();
+  void CancelRegistrations();  // the calls that end at Close()
   // How long to wait for the server to take over what it is handed on the fd socket,
   // where it sees to one client after the other. An application is told when that takes
   // too long; WatchServer has the time. With op_mutex_ held.
@@ -228,6 +231,7 @@ class StandaloneProcessClient : public IUMBPClient {
   std::unique_lock<std::shared_timed_mutex> LockAlone(int patience_ms);
 
   std::atomic<bool> attached_{true};
+  std::atomic<bool> give_way_{false};  // DeregisterMemory() wants what Attach() has locked
   mutable std::mutex calls_mu_;
   // These three are under calls_mu_.
   mutable std::unordered_map<grpc::ClientContext*, bool> calls_;  // whether Close() ends it
