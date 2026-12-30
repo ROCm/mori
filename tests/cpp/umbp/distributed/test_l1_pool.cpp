@@ -3153,6 +3153,21 @@ TEST_F(L1StoreTest, ANamedKeyTheStoreDoesNotDropStaysStored) {
   EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
 }
 
+// Until its copy here has landed nobody could read it, and it may never land:
+// the store's is the one a fetch finds.
+TEST_F(L1StoreTest, ABlockIsNotNamedBeforeItsCopyHereHasLanded) {
+  BringWriteThrough();
+  manager->SetReleaseRest(std::chrono::milliseconds(0));
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  // Computed again: this copy takes the place of the one that has landed.
+  const uint32_t slot = PublishHeld(0, "a", 1, /*stamp=*/900);
+  ASSERT_TRUE(manager->Apply("p0", {Op{OpKind::kRelease, slot, ""}}).ok);
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"b"}));
+  ASSERT_TRUE(manager->Commit("p0", 900).ok);
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"a", "b"}));
+}
+
 TEST_F(L1StoreTest, ANamedKeyEvictedFromL1BeforeTheStoreDropsItIsCountedAsDroppedUnheld) {
   BringWriteThrough();
   Cache(0, {"a"}, 1);
