@@ -1333,7 +1333,13 @@ bool StandaloneProcessClient::RegisterMemory(uintptr_t ptr, size_t size,
   if (closed_) return false;
   SetPatience(standalone_config_.startup_timeout_ms);
   EnsureLifeline();
-  return call.Result(memory_exporter_->Register(*this, ptr, size, loc, device));
+  const bool registered = memory_exporter_->Register(*this, ptr, size, loc, device);
+  // A server that hung until now has the memory, and is to hear when this process ends.
+  if (registered && lifeline_fd_ < 0) {
+    SetPatience(standalone_config_.startup_timeout_ms);
+    EnsureLifeline();
+  }
+  return call.Result(registered);
 }
 
 bool StandaloneProcessClient::RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id) {

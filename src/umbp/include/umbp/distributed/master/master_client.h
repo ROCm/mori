@@ -287,8 +287,9 @@ class MasterClient : public MetricSink {
   // The last heartbeat failed, so the next one asks before it sends (see
   // SendHeartbeatOnce).
   bool heartbeat_failed_ = false;
-  // The master has not heard yet that ClearFullSync() revoked all external KV.
-  bool external_kv_cleared_ = false;
+  // The master has not heard yet that ClearFullSync() revoked all external KV. What is
+  // reported before it has would go with it, and is refused.
+  std::atomic<bool> external_kv_cleared_{false};
 
   // Protects fields shared between the heartbeat thread, RegisterSelf,
   // and ClearFullSync: outbox_, next_bundle_seq_, hb_last_acked_seq_,

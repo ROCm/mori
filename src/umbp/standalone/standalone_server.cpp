@@ -76,6 +76,7 @@
 #include "umbp/standalone/ipc.h"
 #include "umbp/standalone/l1_backing_store.h"
 #include "umbp/standalone/l1_master_client.h"
+#include "umbp/standalone/writer_first_mutex.h"
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
@@ -155,49 +156,6 @@ std::chrono::milliseconds FdHandshakeTimeout() {
   if (value > INT_MAX) value = INT_MAX;
   return std::chrono::milliseconds(value);
 }
-
-// A shared mutex that can let whoever wants it exclusively go first. With glibc's default
-// the data calls of a few busy engines, which overlap without end, keep the others
-// waiting for good: a client that attaches again and configures the KV Indexer, or one
-// that clears the store.
-//
-// It goes first for half a second at a time. Behind one that waits nobody gets in,
-// and it may wait for a data call that takes long, such as one to a slow node: the
-// other engines' calls then go on in between.
-class WriterFirstMutex {
- public:
-  // Without `writers_first` it is a std::shared_mutex: for data calls that are writers.
-  explicit WriterFirstMutex(bool writers_first) : writers_first_(writers_first) {
-    if (!writers_first) return;
-    pthread_rwlockattr_t attributes;
-    pthread_rwlockattr_init(&attributes);
-    pthread_rwlockattr_setkind_np(&attributes, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
-    auto* lock = static_cast<pthread_rwlock_t*>(mutex_.native_handle());
-    pthread_rwlock_destroy(lock);
-    pthread_rwlock_init(lock, &attributes);
-    pthread_rwlockattr_destroy(&attributes);
-  }
-
-  void lock() {
-    if (!writers_first_) return mutex_.lock();
-    constexpr auto kTurn = std::chrono::milliseconds(500);
-    auto* lock = static_cast<pthread_rwlock_t*>(mutex_.native_handle());
-    while (true) {
-      const auto end = (std::chrono::system_clock::now() + kTurn).time_since_epoch();
-      const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(end);
-      const timespec until{seconds.count(), std::chrono::nanoseconds(end - seconds).count()};
-      if (pthread_rwlock_timedwrlock(lock, &until) == 0) return;
-      std::this_thread::sleep_for(kTurn);
-    }
-  }
-  void unlock() { mutex_.unlock(); }
-  void lock_shared() { mutex_.lock_shared(); }
-  void unlock_shared() { mutex_.unlock_shared(); }
-
- private:
-  std::shared_mutex mutex_;
-  const bool writers_first_;
-};
 
 enum class DataPathLocking { kNone, kShared, kExclusive };
 

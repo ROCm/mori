@@ -67,8 +67,9 @@ unless those are already set.
   headless one. gRPC waits longer and longer, up to two minutes, before it looks up a
   name again that did not resolve, and the nodes find the new master only then.
 - **Let the master reach the peer service of every node**, `UMBP_NODE_ADDRESS` and
-  `UMBP_PEER_SERVICE_PORT`. When a node dies its connection breaks, and the master notices
-  within a second. Without a connection that takes 30 s of missing heartbeats.
+  `UMBP_PEER_SERVICE_PORT`. When a server dies its connection breaks, and the master notices
+  within a second, or within 7 s if the machine is gone or takes long to free the server's
+  memory. Without a connection that takes 30 s of missing heartbeats.
 - **At an upgrade from a version without this, end the old server before the new one
   starts**: when it ends it removes the sockets, whoever made them. Restart the engines
   too, since an old client does not attach to a restarted server. Where nodes copy to each

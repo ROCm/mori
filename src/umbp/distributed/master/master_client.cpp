@@ -1286,6 +1286,9 @@ void MasterClient::FlushMetricsOnce() {
 grpc::Status MasterClient::ReportExternalKvBlocks(const std::string& node_id,
                                                   const std::vector<std::string>& hashes,
                                                   TierType tier) {
+  if (external_kv_cleared_ && node_id == config_.node_id) {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the master still has what was cleared");
+  }
   ScopedRpcTimer _rpc_timer(this, "ReportExternalKvBlocks");
   ::umbp::ReportExternalKvBlocksRequest req;
   req.set_node_id(node_id);

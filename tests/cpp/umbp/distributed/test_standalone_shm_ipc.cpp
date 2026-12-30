@@ -51,6 +51,7 @@
 #include "umbp/local/host_mem_allocator.h"
 #include "umbp/standalone/ipc.h"
 #include "umbp/standalone/standalone_server.h"
+#include "umbp/standalone/writer_first_mutex.h"
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
@@ -845,7 +846,14 @@ TEST(StandaloneShmIpcTest, AServerThatMissedADeregistrationLetsGoOfTheMemoryLate
   waitpid(server, nullptr, WUNTRACED);
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(before.ptr));
   kill(server, SIGCONT);
-  ASSERT_TRUE(client->RegisterMemory(base, after.mapped_size));
+  bool registered = false;
+  for (int i = 0; i < 10 && !registered; ++i) {
+    try {
+      registered = client->RegisterMemory(base, after.mapped_size);
+    } catch (const std::runtime_error&) {  // it took the server longer than a second
+    }
+  }
+  ASSERT_TRUE(registered);
   EXPECT_TRUE(AwaitHostBufferMappings(of_its_own + 1, process));
   EXPECT_TRUE(client->Put("key", base, 16));
   client->Close();
@@ -1294,6 +1302,28 @@ TEST(StandaloneShmIpcTest, WritersCompleteUnderContinuousReaderLoad) {
   writer->DeregisterMemory(reinterpret_cast<uintptr_t>(writer_buffer.ptr));
   writer->Close();
   allocator.Free(writer_buffer);
+}
+
+// A data call can take many seconds, one to a node that has just died for example. However
+// many want the server to themselves by then, the data calls of the others go on.
+TEST(WriterFirstMutexTest, SeveralThatWaitDoNotKeepTheOthersOut) {
+  standalone::WriterFirstMutex mutex(/*writers_first=*/true);
+  mutex.lock_shared();
+  std::vector<std::thread> waiting;
+  for (int i = 0; i < 8; ++i) {  // spread over the second after which each tries again
+    waiting.emplace_back([&] {
+      mutex.lock();
+      mutex.unlock();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(125));
+  }
+  auto another = std::async(std::launch::async, [&] {
+    mutex.lock_shared();
+    mutex.unlock_shared();
+  });
+  EXPECT_EQ(another.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  mutex.unlock_shared();
+  for (auto& thread : waiting) thread.join();
 }
 
 TEST(StandaloneShmIpcTest, ShutdownDoesNotHangOnHalfOpenFdConnection) {

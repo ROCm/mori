@@ -2782,6 +2782,34 @@ TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
             (std::vector<bool>{false}));
 }
 
+// A reader that lost a push asks, once an abort is through, what became of the copies. That
+// nobody knows has to be noted before the abort gets in.
+TEST(PeerPoolFabricDirect, APushThatThrowsSaysSoBeforeAnAbortGetsIn) {
+  FabricDirectNode node;
+  auto request = PutRequest("a", "dram");
+  request.size = 64;
+  const auto slot = node.pool->BatchAllocate({request}).front();
+  ASSERT_TRUE(
+      node.pool->BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, "a"}})
+          .front()
+          .commit.success);
+  const auto dropped = node.pool->BatchAllocate({node.Write("x", 64)}).front();
+  ASSERT_TRUE(dropped.owner_pull);
+
+  node.engine.before_copy = [] { throw std::runtime_error("who knows"); };
+  std::future<bool> aborting;
+  const auto unfinished = [&] {
+    aborting = std::async(std::launch::async, [&]() -> bool {
+      return node.pool->BatchAbort({{dropped.backend_id, dropped.allocation.slot_id}}).front();
+    });
+    EXPECT_EQ(aborting.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  };
+  EXPECT_THROW(node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other, {}, unfinished),
+               std::runtime_error);
+  ASSERT_TRUE(aborting.valid());
+  EXPECT_TRUE(aborting.get());
+}
+
 // A node whose only tier is an SSD with a four-page staging arena, holding six
 // one-page keys, and another tray's exportable HBM as its GPU sees it.
 struct SsdPushNode {

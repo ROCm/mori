@@ -190,7 +190,7 @@ TEST_F(MasterRestartTest, NewMasterSoonKnowsEveryKeyAgain) {
   }
 }
 
-// gRPC's own pause between two attempts to connect has grown to 4 s by then.
+// gRPC's own pause between two attempts to connect has grown to 6 s by then.
 TEST_F(MasterRestartTest, LongOutageDoesNotDelayTheReconnect) {
   StartMaster();
   Node node(Address(), "node");
@@ -199,7 +199,7 @@ TEST_F(MasterRestartTest, LongOutageDoesNotDelayTheReconnect) {
   StopMaster();
   const auto keys = Keys("k-", 10);
   node.Put(keys);
-  std::this_thread::sleep_for(6s);
+  std::this_thread::sleep_for(10s);
   StartMaster();
   EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 4s));
 }
@@ -336,9 +336,15 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
       grpc::ServerContext*, const ::umbp::RevokeAllExternalKvBlocksForNodeRequest*,
       ::umbp::RevokeAllExternalKvBlocksForNodeResponse*) override {
     std::lock_guard<std::mutex> lock(mu);
-    if (away) return Away();
+    if (away || refuse_revocations) return Away();
     ++external_revocations;
     return grpc::Status::OK;
+  }
+  grpc::Status ReportExternalKvBlocks(grpc::ServerContext*,
+                                      const ::umbp::ReportExternalKvBlocksRequest*,
+                                      ::umbp::ReportExternalKvBlocksResponse*) override {
+    std::lock_guard<std::mutex> lock(mu);
+    return away ? Away() : grpc::Status::OK;
   }
 
   bool Has(const std::vector<std::string>& expected) {
@@ -356,7 +362,8 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   bool known = false;
   bool away = false;  // answers nothing but UNAVAILABLE
   bool refuse_full_syncs = false;
-  int lost_answers = 0;  // heartbeats applied, but answered with an error
+  bool refuse_revocations = false;  // of external KV
+  int lost_answers = 0;             // heartbeats applied, but answered with an error
   uint64_t applied = 0;
   uint64_t acks_ahead = 0;  // acknowledges that much more than it has
   int full_syncs = 0;       // that carried keys
@@ -574,6 +581,25 @@ TEST_F(HeartbeatRecoveryTest, ClearDuringAnOutageKeepsTheNodeUsable) {
   EXPECT_TRUE(WaitFor([&] { return revoked() == 1; }, 5s));
   std::this_thread::sleep_for(300ms);  // some heartbeats
   EXPECT_EQ(revoked(), 1);
+}
+
+// What was cleared while the master was away is revoked once it is back, all of the node's
+// external KV: also what an engine had reported in between.
+TEST_F(HeartbeatRecoveryTest, NothingIsReportedBeforeTheMasterHasDroppedWhatWasCleared) {
+  const auto report = [&] {
+    return node_.client->ReportExternalKvBlocks("node", {"hash"}, TierType::HBM).ok();
+  };
+  EXPECT_TRUE(report());
+  master_.Set(&master_.refuse_revocations, true);
+  master_.Set(&master_.away, true);
+  EXPECT_FALSE(node_.client->ClearFullSync());
+  master_.Set(&master_.away, false);
+  std::vector<bool> found;
+  ASSERT_TRUE(WaitFor([&] { return node_.client->BatchLookup({"k"}, &found).ok(); }, 5s));
+  EXPECT_FALSE(report());
+  master_.Set(&master_.refuse_revocations, false);
+  EXPECT_TRUE(WaitFor(report, 5s));
+  EXPECT_EQ(master_.external_revocations, 1);
 }
 
 // Runs `call` a number of times against a stuck master: what an engine that looks

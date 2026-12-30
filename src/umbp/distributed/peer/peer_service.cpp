@@ -495,15 +495,12 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       const auto ended = ended_pushes_.find(request->reader_id());
       return ended != ended_pushes_.end() && request->number() <= ended->second.up_to;
     };
-    std::vector<bool> pushed;
-    try {
-      pushed = pool_->PushToReader(keys, ranges, reader, over);
-    } catch (...) {
+    const auto unfinished = [&] {
       std::lock_guard<std::mutex> lock(ended_pushes_mutex_);
       uint64_t& threw = ended_pushes_[request->reader_id()].threw;
       threw = std::max(threw, request->number());
-      throw;
-    }
+    };
+    const std::vector<bool> pushed = pool_->PushToReader(keys, ranges, reader, over, unfinished);
     for (int i = 0; i < n && static_cast<size_t>(i) < pushed.size(); ++i) {
       response->set_success(i, pushed[i]);
       if (!pushed[i]) continue;

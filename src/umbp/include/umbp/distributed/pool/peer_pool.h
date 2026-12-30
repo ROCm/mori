@@ -189,11 +189,13 @@ class PeerPool {
   // and is false only if the rounds that moved nothing have taken
   // UMBP_RESOLVE_BUSY_TIMEOUT_MS in all, or `cancelled` (asked before every
   // round, with aborts kept out: the reader gave up) says so. Returns only when
-  // every posted copy has finished.
+  // every posted copy has finished. If nobody can tell whether one has, it throws, and
+  // calls `unfinished` before that, with aborts still kept out.
   std::vector<bool> PushToReader(const std::vector<std::string>& keys,
                                  const std::vector<std::vector<FabricDirectRange>>& ranges,
                                  const FabricDirectPeer& reader,
-                                 const std::function<bool()>& cancelled = {});
+                                 const std::function<bool()>& cancelled = {},
+                                 const std::function<void()>& unfinished = {});
   struct FabricDirectStats {
     uint64_t pulled_writes = 0;
     uint64_t pulled_bytes = 0;

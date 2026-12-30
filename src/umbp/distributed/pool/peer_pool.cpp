@@ -1152,7 +1152,8 @@ bool PeerPool::AppendPullItems(uint32_t backend_id, const PullSlot& slot,
 std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
                                          const std::vector<std::vector<FabricDirectRange>>& ranges,
                                          const FabricDirectPeer& reader,
-                                         const std::function<bool()>& cancelled) {
+                                         const std::function<bool()>& cancelled,
+                                         const std::function<void()>& unfinished) {
   std::vector<bool> out(keys.size(), false);
   if (!FabricDirectEnabled() || ranges.size() != keys.size() || !KnowsFabricPeer("push:", reader))
     return out;
@@ -1235,7 +1236,12 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
         plan.Commit(j);
         failed[j] = 0;
       }
-      plan.Run(&failed);
+      try {
+        plan.Run(&failed);
+      } catch (...) {
+        if (unfinished) unfinished();
+        throw;
+      }
       for (size_t j = 0; j < at.size(); ++j) {
         out[at[j]] = failed[j] == 0;
         if (out[at[j]]) {
