@@ -29,6 +29,7 @@
 #include <limits>
 #include <msgpack.hpp>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -644,32 +645,29 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
       const TransferRef& remote = src_remote ? item.src : item.dst;
       const uintptr_t first = reinterpret_cast<uintptr_t>(local.host_ptr) +
                               (src_remote ? item.dst_offset : item.src_offset);
-      std::vector<TransferItem> parts;
+      parts_.clear();
       bool carried = true;
       for (uint64_t done = 0; carried && done < item.size;) {
-        const auto view = HostView(first + done, remote.device);
-        if (view == nullptr || !FabricReaches(view->ref.mem, remote.mem)) {
+        const HostFabricView* const view = HostView(first + done, remote.device);
+        if (view == nullptr || !Reaches(*view, remote)) {
           carried = false;
           break;
         }
         const uint64_t in_view = first + done - view->host_base;
         const uint64_t bytes = std::min<uint64_t>(item.size - done, view->bytes - in_view);
-        TransferItem part = item;
-        part.size = bytes;
-        if (src_remote) {
-          part.src_offset = item.src_offset + done;
-          part.dst = view->ref;
-          part.dst_offset = in_view;
-        } else {
-          part.src = view->ref;
-          part.src_offset = in_view;
-          part.dst_offset = item.dst_offset + done;
-        }
-        parts.push_back(std::move(part));
+        parts_.push_back({view, in_view, done, bytes});
         done += bytes;
       }
       if (carried) {
-        for (const auto& part : parts) AddResolved(part, src_remote, dst_remote);
+        for (const auto& part : parts_) {
+          if (src_remote) {
+            AddResolved(item.src, item.src_offset + part.done, part.view->ref, part.in_view,
+                        part.bytes, item.tag, src_remote, dst_remote);
+          } else {
+            AddResolved(part.view->ref, part.in_view, item.dst, item.dst_offset + part.done,
+                        part.bytes, item.tag, src_remote, dst_remote);
+          }
+        }
         return;
       }
       if (host_views_->required) {
@@ -677,59 +675,87 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
         return;
       }
     }
-    AddResolved(item, src_remote, dst_remote);
+    AddResolved(item.src, item.src_offset, item.dst, item.dst_offset, item.size, item.tag,
+                src_remote, dst_remote);
   }
 
   TransferPlanSet Finish() override { return std::move(out_); }
 
  private:
   // The view holding `address`. Consecutive items usually share a piece, so
-  // the last one answers without asking the engine.
-  std::shared_ptr<const HostFabricView> HostView(uintptr_t address, int peer_device) {
+  // the last one answers without asking the engine. The builder holds every
+  // view it was given: a reference taken for each piece would be counted in
+  // memory that all threads planning a copy write to.
+  const HostFabricView* HostView(uintptr_t address, int peer_device) {
     if (last_view_ == nullptr || peer_device != last_peer_device_ ||
         address < last_view_->host_base || address - last_view_->host_base >= last_view_->bytes) {
-      last_view_ = host_views_->find_for ? host_views_->find_for(address, peer_device)
+      auto found = host_views_->find_for ? host_views_->find_for(address, peer_device)
                                          : host_views_->find(address);
+      last_view_ = found.get();
       last_peer_device_ = peer_device;
+      if (found != nullptr) views_.insert(std::move(found));
     }
     return last_view_;
   }
 
-  void AddResolved(const TransferItem& item, bool src_remote, bool dst_remote) {
-    const TransferDirection dir = dst_remote ? TransferDirection::kPush : TransferDirection::kPull;
-    const TransferRef& local = src_remote ? item.dst : item.src;
-    const TransferRef& remote = src_remote ? item.src : item.dst;
-    const uint64_t local_off = src_remote ? item.dst_offset : item.src_offset;
-    const uint64_t remote_off = src_remote ? item.src_offset : item.dst_offset;
-    // With the fabric as the only transport, a pair it cannot carry has no
-    // other way across: say so at planning rather than fail the copy later.
-    if (fabric_strict_ && !FabricReaches(local.mem, remote.mem)) {
-      out_.rejected_tags.push_back(item.tag);
-      return;
+  // Whether the fabric joins a view with the peer's memory. Asked for every
+  // piece, answered from the last time while the pair is the same.
+  bool Reaches(const HostFabricView& view, const TransferRef& remote) {
+    if (&view != reaches_view_ || remote.mem.id != reaches_id_ ||
+        remote.mem.engineKey != reaches_key_) {
+      reaches_ = FabricReaches(view.ref.mem, remote.mem);
+      reaches_view_ = &view;
+      reaches_id_ = remote.mem.id;
+      reaches_key_ = remote.mem.engineKey;
     }
+    return reaches_;
+  }
+
+  void AddResolved(const TransferRef& src, uint64_t src_offset, const TransferRef& dst,
+                   uint64_t dst_offset, uint64_t size, size_t tag, bool src_remote,
+                   bool dst_remote) {
+    const TransferDirection dir = dst_remote ? TransferDirection::kPush : TransferDirection::kPull;
+    const TransferRef& local = src_remote ? dst : src;
+    const TransferRef& remote = src_remote ? src : dst;
+    const uint64_t local_off = src_remote ? dst_offset : src_offset;
+    const uint64_t remote_off = src_remote ? src_offset : dst_offset;
 
     if (local.HasMemoryDesc()) {
-      auto& candidates = pair_to_plans_[PairKey{item.src.mem.id, item.dst.mem.id}];
+      // The pieces of a block follow each other between the same two
+      // registrations: the last plan takes them without a lookup.
+      if (last_plan_ < out_.plans.size() && out_.plans[last_plan_].dir == dir &&
+          SameEndpoints(out_.plans[last_plan_], src, dst)) {
+        AppendSegment(&out_.plans[last_plan_], src_offset, dst_offset, size, tag, true,
+                      kMaxSgeBytes);
+        return;
+      }
+      // With the fabric as the only transport, a pair it cannot carry has no
+      // other way across: say so at planning rather than fail the copy later.
+      if (fabric_strict_ && !FabricReaches(local.mem, remote.mem)) {
+        out_.rejected_tags.push_back(tag);
+        return;
+      }
+      auto& candidates = pair_to_plans_[PairKey{src.mem.id, dst.mem.id}];
       size_t pi = out_.plans.size();
       for (size_t cand : candidates) {
-        if (SameEndpoints(out_.plans[cand], item.src, item.dst)) {
+        if (SameEndpoints(out_.plans[cand], src, dst)) {
           pi = cand;
           break;
         }
       }
       if (pi == out_.plans.size()) {
         candidates.push_back(pi);
-        out_.plans.push_back(PlanBetween(item, dir));
+        out_.plans.push_back(PlanBetween(src, dst, dir));
         bounce_cursor_.push_back(0);
       }
-      AppendSegment(&out_.plans[pi], item.src_offset, item.dst_offset, item.size, item.tag, true,
-                    kMaxSgeBytes);
+      last_plan_ = pi;
+      AppendSegment(&out_.plans[pi], src_offset, dst_offset, size, tag, true, kMaxSgeBytes);
       return;
     }
 
     // Unregistered local memory: stage through the bounce pool.
-    if (bounce_size_ == 0 || !IsBounceable(local) || item.size > bounce_size_) {
-      out_.rejected_tags.push_back(item.tag);
+    if (fabric_strict_ || bounce_size_ == 0 || !IsBounceable(local) || size > bounce_size_) {
+      out_.rejected_tags.push_back(tag);
       return;
     }
     auto& candidates =
@@ -741,7 +767,7 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
       const TransferRef& p_remote = (dir == TransferDirection::kPush) ? p.dst : p.src;
       if (p.dir != dir || p_remote.mem.engineKey != remote.mem.engineKey) continue;
       // Reuse while the pool has room, else retire it for a new plan.
-      if (bounce_cursor_[cand] + item.size <= bounce_size_) {
+      if (bounce_cursor_[cand] + size <= bounce_size_) {
         pi = cand;
         fresh = false;
       } else {
@@ -764,14 +790,14 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
     }
     TransferPlan& plan = out_.plans[pi];
     const uint64_t bounce_off = bounce_cursor_[pi];
-    bounce_cursor_[pi] += item.size;
+    bounce_cursor_[pi] += size;
     if (dir == TransferDirection::kPush) {
-      AppendSegment(&plan, bounce_off, remote_off, item.size, item.tag, true, kMaxSgeBytes);
+      AppendSegment(&plan, bounce_off, remote_off, size, tag, true, kMaxSgeBytes);
     } else {
-      AppendSegment(&plan, remote_off, bounce_off, item.size, item.tag, true, kMaxSgeBytes);
+      AppendSegment(&plan, remote_off, bounce_off, size, tag, true, kMaxSgeBytes);
     }
-    plan.bounce_copies.push_back(TransferPlan::BounceCopy{
-        static_cast<char*>(local.host_ptr) + local_off, bounce_off, item.size});
+    plan.bounce_copies.push_back(
+        TransferPlan::BounceCopy{static_cast<char*>(local.host_ptr) + local_off, bounce_off, size});
   }
 
   static constexpr size_t kMaxSgeBytes = std::numeric_limits<uint32_t>::max();
@@ -781,8 +807,24 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
   const TransferRef& bounce_ref_;
   const bool fabric_strict_;
   const HostFabricViews* const host_views_;
-  std::shared_ptr<const HostFabricView> last_view_;
+  std::unordered_set<std::shared_ptr<const HostFabricView>> views_;
+  const HostFabricView* last_view_ = nullptr;
   int last_peer_device_ = -1;
+  // The parts of the item at hand, one per registered piece it touches.
+  struct Part {
+    const HostFabricView* view;
+    uint64_t in_view;  // where it starts in the view
+    uint64_t done;     // and in the item
+    uint64_t bytes;
+  };
+  std::vector<Part> parts_;
+  // The last question to Reaches and its answer.
+  const HostFabricView* reaches_view_ = nullptr;
+  mori::io::MemoryUniqueId reaches_id_ = 0;
+  std::string reaches_key_;
+  bool reaches_ = false;
+  // The registered plan the last segment went to.
+  size_t last_plan_ = std::numeric_limits<size_t>::max();
   const bool local_loopback_;
   TransferPlanSet out_;
   std::unordered_map<PairKey, std::vector<size_t>, PairKeyHash> pair_to_plans_;

@@ -1137,6 +1137,18 @@ TEST(MoriIoEngine, FabricPlannerRejectsOrFallsBackWhenTheFabricCannotCarryAPair)
   ASSERT_EQ(out.plans.size(), 1u);
   EXPECT_EQ(out.plans[0].tags, (std::vector<size_t>{8}));
 
+  // The answer for one peer's memory does not carry over to the next one read
+  // through the same view, whichever comes first.
+  for (const bool reachable_first : {true, false}) {
+    builder = MakeFabricPlanBuilder(key, 0, none, true, &strict.api);
+    for (const bool reachable : {reachable_first, !reachable_first})
+      builder->Add(MakeItem(local, 0, reachable ? peer : elsewhere, 0, 4096, reachable ? 1 : 2));
+    out = builder->Finish();
+    EXPECT_EQ(out.rejected_tags, (std::vector<size_t>{2}));
+    ASSERT_EQ(out.plans.size(), 1u);
+    EXPECT_EQ(out.plans[0].tags, (std::vector<size_t>{1}));
+  }
+
   // With RDMA beside the fabric the same host endpoint keeps its registered
   // path to a peer the fabric cannot reach...
   FakeHostViews mixed(host.data(), 3, /*required=*/false);
@@ -1289,6 +1301,7 @@ class SpyEngine final : public TransferEngine {
   void Deregister(const TransferRef&) override { ++deregistrations; }
 
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    ++asked;
     const bool any_remote = (src.host_ptr == nullptr) || (dst.host_ptr == nullptr);
     return claims_remote_ == any_remote;
   }
@@ -1328,6 +1341,7 @@ class SpyEngine final : public TransferEngine {
   int registrations = 0;
   int deregistrations = 0;
   size_t submitted = 0;
+  mutable size_t asked = 0;
   mutable std::vector<size_t> planned_batches;
 
  private:
@@ -1385,6 +1399,91 @@ TEST(CompositeTransferEngine, SelectsPerPairAndPlansOncePerEngine) {
   ASSERT_FALSE(planned.plans.empty());
   for (const auto& plan : planned.plans) EXPECT_NE(nullptr, plan.engine);
 }
+
+// A block goes to a peer as hundreds of pieces between the same two
+// registrations. The engines are asked about the pair, not about every piece:
+// their answer can cost a lock that all threads planning a copy share.
+TEST(CompositeTransferEngine, AsksTheEnginesOncePerPairOfEndpoints) {
+  CompositeTransferEngine composite;
+  auto local_owned = std::make_unique<SpyEngine>(/*claims_remote=*/false);
+  auto remote_owned = std::make_unique<SpyEngine>(/*claims_remote=*/true);
+  SpyEngine* local = local_owned.get();
+  SpyEngine* remote = remote_owned.get();
+  composite.AddEngine(std::move(local_owned));
+  composite.AddEngine(std::move(remote_owned));
+
+  std::vector<char> a(1 << 20), b(1 << 20);
+  const auto host = TransferRef::HostBytes(a.data(), a.size());
+  const auto other_host = TransferRef::HostBytes(b.data(), b.size());
+  auto peer = [](const char* key, mori::io::MemoryUniqueId id) {
+    mori::io::MemoryDesc desc;
+    desc.engineKey = key;
+    desc.id = id;
+    desc.size = 1 << 20;
+    desc.loc = mori::io::MemoryLocationType::GPU;
+    desc.deviceId = 0;
+    return TransferRef::Remote(desc);
+  };
+  const auto pool = peer("reader", 1);
+  const auto other_pool = peer("reader", 2);
+  const auto other_reader = peer("another", 1);  // ids are per engine, so this one repeats
+
+  std::vector<TransferItem> items;
+  size_t tag = 0;
+  const auto pieces = [&](const TransferRef& src, const TransferRef& dst, size_t size, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+      items.push_back(MakeItem(src, i * size, dst, i * size, size, tag));
+    ++tag;
+  };
+  pieces(host, pool, 1024, 360);                // tag 0
+  pieces(host, pool, 1024, 360);                // tag 1: the next block of the same pair
+  pieces(host, other_host, 1024, 100);          // tag 2: a local copy in between
+  pieces(host, other_pool, 1024, 100);          // tag 3
+  pieces(host, other_reader, 1024, 100);        // tag 4
+  pieces(host, other_reader, 2048, 100);        // tag 5: a size is asked about too
+  pieces(other_host, other_reader, 2048, 100);  // tag 6
+  const TransferPlanSet planned = composite.Plan(items);
+
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  ExpectPlanContract(items, planned);
+  std::map<size_t, std::set<const TransferEngine*>> by_tag;
+  for (const auto& plan : planned.plans) {
+    for (size_t t : plan.tags) by_tag[t].insert(plan.engine);
+  }
+  ASSERT_EQ(7u, by_tag.size());
+  for (const auto& [t, engines] : by_tag) {
+    ASSERT_EQ(1u, engines.size()) << "tag " << t;
+    EXPECT_EQ(t == 2 ? local : remote, *engines.begin()) << "tag " << t;
+  }
+  EXPECT_EQ(6u, local->asked);  // one question for each change of the pair or the size
+  EXPECT_EQ(5u, remote->asked);
+}
+
+// The answer is kept for the pair it was given for: a pair nobody carries does
+// not take the next one down with it, nor the other way round.
+TEST(CompositeTransferEngine, ARejectedPairLeavesTheOthersAlone) {
+  CompositeTransferEngine composite;
+  composite.AddEngine(std::make_unique<SpyEngine>(/*claims_remote=*/true));
+  std::vector<char> a(4096), b(4096);
+  const auto host = TransferRef::HostBytes(a.data(), a.size());
+  const auto other_host = TransferRef::HostBytes(b.data(), b.size());
+  mori::io::MemoryDesc desc;
+  desc.engineKey = "reader";
+  desc.id = 1;
+  desc.size = 4096;
+  const auto pool = TransferRef::Remote(desc);
+  const TransferPlanSet planned = composite.Plan({
+      MakeItem(host, 0, other_host, 0, 64, 0),
+      MakeItem(host, 64, other_host, 64, 64, 0),
+      MakeItem(host, 0, pool, 0, 64, 1),
+      MakeItem(host, 64, pool, 64, 64, 1),
+      MakeItem(host, 0, other_host, 0, 64, 2),
+  });
+  EXPECT_EQ(std::vector<size_t>({0, 0, 2}), planned.rejected_tags);
+  ASSERT_EQ(1u, planned.plans.size());
+  EXPECT_EQ(std::vector<size_t>({1, 1}), planned.plans[0].tags);
+}
+
 // An engine behind the copy engine that only takes large local items, the way
 // MoriIoEngine's loopback does.
 class FloorEngine final : public TransferEngine {

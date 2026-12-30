@@ -304,6 +304,10 @@ class MediumBackend : public MetricSource {
   // Up to `max_count` unprotected keys, coldest first, with the bytes each
   // frees.  Frees nothing; Evict() re-checks.  Empty if no order is kept.
   virtual std::vector<EvictionOffer> EvictionCandidates(size_t /*max_count*/) { return {}; }
+  // How long ago the coldest key was last put, read or touched here.  Nothing
+  // if the medium holds none, keeps no order, or goes by one of its own
+  // (OwnsEvictionOrder): the coldest key is not the next to go there.
+  virtual std::optional<std::chrono::milliseconds> ColdestIdle() const { return std::nullopt; }
   // Rankings can name a key the medium did not offer or whose size changed.
   struct Holding {
     bool held = false;

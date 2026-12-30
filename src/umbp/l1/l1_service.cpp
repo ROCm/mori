@@ -45,6 +45,9 @@ constexpr std::chrono::seconds kReservationDeadline{90};
 // Bound each control call so one unavailable peer does not consume the caller's
 // whole 120-second deadline. Total control time grows with the window count.
 constexpr std::chrono::seconds kPeerCallDeadline{2};
+// Regions of a read that does not ask for its answer `by_slot`: what a reader
+// from before that names at most, and what its reply then has to spell out.
+constexpr uint64_t kReadRegions = 8192;
 
 template <typename Response>
 void SetStatus(const Status& status, Response* response) {
@@ -188,6 +191,7 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     response->set_available(result.available);
     response->set_read_epoch(result.read_epoch);
     response->set_layout(result.layout);
+    response->set_max_keys(result.max_keys);
     return grpc::Status::OK;
   }
 
@@ -204,6 +208,13 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
 
   grpc::Status AcquireRead(grpc::ServerContext*, const pb::AcquireReadRequest* request,
                            pb::AcquireReadResponse* response) override {
+    if (!request->by_slot() &&
+        uint64_t(request->keys_size()) * request->unit_bytes_size() > kReadRegions) {
+      SetStatus(Status::Error("native L1 read names more regions than its reply may carry"),
+                response);
+      response->set_incarnation(manager_->Incarnation());
+      return grpc::Status::OK;
+    }
     PeerReadRequest read;
     read.operation_id = request->operation_id();
     read.expected_incarnation = request->expected_incarnation();
@@ -217,12 +228,28 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     response->set_available(result.available);
     response->set_layout(result.layout);
     for (const std::string& handle : result.handles) response->add_handles(handle);
-    response->mutable_regions()->Reserve(result.regions.size());
-    for (const PeerReadRegion& region : result.regions) {
-      pb::PeerReadRegion* out = response->add_regions();
+    const auto put = [](const PeerReadRegion& region, uint32_t slot, pb::PeerReadRegion* out) {
       out->set_handle_index(region.handle_index + 1);
-      out->set_offset(region.offset);
+      out->set_offset(region.offset + slot * region.bytes);
       out->set_bytes(region.bytes);
+    };
+    if (!request->by_slot()) {
+      response->mutable_regions()->Reserve(result.slots.size() * request->unit_bytes_size());
+      for (const PeerReadSlot& key : result.slots)
+        for (const PeerReadRegion& region : result.sources[key.source])
+          put(region, key.slot, response->add_regions());
+      return grpc::Status::OK;
+    }
+    for (const auto& regions : result.sources) {
+      pb::PeerReadSource* source = response->add_sources();
+      source->mutable_regions()->Reserve(regions.size());
+      for (const PeerReadRegion& region : regions) put(region, 0, source->add_regions());
+    }
+    response->mutable_key_sources()->Reserve(result.slots.size());
+    response->mutable_key_slots()->Reserve(result.slots.size());
+    for (const PeerReadSlot& key : result.slots) {
+      response->add_key_sources(key.source);
+      response->add_key_slots(key.slot);
     }
     return grpc::Status::OK;
   }
@@ -338,6 +365,7 @@ class L1Peer final : public PeerApi {
     result.available = response.available();
     result.read_epoch = response.read_epoch();
     result.layout = response.layout();
+    result.max_keys = response.max_keys();
     if (result.status.ok && result.read_epoch == 0)
       result.status =
           Status::Error("native L1 peer does not support admission epochs; update both services");
@@ -352,6 +380,7 @@ class L1Peer final : public PeerApi {
     request.set_layout(read.layout);
     for (const std::string& key : read.keys) request.add_keys(key);
     for (uint64_t bytes : read.unit_bytes) request.add_unit_bytes(bytes);
+    request.set_by_slot(true);
     pb::AcquireReadResponse response;
     grpc::ClientContext context;
     Bound(&context);
@@ -379,15 +408,38 @@ class L1Peer final : public PeerApi {
                 result.incarnation};
       indices.push_back(intern(handle));
     }
-    result.regions.reserve(response.regions_size());
-    for (const pb::PeerReadRegion& region : response.regions()) {
+    bool stray = false;
+    const auto get = [&](const pb::PeerReadRegion& region) {
       const uint32_t index = region.handle_index();
-      if (index == 0 || index > static_cast<uint32_t>(indices.size())) {
-        return {Status::Error("native L1 read has an invalid handle reference"),
-                result.incarnation};
+      const bool known = index != 0 && index <= indices.size();
+      stray = stray || !known;
+      return PeerReadRegion{known ? indices[index - 1] : 0, region.offset(), region.bytes()};
+    };
+    if (response.sources_size() == 0 && response.regions_size() != 0) {
+      // An owner from before `by_slot`: every region of every key. Each key is
+      // then a source of its own, read at slot 0.
+      const int units = static_cast<int>(read.unit_bytes.size());
+      if (units == 0 || response.regions_size() % units != 0)
+        return {Status::Error("native L1 read is not a whole number of keys"), result.incarnation};
+      for (int first = 0; first < response.regions_size(); first += units) {
+        result.slots.push_back({static_cast<uint32_t>(result.sources.size()), 0});
+        auto& regions = result.sources.emplace_back();
+        regions.reserve(units);
+        for (int r = 0; r < units; ++r) regions.push_back(get(response.regions(first + r)));
       }
-      result.regions.push_back(PeerReadRegion{indices[index - 1], region.offset(), region.bytes()});
     }
+    for (const pb::PeerReadSource& source : response.sources()) {
+      auto& regions = result.sources.emplace_back();
+      regions.reserve(source.regions_size());
+      for (const pb::PeerReadRegion& region : source.regions()) regions.push_back(get(region));
+    }
+    if (stray)
+      return {Status::Error("native L1 read has an invalid handle reference"), result.incarnation};
+    if (response.key_sources_size() != response.key_slots_size())
+      return {Status::Error("native L1 read names a pool or a slot without the other"),
+              result.incarnation};
+    for (int k = 0; k < response.key_slots_size(); ++k)
+      result.slots.push_back({response.key_sources(k), response.key_slots(k)});
     return result;
   }
 

@@ -308,6 +308,11 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
 add_executable(bench_umbp_pool_rules bench_pool_rules.cpp)
 target_link_libraries(bench_umbp_pool_rules PRIVATE umbp_common)
 
+# Owner push bench: the request, its unpacking and the planning of a push of L1
+# blocks, without the copy. Standalone executable, not a CTest target.
+add_executable(bench_umbp_fabric_push bench_fabric_push.cpp)
+target_link_libraries(bench_umbp_fabric_push PRIVATE umbp_common)
+
 # Metadata, storage and L1 tests.
 
 # Compile the interface header in isolation to catch missing includes.
@@ -359,6 +364,18 @@ target_link_libraries(test_l1_hsa_copy PRIVATE umbp_l1 hip::host GTest::gtest)
 target_link_options(test_l1_hsa_copy PRIVATE -Wl,--wrap=hipMemcpyAsync)
 target_compile_features(test_l1_hsa_copy PRIVATE cxx_std_17)
 add_test(NAME test_l1_hsa_copy COMMAND test_l1_hsa_copy)
+
+# The FABRIC backend on CPU CI: HIP's virtual memory and kernel launches are
+# wrapped, and the SDMA copy and the vPOD lookup are the test's own.
+umbp_add_gtest_binary(test_l1_fabric_cpu umbp_l1 hip::host)
+target_include_directories(test_l1_fabric_cpu PRIVATE ${CMAKE_SOURCE_DIR})
+foreach(call hipGetDevice hipSetDevice hipMemImportFromShareableHandle hipMemAddressReserve
+             hipMemAddressFree hipMemMap hipMemUnmap hipMemSetAccess hipMemRelease hipModuleLoad
+             hipModuleUnload hipModuleGetFunction hipModuleLaunchKernel hipStreamCreateWithFlags
+             hipStreamDestroy hipStreamSynchronize _ZN4mori2io6fabric16RocrHasBatchCopyEv)
+  target_link_options(test_l1_fabric_cpu PRIVATE -Wl,--wrap=${call})
+endforeach()
+add_test(NAME test_l1_fabric_cpu COMMAND test_l1_fabric_cpu)
 
 umbp_add_gtest_binary(test_l1_peer umbp_l1)
 add_test(NAME test_l1_peer COMMAND test_l1_peer)

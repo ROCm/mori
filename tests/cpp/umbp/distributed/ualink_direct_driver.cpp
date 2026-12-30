@@ -178,12 +178,17 @@ struct PeerMemory {
     Require(place == "hbm" || place == "fabric-hbm" || place == "host",
             "--memory must be hbm, fabric-hbm or host");
   }
-  void Register(PoolClient* client, int device_id) const {
-    Require(client->RegisterMemory(
-                pointer, size,
-                host ? mori::io::MemoryLocationType::CPU : mori::io::MemoryLocationType::GPU,
-                host ? -1 : device_id),
-            "memory registration failed");
+  void Register(PoolClient* client, int device_id, size_t parts = 1) const {
+    for (size_t part = 0; part < parts; ++part)
+      Require(client->RegisterMemory(
+                  static_cast<char*>(pointer) + part * (size / parts), size / parts,
+                  host ? mori::io::MemoryLocationType::CPU : mori::io::MemoryLocationType::GPU,
+                  host ? -1 : device_id),
+              "memory registration failed");
+  }
+  void Deregister(PoolClient* client, size_t parts = 1) const {
+    for (size_t part = 0; part < parts; ++part)
+      client->DeregisterMemory(static_cast<char*>(pointer) + part * (size / parts));
   }
   void Fill(const void* bytes) const {
     if (host)
@@ -192,10 +197,14 @@ struct PeerMemory {
       Hip(hipMemcpy(pointer, bytes, size, hipMemcpyHostToDevice), "fill");
   }
   void Set(int value) const {
-    if (host)
+    if (host) {
       std::memset(pointer, value, size);
-    else
+    } else {
+      // hipMemset returns before the memory is filled. Without the wait it would
+      // still be writing over what a peer's GPU puts there next.
       Hip(hipMemset(pointer, value, size), "memset");
+      Hip(hipDeviceSynchronize(), "wait for the memset");
+    }
   }
   void Read(void* bytes) const {
     if (host)
@@ -222,16 +231,29 @@ uint64_t Seed(const std::string& run) {
 
 struct Geometry {
   size_t keys, object, page, total;
-  // Three ranges that tile an object, cut off page boundaries.
+  // --pieces N: the shape of an L1 pool. Every object is N equal ranges, and
+  // piece r of all objects lies together, as a region of the pool. The memory is
+  // registered in two halves, so an object's ranges name both.
+  size_t pieces;
+  // Three ranges that tile an object, cut off page boundaries; or the pieces.
   std::vector<size_t> cuts;
   explicit Geometry(const Args& args)
       : keys(args.Size("keys", 32)),
         object(args.Size("object-bytes", 1048576)),
         page(args.Size("page-bytes", 65536)),
-        total(keys * object) {
+        total(keys * object),
+        pieces(args.Size("pieces", 0)) {
     Require(keys > 0 && page >= 256 && object > 4 * page, "object must exceed four pages");
     cuts = {0, page + 48, 3 * page + 16, object};
+    if (pieces == 0) return;
+    Require(pieces % 2 == 0 && object % pieces == 0, "--pieces must be even and divide the object");
+    // Whole objects lie one after the other in the same two halves.
+    Require(keys % 2 == 0, "--pieces needs an even number of --keys");
+    cuts.clear();
+    for (size_t r = 0; r <= pieces; ++r) cuts.push_back(r * (object / pieces));
   }
+  // Where range r of an object sits in the peer's memory with --pieces.
+  size_t PieceAt(size_t key, size_t r) const { return (r * keys + key) * (object / pieces); }
   std::vector<std::string> KeyNames(const std::string& run) const {
     std::vector<std::string> out;
     for (size_t key = 0; key < keys; ++key)
@@ -368,7 +390,7 @@ void Reader(const Args& args, const Geometry& geometry) {
   PeerMemory memory(args, geometry.total);
   PoolClient client(config);
   Require(client.Init(), "reader initialization failed (fabric_strict)");
-  memory.Register(&client, config.hbm.device);
+  memory.Register(&client, config.hbm.device, geometry.pieces ? 2 : 1);
   MasterClient lookup(config.master_config);
   AwaitPlacement(&lookup, keys, args.Get("owner", "owner"), Medium(args), geometry.object,
                  args.Size("timeout-sec", 60));
@@ -382,6 +404,15 @@ void Reader(const Args& args, const Geometry& geometry) {
   for (size_t key = 0; key < geometry.keys; ++key) {
     auto* slot = static_cast<char*>(memory.pointer) + key * geometry.object;
     whole.push_back(slot);
+    // One piece in every seven is left out: what lies there must stay as it is.
+    for (size_t r = 0; r < geometry.pieces; ++r) {
+      if (r % 7 == 3) continue;
+      dsts[key].push_back(static_cast<char*>(memory.pointer) + geometry.PieceAt(key, r));
+      lengths[key].push_back(geometry.cuts[r + 1] - geometry.cuts[r]);
+      offsets[key].push_back(geometry.cuts[r]);
+      requested += lengths[key].back();
+    }
+    if (geometry.pieces != 0) continue;
     for (size_t r : {size_t{0}, size_t{2}}) {
       dsts[key].push_back(slot + geometry.cuts[r]);
       lengths[key].push_back(geometry.cuts[r + 1] - geometry.cuts[r]);
@@ -406,7 +437,15 @@ void Reader(const Args& args, const Geometry& geometry) {
     if (args.Flag("expect-owner-push"))
       Require(pushed == requested, "read was not pushed by the owner in one copy");
     memory.Read(actual.data());
-    for (size_t key = 0; key < geometry.keys; ++key)
+    for (size_t key = 0; ranged && key < geometry.keys; ++key)
+      for (size_t r = 0; r < geometry.pieces; ++r) {
+        const unsigned char* got = actual.data() + geometry.PieceAt(key, r);
+        for (size_t i = geometry.cuts[r]; i < geometry.cuts[r + 1]; ++i)
+          if (*got++ != (r % 7 == 3 ? 0xD3 : Byte(seed, key, i)))
+            throw std::runtime_error("byte mismatch key=" + std::to_string(key) + " piece=" +
+                                     std::to_string(r) + " offset=" + std::to_string(i));
+      }
+    for (size_t key = 0; !(ranged && geometry.pieces) && key < geometry.keys; ++key)
       for (size_t i = 0; i < geometry.object; ++i) {
         const bool wanted = !ranged || i < geometry.cuts[1] || i >= geometry.cuts[2];
         const unsigned char expected = wanted ? Byte(seed, key, i) : 0xD3;
@@ -421,7 +460,7 @@ void Reader(const Args& args, const Geometry& geometry) {
   Summary("get", latencies, requested,
           "owner_medium=" + args.Get("medium", "hbm") + " memory=" + memory.place +
               " shape=" + (ranged ? "ranged" : "whole"));
-  client.DeregisterMemory(memory.pointer);
+  memory.Deregister(&client, geometry.pieces ? 2 : 1);
   client.Shutdown();
   std::cout << "PASS reader placement, bytes and untouched regions" << std::endl;
 }
@@ -438,7 +477,7 @@ void Writer(const Args& args, const Geometry& geometry) {
   DeviceBuffer readback(geometry.total, /*fabric=*/true, config.hbm.device);
   PoolClient client(config);
   Require(client.Init(), "writer initialization failed (fabric_strict)");
-  memory.Register(&client, config.hbm.device);
+  memory.Register(&client, config.hbm.device, geometry.pieces ? 2 : 1);
   Require(client.RegisterMemory(readback.pointer, geometry.total, mori::io::MemoryLocationType::GPU,
                                 config.hbm.device),
           "read-back registration failed");
@@ -460,6 +499,14 @@ void Writer(const Args& args, const Geometry& geometry) {
         std::memcpy(laid.data() + key * geometry.object, object, geometry.object);
         continue;
       }
+      for (size_t r = 0; r < geometry.pieces; ++r) {
+        const size_t length = geometry.cuts[r + 1] - geometry.cuts[r];
+        std::memcpy(laid.data() + geometry.PieceAt(key, r), object + geometry.cuts[r], length);
+        rangeSources[key].push_back(static_cast<char*>(memory.pointer) + geometry.PieceAt(key, r));
+        rangeSizes[key].push_back(length);
+        rangeOffsets[key].push_back(geometry.cuts[r]);
+      }
+      if (geometry.pieces != 0) continue;
       // The object's three ranges sit in the source back to front, as a KV
       // pool scatters them.
       size_t at = geometry.object;
@@ -495,6 +542,7 @@ void Writer(const Args& args, const Geometry& geometry) {
     // Retire the source so the read-back can only come from the owner.
     memory.Set(0xA7);
     Hip(hipMemset(readback.pointer, 0xD3, geometry.total), "read-back sentinel");
+    Hip(hipDeviceSynchronize(), "wait for the sentinel");
     std::vector<void*> dsts;
     for (size_t key = 0; key < geometry.keys; ++key)
       dsts.push_back(static_cast<char*>(readback.pointer) + key * geometry.object);
@@ -503,10 +551,27 @@ void Writer(const Args& args, const Geometry& geometry) {
             "read-back of written keys failed");
     Hip(hipMemcpy(actual.data(), readback.pointer, geometry.total, hipMemcpyDeviceToHost),
         "read-back download");
-    for (size_t i = 0; i < geometry.total; ++i)
-      if (actual[i] != expected[i])
-        throw std::runtime_error("read-back mismatch key=" + std::to_string(i / geometry.object) +
-                                 " offset=" + std::to_string(i % geometry.object));
+    size_t wrong = 0, first = 0, untouched = 0, retired = 0, keys_hit = 0, last_key = geometry.keys;
+    size_t previous = 0;
+    for (size_t i = 0; i < geometry.total; ++i) {
+      if (actual[i] == expected[i]) continue;
+      if (wrong++ == 0) first = i;
+      untouched += actual[i] == 0xD3;
+      retired += actual[i] == 0xA7;
+      previous += iteration > 0 &&
+                  actual[i] == Byte(seed + iteration - 1, i / geometry.object, i % geometry.object);
+      if (i / geometry.object != last_key) ++keys_hit;
+      last_key = i / geometry.object;
+    }
+    if (wrong != 0)
+      throw std::runtime_error(
+          "read-back mismatch iteration=" + std::to_string(iteration) +
+          " first key=" + std::to_string(first / geometry.object) +
+          " offset=" + std::to_string(first % geometry.object) + ": " + std::to_string(wrong) +
+          " bytes in " + std::to_string(keys_hit) +
+          " keys; as the read-back buffer was before the read: " + std::to_string(untouched) +
+          ", as the source was after the write: " + std::to_string(retired) +
+          ", as the last iteration's: " + std::to_string(previous));
     latencies.push_back(seconds);
     std::cout << "SAMPLE op=put iteration=" << iteration << " bytes=" << geometry.total
               << " latency_us=" << seconds * 1e6 << " owner_pull_bytes=" << pulled << std::endl;
@@ -514,7 +579,7 @@ void Writer(const Args& args, const Geometry& geometry) {
   Summary("put", latencies, geometry.total,
           "owner_medium=" + args.Get("medium", "hbm") + " memory=" + memory.place +
               " shape=" + (ranged ? "ranged" : "whole"));
-  client.DeregisterMemory(memory.pointer);
+  memory.Deregister(&client, geometry.pieces ? 2 : 1);
   client.DeregisterMemory(readback.pointer);
   client.Shutdown();
   std::cout << "PASS writer placement and read-back bytes" << std::endl;

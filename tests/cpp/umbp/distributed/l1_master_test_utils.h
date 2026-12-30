@@ -218,11 +218,17 @@ class LoopPeer final : public PeerApi {
                         const std::string& layout = "") override {
     ++probes;
     if (down) return {Status::Error("unreachable")};
-    return owner->Probe(group, keys, units, layout);
+    if (takes_less && keys.size() > 128) return {Status::Error("oversized request")};
+    auto result = owner->Probe(group, keys, units, layout);
+    if (takes_less) result.max_keys = 0;
+    return result;
   }
   PeerReadResult AcquireRead(const PeerReadRequest& request) override {
     ++reads;
     if (down) return {Status::Error("unreachable")};
+    if (takes_less && request.keys.size() > 128) {
+      return {Status::Error("oversized request"), owner->Incarnation()};
+    }
     return owner->AcquireRead(request);
   }
   PeerReleaseResult ReleaseRead(const std::string& op, const std::string& incarnation,
@@ -234,6 +240,8 @@ class LoopPeer final : public PeerApi {
   std::atomic<int> probes{0};
   std::atomic<int> reads{0};
   std::atomic<bool> down{false};
+  // A server from before it said how many keys it takes: it takes 128.
+  std::atomic<bool> takes_less{false};
 };
 
 }  // namespace mori::umbp::l1

@@ -927,6 +927,16 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
   return out;
 }
 
+std::optional<std::chrono::milliseconds> PageBackend::ColdestIdle() const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+  const auto coldest = lru_.empty() ? owned_.end() : owned_.find(lru_.back());
+  if (coldest == owned_.end()) return std::nullopt;
+  const auto idle = std::chrono::steady_clock::now().time_since_epoch() -
+                    std::chrono::nanoseconds(coldest->second.last_touch_ns);
+  return std::chrono::duration_cast<std::chrono::milliseconds>(idle);
+}
+
 uint64_t PageBackend::MostWalkedInAHoldForTest() const {
   std::lock_guard<std::mutex> lru_lock(lru_mutex_);
   return most_walked_in_a_hold_;
