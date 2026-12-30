@@ -141,13 +141,14 @@ TEST(RasEngineDesc, TheRasFieldIsAppendedAtTheEnd) {
   EXPECT_EQ(back, d);
   EXPECT_EQ(back.ras, SampleRas());
 
-  // The new layout is the legacy one with the array grown and the field after the legacy
-  // ones; only incarnation (appended later, 0 here) follows it.
+  // The new layout is the legacy one with the array grown and the new fields at its end:
+  // ras, then incarnation (0 here) and metricsHost (added after it for the traffic metrics).
   std::vector<uint8_t> empty = Pack(Sample());
   std::vector<uint8_t> expected = kLegacyBytes;
-  expected[0] = 0x99;
-  expected.insert(expected.end(), {0x95, 0xa0, 0x00, 0xa0, 0x00, 0x00});  // ["", 0, "", 0, 0]
-  expected.push_back(0x00);                                               // incarnation
+  expected[0] = 0x9a;
+  expected.insert(expected.end(), {0x95, 0xa0, 0x00, 0xa0, 0x00, 0x00});  // ras: ["", 0, "", 0, 0]
+  expected.push_back(0x00);                                               // incarnation: 0
+  expected.push_back(0xa0);                                               // metricsHost: ""
   EXPECT_EQ(empty, expected);
 }
 

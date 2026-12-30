@@ -39,6 +39,7 @@
 #include "mori/io/enum.hpp"
 #include "mori/io/msgpack_adaptor.hpp"
 #include "mori/io/peer_failure.hpp"
+#include "mori/metrics/traffic_counters.hpp"
 
 namespace mori {
 namespace io {
@@ -127,6 +128,10 @@ struct EngineDesc {
   // same key, address and pid is still told from the old one. 0 from an engine older than
   // the field.
   uint64_t incarnation{0};
+  // Metrics `host` label of this engine's process; empty from an older peer. Not in operator==.
+  std::string metricsHost;
+
+  const std::string& MetricsHost() const { return metricsHost.empty() ? hostname : metricsHost; }
 
   bool operator==(const EngineDesc& rhs) const noexcept {
     return (key == rhs.key) && (nodeId == rhs.nodeId) && (hostname == rhs.hostname) &&
@@ -136,7 +141,8 @@ struct EngineDesc {
   }
 
   // Append-only: new fields MUST go at the end to preserve wire compatibility.
-  MSGPACK_DEFINE(key, nodeId, hostname, host, port, pid, backendDescs, ras, incarnation);
+  MSGPACK_DEFINE(key, nodeId, hostname, host, port, pid, backendDescs, ras, incarnation,
+                 metricsHost);
 };
 
 using MemoryUniqueId = uint32_t;
@@ -181,6 +187,9 @@ struct MemoryDesc {
   BackendDescBlobMap backendDescs;
   // Why no fabric handle was exported; empty on success or without a FABRIC backend.
   std::string fabricReason;
+  // Physical GPU index on the registering host, for metrics labels; -1 = unknown. Not in
+  // operator==: derived from deviceBusId.
+  int gpuIndex{-1};
 
   // Not constexpr: comparing backendDescs (unordered_map) is not a constant expr.
   bool operator==(const MemoryDesc& rhs) const noexcept {
@@ -193,7 +202,7 @@ struct MemoryDesc {
   // Append-only: new fields MUST go at the end to preserve wire compatibility.
   MSGPACK_DEFINE(engineKey, id, deviceId, deviceBusId, data, size, loc, ipcHandle, numaNode,
                  ipcOffset, fabricHandle, vpodId, vpodPpodId, fabricOffset, fabricAllocSize,
-                 backendDescs, fabricReason);
+                 backendDescs, fabricReason, gpuIndex);
 };
 
 using TransferUniqueId = uint64_t;
@@ -201,7 +210,7 @@ using TransferUniqueId = uint64_t;
 struct TransferStatus {
  public:
   TransferStatus() = default;
-  ~TransferStatus() = default;
+  ~TransferStatus() { meter.Abandon(); }
   TransferStatus(const TransferStatus&) = delete;
   TransferStatus& operator=(const TransferStatus&) = delete;
   TransferStatus(TransferStatus&&) = delete;
@@ -222,6 +231,8 @@ struct TransferStatus {
       if (current > StatusCode::ERR_BEGIN) return;
 
       msg = message;
+      // Before the code: a waiter that sees it may destroy or reuse this status.
+      FinishMeter(val);
       code.store(val, std::memory_order_release);
     }
     cv_.notify_all();
@@ -235,6 +246,7 @@ struct TransferStatus {
   void SetCode(enum StatusCode val) {
     {
       std::lock_guard<std::mutex> lock(msgMu);
+      FinishMeter(val);
       code.store(val, std::memory_order_release);
     }
     if (val != StatusCode::INIT && val != StatusCode::IN_PROGRESS) {
@@ -293,6 +305,9 @@ struct TransferStatus {
     return code.load(std::memory_order_acquire);
   }
 
+  // Starts metering this status's transfer; a null `flow` (metrics off) does nothing.
+  void StartMeter(IoFlowCounters* flow, IoOp op, uint64_t bytes) { meter.Start(flow, op, bytes); }
+
   void SetWaitCallback(std::function<void()> cb) { waitCallback = std::move(cb); }
   void SetProgressCallback(std::function<void()> cb) { progressCallback = std::move(cb); }
 
@@ -306,6 +321,14 @@ struct TransferStatus {
     if (code.load(std::memory_order_acquire) != StatusCode::IN_PROGRESS) return;
     if (progressCallback) progressCallback();
   }
+
+  void FinishMeter(StatusCode val) {
+    if (val != StatusCode::INIT && val != StatusCode::IN_PROGRESS) {
+      meter.Finish(val == StatusCode::SUCCESS);
+    }
+  }
+
+  IoPerTransferMeter meter;
 
   std::atomic<StatusCode> code{StatusCode::INIT};
   mutable std::mutex msgMu;
