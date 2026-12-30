@@ -85,15 +85,23 @@ RangeTable RangeRows(const py::buffer_info& buffer, size_t rows, size_t columns)
   return out;
 }
 
-std::vector<bool> BatchGetRangesIntoPtr(IUMBPClient& client, const std::vector<std::string>& keys,
-                                        py::handle ptrs, py::handle sizes, py::handle src_offsets) {
+std::vector<bool> BatchGetRangesIntoPtrMany(IUMBPClient& client,
+                                            const std::vector<std::string>& keys, py::handle ptrs,
+                                            size_t destination_count, py::handle sizes,
+                                            py::handle src_offsets) {
+  if (!destination_count) throw py::value_error("destination_count must be positive");
+  auto read = [&](const RangeTable& destinations, const RangeTable& lengths,
+                  const RangeTable& offsets) {
+    if (destination_count == 1) return client.BatchGetRanges(keys, destinations, lengths, offsets);
+    return client.BatchGetRangesToMany(keys, destinations, destination_count, lengths, offsets);
+  };
   if (!IsRangeArray(ptrs) || !IsRangeArray(sizes) || !IsRangeArray(src_offsets)) {
     try {
       auto destinations = ptrs.cast<RangeTable>();
       auto lengths = sizes.cast<RangeTable>();
       auto offsets = src_offsets.cast<RangeTable>();
       py::gil_scoped_release release;
-      return client.BatchGetRanges(keys, destinations, lengths, offsets);
+      return read(destinations, lengths, offsets);
     } catch (const py::cast_error&) {
       throw py::type_error(
           "ptrs, sizes and src_offsets must be nested sequences of unsigned integers");
@@ -105,19 +113,28 @@ std::vector<bool> BatchGetRangesIntoPtr(IUMBPClient& client, const std::vector<s
   const auto lengths = RangeBuffer(sizes);
   const auto offsets = RangeBuffer(src_offsets);
   if (destinations.ndim != 2 || static_cast<size_t>(destinations.shape[0]) != keys.size()) {
-    throw py::value_error("ptrs must have shape (len(keys), ranges per key)");
+    throw py::value_error("ptrs must have shape (len(keys), ranges * destination_count)");
   }
-  const auto columns = destinations.shape[1];
+  const size_t pointers = destinations.shape[1];
+  if (pointers % destination_count)
+    throw py::value_error("ptrs shape must match destination_count");
+  auto shape = destinations.shape;
+  shape[1] = pointers / destination_count;
+  const auto columns = shape[1];
   for (const auto* table : {&lengths, &offsets}) {
-    if (table->shape != destinations.shape && !(table->ndim == 1 && table->shape[0] == columns)) {
+    if (table->shape != shape && !(table->ndim == 1 && table->shape[0] == columns)) {
       throw py::value_error(
-          "sizes and src_offsets must have the shape of ptrs or of one of its rows");
+          "sizes and src_offsets must have shape (len(keys), ranges) or (ranges,)");
     }
   }
   py::gil_scoped_release release;
-  return client.BatchGetRanges(keys, RangeRows(destinations, keys.size(), columns),
-                               RangeRows(lengths, keys.size(), columns),
-                               RangeRows(offsets, keys.size(), columns));
+  return read(RangeRows(destinations, keys.size(), pointers),
+              RangeRows(lengths, keys.size(), columns), RangeRows(offsets, keys.size(), columns));
+}
+
+std::vector<bool> BatchGetRangesIntoPtr(IUMBPClient& client, const std::vector<std::string>& keys,
+                                        py::handle ptrs, py::handle sizes, py::handle src_offsets) {
+  return BatchGetRangesIntoPtrMany(client, keys, ptrs, 1, sizes, src_offsets);
 }
 
 }  // namespace
@@ -508,9 +525,10 @@ void RegisterMoriUmbp(py::module_& m) {
           py::arg("dst_offsets"), py::arg("pool") = std::string(),
           py::arg("tags") = std::vector<uint32_t>(), py::arg("labels") = std::vector<uint64_t>(),
           py::call_guard<py::gil_scoped_release>())
-      .def("batch_get_ranges_to_many", &IUMBPClient::BatchGetRangesToMany, py::arg("keys"),
-           py::arg("destinations"), py::arg("destination_count"), py::arg("sizes"),
-           py::arg("src_offsets"), py::call_guard<py::gil_scoped_release>())
+      .def("batch_get_ranges_into_ptr_many", &BatchGetRangesIntoPtrMany, py::arg("keys"),
+           py::arg("ptrs"), py::arg("destination_count"), py::arg("sizes"), py::arg("src_offsets"),
+           "Like batch_get_ranges_into_ptr, with destination_count consecutive GPU pointers per "
+           "range.")
       .def("batch_exists", &IUMBPClient::BatchExists, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_exists_consecutive", &IUMBPClient::BatchExistsConsecutive, py::arg("keys"),

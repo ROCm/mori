@@ -346,10 +346,13 @@ restores skip both gather kernels and use the existing copy fallback.
 
 ### Multi-destination restores
 
-The in-process `batch_get_ranges_to_many(keys, destinations, destination_count,
+The in-process `batch_get_ranges_into_ptr_many(keys, ptrs, destination_count,
 sizes, src_offsets)` API reads each local DRAM range once and writes each value
 directly to all of its equal GPU destinations. Each object's address list is
 packed in range order: `[range0 destinations, range1 destinations, ...]`.
+Use nested lists or aligned, C-contiguous uint64 NumPy arrays. For arrays,
+`ptrs` has shape `(keys, ranges * destination_count)`; `sizes` and `src_offsets`
+each have shape `(keys, ranges)` or a shared `(ranges,)` row.
 All ranges in a call have `destination_count` destinations; use separate calls
 for different counts. MoRI does not exchange peer handles or know about TP.
 It uses the paged kernel and the configured helper scheduler; no intermediate
