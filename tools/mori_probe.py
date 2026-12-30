@@ -68,6 +68,7 @@ HERE = os.path.dirname(os.path.realpath(__file__)) if "__file__" in globals() el
 
 # ================================================================ one host
 
+# v1, of mori.compare too, only grows: the fields and values it has keep their meaning
 SCHEMA = "mori.check/v1"
 AINIC_VENDOR = "0x1dd8"
 FW_MIN = "1.117.5-a-45"  # IBGDA; same limits as tools/env_check.sh
