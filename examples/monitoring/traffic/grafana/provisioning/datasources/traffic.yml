@@ -14,7 +14,9 @@ datasources:
   # VictoriaMetrics, read as a Prometheus-type data source (MetricsQL is a PromQL superset, the
   # same dashboards work): what the processes push themselves with MORI_METRICS_PUSH_URL, every
   # sample they take. timeInterval is the sampling interval then, a millisecond: a chart zoomed
-  # into a few seconds shows points a few milliseconds apart.
+  # into a few seconds shows points a few milliseconds apart. Also what xgmi-netmon pushes (the
+  # hardware counters of the GPU links): the overview's row for them reads this data source by
+  # its uid, whichever is picked at the top of the dashboard.
   - name: mori-traffic-ms
     uid: mori-traffic-ms
     type: prometheus

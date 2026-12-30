@@ -4,8 +4,9 @@ A Grafana dashboard for the traffic metrics every MORI process exports (`mori_io
 `mori_ep_*`, `mori_gpu_rdma_*`), and a Prometheus + VictoriaMetrics + Grafana stack to run it.
 
 **MORI traffic overview: IO and EP** shows IO and EP on the same links and time axis (do they
-take turns or overlap), per-GPU rates, NIC send wait, GPU-to-GPU (XGMI) and NIC-to-NIC (RDMA)
-mesh tables, EP bytes / time per call and IO bytes / time per transfer.
+take turns or overlap), per-GPU rates, the GPU links as the hardware counts them and where data
+waited in them, NIC send wait, GPU-to-GPU (XGMI) and NIC-to-NIC (RDMA) mesh tables, EP bytes /
+time per call and IO bytes / time per transfer.
 
 ## Start
 
@@ -85,7 +86,8 @@ Open Grafana at the address it knows itself by (`localhost:<port>` by default, o
 
 - **Payload, not link bytes.** RDMA per NIC matches the NIC's own counter (exact on AINIC, about
   1 % below on InfiniBand: headers). XGMI hardware counters (`xgmi-netmon`) read 1.1–1.6× the
-  payload depending on the traffic pattern.
+  payload depending on the traffic pattern. The dashboard shows them in a row of their own:
+  [GPU links: hardware counters](#gpu-links-hardware-counters-xgmi-netmon).
 - **Rate window**: how far back each chart point averages. `auto` = 20 s on
   `mori-traffic`; `1ms`–`500ms` only make sense on `mori-traffic-ms`. A rate needs two samples
   in its window. **Average over**: the window of the mesh tables.
@@ -97,6 +99,56 @@ Open Grafana at the address it knows itself by (`localhost:<port>` by default, o
 - An IO transfer is counted once, by the process that started it, with both ends in its labels.
 - EP inter-node counts a token once per hop (RDMA to the other node, then XGMI).
 - Not counted yet: EP AsyncLL, the gfx125x intra-node kernels, KIWI (only their RDMA bytes).
+
+## GPU links: hardware counters (xgmi-netmon)
+
+The row "GPU links as the hardware counts them" shows what each GPU sends and receives on its
+scale-up links, from the counters of the hardware: the XGMI links of an MI355X (read every 2 ms)
+or the UALoE network ports of an MI455X (one snapshot per second). Two charts per GPU, sent and
+received, and under them two charts of one GPU, link by link. MORI does not read the counters
+itself; [`xgmi-netmon`](../../../tools/xgmi_netmon/README.md) records them on each host and
+pushes them to the VictoriaMetrics of this stack:
+
+```
+xgmi-netmon record -o /shared/exp42/{host} --push http://127.0.0.1:8429       # MI355X; until Ctrl-C
+sudo xgmi-netmon record -o /shared/exp42/{host} --push http://127.0.0.1:8429  # MI455X needs root
+xgmi-netmon import /shared/exp42/nodeA --url http://127.0.0.1:8429            # or after the run
+```
+
+- From other hosts: start the stack with `TRAFFIC_VM_LISTEN=<an address of this host>` and push
+  to that address (no authentication: let only those hosts reach it), or `import` afterwards.
+- The `host` label must be the one MORI uses (the hostname; `--host-id` where the jobs set
+  `MORI_METRICS_HOST_ID`). GPU numbers are MORI's, so the host and GPU picked at the top apply to
+  this row too. Lines as in the charts above: one per host where several hosts have counters,
+  one per GPU, in its colour, where one host has.
+- **One GPU, link by link**: click a GPU's line in a chart per GPU, then the link in the box
+  that opens (or pick the GPU at the top, **Link detail: GPU**). The two charts below then show
+  that GPU alone: a line per network port on an MI455X (18 stations of 2 ports; the counters are
+  per port, not per lane), a line per XGMI link on an MI355X, named by the GPU at its other
+  end. `All` shows the ports or links of all selected GPUs.
+- The row reads the data source `mori-traffic-ms`, whichever is picked at the top, and does not
+  follow **Rate window**: a point averages over one step of the chart, at least 6 ms on XGMI and
+  2 s on UALoE.
+- These are link bytes, headers included, of everything on the links, MORI or not: against the
+  payload above, 1.1–1.6× on XGMI and 1.07–1.14× on UALoE (one-way copies of large messages).
+  On XGMI, received is what the peers sent to the GPU.
+- The limit is a row of the legend, not a line: what the links of one GPU (of a host's GPUs
+  with several hosts; of one UALoE port) carry in one direction, as the hardware reports it.
+  Drawn, the 1.8 TB/s of an MI455X would leave traffic of MB/s or a few GB/s flat at zero.
+- Recordings of one host that overlap in time are averaged, not added up.
+- The GPU-to-GPU table and the peaks per link of an MI355X: `xgmi-netmon`'s own dashboard, in
+  the [netmon stack](../netmon/); `import` the recording there as well.
+- **Where data waited** (MI455X only): the row under it, "GPU links: where data waited", shows
+  per GPU the share of the time in which data waited in the GPU's stations (a station has two
+  of its network ports). The firmware counts the clock cycles with the bytes, and `xgmi-netmon`
+  records them in the same recording. Writes: the sending GPU was held back (the buffer that
+  takes its data was full), and the receiving GPU held them up (it did not take what arrived).
+  Reads: the same two, for the GPU read from and for the reading GPU. Sending: data was ready
+  for the ports and not taken. Flow control: pause frames and XOFF on the ports, per second.
+  The bytes are averages over the firmware's second; these are shares of it, so a GPU that was
+  held back for 300 ms of a second shows 30 %. Lines, data source and steps as in the row
+  above. How the shares are computed, and what is not checked against traffic yet:
+  [xgmi-netmon's README](../../../tools/xgmi_netmon/README.md#where-data-waited).
 
 ## NIC send wait (InfiniBand)
 
@@ -124,7 +176,9 @@ TRAFFIC_TARGETS=...,node-a:9390 ./traffic.sh up
 
 Copy the `mori_traffic` job from [`prometheus.yml`](prometheus.yml) and import
 [`mori_traffic_overview.json`](grafana/dashboards/mori_traffic_overview.json). Set the data
-source's scrape interval to match Prometheus.
+source's scrape interval to match Prometheus. The two rows of the hardware counters need
+VictoriaMetrics as a data source with the uid `mori-traffic-ms`
+([`traffic.yml`](grafana/provisioning/datasources/traffic.yml)).
 
 ## Known limits
 
@@ -134,3 +188,6 @@ source's scrape interval to match Prometheus.
 - Custom target files must not add labels named `rank`, `gpu` or `host`.
 - A process that exits takes its last few seconds with it: whole-run totals read slightly low.
 - GPU colours are fixed for GPU 0–7; matrix rows sort as text (GPU10 before GPU2).
+- The hosts and GPUs at the top are those of the MORI metrics: a host that only has hardware
+  counters shows under `All` and cannot be picked by itself (several such hosts: one line each,
+  none per GPU).

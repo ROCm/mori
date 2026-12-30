@@ -1,7 +1,7 @@
 {
   "uid": "mori-traffic-overview",
   "title": "MORI traffic overview: IO and EP",
-  "description": "IO and EP traffic together, on the same links and the same time axis: what each puts on XGMI and on RDMA over time (do they take turns or overlap, how close to what the links carry). Below: per GPU, NIC send wait, the GPU-to-GPU and NIC-to-NIC mesh tables, and bytes / time per EP call and per IO transfer.",
+  "description": "IO and EP traffic together, on the same links and the same time axis: what each puts on XGMI and on RDMA over time (do they take turns or overlap, how close to what the links carry). Below: per GPU, the GPU links as the hardware counts them and where data waited in them (xgmi-netmon), NIC send wait, the GPU-to-GPU and NIC-to-NIC mesh tables, and bytes / time per EP call and per IO transfer.",
   "tags": [
     "mori",
     "io",
@@ -122,7 +122,7 @@
         "name": "res",
         "label": "Rate window",
         "type": "custom",
-        "description": "The time every rate on this page is averaged over. auto: what the data source suggests (20 s for scraped data). 1ms to 500ms are for the millisecond data source: the counters advance one batch at a time (an IO transfer when it is submitted or completes, an EP launch when it ends), so a window of a millisecond or two shows a train of spikes and a longer one the average over several batches. With scraped data (a sample every 5 s) a window under about 10 s finds no two samples and the charts are empty.",
+        "description": "The time every rate on this page is averaged over (but for the two rows of the hardware counters, which average over one step of the chart). auto: what the data source suggests (20 s for scraped data). 1ms to 500ms are for the millisecond data source: the counters advance one batch at a time (an IO transfer when it is submitted or completes, an EP launch when it ends), so a window of a millisecond or two shows a train of spikes and a longer one the average over several batches. With scraped data (a sample every 5 s) a window under about 10 s finds no two samples and the charts are empty.",
         "query": "auto : $__rate_interval,1ms,5ms,10ms,50ms,100ms,500ms,1s,5s",
         "current": {
           "selected": true,
@@ -282,6 +282,31 @@
             "value": "291.25"
           }
         ]
+      },
+      {
+        "name": "linkgpu",
+        "label": "Link detail: GPU",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "mori-traffic-ms"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"xgmi_interval_seconds|ualoe_interval_seconds\",host=~\"$host\"}, gpu)",
+          "refId": "A"
+        },
+        "definition": "label_values({__name__=~\"xgmi_interval_seconds|ualoe_interval_seconds\",host=~\"$host\"}, gpu)",
+        "refresh": 2,
+        "sort": 3,
+        "multi": false,
+        "includeAll": true,
+        "description": "The GPU whose ports or links the two detail charts of the hardware counters' row show one by one. The link that a click on a GPU's line in the charts per GPU offers sets it. All: the ports or links of all selected GPUs.",
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        }
       }
     ]
   },
@@ -3627,13 +3652,3459 @@
       }
     },
     {
+      "id": 25,
+      "type": "row",
+      "title": "GPU links as the hardware counts them (xgmi-netmon): XGMI on MI355X, UALoE on MI455X",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Links per GPU: sent (hardware counters)",
+      "description": "Bytes per second each selected GPU puts on its scale-up links, from the counters of the hardware, added up per GPU: the XGMI links of an MI355X-class GPU (read every 2 ms) or the UALoE network ports of an MI455X-class GPU (one firmware snapshot per second). xgmi-netmon records them: on each host, run `xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (6 ms or more on XGMI, 2 s or more on UALoE), whatever the rate window at the top. These are link bytes, headers included, of everything on the links, MORI or not: against the payload of the charts above, 1.1 to 1.6 times as much on XGMI and 1.07 to 1.14 times on UALoE (tools/xgmi_netmon/README.md). The limit, in the legend and not drawn (it would flatten the traffic under it): what the links of one GPU carry in one direction, as the hardware reports it (links x link max, ports x port max). Several hosts selected: one line per host, its GPUs added up (the limit then for all GPUs of a host). One host selected: one line per GPU. A click on a GPU's line, then on the link in the box that opens, shows its ports or links one by one in the charts below.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 31,
+        "w": 12,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host) (sum by (host, gpu) (sum_over_time(xgmi_bytes{host=~\"$host\",gpu=~\"$gpu\",dir=\"wr\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "6ms"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((sum by (host, gpu) (sum_over_time(xgmi_bytes{host=~\"$host\",gpu=~\"$gpu\",dir=\"wr\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "6ms"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host) (sum by (host, gpu) (sum_over_time(ualoe_bytes{host=~\"$host\",gpu=~\"$gpu\",dir=\"tx\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((sum by (host, gpu) (sum_over_time(ualoe_bytes{host=~\"$host\",gpu=~\"$gpu\",dir=\"tx\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "max(label_value(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}, \"link_max_bytes_per_second\") * label_value(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}, \"links\")) * scalar((max(count by (host) (count by (host, gpu) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m])))) and on () (count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1)) or vector(1))",
+          "legendFormat": "limit: XGMI links",
+          "interval": "2s"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "max(label_value(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}, \"port_max_bytes_per_second\") * label_value(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}, \"ports\")) * scalar((max(count by (host) (count by (host, gpu) (count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m])))) and on () (count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1)) or vector(1))",
+          "legendFormat": "limit: UALoE ports",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^limit: /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": true
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU /"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "GPU ${__field.labels.gpu}: each port or link",
+                    "url": "${__url.path}${__url.params:exclude:var-linkgpu}&var-linkgpu=${__field.labels.gpu}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Links per GPU: received (hardware counters)",
+      "description": "Bytes per second each selected GPU receives on its scale-up links, from the counters of the hardware. XGMI: what its peers sent to it on their links (the receive counter of a GPU that takes several flows at once is off by up to 30 % for a second or two, tools/xgmi_netmon/README.md). UALoE: the receive counters of its network ports, added up. xgmi-netmon records them: on each host, run `xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (6 ms or more on XGMI, 2 s or more on UALoE), whatever the rate window at the top. Link bytes, headers included. The limit, in the legend and not drawn (it would flatten the traffic under it): what the links of one GPU carry in one direction. Several hosts selected: one line per host, its GPUs added up (the limit then for all GPUs of a host). One host selected: one line per GPU. A click on a GPU's line, then on the link in the box that opens, shows its ports or links one by one in the charts below.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 31,
+        "w": 12,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host) (label_replace(sum by (host, peer) (sum by (host, gpu, peer) (sum_over_time(xgmi_bytes{host=~\"$host\",peer=~\"$gpu\",dir=\"wr\"}[$__interval])) / on (host, gpu) group_left sum by (host, gpu) (sum_over_time(xgmi_interval_seconds{host=~\"$host\"}[$__interval]))), \"gpu\", \"$1\", \"peer\", \"(.*)\")) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "6ms"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((label_replace(sum by (host, peer) (sum by (host, gpu, peer) (sum_over_time(xgmi_bytes{host=~\"$host\",peer=~\"$gpu\",dir=\"wr\"}[$__interval])) / on (host, gpu) group_left sum by (host, gpu) (sum_over_time(xgmi_interval_seconds{host=~\"$host\"}[$__interval]))), \"gpu\", \"$1\", \"peer\", \"(.*)\")) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "6ms"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host) (sum by (host, gpu) (sum_over_time(ualoe_bytes{host=~\"$host\",gpu=~\"$gpu\",dir=\"rx\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((sum by (host, gpu) (sum_over_time(ualoe_bytes{host=~\"$host\",gpu=~\"$gpu\",dir=\"rx\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "max(label_value(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}, \"link_max_bytes_per_second\") * label_value(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}, \"links\")) * scalar((max(count by (host) (count by (host, gpu) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m])))) and on () (count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1)) or vector(1))",
+          "legendFormat": "limit: XGMI links",
+          "interval": "2s"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "max(label_value(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}, \"port_max_bytes_per_second\") * label_value(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}, \"ports\")) * scalar((max(count by (host) (count by (host, gpu) (count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m])))) and on () (count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1)) or vector(1))",
+          "legendFormat": "limit: UALoE ports",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^limit: /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": true
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU /"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "GPU ${__field.labels.gpu}: each port or link",
+                    "url": "${__url.path}${__url.params:exclude:var-linkgpu}&var-linkgpu=${__field.labels.gpu}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "GPU ${linkgpu:text}: sent on each port or link (hardware counters)",
+      "description": "What the hardware counts as sent by one GPU, link by link: click its line in the charts above and follow the link, or pick it at the top (Link detail: GPU); All shows the links of all selected GPUs. MI455X-class GPUs: one line per network port (station.port: 18 stations of 2 ports; the counters are per port, not per lane). A GPU spreads what it sends over all its ports, whoever the receiver is, so the lines lie on each other; a port that carries less than the others stands out below them, and the legend has the mean and the maximum of every port (click a column to sort by it). MI355X-class GPUs: one line per XGMI link, named by the GPU at its other end. xgmi-netmon records them: on each host, run `xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (6 ms or more on XGMI, 2 s or more on UALoE), whatever the rate window at the top. The limit, in the legend and not drawn (it would flatten the traffic under it): what one port or link carries in one direction.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 43,
+        "w": 12,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host, gpu, peer) (sum_over_time(xgmi_bytes{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\",dir=\"wr\"}[$__interval])) / on (host, gpu) group_left sum by (host, gpu) (sum_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\"}[$__interval])), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}} · to GPU {{peer}}",
+          "interval": "6ms"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host, gpu, station, netport) (sum_over_time(ualoe_bytes{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\",dir=\"tx\"}[$__interval])) / on (host, gpu) group_left sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\"}[$__interval])), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}} · port {{station}}.{{netport}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "max(label_value(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\"}, \"link_max_bytes_per_second\"))",
+          "legendFormat": "limit: one XGMI link",
+          "interval": "2s"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "max(label_value(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\"}, \"port_max_bytes_per_second\"))",
+          "legendFormat": "limit: one UALoE port",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^limit: /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": true
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "GPU ${linkgpu:text}: received on each port or link (hardware counters)",
+      "description": "What the hardware counts as received by one GPU, link by link: click its line in the charts above and follow the link, or pick it at the top (Link detail: GPU); All shows the links of all selected GPUs. MI455X-class GPUs: the receive counter of each network port (station.port). MI355X-class GPUs: one line per XGMI link, named by the GPU at its other end: what that GPU sent on the link (the receive counter of a GPU that takes several flows at once is off by up to 30 % for a second or two, tools/xgmi_netmon/README.md). xgmi-netmon records them: on each host, run `xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (6 ms or more on XGMI, 2 s or more on UALoE), whatever the rate window at the top. The limit, in the legend and not drawn (it would flatten the traffic under it): what one port or link carries in one direction.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 43,
+        "w": 12,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host, gpu, peer) (sum_over_time(xgmi_bytes{host=~\"$host\",peer=~\"$gpu\",peer=~\"$linkgpu\",dir=\"wr\"}[$__interval])) / on (host, gpu) group_left sum by (host, gpu) (sum_over_time(xgmi_interval_seconds{host=~\"$host\"}[$__interval])), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{peer}} · {{node}} · from GPU {{gpu}}",
+          "interval": "6ms"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host, gpu, station, netport) (sum_over_time(ualoe_bytes{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\",dir=\"rx\"}[$__interval])) / on (host, gpu) group_left sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\"}[$__interval])), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}} · port {{station}}.{{netport}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "max(label_value(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\"}, \"link_max_bytes_per_second\"))",
+          "legendFormat": "limit: one XGMI link",
+          "interval": "2s"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "max(label_value(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\",gpu=~\"$linkgpu\"}, \"port_max_bytes_per_second\"))",
+          "legendFormat": "limit: one UALoE port",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^limit: /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.hideFrom",
+                "value": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": true
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 30,
+      "type": "row",
+      "collapsed": false,
+      "title": "GPU links: where data waited, as the hardware counts it (xgmi-netmon): UALoE on MI455X",
+      "gridPos": {
+        "x": 0,
+        "y": 55,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Writes: time the sending GPU was held back",
+      "description": "Share of the time in which a GPU had data to write to its peers and could not hand it to its links: the buffer that takes this data was full. Higher means held back more. How high it gets when the links are the limit is not measured yet; it need not be 100 %, since a buffer that is being drained is not full in every cycle. A GPU has 18 stations, each with two of its network ports; a station counts the clock cycles, the chart adds up the stations and divides by all cycles of that time. The firmware does not count all cycles: they are taken from the cycles in which a buffer was full or empty, which is exact while a GPU only writes or is only read from, and too low (the share too high) while it does both at once. Counted by the firmware of an MI455X-class GPU (UALoE), one snapshot per second, and recorded by xgmi-netmon: on each host, run `sudo xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). MI355X-class GPUs (XGMI) have no such counters. Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (2 s or more), whatever the rate window at the top. Several hosts selected: one line per host, over all its GPUs. One host selected: one line per GPU. Not yet watched while traffic runs: what the counters mean is taken from the firmware's header and from one snapshot of a tray (tools/xgmi_netmon/README.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 8,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"tx_write_data_full\"}[$__interval])) / on (host) sum by (host) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host, gpu) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"tx_write_data_full\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "Writes: time held up by the receiving GPU",
+      "description": "Share of the time in which requests that a GPU received (the writes of its peers, and their read requests) were held in the station because the GPU did not take them (no credits on the station's interface to the GPU, or no free tags). A sender that is held back (chart on the left) while its receiver shows time here is limited by the receiving GPU rather than by the links. A GPU has 18 stations, each with two of its network ports; a station counts the clock cycles, the chart adds up the stations and divides by all cycles of that time. The firmware does not count all cycles: they are taken from the cycles in which a buffer was full or empty, which is exact while a GPU only writes or is only read from, and too low (the share too high) while it does both at once. Counted by the firmware of an MI455X-class GPU (UALoE), one snapshot per second, and recorded by xgmi-netmon: on each host, run `sudo xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). MI355X-class GPUs (XGMI) have no such counters. Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (2 s or more), whatever the rate window at the top. Several hosts selected: one line per host, over all its GPUs. One host selected: one line per GPU. Not yet watched while traffic runs: what the counters mean is taken from the firmware's header and from one snapshot of a tray (tools/xgmi_netmon/README.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 56,
+        "w": 8,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"rx_request_held\"}[$__interval])) / on (host) sum by (host) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host, gpu) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"rx_request_held\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 33,
+      "type": "timeseries",
+      "title": "Sending: time data waited for the ports",
+      "description": "Share of the time in which a station had a beat of data (up to 64 bytes) ready for its network ports and the next stage, the encryption block in front of the ports, did not take it. Whatever is sent: writes, read data, requests, acknowledgements. A GPU has 18 stations, each with two of its network ports; a station counts the clock cycles, the chart adds up the stations and divides by all cycles of that time. The firmware does not count all cycles: they are taken from the cycles in which a buffer was full or empty, which is exact while a GPU only writes or is only read from, and too low (the share too high) while it does both at once. Counted by the firmware of an MI455X-class GPU (UALoE), one snapshot per second, and recorded by xgmi-netmon: on each host, run `sudo xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). MI355X-class GPUs (XGMI) have no such counters. Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (2 s or more), whatever the rate window at the top. Several hosts selected: one line per host, over all its GPUs. One host selected: one line per GPU. Not yet watched while traffic runs: what the counters mean is taken from the firmware's header and from one snapshot of a tray (tools/xgmi_netmon/README.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 56,
+        "w": 8,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"tx_stall\"}[$__interval])) / on (host) sum by (host) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host, gpu) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"tx_stall\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 34,
+      "type": "timeseries",
+      "title": "Reads: time the GPU read from was held back",
+      "description": "Share of the time in which a GPU had data that its peers read from it and could not hand it to its links: the buffer that takes the read data was full. As the chart above it, for reads. A GPU has 18 stations, each with two of its network ports; a station counts the clock cycles, the chart adds up the stations and divides by all cycles of that time. The firmware does not count all cycles: they are taken from the cycles in which a buffer was full or empty, which is exact while a GPU only writes or is only read from, and too low (the share too high) while it does both at once. Counted by the firmware of an MI455X-class GPU (UALoE), one snapshot per second, and recorded by xgmi-netmon: on each host, run `sudo xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). MI355X-class GPUs (XGMI) have no such counters. Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (2 s or more), whatever the rate window at the top. Several hosts selected: one line per host, over all its GPUs. One host selected: one line per GPU. Not yet watched while traffic runs: what the counters mean is taken from the firmware's header and from one snapshot of a tray (tools/xgmi_netmon/README.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 66,
+        "w": 8,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"tx_read_data_full\"}[$__interval])) / on (host) sum by (host) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host, gpu) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"tx_read_data_full\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 35,
+      "type": "timeseries",
+      "title": "Reads: time held up by the reading GPU",
+      "description": "Share of the time in which responses that a GPU received (the data it read from its peers, and the acknowledgements of its writes) were held in the station because the GPU did not take them. As the chart above it, for reads. A GPU has 18 stations, each with two of its network ports; a station counts the clock cycles, the chart adds up the stations and divides by all cycles of that time. The firmware does not count all cycles: they are taken from the cycles in which a buffer was full or empty, which is exact while a GPU only writes or is only read from, and too low (the share too high) while it does both at once. Counted by the firmware of an MI455X-class GPU (UALoE), one snapshot per second, and recorded by xgmi-netmon: on each host, run `sudo xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). MI355X-class GPUs (XGMI) have no such counters. Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (2 s or more), whatever the rate window at the top. Several hosts selected: one line per host, over all its GPUs. One host selected: one line per GPU. Not yet watched while traffic runs: what the counters mean is taken from the firmware's header and from one snapshot of a tray (tools/xgmi_netmon/README.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 66,
+        "w": 8,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"rx_response_held\"}[$__interval])) / on (host) sum by (host) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}",
+          "interval": "2s"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "label_replace(label_replace(label_replace((100 * sum by (host, gpu) (sum_over_time(ualoe_station_cycles{host=~\"$host\",gpu=~\"$gpu\",kind=\"rx_response_held\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_station_interval_cycles{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]))) and on () drop_empty_series(count(count by (host) (count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(xgmi_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval]) or count_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[1m]))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "GPU {{gpu}} · {{node}}",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU 15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^GPU cpu · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9aa0a6"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 36,
+      "type": "timeseries",
+      "title": "Flow control on the network ports",
+      "description": "What the network ports of the selected GPUs count of flow control, per second and added up over the ports: pause frames sent and received (802.3x and per priority), and what the firmware calls the count of time XOFF was applied to what a port sends and to what it receives (its request and its response queue together). On the right axis: the time packets were delayed because of XOFF, in the firmware's unit, which its header does not give. A port sends pause frames to make the other end of its link stop sending. Counted by the firmware of an MI455X-class GPU (UALoE), one snapshot per second, and recorded by xgmi-netmon: on each host, run `sudo xgmi-netmon record --push` with the VictoriaMetrics URL of this stack (README). MI355X-class GPUs (XGMI) have no such counters. Read from the data source mori-traffic-ms, whatever is picked at the top. A point is the average over one step of the chart (2 s or more), whatever the rate window at the top. The lines are sums over everything selected: pick a host or a GPU at the top to see its own. Not yet watched while traffic runs: what the counters mean is taken from the firmware's header and from one snapshot of a tray (tools/xgmi_netmon/README.md).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "mori-traffic-ms"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 66,
+        "w": 8,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "sum(sum by (host, gpu) (sum_over_time(ualoe_events{host=~\"$host\",gpu=~\"$gpu\",kind=\"tx_pause\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval])))",
+          "legendFormat": "pause frames sent",
+          "interval": "2s"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "sum(sum by (host, gpu) (sum_over_time(ualoe_events{host=~\"$host\",gpu=~\"$gpu\",kind=\"rx_pause\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval])))",
+          "legendFormat": "pause frames received",
+          "interval": "2s"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "sum(sum by (host, gpu) (sum_over_time(ualoe_events{host=~\"$host\",gpu=~\"$gpu\",kind=\"tx_xoff\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval])))",
+          "legendFormat": "XOFF applied: sending",
+          "interval": "2s"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "sum(sum by (host, gpu) (sum_over_time(ualoe_events{host=~\"$host\",gpu=~\"$gpu\",kind=\"rx_xoff\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval])))",
+          "legendFormat": "XOFF applied: receiving",
+          "interval": "2s"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "mori-traffic-ms"
+          },
+          "expr": "sum(sum by (host, gpu) (sum_over_time(ualoe_xoff_delay{host=~\"$host\",gpu=~\"$gpu\"}[$__interval])) / on (host, gpu) sum by (host, gpu) (sum_over_time(ualoe_interval_seconds{host=~\"$host\",gpu=~\"$gpu\"}[$__interval])))",
+          "legendFormat": "delay by XOFF (firmware's unit)",
+          "interval": "2s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0,
+            "axisLabel": "per second"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "delay by XOFF (firmware's unit)"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "delay per second, firmware's unit"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    6
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Name",
+          "sortDesc": false
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "id": 12,
       "type": "row",
       "title": "NIC: send wait (InfiniBand port counter)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 30,
+        "y": 78,
         "w": 24,
         "h": 1
       },
@@ -3650,7 +7121,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 31,
+        "y": 79,
         "w": 24,
         "h": 8
       },
@@ -3950,7 +7421,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 39,
+        "y": 87,
         "w": 24,
         "h": 1
       },
@@ -3967,7 +7438,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 40,
+        "y": 88,
         "w": 9,
         "h": 7
       },
@@ -4122,7 +7593,7 @@
       },
       "gridPos": {
         "x": 9,
-        "y": 40,
+        "y": 88,
         "w": 15,
         "h": 7
       },
@@ -4277,7 +7748,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 47,
+        "y": 95,
         "w": 24,
         "h": 10
       },
@@ -4432,7 +7903,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 57,
+        "y": 105,
         "w": 24,
         "h": 10
       },
@@ -4583,7 +8054,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 67,
+        "y": 115,
         "w": 24,
         "h": 1
       },
@@ -4600,7 +8071,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 68,
+        "y": 116,
         "w": 12,
         "h": 8
       },
@@ -4694,7 +8165,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 68,
+        "y": 116,
         "w": 12,
         "h": 8
       },
@@ -4784,7 +8255,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 76,
+        "y": 124,
         "w": 24,
         "h": 1
       },
@@ -4801,7 +8272,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 77,
+        "y": 125,
         "w": 12,
         "h": 8
       },
@@ -4922,7 +8393,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 77,
+        "y": 125,
         "w": 12,
         "h": 8
       },

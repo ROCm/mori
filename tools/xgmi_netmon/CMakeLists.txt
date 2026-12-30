@@ -19,16 +19,7 @@ option(XGMI_NETMON_TSAN "Build with ThreadSanitizer" OFF)
 
 find_package(Threads REQUIRED)
 
-add_library(
-  xgmi_netmon_core STATIC
-  src/gpu_metrics.cc
-  src/http.cc
-  src/import.cc
-  src/rates.cc
-  src/recorder.cc
-  src/recording.cc
-  src/topology.cc
-  src/vm.cc)
+add_library(xgmi_netmon_core STATIC src/netmon.cc src/ualoe.cc src/xgmi.cc)
 target_include_directories(xgmi_netmon_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(xgmi_netmon_core PUBLIC cxx_std_17)
 set_target_properties(xgmi_netmon_core PROPERTIES CXX_EXTENSIONS OFF

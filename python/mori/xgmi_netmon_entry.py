@@ -23,7 +23,9 @@
 
 The recorder is a standalone C++ binary shipped as ``mori/bin/xgmi-netmon``; this shim only
 locates and execs it, so it behaves exactly like the binary built from tools/xgmi_netmon. It
-needs no root. ``record``, ``import`` and ``list`` are subcommands of the binary.
+needs no root for XGMI GPUs; the telemetry of UALoE GPUs (MI455X) is root only, so ``list`` and
+``record`` go through sudo there (see the tool's README). ``record``, ``import`` and ``list``
+are subcommands of the binary.
 """
 
 import os

@@ -138,6 +138,7 @@ up() {
   echo "Prometheus: http://$listen:${prom_port}/targets   Grafana: http://$listen:${grafana_port}   VictoriaMetrics: $vm_url"
   echo "sampling:   the buttons at the bottom of the overview dashboard (open Grafana at ${grafana_url:-http://localhost:$grafana_port/}), or ./traffic.sh sampling"
   echo "1 ms data:  run the jobs with MORI_METRICS_PUSH_URL=http://${TRAFFIC_VM_LISTEN:-127.0.0.1}:${vm_url##*:} and pick the data source mori-traffic-ms"
+  echo "GPU links:  the hardware counters' row needs xgmi-netmon record -o DIR/{host} --push http://${TRAFFIC_VM_LISTEN:-127.0.0.1}:${vm_url##*:} on each host (sudo on MI455X)"
   echo "targets:    $targets_dir/*.json (run the jobs with MORI_METRICS_PORT=9400 MORI_METRICS_PORT_DIR=$targets_dir)${TRAFFIC_TARGETS:+ and $TRAFFIC_TARGETS}"
 }
 
