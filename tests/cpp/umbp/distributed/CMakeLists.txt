@@ -254,8 +254,15 @@ add_test(NAME umbp_no_master COMMAND test_umbp_no_master)
 # the scratch arena, range validation, and GPU caller buffers.
 umbp_add_grpc_binary(test_umbp_pool_client_ranges
                      test_pool_client_ranges.cpp gtest_main)
+# Each fixture opens RDMA contexts. Keep the multi-destination cases in a
+# separate process so they don't exhaust the existing range suite's resources.
+set(multi_destination_cases
+    "PoolClientRangesTest.GpuMultiDestinationRangesPreserveBytesAndFailures:PoolClientRangesTest.MultiGpuRangesEnablePeerAccessWithoutHelpers")
 add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges
-         --gtest_filter=-PoolClientRangesUnit.*)
+         --gtest_filter=-PoolClientRangesUnit.*:${multi_destination_cases})
+add_test(NAME umbp_pool_client_ranges_multi_destination COMMAND test_umbp_pool_client_ranges
+         --gtest_filter=${multi_destination_cases})
+set_tests_properties(umbp_pool_client_ranges_multi_destination PROPERTIES LABELS "integration")
 add_test(NAME umbp_pool_client_ranges_unit COMMAND test_umbp_pool_client_ranges
          --gtest_filter=PoolClientRangesUnit.*)
 set_tests_properties(umbp_pool_client_ranges_unit PROPERTIES
