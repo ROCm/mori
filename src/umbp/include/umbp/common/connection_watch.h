@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <grpc/support/time.h>
 #include <grpcpp/grpcpp.h>
 
 #include <chrono>
@@ -50,8 +51,9 @@ class ConnectionWatch {
   bool Lost() {
     void* tag;
     bool changed, lost = false;
-    const auto now = std::chrono::system_clock::now();
-    while (queue_.AsyncNext(&tag, &changed, now) == grpc::CompletionQueue::GOT_EVENT) {
+    // Not until now: gRPC rounds that up, and waits a millisecond.
+    const auto past = gpr_inf_past(GPR_CLOCK_REALTIME);
+    while (queue_.AsyncNext(&tag, &changed, past) == grpc::CompletionQueue::GOT_EVENT) {
       lost |= changed;
     }
     if (lost || std::chrono::steady_clock::now() >= next_) Watch();
