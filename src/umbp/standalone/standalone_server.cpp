@@ -232,6 +232,7 @@ class AddressLock {
     for (const int access : {O_RDWR, O_RDONLY, O_RDWR | O_CREAT}) {
       if ((fd_ = open(path.c_str(), access | O_CLOEXEC, 0644)) >= 0) break;
     }
+    if (fd_ >= 0) (void)fchmod(fd_, 0644);  // whatever the umask; fails on another user's
     if (fd_ >= 0 && flock(fd_, LOCK_EX | LOCK_NB) == 0) return;
     error = "cannot lock " + path + " (" + std::strerror(errno) +
             "); is another server serving this address?";

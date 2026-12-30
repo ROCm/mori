@@ -287,12 +287,7 @@ class StandaloneProcessClient::VirtualMemoryExporter final : public MemoryExport
     ::umbp::BoolResponse resp;
     if (!client.stub_->RegisterMemory(&call.context, req, &resp).ok() || !resp.ok()) return false;
     std::lock_guard<std::mutex> lock(client.registration_mu_);
-    const auto at = std::find_if(client.regions_.begin(), client.regions_.end(),
-                                 [&](const auto& region) { return region.base == ptr; });
-    if (at == client.regions_.end())
-      client.regions_.push_back({ptr, size, RegionKind::kVirtual, req.device_id()});
-    else
-      *at = {ptr, size, RegionKind::kVirtual, req.device_id()};
+    client.AddRegionLocked({ptr, size, RegionKind::kVirtual, req.device_id()});
     return true;
   }
 
@@ -441,9 +436,20 @@ bool StandaloneProcessClient::OffsetFor(uintptr_t ptr, size_t size, uint64_t* of
   return OffsetForLocked(ptr, size, offset, region_base);
 }
 
+void StandaloneProcessClient::AddRegionLocked(const RegisteredRegion& region) {
+  regions_.erase(std::remove_if(regions_.begin(), regions_.end(),
+                                [&](const RegisteredRegion& r) {
+                                  return r.base == region.base && r.kind == region.kind;
+                                }),
+                 regions_.end());
+  regions_.push_back(region);
+}
+
 bool StandaloneProcessClient::OffsetForLocked(uintptr_t ptr, size_t size, uint64_t* offset,
                                               uint64_t* region_base) const {
-  for (const auto& region : regions_) {
+  // The newest first: one from before may lie over it that was freed without a word.
+  for (auto it = regions_.rbegin(); it != regions_.rend(); ++it) {
+    const RegisteredRegion& region = *it;
     if (ptr < region.base) continue;
     uintptr_t rel = ptr - region.base;
     if (rel > region.size || size > region.size - rel) continue;
@@ -528,11 +534,19 @@ bool StandaloneProcessClient::ServerDied() {
   return server_died_;
 }
 
+void StandaloneProcessClient::CancelRegistrations() {
+  std::lock_guard<std::mutex> lock(calls_mu_);
+  for (const auto& [context, ends_at_close] : calls_)
+    if (ends_at_close) context->TryCancel();
+}
+
 void StandaloneProcessClient::SetPatience(std::optional<int> timeout_ms) {
   using Clock = std::chrono::steady_clock;
   const auto limit =
       timeout_ms ? Clock::now() + std::chrono::milliseconds(*timeout_ms) : Clock::time_point::max();
-  give_up_ = [this, limit] { return closing_ || ServerDied() || Clock::now() >= limit; };
+  give_up_ = [this, limit] {
+    return closing_ || give_way_ || ServerDied() || Clock::now() >= limit;
+  };
 }
 
 std::unique_lock<std::shared_timed_mutex> StandaloneProcessClient::LockAlone(int patience_ms) {
@@ -605,7 +619,7 @@ bool StandaloneProcessClient::Attach() {
     }
     EnsureLifeline();
     for (const auto& region : regions) {
-      if (closing_) return false;
+      if (closing_ || give_way_) return false;
       if (ForgetIfFreed(region)) continue;
       const auto loc = region.device_id >= 0 ? mori::io::MemoryLocationType::GPU
                                              : mori::io::MemoryLocationType::CPU;
@@ -619,10 +633,10 @@ bool StandaloneProcessClient::Attach() {
     return false;
   }
   if (kv_indexer) {
-    grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    ServerCall call(*this, /*ends_at_close=*/true);
+    SetDeadline(&call.context, 5000);
     ::umbp::BoolResponse resp;
-    if (!stub_->ConfigureKvIndexer(&ctx, *kv_indexer, &resp).ok() || !resp.ok()) {
+    if (!stub_->ConfigureKvIndexer(&call.context, *kv_indexer, &resp).ok() || !resp.ok()) {
       MORI_UMBP_WARN("[StandaloneProcessClient] configuring the KV Indexer again failed");
       return false;
     }
@@ -1272,16 +1286,14 @@ bool StandaloneProcessClient::Flush() {
 void StandaloneProcessClient::Close() {
   SimCall call(sim_trace_.get(), "close", 0, 0, -1);
   closing_ = true;
-  {
-    std::lock_guard<std::mutex> lock(calls_mu_);
-    for (const auto& [context, ends_at_close] : calls_)
-      if (ends_at_close) context->TryCancel();
-  }
+  CancelRegistrations();
   {
     std::lock_guard<std::mutex> lock(watcher_mu_);
     if (watcher_.joinable()) watcher_.join();
   }
-  std::unique_lock lk(op_mutex_);
+  std::unique_lock lk(op_mutex_, std::defer_lock);
+  // Nobody else looks for the server's death any more, which ends the data calls.
+  while (!lk.try_lock_for(ConnectionWatch::kPeriod)) ServerDied();
   if (closed_) return;
   try {
     DeregisterMemoryLocked();
@@ -1387,15 +1399,7 @@ bool StandaloneProcessClient::RegisterDeviceMemory(uintptr_t ptr, size_t size, i
   }
 
   std::lock_guard<std::mutex> lock(registration_mu_);
-  auto existing = std::find_if(regions_.begin(), regions_.end(), [&](const RegisteredRegion& r) {
-    return r.base == ptr && r.kind == RegionKind::kGpuIpc;
-  });
-  if (existing != regions_.end()) {
-    existing->size = size;
-    existing->device_id = device_id;
-  } else {
-    regions_.push_back({ptr, size, RegionKind::kGpuIpc, device_id});
-  }
+  AddRegionLocked({ptr, size, RegionKind::kGpuIpc, device_id});
   return true;
 }
 
@@ -1451,15 +1455,7 @@ bool StandaloneProcessClient::RegisterGemDeviceMemory(uintptr_t ptr, size_t size
 
   // Bookkept like an IPC region: the server tears both down with the client.
   std::lock_guard<std::mutex> lock(registration_mu_);
-  auto existing = std::find_if(regions_.begin(), regions_.end(), [&](const RegisteredRegion& r) {
-    return r.base == ptr && r.kind == RegionKind::kGpuIpc;
-  });
-  if (existing != regions_.end()) {
-    existing->size = size;
-    existing->device_id = device_id;
-  } else {
-    regions_.push_back({ptr, size, RegionKind::kGpuIpc, device_id});
-  }
+  AddRegionLocked({ptr, size, RegionKind::kGpuIpc, device_id});
   return true;
 }
 
@@ -1531,9 +1527,9 @@ void StandaloneProcessClient::DeregisterMemoryLocked() {
   // One RPC tears down all of this client's regions server-side (UnmapClient),
   // so a single DeregisterMemory call covers every region.
   ServerCall call(*this);
-  // In Close() nobody looks for the server's death any more. What it has not released
-  // by then goes with the lifeline.
-  if (closing_) SetDeadline(&call.context, standalone_config_.startup_timeout_ms);
+  // No data call is under way, so nothing uses the memory. What a server that hangs has
+  // not released by then goes with the lifeline.
+  SetDeadline(&call.context, standalone_config_.startup_timeout_ms);
   ::umbp::DeregisterMemoryRequest req;
   req.set_client_id(client_id);
   ::umbp::Empty resp;
@@ -1561,7 +1557,14 @@ void StandaloneProcessClient::DeregisterMemoryLocked() {
 void StandaloneProcessClient::DeregisterMemory(uintptr_t /*ptr*/) {
   SimCall call(sim_trace_.get(), "deregister_memory", 0, 0, -1);
   if (closing_) return;
-  std::unique_lock lk(op_mutex_);
+  std::unique_lock lk(op_mutex_, std::defer_lock);
+  // A restarted server may hang over taking the memory back. Attach() gives way then: it
+  // has nothing to hand over any more.
+  while (!lk.try_lock_for(ConnectionWatch::kPeriod)) {
+    if (!attached_) give_way_ = true;
+    if (give_way_) CancelRegistrations();
+  }
+  give_way_ = false;
   if (closed_) return;
   DeregisterMemoryLocked();
 }

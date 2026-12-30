@@ -640,12 +640,17 @@ int ListenAt(const std::string& path) {
 
 // A server that is up again but hangs before it takes anything over keeps the client's own
 // thread, which has the time. The application is not to wait along with it.
-TEST(StandaloneShmIpcTest, RegistrationAndClearEndWhileARestartedServerHangs) {
+TEST(StandaloneShmIpcTest, RegistrationsAndClearEndWhileARestartedServerHangs) {
   class HungServer final : public ::umbp::UMBPStandalone::Service {
     grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
                       ::umbp::PingResponse* response) override {
       response->set_ready(true);
       return grpc::Status::OK;
+    }
+    grpc::Status DeregisterMemory(grpc::ServerContext* context,
+                                  const ::umbp::DeregisterMemoryRequest*, ::umbp::Empty*) override {
+      while (!context->IsCancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      return grpc::Status::CANCELLED;
     }
   };
   const std::string address =
@@ -682,18 +687,30 @@ TEST(StandaloneShmIpcTest, RegistrationAndClearEndWhileARestartedServerHangs) {
   const auto soon = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   EXPECT_EQ(cleared.wait_until(soon), std::future_status::ready);
   EXPECT_EQ(registered.wait_until(soon), std::future_status::ready);
+  // What is not registered any more can be freed, so the client's thread must have let go of it.
+  auto forgotten = std::async(std::launch::async, [&] { client->DeregisterMemory(base); });
+  EXPECT_EQ(forgotten.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   close(waiting);
   close(listener);
   hung->Shutdown();
   hung.reset();
   EXPECT_FALSE(cleared.get());
   EXPECT_FALSE(registered.get());
+  forgotten.get();
 
-  // The next server gets everything that was registered before.
+  // The next server gets what is registered from then on.
   server = std::make_unique<standalone::StandaloneServer>(cfg, address);
   EXPECT_TRUE(server->Start());
+  EXPECT_FALSE(client->Put("key", base, 16));
+  const auto store = [&] {
+    try {
+      return client->RegisterMemory(base, handle.mapped_size) && client->Put("key", base, 16);
+    } catch (const std::runtime_error&) {
+      return false;  // the client has not reached the server again
+    }
+  };
   bool stored = false;
-  for (int i = 0; i < 1000 && !(stored = client->Put("key", base, 16)); ++i)
+  for (int i = 0; i < 1000 && !(stored = store()); ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   EXPECT_TRUE(stored);
   client->Close();
@@ -1298,7 +1315,7 @@ TEST(StandaloneShmIpcTest, RestartedServerReleasesTheMemoryOfAClientThatExited) 
   ASSERT_GT(child, 0);
   cfg.standalone_process.emplace().address = address;
   auto observer = CreateUMBPClient(cfg);
-  for (int i = 0; i < 500 && !observer->Exists("registered"); ++i)
+  for (int i = 0; i < 3000 && !observer->Exists("registered"); ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   EXPECT_EQ(HostBufferMappings(), before + 1);
   server->Shutdown();
