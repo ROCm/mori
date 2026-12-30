@@ -80,6 +80,11 @@ const HostGpus& EveryHostGpu() {
   return result;
 }
 
+// With HSA_ENABLE_SDMA=0 ROCr runs every fragment of a batch copy as a kernel of its own.
+bool SdmaIsOff(const char* enable_sdma) {
+  return enable_sdma != nullptr && std::strcmp(enable_sdma, "0") == 0;
+}
+
 void MarkNotTaken(HsaCopyBatch* batches, size_t count, const char* why) {
   for (size_t b = 0; b < count; ++b) {
     batches[b].status = HsaCopyStatus::kNotTaken;
@@ -93,20 +98,21 @@ void MarkNotTaken(HsaCopyBatch* batches, size_t count, const char* why) {
 const char* HsaSdmaLinearB2bValue() { return EveryHostGpu().gfx125 ? "0" : "1"; }
 
 bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
-                         const char* linear_b2b) {
+                         const char* enable_sdma, const char* linear_b2b) {
   return every_gpu_is_gfx1250 && kernel_path != nullptr && *kernel_path != '\0' &&
-         (linear_b2b == nullptr || std::strcmp(linear_b2b, "0") == 0);
+         !SdmaIsOff(enable_sdma) && (linear_b2b == nullptr || std::strcmp(linear_b2b, "0") == 0);
 }
 
 bool FabricSdmaByDefault() {
   if (!io::fabric::RocrHasBatchCopy()) return false;
   const bool gfx1250 = EveryHostGpu().gfx1250;
   const char* kernel_path = std::getenv("UMBP_FABRIC_KERNEL_PATH");
+  const char* enable_sdma = std::getenv("HSA_ENABLE_SDMA");
   const char* linear_b2b = std::getenv("HSA_SDMA_LINEAR_B2B");
-  if (FabricSdmaByDefault(gfx1250, kernel_path, linear_b2b)) return true;
+  if (FabricSdmaByDefault(gfx1250, kernel_path, enable_sdma, linear_b2b)) return true;
   // For a start script that has set the mode since before there was a better one.
   const std::string unset = UnsetFabricSdmaSwitches();
-  if (!unset.empty() && FabricSdmaByDefault(gfx1250, kernel_path, nullptr)) {
+  if (!unset.empty() && FabricSdmaByDefault(gfx1250, kernel_path, enable_sdma, nullptr)) {
     static std::once_flag said;
     std::call_once(said, [&] {
       MORI_UMBP_WARN(
@@ -232,8 +238,7 @@ bool HsaBatchCopyAvailable() {
     }
     // With SDMA disabled there is no engine for the batch copy to run on.
     // Keep ordinary HIP D2D rather than claiming an SDMA copy landed.
-    if (const char* sdma = std::getenv("HSA_ENABLE_SDMA");
-        sdma != nullptr && std::strcmp(sdma, "0") == 0) {
+    if (SdmaIsOff(std::getenv("HSA_ENABLE_SDMA"))) {
       MORI_UMBP_WARN("[HsaBatchCopy] HSA_ENABLE_SDMA=0; keeping HIP copies");
       return false;
     }

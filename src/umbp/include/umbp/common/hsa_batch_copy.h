@@ -88,9 +88,9 @@ const char* HsaSdmaLinearB2bValue();
 // host with gfx1250 GPUs alone, whose engines have been checked to reach memory imported from
 // another tray, in a ROCr mode the copies are fast in (`linear_b2b`, HSA_SDMA_LINEAR_B2B: "0", or
 // unset, which the server then makes "0"): with "1" they reach about 40 % of the copy kernel's
-// rate.
+// rate.  Not where ROCr is told to do without the engines (`enable_sdma`, HSA_ENABLE_SDMA: "0").
 bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
-                         const char* linear_b2b);
+                         const char* enable_sdma, const char* linear_b2b);
 // The same for this host and this process's environment.  Can be called before the first HIP
 // call, as HsaSdmaLinearB2bValue().  False when ROCr has no batch copy.
 bool FabricSdmaByDefault();
