@@ -1103,9 +1103,8 @@ TEST_F(PeerServiceDirectRanges, AReaderThatEndsItsPushesIsWrittenToNoMore) {
   ::umbp::BatchAbortSlotsRequest end;
   end.set_reader_id("reader");
   end.set_pushes_up_to(4);
-  auto ending = std::async(std::launch::async, [&] {
-    return DirectCopiesEnded(stub_.get(), "", end, &closed_since_, [] { return false; });
-  });
+  auto ending = std::async(std::launch::async,
+                           [&] { return DirectCopiesEnded(stub_.get(), "", end, &closed_since_); });
   EXPECT_EQ(ending.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
   release.set_value();
   EXPECT_TRUE(pushing.get());
@@ -1136,9 +1135,18 @@ TEST_F(PeerServiceDirectRanges, APushThatThrewHasNoKnownEnd) {
   ::umbp::BatchAbortSlotsRequest end;
   end.set_pushes_up_to(1);
   end.set_reader_id("another reader");
-  EXPECT_TRUE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_, [] { return false; }));
+  EXPECT_TRUE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_));
   end.set_reader_id("reader");
-  EXPECT_FALSE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_, [] { return false; }));
+  EXPECT_FALSE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_));
+
+  // An older reader numbers nothing, so that nothing of it is ended.
+  request.set_reader_id("older reader");
+  request.clear_number();
+  grpc::ClientContext first, second;
+  EXPECT_FALSE(stub_->BatchPushKeys(&first, request, &response).ok());
+  engine_.before_copy = nullptr;
+  EXPECT_TRUE(stub_->BatchPushKeys(&second, request, &response).ok());
+  EXPECT_TRUE(response.success(0));
 }
 
 // Others take a port that refuses them for a process that is gone, so a server that stops
@@ -1146,7 +1154,9 @@ TEST_F(PeerServiceDirectRanges, APushThatThrewHasNoKnownEnd) {
 TEST_F(PeerServiceDirectRanges, TheServerListensUntilItsCopiesAreOver) {
   std::promise<void> entered, release;
   auto released = release.get_future().share();
+  std::atomic<bool> hold{true};
   engine_.before_copy = [&] {
+    if (!hold.exchange(false)) return;
     entered.set_value();
     released.wait();
   };
@@ -1156,17 +1166,18 @@ TEST_F(PeerServiceDirectRanges, TheServerListensUntilItsCopiesAreOver) {
   entered.get_future().wait();
   auto stopping = std::async(std::launch::async, [&] { server_->Stop(); });
   EXPECT_EQ(stopping.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
-  // It still answers, and begins nothing.
-  bool second = true;
-  EXPECT_TRUE(Store("b", &second, Hbm(first_), Hbm(second_)).ok());
-  EXPECT_FALSE(second);
+  // It still answers, and soon begins nothing.
+  bool more = true;
+  for (int i = 0; more && i < 200; ++i)
+    EXPECT_TRUE(Store("b" + std::to_string(i), &more, Hbm(first_), Hbm(second_)).ok());
+  EXPECT_FALSE(more);
   release.set_value();
   storing.get();
   stopping.get();
   EXPECT_TRUE(stored);
   ::umbp::BatchAbortSlotsRequest end;
   end.add_slot_ids(1);
-  EXPECT_TRUE(DirectCopiesEnded(stub_.get(), address_, end, &closed_since_, [] { return false; }));
+  EXPECT_TRUE(DirectCopiesEnded(stub_.get(), address_, end, &closed_since_));
 }
 
 // What a node learns about the copies of a peer that stopped answering it.
@@ -1197,9 +1208,7 @@ class PeerThatStopped : public ::testing::Test {
     end_.set_reader_id("reader");
     end_.set_pushes_up_to(1);
   }
-  bool Ended(const std::function<bool()>& give_up = [] { return false; }) {
-    return DirectCopiesEnded(stub_.get(), address_, end_, &closed_since_, give_up);
-  }
+  bool Ended() { return DirectCopiesEnded(stub_.get(), address_, end_, &closed_since_); }
 
   Service service_;
   std::unique_ptr<grpc::Server> server_;
@@ -1238,11 +1247,11 @@ TEST_F(PeerThatStopped, CopiesNothingOnceItsProcessIsGone) {
   EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(4));
 }
 
-TEST_F(PeerThatStopped, IsGivenUpWhenThisNodeShutsDown) {
-  service_.answers_after = 1000;
-  const auto start = std::chrono::steady_clock::now();
-  EXPECT_FALSE(
-      Ended([&] { return std::chrono::steady_clock::now() - start > std::chrono::seconds(1); }));
+// An older one closes its port first when it stops, and copies on.
+TEST_F(PeerThatStopped, MayBeCopyingIfItDoesNotCloseItsPortLast) {
+  server_->Shutdown();
+  server_.reset();
+  EXPECT_FALSE(DirectCopiesEnded(stub_.get(), address_, end_, /*closed_since=*/nullptr));
 }
 
 // Disable SO_REUSEPORT so two peer services cannot silently split requests on a single address.

@@ -3240,8 +3240,7 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
         ::umbp::BatchAbortSlotsRequest end;
         for (uint64_t slot : abort_slots) end.add_slot_ids(slot);
         abort_slots.clear();
-        if (!DirectCopiesEnded(stub, peer.peer_address, end, &peer.closed_since,
-                               [this] { return !initialized_; }))
+        if (!DirectCopiesEnded(stub, peer.peer_address, end, peer.ClosedSince()))
           throw TransferCompletionUnknown("owner pull completion unknown: " +
                                           commit_status.error_message());
       }
@@ -5181,8 +5180,7 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
     ::umbp::BatchAbortSlotsRequest end;
     end.set_reader_id(request.reader_id());
     end.set_pushes_up_to(request.number());
-    if (!DirectCopiesEnded(stub, peer.peer_address, end, &peer.closed_since,
-                           [this] { return !initialized_; }))
+    if (!DirectCopiesEnded(stub, peer.peer_address, end, peer.ClosedSince()))
       throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
     MORI_UMBP_WARN("[PoolClient] a push of {} keys from node '{}' broke off and is over: {}",
                    items.size(), peer.node_id, status.error_message());
@@ -6148,6 +6146,7 @@ bool PoolClient::EnsurePeerServiceConnection(PeerConnection& peer) {
       return false;
     }
     peer.ranges_share_desc = resp.ranges_share_desc();
+    peer.closes_port_last = resp.closes_port_last();
 
     if (peer_directory_ != nullptr) {
       if (!peer_directory_->EnsureRemoteEngine(peer.node_id, resp.engine_desc())) return false;

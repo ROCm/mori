@@ -56,6 +56,9 @@ message GetPeerInfoResponse {
   // This peer takes a FabricDirectRange without a descriptor. One that does
   // not say so needs the descriptor with every range.
   bool ranges_share_desc                 = 12;
+  // This peer closes its port after the last copy of its GPU from or to another
+  // node. An older one closes it first, so a closed port says nothing of them.
+  bool closes_port_last                  = 13;
 }
 
 // Reserve a peer-local pending slot for `size` bytes on `tier`.  Failure

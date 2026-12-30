@@ -83,7 +83,10 @@ after its last copy, so one that refuses connections is through with them, or
 has crashed; its GPU gets two seconds for what it had queued. An owner that
 cannot be reached at all, as when its tray loses power, may still be copying:
 after a minute the call ends in `TransferCompletionUnknown`, and an L1 pool it
-was made for is quarantined for good.
+was made for is quarantined for good. So it does if a killed owner takes longer
+to go, which is up to the kernel: about 20 s for each TiB of 4 KiB pages, and
+next to nothing for hugepages. An owner from before this version closes its
+port first; of what it was copying then nothing is known either.
 
 **Ranged I/O.** In `fabric_strict` a ranged read or write routed to another
 node goes straight between the caller's registered ranges and the owner, with
