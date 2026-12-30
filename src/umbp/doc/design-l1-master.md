@@ -559,7 +559,8 @@ setting: large enough for the evictions of a burst, and no larger.
 - `RefreshKeys` and refresh-on-dedup (#1194's other half): **kept, outside
   this design**. A write answered "already there" from the master's index
   can be wrong while the index is behind a drop (one heartbeat), or names a
-  node that has died and not yet expired (30 s). When that write is the one
+  node that has died and not yet expired (seconds; 30 s if the master cannot
+  reach its peer service). When that write is the one
   an eviction makes, no L1 copy is left for a notice to reach. Asking the
   node that holds the copy, which is what `RefreshKeys` does, is the fix, and
   it also moves the copy to the recent end of that node's eviction order. It

@@ -67,8 +67,9 @@ other node takes it for the one whose addresses and RDMA keys it remembers.
 ## A master that does not answer
 
 A node goes on as a cache of its own: puts are stored on it, and reads and
-lookups see what it holds, unless `UMBP_LOCAL_FIRST=0` sends every read to the
-master first. The master hears of the new keys when it is back.
+lookups see what it holds, unless `UMBP_DISTRIBUTED_LOCAL_FIRST=0` (for a client
+inside the engine, `local_first=False`) sends every read to the master first. The
+master hears of the new keys when it is back.
 One call waits for a master that is stuck or cut off
 (`UMBP_MASTER_RPC_TIMEOUT_MS`). The calls after it do not ask until a
 heartbeat gets through, since an engine's scheduler would otherwise wait that

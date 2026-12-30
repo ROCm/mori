@@ -421,7 +421,7 @@ $SSH "$NODE_PREFILL_PRIMARY" "docker exec -d $CONTAINER bash -c \
 echo "Primary prefill launched on $NODE_PREFILL_PRIMARY"
 
 # 5b. Wait for the UMBP master to be reachable, then launch secondaries.
-# Secondaries fail fast if the master is not yet listening on :15558.
+# Started earlier they would serve only what they hold themselves until the master answers.
 if (( N_PREFILLS > 1 )); then
     echo "Waiting for UMBP master at ${IP_PREFILL_PRIMARY}:15558..."
     for i in $(seq 1 60); do

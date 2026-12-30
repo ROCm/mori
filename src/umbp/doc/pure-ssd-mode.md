@@ -206,6 +206,7 @@ for HiCache's L3 path to initialize, but `random` routing skips any node that
 | Startup rejects `medium: SSD` | `ssd.capacity_bytes` or `ssd.segment_size_bytes` is 0 — the selected medium must be sized |
 | A config key seems to do nothing | `extra_config` is an allow-list; unknown or wrong-mode keys are ignored with a warning. Grep the engine log for `UMBPStore:` |
 | Puts or reads are still sent to a node whose machine went down | The master notices at once that a process ended, and after about 7 s that a machine is cut off. One whose peer port it never reached has `heartbeat_ttl × max_missed_heartbeats` to come back. Until then `random` can still pick it |
+| The other nodes keep missing what a node holds after its engine was restarted | They keep the address and the RDMA keys they had for its `node_id`. With UMBP inside the engine, give it another `node_id` at each start, as a standalone server does by itself, or restart the others too |
 | Resend right after a write misses instead of hitting | Write-through acks drain asynchronously; a flush/resend that lands before the SSD write actually completes evicts the key with no L3 trace. Give it a moment (scales with value size) before flushing/resending |
 
 ## Measured: L1 vs L2 vs L3
