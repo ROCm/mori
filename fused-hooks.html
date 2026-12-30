@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Attaching your own GEMM: the fusion hooks &mdash; MORI development (4fb2c9c60) documentation</title>
+  <title>Attaching your own GEMM: the fusion hooks &mdash; MORI development (3497d716c) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=4c0e5d08"></script>
+      <script src="_static/documentation_options.js?v=7a6716f0"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -199,7 +199,16 @@ on the hooks. The modules are under <code class="docutils literal notranslate"><
 window and the same launch signature, so the two multiply the same operands
 into the same C. The benchmarks pick one with <code class="docutils literal notranslate"><span class="pre">--gemm-impl</span> <span class="pre">flydsl|triton</span></code>. The
 Triton GEMMs are tuned open-source kernels (ROCm aiter’s), copied unchanged
-except for the hook calls, and run their own tuned launch configurations.</p>
+except for the hook calls, and run their own tuned launch configurations. On
+gfx950 the ptpc GEMMs of gemm_ar, gemm_a2a, a2a_gemm and ag_gemm run a
+256x256x128 tile instead where the op’s layout takes it, its tiles fill their
+waves on the GPU’s CUs to 80 % or more and K is 1024 or more
+(<code class="docutils literal notranslate"><span class="pre">GFX950_PTPC_CONFIG</span></code>, with the LLVM function attributes
+<code class="docutils literal notranslate"><span class="pre">amdgpu-agpr-alloc=0,amdgpu-sched-strategy=iterative-ilp</span></code>). Its row tile is
+256 rows, so a2a_gemm and gemm_a2a take it only where the layout’s row tile is
+whole tiles of it, and the gemm_ar and gemm_a2a benchmarks only where it runs
+the chunks the table’s tile runs; they say when they keep the table’s tile for
+that.</p>
 <p>The mainloop never changes. Only the tile a block computes, where it stores C,
 and what it calls after the stores (a producer) or before its first load of A
 (a consumer) come from the hooks. The one exception is the all-to-all’s
