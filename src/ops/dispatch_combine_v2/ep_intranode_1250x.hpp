@@ -4942,6 +4942,26 @@ __device__ __forceinline__ void EpFp4CombineReduce(const EpArgs& args,
   }
 }
 
+// Ends a pass of row loads; `last` is the newest one's result. A pass sums every row it loads, but
+// the compiler sees two loops that may each leave early and takes some loads for still in flight.
+// It can then put a wait in front of each load of the next pass, and they go out one by one instead
+// of as one clause: that made the bf16 combine on two trays slower at topk 5 than at topk 6 (hidden
+// 5120, 112 tokens: 29.0 us against 23.8, 22.9 since). Reading `last` settles them here, where they
+// are long in.
+__device__ __forceinline__ void EpLoadsSettled(const unsigned last) {
+  asm volatile("" : : "v"(last));
+}
+// Where a lane's loads of a pass start in each of a token's rows, all formed before the first load:
+// formed between two rows' loads, an address can take the register of the row before.
+template <EpCfg kCfg>
+__device__ __forceinline__ void EpFp4PassStarts(const EpFp4Item<kCfg>& r, const size_t off,
+                                                EpGU64* (&q)[EpFp4Rows<kCfg>()]) {
+#pragma unroll
+  for (int j = 0; j < EpFp4Rows<kCfg>(); ++j) q[j] = (EpGU64*)(r.rp[j] + off);
+#pragma unroll
+  for (int j = 0; j < EpFp4Rows<kCfg>(); ++j) asm volatile("" : "+v"(q[j]));
+}
+
 template <EpCfg kCfg, typename T>
 __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Item<kCfg>& r,
                                               const int t, const int p0 = 0, const int pn = 0) {
@@ -4962,19 +4982,21 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
       const int g = p * WS + laneId;
       if (kCfg.hiddenDim % (16 * WS) != 0 && g >= kCfg.hiddenDim / 16) continue;
       uint4 pk[kRows][2];
+      pk[kRows - 1][1] = make_uint4(0u, 0u, 0u, 0u);
+      EpGU64* q[kRows];
+      EpFp4PassStarts<kCfg>(r, (size_t)g * 32, q);
 #pragma unroll
       for (int j = 0; j < kRows; ++j) {
         if (j >= nr) {
           if constexpr (EpFp4RowsLeave<kCfg>()) break;
           continue;
         }
-        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)g * 32);
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
           const unsigned long long a =
-              __hip_atomic_load(q + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           const unsigned long long b =
-              __hip_atomic_load(q + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           pk[j][k] = make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
         }
       }
@@ -4997,6 +5019,7 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
           }
         }
       }
+      EpLoadsSettled(pk[kRows - 1][1].w);
       uint4* const o = reinterpret_cast<uint4*>(orow + (size_t)g * 32);
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
@@ -5021,6 +5044,11 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
     if (!kAcross && !EpFp4InRow<kCfg>(g)) continue;
     EpFp4Lane<kCfg> pk[kRows];
     unsigned sb[kRows];
+    pk[kRows - 1].v[W::kLaneB / 16 - 1] = make_uint4(0u, 0u, 0u, 0u);
+    sb[kRows - 1] = 0u;
+    EpGU64* q[kRows];
+    EpFp4PassStarts<kCfg>(
+        r, kAcross ? (size_t)p * WS * W::kLaneB + (size_t)laneId * 8 : (size_t)g * W::kLaneB, q);
 #pragma unroll
     for (int j = 0; j < kRows; ++j) {
       if (j >= nr) {
@@ -5028,7 +5056,6 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
         continue;
       }
       if constexpr (kAcross) {
-        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)p * WS * W::kLaneB) + laneId;
 #pragma unroll
         for (int k = 0; k < W::kLaneB / 16; ++k) {
           if (!lineIn(p, 2 * k)) {
@@ -5036,20 +5063,19 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
             continue;
           }
           const unsigned long long a =
-              __hip_atomic_load(q + (2 * k) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-          const unsigned long long b =
-              __hip_atomic_load(q + (2 * k + 1) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + (2 * k) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          const unsigned long long b = __hip_atomic_load(q[j] + (2 * k + 1) * WS, __ATOMIC_RELAXED,
+                                                         __HIP_MEMORY_SCOPE_AGENT);
           pk[j].v[k] =
               make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
         }
       } else {
-        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)g * W::kLaneB);
 #pragma unroll
         for (int k = 0; k < W::kLaneB / 16; ++k) {
           const unsigned long long a =
-              __hip_atomic_load(q + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           const unsigned long long b =
-              __hip_atomic_load(q + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           pk[j].v[k] =
               make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
         }
@@ -5074,6 +5100,7 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
       }
       EpFp4Accum<kCfg>(acc, pk[j], __uint_as_float(sb[j] << 23));
     }
+    EpLoadsSettled(W::kBf16 ? pk[kRows - 1].v[W::kLaneB / 16 - 1].w : sb[kRows - 1]);
     if constexpr (kAcross) {
       unsigned char* const ob = orow + (size_t)p * WS * W::kLaneB + (size_t)laneId * 8;
 #pragma unroll
