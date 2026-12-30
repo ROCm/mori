@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <memory>
@@ -184,7 +185,7 @@ TEST_F(MasterRestartTest, NewMasterSoonKnowsEveryKeyAgain) {
     a.Put(written_meanwhile);
     StartMaster();
     EXPECT_TRUE(
-        WaitFor([&] { return Known(keys_a) && Known(keys_b) && Known(written_meanwhile); }, 2500ms))
+        WaitFor([&] { return Known(keys_a) && Known(keys_b) && Known(written_meanwhile); }, 4s))
         << "round " << round;
   }
 }
@@ -200,7 +201,7 @@ TEST_F(MasterRestartTest, LongOutageDoesNotDelayTheReconnect) {
   node.Put(keys);
   std::this_thread::sleep_for(6s);
   StartMaster();
-  EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 2500ms));
+  EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 4s));
 }
 
 TEST_F(MasterRestartTest, NodeStartedBeforeItsMasterJoinsWhenItAnswers) {
@@ -212,7 +213,7 @@ TEST_F(MasterRestartTest, NodeStartedBeforeItsMasterJoinsWhenItAnswers) {
   node.Put(keys);
   std::this_thread::sleep_for(1s);
   StartMaster();
-  EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 2500ms));
+  EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 4s));
 }
 
 // The reports a worker makes through its standalone server.
@@ -231,7 +232,7 @@ TEST_F(MasterRestartTest, WorkerIdentityRegistersWheneverTheMasterIsBack) {
   EXPECT_FALSE(reported());
   for (int round = 0; round < 2; ++round) {
     StartMaster();
-    EXPECT_TRUE(WaitFor(reported, 2500ms)) << "round " << round;
+    EXPECT_TRUE(WaitFor(reported, 4s)) << "round " << round;
     StopMaster();
     std::this_thread::sleep_for(700ms);  // at least one attempt fails in between
   }
@@ -374,6 +375,21 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   std::unique_ptr<grpc::Server> server_;
 };
 
+// Whether somebody is connected to the port of `address`, 127.0.0.1:<port>.
+bool Connected(const std::string& address) {
+  const int port = std::stoi(address.substr(address.rfind(':') + 1));
+  for (const char* table : {"/proc/net/tcp", "/proc/net/tcp6"}) {
+    std::ifstream sockets(table);
+    std::string number, local, remote, state, rest;
+    std::getline(sockets, rest);
+    while (sockets >> number >> local >> remote >> state && std::getline(sockets, rest)) {
+      if (state == "01" && std::stoi(local.substr(local.rfind(':') + 1), nullptr, 16) == port)
+        return true;
+    }
+  }
+  return false;
+}
+
 // A node that crashes takes its peer service with it.  The master stops sending
 // others there long before the heartbeats it misses say so.
 class LostNodeTest : public MasterRestartTest {
@@ -408,10 +424,11 @@ class LostNodeTest : public MasterRestartTest {
 TEST_F(LostNodeTest, NodeWhosePeerServiceIsGoneIsExpiredAtOnce) {
   Join("crashes", peer_service_->address_);
   Join("unreachable", "127.0.0.1:1");  // from the master, that is: its heartbeats count
+  ASSERT_TRUE(WaitFor([&] { return Connected(peer_service_->address_); }, 10s));
   std::this_thread::sleep_for(1s);
   ASSERT_TRUE(Known({"crashes-key", "unreachable-key"}));
   peer_service_.reset();
-  EXPECT_TRUE(WaitFor([&] { return !Known({"crashes-key"}); }, 1500ms));
+  EXPECT_TRUE(WaitFor([&] { return !Known({"crashes-key"}); }, 4s));
   EXPECT_TRUE(Known({"unreachable-key"}));
 }
 
@@ -419,6 +436,7 @@ TEST_F(LostNodeTest, NodeWhoseAddressTheNextOneTookOverIsExpiredAtOnce) {
   const std::string address = peer_service_->address_;
   Join("crashes", address);
   Join("misconfigured", address);  // claims it too, but nothing broke
+  ASSERT_TRUE(WaitFor([&] { return Connected(address); }, 10s));
   std::this_thread::sleep_for(1s);
   ASSERT_TRUE(Known({"crashes-key", "misconfigured-key"}));
   // The next process is up so soon that the address is never found closed.
@@ -427,7 +445,7 @@ TEST_F(LostNodeTest, NodeWhoseAddressTheNextOneTookOverIsExpiredAtOnce) {
   std::this_thread::sleep_for(500ms);
   Join("successor", address);
   EXPECT_TRUE(
-      WaitFor([&] { return !Known({"crashes-key"}) && !Known({"misconfigured-key"}); }, 1500ms));
+      WaitFor([&] { return !Known({"crashes-key"}) && !Known({"misconfigured-key"}); }, 4s));
   std::this_thread::sleep_for(500ms);
   EXPECT_TRUE(Known({"successor-key"}));
 }

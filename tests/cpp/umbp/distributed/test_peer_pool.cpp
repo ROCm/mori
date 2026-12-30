@@ -1854,9 +1854,10 @@ TEST(PeerPoolLocalEviction, RankedCandidatesGoFirstAndTheMediumCoversTheRest) {
   BackendRegistry registry;
   RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
                       std::chrono::milliseconds(1));
-  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
   std::atomic<int> queries{0};
   std::atomic<uint64_t> asked_bytes{0};
+  std::atomic<bool> answered{false};  // for the sources, which the pool asks until it ends
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
   pool.SetEvictionCandidateSource([&](TierType tier, const std::string&, uint64_t bytes) {
     ++queries;
     asked_bytes = tier == TierType::DRAM ? bytes : 0;
@@ -1878,7 +1879,6 @@ TEST(PeerPoolLocalEviction, RankedCandidatesGoFirstAndTheMediumCoversTheRest) {
 
   // A source slower than a pass waits for (a master with a large index): the
   // medium's order covers the overage meanwhile.
-  std::atomic<bool> answered{false};
   pool.SetEvictionCandidateSource([&](TierType, const std::string&, uint64_t) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     answered = true;

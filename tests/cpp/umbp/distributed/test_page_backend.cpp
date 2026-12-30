@@ -283,8 +283,8 @@ TEST(PageBackend, RegionsEndOnBackingAndAllocatorPages) {
   PageBackend::OwnershipConfig cfg;
   cfg.buffer_sizes = {2500 * kOddPage};  // mapped as 7503872 bytes of 4 KiB pages
   cfg.max_mr_bytes = 3500000;            // -> 2 x 1536000 = 3072000
+  RecordingRegistrar registrar;          // outlives the backend, here and below
   PageBackend backend(TierType::DRAM, kOddPage, cfg, std::chrono::seconds(30));
-  RecordingRegistrar registrar;
   ASSERT_TRUE(backend.Init(&registrar));
 
   ASSERT_EQ(registrar.regions.size(), 3u);
@@ -304,8 +304,8 @@ TEST(PageBackend, MaxMrBytesZeroOrTinyLimit) {
     PageBackend::OwnershipConfig cfg;
     cfg.buffer_sizes = {20 * 4096};
     cfg.max_mr_bytes = 0;
-    PageBackend backend(TierType::DRAM, 4096, cfg, std::chrono::seconds(30));
     RecordingRegistrar registrar;
+    PageBackend backend(TierType::DRAM, 4096, cfg, std::chrono::seconds(30));
     ASSERT_TRUE(backend.Init(&registrar));
     ASSERT_EQ(registrar.regions.size(), 1u);
     EXPECT_EQ(registrar.regions[0].second, 20u * 4096);
@@ -314,8 +314,8 @@ TEST(PageBackend, MaxMrBytesZeroOrTinyLimit) {
     PageBackend::OwnershipConfig cfg;
     cfg.buffer_sizes = {3 * 4096};
     cfg.max_mr_bytes = 1;
-    PageBackend backend(TierType::DRAM, 4096, cfg, std::chrono::seconds(30));
     RecordingRegistrar registrar;
+    PageBackend backend(TierType::DRAM, 4096, cfg, std::chrono::seconds(30));
     ASSERT_TRUE(backend.Init(&registrar));
     ASSERT_EQ(registrar.regions.size(), 3u);
     for (const auto& region : registrar.regions) EXPECT_EQ(region.second, 4096u);

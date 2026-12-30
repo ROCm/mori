@@ -578,7 +578,7 @@ int ConnectTo(const std::string& path) {
 
 // A restarted server sees to one worker after the other. A worker that asks again, instead
 // of waiting for its turn, only makes that longer. Here two connections that say nothing
-// hold the server up, 300 ms each time.
+// hold the server up, 1.5 s each time.
 TEST(StandaloneShmIpcTest, WorkerWaitsForItsTurnAtARestartedServer) {
   const std::string address =
       "unix:///tmp/umbp_standalone_turn_" + std::to_string(getpid()) + ".grpc.sock";
@@ -586,8 +586,8 @@ TEST(StandaloneShmIpcTest, WorkerWaitsForItsTurnAtARestartedServer) {
   cfg.dram.capacity_bytes = 1 << 20;
   cfg.ssd.enabled = false;
   cfg.standalone_process.emplace().address = address;
-  cfg.standalone_process->startup_timeout_ms = 200;
-  setenv("UMBP_STANDALONE_FD_HANDSHAKE_TIMEOUT_MS", "300", 1);
+  cfg.standalone_process->startup_timeout_ms = 1000;
+  setenv("UMBP_STANDALONE_FD_HANDSHAKE_TIMEOUT_MS", "1500", 1);
   auto server = std::make_unique<standalone::StandaloneServer>(cfg, address);
   ASSERT_TRUE(server->Start());
   auto client = CreateUMBPClient(cfg);
@@ -874,8 +874,12 @@ TEST(StandaloneShmIpcTest, AutoStartedServerInheritsNoSocketOfTheEngine) {
   cfg.standalone_process->auto_start = true;
   cfg.standalone_process->startup_timeout_ms = 1000;
   EXPECT_THROW(CreateUMBPClient(cfg), std::runtime_error);  // the script serves nobody
-  std::ifstream in(list);
-  const std::string open{std::istreambuf_iterator<char>(in), {}};
+  std::string open;
+  for (int i = 0; i < 1000 && open.find("0 -> ") == std::string::npos; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::ifstream in(list);
+    open.assign(std::istreambuf_iterator<char>(in), {});
+  }
   EXPECT_NE(open.find("0 -> "), std::string::npos) << open;
   EXPECT_EQ(open.find("socket:[" + std::to_string(info.st_ino) + "]"), std::string::npos) << open;
   unsetenv("UMBP_STANDALONE_BIN");

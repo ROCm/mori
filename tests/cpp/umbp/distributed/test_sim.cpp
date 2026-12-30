@@ -846,7 +846,7 @@ TEST_F(SimTest, StandaloneLookupsReportMissesOnceTheLookupTimeoutPasses) {
   const TestProcess server("SimTest.DISABLED_ServeAndLinger", "UMBP_TEST_SERVER_ADDRESS",
                            RankConfig().standalone_process->address);
   auto rank = RankConfig();
-  rank.standalone_process->lookup_timeout_ms = 200;
+  rank.standalone_process->lookup_timeout_ms = 500;
   auto client = CreateUMBPClient(rank);
   const auto ptr = Buffer(kPage);
   ASSERT_TRUE(client->RegisterMemory(ptr, kPage));
@@ -862,8 +862,8 @@ TEST_F(SimTest, StandaloneLookupsReportMissesOnceTheLookupTimeoutPasses) {
            client->BatchExistsConsecutive({"k"}) == 0;
   });
   EXPECT_EQ(lookups.wait_for(10s), std::future_status::ready);
-  EXPECT_GE(Clock::now() - start, 500ms);  // each waits 200 ms
-  kill(server.pid, SIGCONT);               // ends a lookup the deadline did not
+  EXPECT_GE(Clock::now() - start, 1400ms);  // each waits 500 ms
+  kill(server.pid, SIGCONT);                // ends a lookup the deadline did not
   EXPECT_TRUE(lookups.get());
   EXPECT_TRUE(Await([&] { return client->Exists("k"); }));
 }
@@ -1303,6 +1303,7 @@ TEST_P(HangUpOnCrashTest, ConnectionsEndBeforeTheProcessIsGone) {
     setpgid(0, 0);
     close(sockets[0]);
     if (fork() == 0) Linger();
+    std::signal(GetParam(), SIG_DFL);  // not that of a sanitizer
     HangUpOnCrash();
     if (GetParam() == SIGABRT) std::abort();
     // A fault that is over by the time the handler returns still ends the process.
@@ -2110,7 +2111,8 @@ TEST_P(SimClusterApiTest, RemoteRangedIoRequiresScratch) {
   auto reader = Client(config, GetParam());
   EXPECT_FALSE(reader->SupportsRangedIO());
   ASSERT_TRUE(reader->RegisterMemory(ptr_, 64 * kPage));
-  ASSERT_TRUE(reader->Get("shared", ptr_, 2 * kPage));
+  // Flush() does not wait until the master knows the key.
+  ASSERT_TRUE(Await([&] { return reader->Get("shared", ptr_, 2 * kPage); }));
   EXPECT_EQ(reader->BatchGetRanges({"shared"}, {{ptr_}}, {{kPage}}, {{0}}),
             std::vector<bool>{false});
   EXPECT_EQ(reader->BatchPutRanges({"offload"}, {2 * kPage}, {{ptr_}}, {{2 * kPage}}, {{0}}),
