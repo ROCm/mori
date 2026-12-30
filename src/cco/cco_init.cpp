@@ -843,7 +843,10 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   // Every peer is LSA-mapped on a single node, so windows need no MR until a FULL DevComm.
   comm->windowMrsEnabled = comm->lsaSize < comm->worldSize;
   // Peers outside the LSA team are reached over RDMA; otherwise only a FULL DevComm opens the NIC.
-  if (comm->lsaSize < comm->worldSize) comm->ctx->EnsureRdmaTransport();
+  if (comm->lsaSize < comm->worldSize) {
+    comm->ctx->EnsureRdmaTransport();
+    comm->ctx->CollectPeIdentities();
+  }
 
   MORI_SHMEM_INFO(
       "ccoCommCreate: rank={}/{} groupId={} flatBase={} perRankSize={} "
@@ -2205,16 +2208,6 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   ccoIbgdaContext& ibgda = hostShadow.ibgda;
   int numQpPerPe = reqs->gdaContextCount > 0 ? reqs->gdaContextCount : comm->defaultNumQpPerPe;
   ibgda.numQpPerPe = numQpPerPe;
-  // Traffic counters: one block per comm, sized by the world, shared by its DevComms.
-  ibgda.txBytes = nullptr;
-  if (connType != CCO_GDA_CONNECTION_NONE && mori::metrics::TrafficEnabled() &&
-      comm->ctx->RdmaTransportEnabled()) {
-    if (comm->trafficCounters == nullptr) {
-      comm->trafficCounters =
-          new application::RdmaTrafficCounters("cco", comm->rank, comm->ctx->PeIdentities());
-    }
-    ibgda.txBytes = comm->trafficCounters->DevicePtr();
-  }
 
   size_t numEps = static_cast<size_t>(comm->worldSize) * numQpPerPe;
   core::RdmaEndpointDevice* epsGpu = nullptr;
@@ -2239,7 +2232,8 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     }
   }
 
-  // First FULL DevComm on a single-node comm: back-fill MRs for windows registered without one.
+  // First FULL DevComm on a single-node comm: exchange the identities again, now with the NIC, and
+  // back-fill MRs for windows registered without one.
   // Keyed on the requested GDA type, not the per-rank resolved one, so every rank runs the same
   // collectives (only FULL can resolve to non-NONE when lsaSize == worldSize); the proxy type
   // is already agreed on above.
@@ -2247,6 +2241,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
        proxyConnType == CCO_GDA_CONNECTION_FULL) &&
       !comm->windowMrsEnabled) {
     comm->windowMrsEnabled = true;
+    comm->ctx->CollectPeIdentities();  // the NIC is open now
     for (ccoWindowHost* wh : comm->windows) {
       bool isFabric = false;
       int shareFd = -1;
@@ -2260,6 +2255,17 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
       }
       CcoWindowRegisterMr(comm, wh, isFabric, shareFd, dataOffset);
     }
+  }
+
+  // Traffic counters: one block per comm, sized by the world, shared by its DevComms.
+  ibgda.txBytes = nullptr;
+  if (connType != CCO_GDA_CONNECTION_NONE && mori::metrics::TrafficEnabled() &&
+      comm->ctx->RdmaTransportEnabled()) {
+    if (comm->trafficCounters == nullptr) {
+      comm->trafficCounters =
+          new application::RdmaTrafficCounters("cco", comm->rank, comm->ctx->PeIdentities());
+    }
+    ibgda.txBytes = comm->trafficCounters->DevicePtr();
   }
 
   std::vector<application::RdmaEndpoint> newEps;

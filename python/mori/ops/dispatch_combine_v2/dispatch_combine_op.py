@@ -1423,6 +1423,8 @@ class EpDispatchCombineOp:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        # HIP's free calls do not wait for kernels that are still queued.
+        torch.cuda.synchronize(self.dev)
         self._close_backend()
         # After the plans: their kernels add to the statistics block.
         self._traffic_stats = None

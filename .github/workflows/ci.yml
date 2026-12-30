@@ -272,6 +272,13 @@ jobs:
             cd $GITHUB_WORKSPACE && timeout 300 pytest tests/python/ops/test_dispatch_combine_internode_v1.py -v
           "
 
+      - name: MORI-EP (traffic statistics, metrics on)
+        if: contains(fromJSON(needs.scope.outputs.groups), 'ep')
+        run: |
+          $CT exec -e PYTHONPATH=$GITHUB_WORKSPACE $CONTAINER bash -c "
+            cd $GITHUB_WORKSPACE && timeout 300 pytest tests/python/ops/test_ep_traffic_stats.py -v
+          "
+
       - name: MORI-EP (routing handle)
         if: contains(fromJSON(needs.scope.outputs.groups), 'ep')
         run: |
@@ -374,6 +381,17 @@ jobs:
             timeout 120 ./build_io/tests/cpp/test_transfer_wait
             MORI_IO_RDMA_NIC_IDX=0 timeout 120 ./build_io/tests/cpp/test_fence
             MORI_IO_RDMA_NIC_IDX=0 MORI_IO_QP_PER_TRANSFER=4 timeout 120 ./build_io/tests/cpp/test_fence
+          "
+
+      - name: MORI metrics C++
+        if: contains(fromJSON(needs.scope.outputs.groups), 'io')
+        run: |
+          $CT exec $CONTAINER bash -c "
+            set -e
+            cd $GITHUB_WORKSPACE
+            cmake -B build_metrics -DBUILD_METRICS=ON -DBUILD_IO=ON -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF
+            cmake --build build_metrics -j --target test_metrics_core test_traffic_metrics test_prometheus_metrics_server
+            cd build_metrics/tests/cpp/metrics && timeout 300 ctest --output-on-failure --no-tests=error
           "
 
       - name: MORI-RAS C++

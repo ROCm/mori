@@ -307,14 +307,15 @@ def is_profiler_enabled() -> bool:
     return val.lower() in ("1", "true", "yes", "on")
 
 
-def is_metrics_built() -> bool:
-    """Whether mori was built with BUILD_METRICS=ON (baked into the package by setup.py);
-    the JIT kernels then get -DMORI_ENABLE_METRICS, as the host libraries did."""
+def is_metrics_enabled() -> bool:
+    """Whether metrics are on in this process (never with BUILD_METRICS=OFF). Only then do the
+    JIT kernels get -DMORI_ENABLE_METRICS: with metrics off they carry no counting code.
+    """
     try:
-        from mori._rocm_build_info import BUILD_METRICS
+        from mori.cpp import metrics_enabled
     except ImportError:
-        return True
-    return bool(BUILD_METRICS)
+        return False
+    return bool(metrics_enabled())
 
 
 def is_debuginfo_enabled() -> bool:

@@ -451,6 +451,22 @@ jobs:
             case \"\$out\" in *FAIL*) exit 1;; esac; \
             case \"\$out\" in *PASS*) ;; *) echo 'no PASS line: nothing ran'; exit 1;; esac"
 
+      - name: Run ops-v2 with metrics on, both backends (EP8, 8 ranks)
+        if: contains(fromJSON(inputs.groups), 'epv2')
+        run: |
+          # The kernels that count are other builds than the ones above. OP-STATS compares the
+          # counts of every pair of ranks, GRAPH-STATS those of a replayed graph.
+          for backend in hip flydsl; do
+            $CT exec -e MORI_METRICS_ENABLE=1 -e MORI_V2_KERNEL_BACKEND=$backend $CONTAINER bash -c "\
+              cd $GITHUB_WORKSPACE/tests/python/ops/dispatch_combine_v2 && \
+              out=\$({ timeout 600 torchrun --standalone --nproc_per_node=8 test_op.py && \
+                timeout 300 torchrun --standalone --nproc_per_node=8 test_graph_capture.py; } 2>&1) || \
+                { echo \"\$out\"; exit 1; }; \
+              echo \"\$out\"; \
+              case \"\$out\" in *FAIL*) exit 1;; esac; \
+              case \"\$out\" in *OP-STATS*GRAPH-STATS*) ;; *) echo 'no statistics line'; exit 1;; esac"
+          done
+
       - name: Run ops-v2 HIP backend with per-token scales (EP8, 8 ranks)
         if: contains(fromJSON(inputs.groups), 'epv2')
         run: |

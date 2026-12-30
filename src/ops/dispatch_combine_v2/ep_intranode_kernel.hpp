@@ -259,10 +259,8 @@ __device__ __forceinline__ bool EpDispatchNotify(EpArgs args) {
       int* signal = recvTokenNums + srcPe;
       const int recv = EpWaitGt(signal, 0) - 1;
       myRecv += recv;
-      if (args.trafficStats != nullptr) {
-        reinterpret_cast<uint64_t*>(
-            args.trafficStats)[::mori::moe::EpStatsLastRecvOffset(kNpes) + srcPe] = recv;
-      }
+      ::mori::moe::EpStatsNoteRecv(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, srcPe,
+                                   static_cast<uint64_t>(recv));
       __hip_atomic_store(signal, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
     // One store instead of an atomicAdd a source -- and the total no longer depends
@@ -452,6 +450,7 @@ __device__ __forceinline__ void EpDispatchRoute(const EpArgs& args, int tokenId,
 template <EpCfg kCfg>
 __device__ __forceinline__ void EpStatsDispatchLeave(const EpArgs& args, int warpId, int laneId,
                                                      bool wroteStats) {
+#ifdef MORI_ENABLE_METRICS
   constexpr int kNpes = kCfg.worldSize;
   uint64_t* stats = reinterpret_cast<uint64_t*>(args.trafficStats);
   if (stats == nullptr) return;
@@ -475,6 +474,7 @@ __device__ __forceinline__ void EpStatsDispatchLeave(const EpArgs& args, int war
     ::mori::moe::EpStatsDispatchRecv(stats, kNpes, pe,
                                      stats[::mori::moe::EpStatsLastRecvOffset(kNpes) + pe]);
   }
+#endif
 }
 
 template <EpCfg kCfg, typename T>

@@ -25,6 +25,8 @@
 #include "mori/metrics/metrics.hpp"
 
 #include <hip/hip_runtime_api.h>
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
@@ -234,33 +236,6 @@ void MetricPublisher::Forget(const std::string& source_id) {
 namespace mori::metrics {
 namespace {
 
-int EnvInt(const char* name, int fallback) {
-  const char* v = std::getenv(name);
-  if (v == nullptr || *v == '\0') return fallback;
-  char* end = nullptr;
-  long n = std::strtol(v, &end, 10);
-  if (end == v) return fallback;
-  return static_cast<int>(n);
-}
-
-std::string EnvStr(const char* name) {
-  const char* v = std::getenv(name);
-  return v == nullptr ? std::string() : std::string(v);
-}
-
-// -1 when the launcher exports none.  Same variables, same order, as UMBP's standalone client.
-int LocalRankFromEnv() {
-  for (const char* name :
-       {"LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_RANK", "SLURM_LOCALID", "MPI_LOCALRANKID"}) {
-    const char* v = std::getenv(name);
-    if (v == nullptr || *v == '\0') continue;
-    char* end = nullptr;
-    long n = std::strtol(v, &end, 10);
-    if (end != v && *end == '\0' && n >= 0) return static_cast<int>(n);
-  }
-  return -1;
-}
-
 std::string JsonString(const std::string& s) {
   std::string out = "\"";
   for (char c : s) {
@@ -439,9 +414,9 @@ struct SamplePeriods {
   std::atomic<uint32_t> ep;
   std::atomic<uint32_t> io;
   SamplePeriods()
-      : ep(static_cast<uint32_t>(std::clamp(EnvInt("MORI_METRICS_SAMPLE_EP", 1), 0,
+      : ep(static_cast<uint32_t>(std::clamp(env::GetInt("MORI_METRICS_SAMPLE_EP").value_or(1), 0,
                                             static_cast<int>(kMaxSamplePeriod)))),
-        io(static_cast<uint32_t>(std::clamp(EnvInt("MORI_METRICS_SAMPLE_IO", 1), 0,
+        io(static_cast<uint32_t>(std::clamp(env::GetInt("MORI_METRICS_SAMPLE_IO").value_or(1), 0,
                                             static_cast<int>(kMaxSamplePeriod)))) {}
 };
 SamplePeriods& Periods() {
@@ -546,16 +521,15 @@ Sampling Registry::SetSampling(int64_t ep, int64_t io, int64_t interval_ms, std:
 
 Registry::Options Registry::Options::FromEnv() {
   Options o;
-  const int base = EnvInt("MORI_METRICS_PORT", 0);
-  const int rank = LocalRankFromEnv();
+  const int base = env::GetPositiveIntOr("MORI_METRICS_PORT", 0);
+  const int rank = env::LocalRank();
   o.port = base > 0 ? base + std::max(rank, 0) : 0;
-  o.bind_addr = EnvStr("MORI_METRICS_ADDR");
-  o.port_dir = EnvStr("MORI_METRICS_PORT_DIR");
+  o.bind_addr = env::GetString("MORI_METRICS_ADDR").value_or("");
+  o.port_dir = env::GetString("MORI_METRICS_PORT_DIR").value_or("");
   o.host = HostId();
-  o.push_url = EnvStr("MORI_METRICS_PUSH_URL");
+  o.push_url = env::GetString("MORI_METRICS_PUSH_URL").value_or("");
   const int default_interval = o.push_url.empty() ? 1000 : 1;
-  o.interval_ms = EnvInt("MORI_METRICS_INTERVAL_MS", default_interval);
-  if (o.interval_ms <= 0) o.interval_ms = default_interval;
+  o.interval_ms = env::GetPositiveIntOr("MORI_METRICS_INTERVAL_MS", default_interval);
   if (rank >= 0) o.target_labels.emplace_back("local_rank", std::to_string(rank));
   return o;
 }
@@ -916,8 +890,7 @@ const std::string* Registry::PushHeadLocked(const std::string& name, const Metri
   if (le != nullptr) head += ",\"le\":" + JsonString(le);
   head += ",\"instance\":" + JsonString(options_.host + ":" + std::to_string(owner_pid_)) +
           ",\"job\":\"mori_traffic\"},";
-  push_heads_.push_back(std::move(head));
-  return &push_heads_.back();
+  return &*push_heads_.insert(std::move(head)).first;
 }
 
 void Registry::KeepLocked(Stored& stored, std::size_t slot, double value, int64_t ts_ms) {
@@ -1059,6 +1032,86 @@ class ScopedDevice {
 
 }  // namespace
 
+// A copy through ROCr, which HIP does not see. Used under the block's lock.
+struct DeviceCounterBlock::DeviceReader {
+  hsa_agent_t gpu{0}, cpu{0};
+  void* dst{nullptr};  // host_, as the device addresses it
+  hsa_signal_t done{0};
+  bool pending{false};  // a copy was started and not seen to finish
+
+  // False when ROCr does not know the memory; the block is then not usable.
+  bool Init(void* device, void* mappedHost) {
+    dst = mappedHost;
+    hsa_amd_pointer_info_t info = {};
+    info.size = sizeof(info);
+    if (hsa_amd_pointer_info(device, &info, nullptr, nullptr, nullptr) != HSA_STATUS_SUCCESS) {
+      return false;
+    }
+    gpu = info.agentOwner;
+    hsa_iterate_agents(
+        [](hsa_agent_t agent, void* out) {
+          hsa_device_type_t type;
+          if (hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type) == HSA_STATUS_SUCCESS &&
+              type == HSA_DEVICE_TYPE_CPU) {
+            *static_cast<hsa_agent_t*>(out) = agent;
+            return HSA_STATUS_INFO_BREAK;
+          }
+          return HSA_STATUS_SUCCESS;
+        },
+        &cpu);
+    return gpu.handle != 0 && cpu.handle != 0 &&
+           hsa_signal_create(1, 0, nullptr, &done) == HSA_STATUS_SUCCESS;
+  }
+
+  // Waits until the copy in flight is done, at most kWaitMs. True when none is.
+  bool Settle() {
+    constexpr int64_t kWaitMs = 100;
+    const int64_t deadline = mori::metrics::SteadyMs() + kWaitMs;
+    while (pending) {
+      // The hint is in ticks of a clock of 100 MHz or more: 10 ms or less a round.
+      if (hsa_signal_wait_scacquire(done, HSA_SIGNAL_CONDITION_LT, 1, 1000000,
+                                    HSA_WAIT_STATE_BLOCKED) < 1) {
+        pending = false;
+      } else if (mori::metrics::SteadyMs() >= deadline) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void Copy(const void* src, size_t bytes) {
+    if (!Settle()) return;
+    hsa_signal_store_relaxed(done, 1);
+    pending = hsa_amd_memory_async_copy(dst, cpu, src, gpu, bytes, 0, nullptr, done) ==
+              HSA_STATUS_SUCCESS;
+    (void)Settle();
+  }
+};
+
+uint64_t* DeviceCounterBlock::MapHostPages(size_t bytes) {
+  // Whole pages: the registration pins and maps pages.
+  const size_t pageBytes = (bytes + 4095) & ~static_cast<size_t>(4095);
+  void* mem = nullptr;
+  if (posix_memalign(&mem, 4096, pageBytes) != 0 || mem == nullptr) {
+    MORI_METRICS_ERROR("traffic counters: cannot allocate {} bytes of host memory", pageBytes);
+    return nullptr;
+  }
+  std::memset(mem, 0, pageBytes);
+  hipError_t err = hipHostRegister(mem, pageBytes, hipHostRegisterMapped | hipHostRegisterPortable);
+  const bool registered = err == hipSuccess;
+  void* dev = nullptr;
+  if (registered) err = hipHostGetDevicePointer(&dev, mem, 0);
+  if (err != hipSuccess || dev == nullptr) {
+    MORI_METRICS_ERROR("traffic counters: cannot map host memory into the device ({})",
+                       hipGetErrorString(err));
+    if (registered) hipHostUnregister(mem);
+    free(mem);
+    return nullptr;
+  }
+  host_ = static_cast<uint64_t*>(mem);
+  return static_cast<uint64_t*>(dev);
+}
+
 DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
     : slots_(slots), placement_(placement) {
   if (slots_ == 0) return;
@@ -1066,31 +1119,7 @@ DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
   if (hipGetDevice(&device_) != hipSuccess) device_ = -1;
 
   if (placement_ == Placement::kHostMapped) {
-    // Whole pages: the registration pins and maps pages.
-    const size_t pageBytes = (bytes + 4095) & ~static_cast<size_t>(4095);
-    void* mem = nullptr;
-    if (posix_memalign(&mem, 4096, pageBytes) != 0 || mem == nullptr) {
-      MORI_METRICS_ERROR("traffic counters: cannot allocate {} bytes of host memory", pageBytes);
-      return;
-    }
-    std::memset(mem, 0, pageBytes);
-    hipError_t err =
-        hipHostRegister(mem, pageBytes, hipHostRegisterMapped | hipHostRegisterPortable);
-    void* dev = nullptr;
-    if (err == hipSuccess) {
-      hostRegistered_ = true;
-      err = hipHostGetDevicePointer(&dev, mem, 0);
-    }
-    if (err != hipSuccess || dev == nullptr) {
-      MORI_METRICS_ERROR("traffic counters: cannot map host memory into the device ({})",
-                         hipGetErrorString(err));
-      if (hostRegistered_) hipHostUnregister(mem);
-      hostRegistered_ = false;
-      free(mem);
-      return;
-    }
-    host_ = static_cast<uint64_t*>(mem);
-    devicePtr_ = static_cast<uint64_t*>(dev);
+    devicePtr_ = MapHostPages(bytes);
     return;
   }
 
@@ -1103,6 +1132,15 @@ DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
     if (dev != nullptr) (void)hipFree(dev);
     return;
   }
+  if (placement_ == Placement::kDeviceRead) {
+    uint64_t* mapped = MapHostPages(bytes);
+    reader_ = std::make_unique<DeviceReader>();
+    if (mapped == nullptr || !reader_->Init(dev, mapped)) {
+      MORI_METRICS_ERROR("traffic counters: cannot set up the copy out of a device block");
+      (void)hipFree(dev);
+      return;
+    }
+  }
   devicePtr_ = static_cast<uint64_t*>(dev);
   static std::once_flag once;
   std::call_once(once, [] { std::atexit(&MarkExiting); });
@@ -1110,24 +1148,34 @@ DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
 
 DeviceCounterBlock::~DeviceCounterBlock() {
   std::lock_guard<std::mutex> lock(mu_);
-  if (placement_ == Placement::kHostMapped) {
-    if (host_ != nullptr) {
-      if (hostRegistered_) hipHostUnregister(host_);
-      free(host_);
-    }
-    return;
-  }
-  if (devicePtr_ == nullptr) return;
   std::lock_guard<std::mutex> exitLock(g_exitMu);
-  if (g_exiting.load(std::memory_order_acquire)) return;  // HIP is going away with the process
+  const bool exiting = g_exiting.load(std::memory_order_acquire);  // HIP goes with the process
+  if (reader_ != nullptr) {
+    // A copy that is still in flight keeps both ends of it.
+    if (exiting || !reader_->Settle()) return;
+    if (reader_->done.handle != 0) (void)hsa_signal_destroy(reader_->done);
+  }
+  if (host_ != nullptr) {
+    hipHostUnregister(host_);
+    free(host_);
+  }
+  if (placement_ == Placement::kHostMapped || devicePtr_ == nullptr || exiting) return;
   ScopedDevice onDevice(device_);
   (void)hipFree(devicePtr_);
+}
+
+void DeviceCounterBlock::CopyFromDevice() const {
+  // Not past the start of the exit: ROCr is torn down with HIP.
+  std::lock_guard<std::mutex> exitLock(g_exitMu);
+  if (g_exiting.load(std::memory_order_acquire)) return;
+  reader_->Copy(devicePtr_, slots_ * sizeof(uint64_t));
 }
 
 std::vector<uint64_t> DeviceCounterBlock::Read() const {
   std::vector<uint64_t> out(slots_, 0);
   std::lock_guard<std::mutex> lock(mu_);
-  if (host_ == nullptr) return out;
+  if (host_ == nullptr || devicePtr_ == nullptr) return out;
+  if (placement_ == Placement::kDeviceRead) CopyFromDevice();
   // An aligned 8-byte load is one value or the next; volatile keeps each a real load.
   const volatile uint64_t* p = host_;
   for (size_t i = 0; i < slots_; ++i) out[i] = p[i];
@@ -1136,7 +1184,7 @@ std::vector<uint64_t> DeviceCounterBlock::Read() const {
 
 void DeviceCounterBlock::Poke(size_t slot, uint64_t value) const {
   std::lock_guard<std::mutex> lock(mu_);
-  if (host_ == nullptr || slot >= slots_) return;
+  if (placement_ != Placement::kHostMapped || host_ == nullptr || slot >= slots_) return;
   static_cast<volatile uint64_t*>(host_)[slot] = value;
 }
 
@@ -1218,7 +1266,9 @@ RdmaTrafficCounters::RdmaTrafficCounters(std::string api, int rank, std::vector<
     : api_(std::move(api)),
       rank_(rank),
       peers_(std::move(peers)),
-      block_(RdmaTrafficSlots(static_cast<int>(peers_.size()))) {
+      // In device memory: device code adds to it for every operation it posts.
+      block_(RdmaTrafficSlots(static_cast<int>(peers_.size())),
+             DeviceCounterBlock::Placement::kDeviceRead) {
   if (block_.DevicePtr() == nullptr) {
     MORI_METRICS_ERROR("{} RDMA traffic counters are off: their block could not be set up", api_);
     return;
@@ -1250,8 +1300,9 @@ namespace names = mori::metrics::names;
 
 const char* OpLabel(int op) { return op == kEpStatsDispatch ? "dispatch" : "combine"; }
 
-// A launch that starts within this long of the previous one's end is timed from that end.
-constexpr double kLaunchGapSeconds = 50e-6;
+// A launch that starts within this long of the previous one's end is timed from that end. An
+// MI355X needs 2-3 us from one launch to the next; a longer gap has other work in it.
+constexpr double kLaunchGapSeconds = 5e-6;
 
 }  // namespace
 

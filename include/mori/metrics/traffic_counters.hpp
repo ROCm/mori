@@ -127,7 +127,8 @@ inline constexpr const char* kEpCallsHelp = "EP kernel launches, counted on the 
 inline constexpr const char* kEpKernelSeconds = "mori_ep_kernel_seconds_total";
 inline constexpr const char* kEpKernelSecondsHelp =
     "Time the EP kernels of a rank ran, measured on the device from the entry of a launch to "
-    "its end. Bytes over wall time say how much EP moves; bytes over this say how fast the "
+    "its end; a launch within 5 us of the previous one's end is timed from that end. Bytes over "
+    "wall time say how much EP moves; bytes over this say how fast the "
     "links carry it while a kernel runs, which is the bandwidth an EP benchmark reports";
 
 // ---- The sampling in effect (mori/metrics/metrics.hpp, section 2) ----
@@ -416,7 +417,9 @@ MORI_COUNTER_DEVICE_FN void RdmaTrafficCount(uint64_t*, int, int, int, uint64_t)
 //    calls[op]      2       kernel launches                       (cumulative)
 //    ticks[op]      2       their time, in device clock ticks     (cumulative)
 //    lastEnd        1       when the latest timed launch ended
-//    gapLimit       1       host-set: a launch this soon after lastEnd is timed from lastEnd
+//    gapLimit       1       host-set: a launch this soon after lastEnd is timed from lastEnd, so
+//                           that the start of a launch right behind another is not lost; no
+//                           longer than that takes, or work between the two would be counted
 //    mirror         1       host-set: address of the host-mapped copy of the counters
 //    arrived        1       blocks of the running launch that are done (EpStatsSpan)
 //    seqStart       1       when a dispatch or combine of several launches started
@@ -568,7 +571,12 @@ MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecv(uint64_t* stats, int n, int pe, 
   stats[EpStatsLastRecvOffset(n) + pe] = tokens;
 }
 
-// The same two for a hop that reaches a peer in several pieces per dispatch (the RDMA
+// Dispatch: leaves what `pe` sent in lastRecv for a later EpStatsDispatchRecv, uncounted.
+MORI_COUNTER_DEVICE_FN void EpStatsNoteRecv(uint64_t* stats, int n, int pe, uint64_t tokens) {
+  if (stats != nullptr) stats[EpStatsLastRecvOffset(n) + pe] = tokens;
+}
+
+// EpStatsDispatchSent / Recv for a hop that reaches a peer in several pieces per dispatch (the RDMA
 // chunks of an inter-node dispatch): the pieces add up in last*, zeroed by EpStatsSeqBegin.
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchSentChunk(uint64_t* stats, int n, int pe,
                                                      uint64_t tokens) {
@@ -666,11 +674,13 @@ struct EpStatsLaunch {
 };
 
 // First launch of a dispatch or combine that is several launches: decides (in a dispatch)
-// and records when it started. Call from one thread, first thing.
+// and records when it started. Call from one thread, first thing. EpStatsSpan ends it.
 MORI_COUNTER_DEVICE_FN void EpStatsSeqBegin(uint64_t* stats, int n, int op) {
   if (stats == nullptr) return;
   if (op == kEpStatsDispatch) EpStatsDecide(stats, n);
   if (EpStatsWeight(stats, n) == 0) return;
+  // Begun by an earlier launch: a combine's first launch is left out when its input is in place.
+  if (op == kEpStatsCombine && stats[EpStatsSeqStartOffset(n)] != 0) return;
   if (op == kEpStatsDispatch) {
     // What a dispatch that was never combined left in lastSent and lastRecv.
     for (int i = 0; i < 2 * n; ++i) stats[EpStatsLastSentOffset(n) + i] = 0;
@@ -683,7 +693,7 @@ MORI_COUNTER_DEVICE_FN void EpStatsSeqBegin(uint64_t* stats, int n, int op) {
 
 // A sequence is charged from seqStart only if its last launch starts within this many gap
 // limits of it.
-inline constexpr uint64_t kEpStatsSequenceGap = 1u << 16;
+inline constexpr uint64_t kEpStatsSequenceGap = 1u << 20;
 
 // Last launch of a dispatch or combine that is several launches. Every thread constructs it
 // first thing in the kernel body. On exit each block reports in after a barrier; the last
@@ -778,6 +788,7 @@ MORI_COUNTER_DEVICE_FN void EpStatsCombinePeer(uint64_t* stats, int n, int pe) {
 MORI_COUNTER_DEVICE_FN bool EpStatsActive(uint64_t*, int) { return false; }
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchSent(uint64_t*, int, int, uint64_t) {}
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecv(uint64_t*, int, int, uint64_t) {}
+MORI_COUNTER_DEVICE_FN void EpStatsNoteRecv(uint64_t*, int, int, uint64_t) {}
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchSentChunk(uint64_t*, int, int, uint64_t) {}
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecvChunk(uint64_t*, int, int, uint64_t) {}
 MORI_COUNTER_DEVICE_FN void EpStatsPendingAdd(uint64_t*, int, int, uint64_t) {}

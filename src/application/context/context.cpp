@@ -69,8 +69,7 @@ Context::Context(BootstrapNetwork& bootNet, bool deferRdma) : bootNet(bootNet) {
   // creation, no AllToAll. Modules that need the initial RDMA endpoint set must
   // explicitly call BuildInitialEndpoints() afterwards.
   InitializeTopologyAndTransports(deferRdma);
-  // Without deferRdma, EnsureRdmaTransport() already exchanged the identities, NIC included.
-  if (deferRdma) CollectPeIdentities();
+  CollectPeIdentities();
 }
 
 void Context::CollectPeIdentities() {
@@ -472,10 +471,6 @@ void Context::EnsureRdmaTransport() {
   const bool canRdma = rdmaDeviceContext != nullptr;
   for (PeerCapabilities& cap : peerCaps) cap.canRDMA = canRdma;
   rdmaInitDone = true;
-  // The NIC is open now: exchange the identities again so they carry it. All ranks get here
-  // together, as they open their NICs at the same points (constructor, ccoCommCreate, FULL
-  // DevComm).
-  CollectPeIdentities();
   if (!canRdma) return;
 
   // Endpoint config snapshot; no QP is created here.

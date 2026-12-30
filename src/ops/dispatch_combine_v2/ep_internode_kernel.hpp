@@ -2018,6 +2018,10 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineInterNodeV2_body(EpDispatchCombineArgs args,
                                           const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  // The first launch of a zero-copy combine, which has no EpCombineSync.
+  if (globalThdId == 0) {
+    ::mori::moe::EpStatsSeqBegin(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsCombine);
+  }
   internode::CombineIntraNodeBarrier<kConfig, T>(args);
 
   // Combine totals come from the per-peer counts the dispatch before it left.
@@ -2114,6 +2118,10 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineInterNodeV2LL_body(EpDispatchCombineArgs args,
                                             const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  // The first launch of a zero-copy combine, which has no EpCombineSync.
+  if (globalThdId == 0) {
+    ::mori::moe::EpStatsSeqBegin(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsCombine);
+  }
   internode::CombineIntraNodeBarrier<kConfig, T>(args);
 
   if (globalWarpId == 0) {

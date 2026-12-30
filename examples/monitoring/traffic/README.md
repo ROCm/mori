@@ -43,14 +43,21 @@ Read when a process creates its first IO engine or EP op.
 | `MORI_METRICS_PORT` | Metrics on; `/metrics` on this port + local rank (next free port if taken) |
 | `MORI_METRICS_ENABLE=1` | Metrics on without a port (`mori.metrics.snapshot()`); `0` forces off |
 | `MORI_METRICS_PORT_DIR` | Directory for each process's Prometheus `file_sd` target file |
-| `MORI_METRICS_ADDR` | Address to listen on (default all interfaces) |
+| `MORI_METRICS_ADDR` | Address to listen on (default all interfaces; see below) |
 | `MORI_METRICS_HOST_ID` | `host` label instead of the hostname |
 | `MORI_METRICS_SAMPLE_EP`, `_IO` | Count one call in N, N-fold (default 1 = all, 0 = none) |
 | `MORI_METRICS_INTERVAL_MS` | How often counters are read (default 1000; 1 with a push URL) |
 | `MORI_METRICS_PUSH_URL` | VictoriaMetrics URL: push every sample, millisecond resolution |
 
-Building with `BUILD_METRICS=OFF` removes the counting code entirely. Cost and accuracy are
-measured in [`docs/METRICS_PERF.md`](../../../docs/METRICS_PERF.md).
+**The port has no authentication.** Whoever can reach it can read `/metrics` and change the
+sampling with `POST /sampling`. On a shared network set `MORI_METRICS_ADDR` to an address only the
+monitoring host reaches.
+
+The kernels MORI compiles at run time carry the counting code only when metrics are on, so a run
+without these variables does not pay for it. They are cached separately: warm the cache
+(`MORI_PRECOMPILE=1`) with the same variables the job will have. Building with `BUILD_METRICS=OFF`
+removes the counting code entirely. Cost and accuracy are measured in
+[`docs/METRICS_PERF.md`](../../../docs/METRICS_PERF.md).
 
 ## Data sources
 
@@ -93,7 +100,8 @@ Open Grafana at the address it knows itself by (`localhost:<port>` by default, o
   in its window. **Average over**: the window of the mesh tables.
 - **EP bytes / kernel time per call**: their quotient is the kernel bandwidth an EP benchmark
   reports; it does not move with the call rate. Payload over wall time (the top charts)
-  rises and falls with how often EP runs.
+  rises and falls with how often EP runs. A kernel that starts within 5 us of the previous EP
+  kernel's end is timed from that end.
 - **Mesh tables**: rows send, columns receive. XGMI: one table per host, GPU by GPU. RDMA: one
   table per host pair, NIC by NIC. Each cell is IO + EP.
 - An IO transfer is counted once, by the process that started it, with both ends in its labels.
@@ -166,6 +174,11 @@ VictoriaMetrics as a data source with the uid `mori-traffic-ms`
 
 ## Known limits
 
+- A v1 EP op used with several hidden sizes or dtypes: tokens are exact, but its bytes are counted
+  at the size of the last Python call. Replaying a captured graph makes no such call. Give each
+  size its own op.
+- Bytes a GPU puts on RDMA itself (`mori_gpu_rdma_bytes_total`) show once the kernel that put them
+  has ended.
 - A process killed by a signal leaves its target file; that target shows down until it is deleted.
 - Containers with the same hostname writing to a shared target directory need different
   `MORI_METRICS_HOST_ID`s.

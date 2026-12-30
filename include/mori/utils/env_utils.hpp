@@ -130,5 +130,16 @@ inline std::optional<int> GetInt(const char* varName) {
   return detail::ParseInt(val);
 }
 
+/// This process's rank on its host as its launcher (torchrun, Open MPI, Slurm, MPICH) exports it,
+/// or -1 when none does.
+inline int LocalRank() {
+  for (const char* name :
+       {"LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_RANK", "SLURM_LOCALID", "MPI_LOCALRANKID"}) {
+    const std::optional<int> rank = GetInt(name);
+    if (rank.has_value() && *rank >= 0) return *rank;
+  }
+  return -1;
+}
+
 }  // namespace env
 }  // namespace mori

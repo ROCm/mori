@@ -44,10 +44,12 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "mori/metrics/traffic_counters.hpp"
+#include "mori/utils/env_utils.hpp"
 
 // ===========================================================================
 //  MORI metrics, host side: everything libmori_metrics implements, except the
@@ -68,18 +70,9 @@ namespace mori::metrics {
 
 // True when MORI_METRICS_ENABLE is truthy, or MORI_METRICS_PORT or MORI_METRICS_PUSH_URL is set.
 inline bool EnabledFromEnv() {
-  auto truthy = [](const char* v) {
-    if (v == nullptr || *v == '\0') return false;
-    std::string s(v);
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-    return !(s == "0" || s == "false" || s == "off" || s == "no");
-  };
-  const char* enable = std::getenv("MORI_METRICS_ENABLE");
-  if (enable != nullptr && *enable != '\0') return truthy(enable);
-  const char* port = std::getenv("MORI_METRICS_PORT");
-  if (port != nullptr && *port != '\0' && std::atoi(port) > 0) return true;
-  const char* push = std::getenv("MORI_METRICS_PUSH_URL");
-  return push != nullptr && *push != '\0';
+  if (env::GetString("MORI_METRICS_ENABLE")) return env::IsEnvVarEnabled("MORI_METRICS_ENABLE");
+  return env::GetPositiveIntOr("MORI_METRICS_PORT", 0) > 0 ||
+         env::GetString("MORI_METRICS_PUSH_URL").has_value();
 }
 
 inline bool Enabled() {
@@ -95,11 +88,7 @@ inline std::string Hostname() {
 }
 
 // The host label: MORI_METRICS_HOST_ID, else the hostname.
-inline std::string HostId() {
-  const char* forced = std::getenv("MORI_METRICS_HOST_ID");
-  if (forced != nullptr && *forced != '\0') return forced;
-  return Hostname();
-}
+inline std::string HostId() { return env::GetString("MORI_METRICS_HOST_ID").value_or(Hostname()); }
 
 // "0000:05:00.0": lower case, with the PCI domain.
 inline std::string NormalizePciBdf(std::string bdf) {
@@ -469,7 +458,7 @@ class Registry {
     std::vector<const std::string*> push_heads;
     int64_t pushed_ms = 0;
   };
-  // One kept sample.  `head` points into push_heads_, whose strings never move.
+  // One kept sample.  `head` points into push_heads_, whose strings never move or go.
   struct Point {
     const std::string* head;
     int64_t ts_ms;
@@ -518,7 +507,7 @@ class Registry {
   // push_mu_ (never together with mu_).
   bool pushing_ = false;
   std::vector<Point> pending_;
-  std::deque<std::string> push_heads_;
+  std::unordered_set<std::string> push_heads_;  // one per series, kept when it goes and comes back
   int64_t heartbeat_ms_ = 0;
   std::mutex push_mu_;
   std::atomic<uint64_t> push_sent_{0};
@@ -556,15 +545,17 @@ inline bool TrafficEnabled() {
 
 // uint64 counters that device code adds to.
 //   kHostMapped  host memory registered with HIP and mapped into the device: the host reads and
-//                pokes it with plain loads and stores, no HIP call. Read() is thread-safe.
+//                pokes it with plain loads and stores, no HIP call. An add crosses PCIe.
 //   kDevice      device memory, cheaper to add to. The host does not read it: a HIP read from
 //                the metrics thread would invalidate a graph capture on another stream.
+//   kDeviceRead  device memory that Read() copies out through ROCr, which a graph capture does
+//                not see. What a kernel adds shows once the kernel ends.
 
 namespace application {
 
 class DeviceCounterBlock {
  public:
-  enum class Placement { kDevice, kHostMapped };
+  enum class Placement { kDevice, kHostMapped, kDeviceRead };
 
   // `slots` zeroed uint64 on the calling thread's current device. On failure
   // DevicePtr() is null and Read() returns zeros.
@@ -577,7 +568,8 @@ class DeviceCounterBlock {
   // What device code is given.
   uint64_t* DevicePtr() const { return devicePtr_; }
 
-  // kHostMapped only: zeros for a device block.
+  // Thread-safe. Zeros for a kDevice block. A kDeviceRead block whose copy does not finish in
+  // time (a hung device) reads as it last did.
   std::vector<uint64_t> Read() const;
 
   // Set one slot while kernels may be running. kHostMapped only.
@@ -590,9 +582,15 @@ class DeviceCounterBlock {
   size_t slots_;
   Placement placement_;
   int device_{-1};
+  // Host memory mapped into the device, or nullptr.
+  uint64_t* MapHostPages(size_t bytes);
+  void CopyFromDevice() const;
+
   uint64_t* devicePtr_{nullptr};
-  uint64_t* host_{nullptr};  // kHostMapped: the block itself
-  bool hostRegistered_{false};
+  uint64_t* host_{nullptr};  // kHostMapped: the block itself. kDeviceRead: what was last read
+  // kDeviceRead: the copy from devicePtr_ into host_.
+  struct DeviceReader;
+  std::unique_ptr<DeviceReader> reader_;
   mutable std::mutex mu_;
 };
 
@@ -758,6 +756,7 @@ class IoMetrics : public mori::metrics::MetricSource {
 // reached past TrafficEnabled() / IoMetrics::Get().
 namespace mori {
 namespace application {
+struct DeviceCounterBlock::DeviceReader {};
 inline DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
     : slots_(slots), placement_(placement) {}
 inline DeviceCounterBlock::~DeviceCounterBlock() {}

@@ -127,6 +127,9 @@ class Context {
 
   // Open the NICs, select this GPU's and set canRDMA. Idempotent and local (no collective).
   void EnsureRdmaTransport();
+  // Collective. Exchanges PeIdentities() again; call it once the NICs are open, as identities
+  // taken before that carry no NIC.
+  void CollectPeIdentities();
   RdmaDeviceContext* GetRailContext(int peerRank) const {
     const int nCtx = static_cast<int>(allRdmaDeviceContexts.size());
     int peerLocalGpu = peerRank % nCtx;
@@ -206,8 +209,6 @@ class Context {
 
  private:
   void CollectHostNames();
-  // Collective. Called at construction and again once EnsureRdmaTransport() opened the NICs.
-  void CollectPeIdentities();
   void InitializeTopologyAndTransports(bool deferRdma);
 
   // Apply Context's built-in policy to derive a single TransportType from a
