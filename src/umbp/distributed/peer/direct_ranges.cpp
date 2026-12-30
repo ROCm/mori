@@ -65,12 +65,12 @@ bool NobodyListens(const std::string& address) {
 
 bool DirectCopiesEnded(::umbp::UMBPPeer::Stub* stub, const std::string& address,
                        const ::umbp::BatchAbortSlotsRequest& end,
-                       std::atomic<int64_t>* closed_since, const std::function<bool()>& give_up) {
+                       std::atomic<int64_t>* closed_since) {
   using Clock = std::chrono::steady_clock;
   constexpr auto kAskFor = std::chrono::seconds(60);
   constexpr auto kQueued = std::chrono::seconds(2);
   const auto until = Clock::now() + kAskFor;
-  while (!give_up()) {
+  while (true) {
     ::umbp::BatchAbortSlotsResponse response;
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
@@ -83,6 +83,7 @@ bool DirectCopiesEnded(::umbp::UMBPPeer::Stub* stub, const std::string& address,
     }
     if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) break;
     if (NobodyListens(address)) {
+      if (closed_since == nullptr) break;
       const int64_t now = std::chrono::nanoseconds(Clock::now().time_since_epoch()).count();
       int64_t since = 0;
       if (closed_since->compare_exchange_strong(since, now)) since = now;

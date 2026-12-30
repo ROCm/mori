@@ -200,6 +200,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     // disagrees, so there is one page size to report.
     if (registry_ != nullptr) response->set_page_size(registry_->PageSize());
     response->set_ranges_share_desc(true);
+    response->set_closes_port_last(true);
     return grpc::Status::OK;
   }
 
@@ -480,9 +481,13 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     }
     uint64_t total_bytes = 0;
     std::shared_lock<std::shared_mutex> copying(copying_);
-    // Nothing is written to a reader that has gone, or has ended this push.
+    // Nothing is written to a reader that has gone, or has ended this push. An older one
+    // numbers none, and ends none.
+    bool copied = false;  // gRPC takes microseconds to say whether a call was cancelled
     const auto over = [&] {
-      if (closing_ || (ctx != nullptr && ctx->IsCancelled())) return true;
+      if (closing_ || (std::exchange(copied, true) && ctx != nullptr && ctx->IsCancelled()))
+        return true;
+      if (request->number() == 0) return false;
       std::lock_guard<std::mutex> lock(ended_pushes_mutex_);
       const auto ended = ended_pushes_.find(request->reader_id());
       return ended != ended_pushes_.end() && request->number() <= ended->second.up_to;
@@ -628,7 +633,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     return registry_ == nullptr ? nullptr : registry_->Get(backend_id);
   }
 
-  // Held while this node's GPU copies for another one, and by Close().
+  // Held while this node's GPU copies for another one, and by EndDirectCopies().
   std::shared_mutex copying_;
   std::atomic<bool> closing_{false};
 

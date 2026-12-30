@@ -419,7 +419,10 @@ class PoolClient {
     std::mutex conn_mutex;
     // The peer takes direct ranges without a descriptor of their own.
     std::atomic<bool> ranges_share_desc{false};
-    std::atomic<int64_t> closed_since{0};  // see DirectCopiesEnded
+    std::atomic<bool> closes_port_last{false};
+    std::atomic<int64_t> closed_since{0};
+    // For DirectCopiesEnded.
+    std::atomic<int64_t>* ClosedSince() { return closes_port_last ? &closed_since : nullptr; }
   };
   std::mutex peers_mutex_;
   std::unordered_map<std::string, std::unique_ptr<PeerConnection>> peers_;

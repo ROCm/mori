@@ -121,14 +121,16 @@ inline grpc::ChannelArguments MasterChannelArgs() {
 // connections, and answers nothing on them, until the kernel has freed its memory:
 // about 20 s per TiB of 4 KiB pages.  Its keys are to be missed then, not waited for.
 // Only a ping tells it from a node that takes its time for a call, and gRPC would send
-// no more than two of them into a call that waits.  An older node ends the connection of a
-// call that takes it more than 10 s over that ("too many pings"), and gRPC then doubles the
-// time between them.
+// no more than two of them into a call that waits.  An older node ends the connection over
+// that after 6 to 8 s of a call ("too many pings"), and gRPC then doubles the time between
+// them.
 inline grpc::ChannelArguments PeerChannelArgs() {
   grpc::ChannelArguments args = GrpcChannelArgs();
   args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 2000);
   args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 3000);
   args.SetInt(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
+  // gRPC up to 1.45 or so waits five minutes between two of them unless told otherwise.
+  args.SetInt("grpc.http2.min_time_between_pings_ms", 1000);
   return args;
 }
 
