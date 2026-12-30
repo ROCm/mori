@@ -66,11 +66,16 @@ unless those are already set.
   master is down as well, such as a Kubernetes Service with a cluster IP and not a
   headless one. gRPC waits longer and longer, up to two minutes, before it looks up a
   name again that did not resolve, and the nodes find the new master only then.
+- **Let the master reach the peer service of every node**, `UMBP_NODE_ADDRESS` and
+  `UMBP_PEER_SERVICE_PORT`. When a node dies its connection breaks, and the master notices
+  within a second. Without a connection that takes 30 s of missing heartbeats.
 - **At an upgrade from a version without this, end the old server before the new one
   starts**: when it ends it removes the sockets, whoever made them. Restart the engines
   too, since an old client does not attach to a restarted server. Where nodes copy to each
   other over UALink, upgrade all servers together: when a copy that an old one makes breaks
   off, the engine that waits for it stops using its shared GPU pools until it restarts.
+  While nodes of both versions run, a call of a new one to an old one fails if it takes
+  longer than about 6 s.
 - **Give the server a container of its own.** A server that an engine started
   ends with the engine's container, and the cache with it. The engines and the
   server share the directory of its socket as a volume, `/run/umbp/standalone`
@@ -125,9 +130,7 @@ unless those are already set.
 - Each client (an engine's, or the one inside `umbp_standalone_server`) logs a
   one-line activity summary once a minute at INFO (`UMBP_SUMMARY_INTERVAL_MS`);
   `umbp_master` does not. UMBP logs at `error` by default, so set
-  `MORI_UMBP_LOG_LEVEL=info` to see it, but not for the master: there it adds a
-  line for every block a put is routed for, which made puts 40 times slower with
-  the log on NFS.
+  `MORI_UMBP_LOG_LEVEL=info` to see it.
 - [KV indexer export](umbp-kv-indexer-export.md) reports committed DRAM blocks
   to SGLang's KV indexer.
 - The control-plane client, `UMBPMasterClient`, is in the

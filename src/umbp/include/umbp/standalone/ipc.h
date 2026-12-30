@@ -60,9 +60,9 @@ std::string DefaultStandaloneAddress();
 
 bool EnsureParentDirectory(const std::string& path, std::string* error = nullptr);
 
-// The server answers a client's message once it is done with those before it. A client
-// that knows better than a timeout when to stop waiting sets none (0), and is asked a few
-// times a second.
+// The server answers a client's message once it is done with those before it. While the
+// client waits, this is asked five times a second, and true ends the wait. `timeout_ms` is
+// a limit besides; 0 is none.
 using GiveUp = std::function<bool()>;
 
 // With gpu, sends a version-2 (GPU dma-buf) registration.

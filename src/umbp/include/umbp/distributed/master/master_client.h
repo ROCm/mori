@@ -95,6 +95,10 @@ class MasterClient : public MetricSink {
   // After a RegisterSelf that found no master: the heartbeat thread registers
   // once one answers, and tells it every key this node has stored by then.
   void RegisterWhenReachable();
+  // How long a call waits for a master that does not answer: one whose answer an engine
+  // needs, and one that only tells the master something.  Later ones fail at once (Call).
+  static int MasterRpcTimeoutMs();
+  static int RpcShutdownTimeoutMs();
   // Whether a call failed because the master is down, cut off or stuck, rather
   // than because of what it answered.
   static bool NoAnswer(const grpc::Status& status) {
@@ -235,6 +239,7 @@ class MasterClient : public MetricSink {
   std::thread heartbeat_thread_;
   std::atomic<bool> heartbeat_running_{false};
   std::atomic<bool> flush_requested_{false};
+  // Is to be registered: also while no master has answered yet (RegisterWhenReachable).
   std::atomic<bool> registered_{false};
   uint64_t heartbeat_interval_ms_ = 5000;
 

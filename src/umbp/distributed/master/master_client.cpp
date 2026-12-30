@@ -48,24 +48,6 @@ namespace {
 constexpr std::array<double, 14> kMasterClientRpcLatencyBucketsArr = {
     0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 2.0, 5.0};
 
-int RpcShutdownTimeoutMs() {
-  static const int v =
-      static_cast<int>(GetEnvMilliseconds("UMBP_RPC_SHUTDOWN_TIMEOUT_MS",
-                                          std::chrono::milliseconds(3000), /*min_allowed=*/1)
-                           .count());
-  return v;
-}
-
-// What one call may cost the engine when the master does not answer.  Every
-// later one fails at once (MasterClient::Call).
-int MasterRpcTimeoutMs() {
-  static const int v =
-      static_cast<int>(GetEnvMilliseconds("UMBP_MASTER_RPC_TIMEOUT_MS",
-                                          std::chrono::milliseconds(2000), /*min_allowed=*/1)
-                           .count());
-  return v;
-}
-
 int HeartbeatRpcTimeoutMs() {
   static const int timeout = [] {
     const char* raw = std::getenv("UMBP_HEARTBEAT_RPC_TIMEOUT_MS");
@@ -188,6 +170,22 @@ void FillBundle(::umbp::EventBundle* dst, const EventBundle& src, bool include_l
 }
 
 }  // namespace
+
+int MasterClient::RpcShutdownTimeoutMs() {
+  static const int v =
+      static_cast<int>(GetEnvMilliseconds("UMBP_RPC_SHUTDOWN_TIMEOUT_MS",
+                                          std::chrono::milliseconds(3000), /*min_allowed=*/1)
+                           .count());
+  return v;
+}
+
+int MasterClient::MasterRpcTimeoutMs() {
+  static const int v =
+      static_cast<int>(GetEnvMilliseconds("UMBP_MASTER_RPC_TIMEOUT_MS",
+                                          std::chrono::milliseconds(2000), /*min_allowed=*/1)
+                           .count());
+  return v;
+}
 
 MasterClient::MasterClient(const UMBPMasterClientConfig& config)
     : config_(config),

@@ -156,13 +156,56 @@ std::chrono::milliseconds FdHandshakeTimeout() {
   return std::chrono::milliseconds(value);
 }
 
+// A shared mutex that can let whoever wants it exclusively go first. With glibc's default
+// the data calls of a few busy engines, which overlap without end, keep the others
+// waiting for good: a client that attaches again and configures the KV Indexer, or one
+// that clears the store.
+//
+// It goes first for half a second at a time. Behind one that waits nobody gets in,
+// and it may wait for a data call that takes long, such as one to a slow node: the
+// other engines' calls then go on in between.
+class WriterFirstMutex {
+ public:
+  // Without `writers_first` it is a std::shared_mutex: for data calls that are writers.
+  explicit WriterFirstMutex(bool writers_first) : writers_first_(writers_first) {
+    if (!writers_first) return;
+    pthread_rwlockattr_t attributes;
+    pthread_rwlockattr_init(&attributes);
+    pthread_rwlockattr_setkind_np(&attributes, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+    auto* lock = static_cast<pthread_rwlock_t*>(mutex_.native_handle());
+    pthread_rwlock_destroy(lock);
+    pthread_rwlock_init(lock, &attributes);
+    pthread_rwlockattr_destroy(&attributes);
+  }
+
+  void lock() {
+    if (!writers_first_) return mutex_.lock();
+    constexpr auto kTurn = std::chrono::milliseconds(500);
+    auto* lock = static_cast<pthread_rwlock_t*>(mutex_.native_handle());
+    while (true) {
+      const auto end = (std::chrono::system_clock::now() + kTurn).time_since_epoch();
+      const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(end);
+      const timespec until{seconds.count(), std::chrono::nanoseconds(end - seconds).count()};
+      if (pthread_rwlock_timedwrlock(lock, &until) == 0) return;
+      std::this_thread::sleep_for(kTurn);
+    }
+  }
+  void unlock() { mutex_.unlock(); }
+  void lock_shared() { mutex_.lock_shared(); }
+  void unlock_shared() { mutex_.unlock_shared(); }
+
+ private:
+  std::shared_mutex mutex_;
+  const bool writers_first_;
+};
+
 enum class DataPathLocking { kNone, kShared, kExclusive };
 
 // Keeps the data-path handler bodies independent of the deployment-specific
 // lock policy. At most one of the two deferred locks owns the mutex.
 class DataPathLock {
  public:
-  DataPathLock(std::shared_mutex& mutex, DataPathLocking mode)
+  DataPathLock(WriterFirstMutex& mutex, DataPathLocking mode)
       : shared_(mutex, std::defer_lock), exclusive_(mutex, std::defer_lock) {
     if (mode == DataPathLocking::kShared) {
       shared_.lock();
@@ -175,47 +218,8 @@ class DataPathLock {
   DataPathLock& operator=(const DataPathLock&) = delete;
 
  private:
-  std::shared_lock<std::shared_mutex> shared_;
-  std::unique_lock<std::shared_mutex> exclusive_;
-};
-
-// A shared mutex that can let whoever wants it exclusively go first. With glibc's default
-// the data calls of a few busy engines, which overlap without end, keep the others
-// waiting for good: a client that attaches again and configures the KV Indexer, or one
-// that clears the store.
-//
-// It goes first for half a second at a time. Behind one that waits nobody gets in,
-// and it may wait for a data call that takes long, such as one to a slow node: the
-// other engines' calls then go on in between.
-class WriterFirstMutex : public std::shared_mutex {
- public:
-  // Without `writers_first` it is a std::shared_mutex: for data calls that are writers.
-  explicit WriterFirstMutex(bool writers_first) : writers_first_(writers_first) {
-    if (!writers_first) return;
-    pthread_rwlockattr_t attributes;
-    pthread_rwlockattr_init(&attributes);
-    pthread_rwlockattr_setkind_np(&attributes, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
-    auto* lock = static_cast<pthread_rwlock_t*>(native_handle());
-    pthread_rwlock_destroy(lock);
-    pthread_rwlock_init(lock, &attributes);
-    pthread_rwlockattr_destroy(&attributes);
-  }
-
-  void lock() {
-    if (!writers_first_) return std::shared_mutex::lock();
-    constexpr auto kTurn = std::chrono::milliseconds(500);
-    auto* lock = static_cast<pthread_rwlock_t*>(native_handle());
-    while (true) {
-      const auto end = (std::chrono::system_clock::now() + kTurn).time_since_epoch();
-      const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(end);
-      const timespec until{seconds.count(), std::chrono::nanoseconds(end - seconds).count()};
-      if (pthread_rwlock_timedwrlock(lock, &until) == 0) return;
-      std::this_thread::sleep_for(kTurn);
-    }
-  }
-
- private:
-  const bool writers_first_;
+  std::shared_lock<WriterFirstMutex> shared_;
+  std::unique_lock<WriterFirstMutex> exclusive_;
 };
 
 // A server's claim to its address. Taking the sockets over from a live one would
@@ -1477,7 +1481,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   };
 
   // A client's memory, which stays registered and mapped for as long as this is held.
-  // Empty if the client has none.
+  // Empty if the client has none.  In this order: the lock is in the memory, and goes first.
   struct MemoryInUse {
     std::shared_ptr<ClientMemory> client;
     std::shared_lock<std::shared_mutex> lock;
@@ -2250,7 +2254,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         if (status != hipSuccess) {
           const std::string error = hipGetErrorString(status);
           (void)hipGetLastError();
-          SetBool(response, false, "hipIpcOpenMemHandle failed: " + error);
+          SetBool(response, false,
+                  "hipIpcOpenMemHandle failed: " + error +
+                      ". What containers need to share GPU memory is in docs/umbp-overview.md, "
+                      "\"Deploying the standalone server\"");
           return;
         }
         ipc_maps_.emplace(key, IpcMapping{mapped_base, 1});
@@ -2413,7 +2420,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                              mori::io::MemoryLocationType loc = mori::io::MemoryLocationType::CPU,
                              int device = -1,
                              MemoryRegistration mode = MemoryRegistration::kPinned) {
-    std::shared_lock<std::shared_mutex> lock(client_mu_);
+    std::shared_lock<WriterFirstMutex> lock(client_mu_);
     if (shutdown_.load()) return false;
     return client_->RegisterMemory(reinterpret_cast<uintptr_t>(base), size, loc, device, mode);
   }
@@ -2421,7 +2428,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   void ReleaseRegisteredMemory(const RegisteredMemory& mem) {
     if (!mem.base) return;
     {
-      std::shared_lock<std::shared_mutex> lock(client_mu_);
+      std::shared_lock<WriterFirstMutex> lock(client_mu_);
       client_->DeregisterMemory(reinterpret_cast<uintptr_t>(mem.base));
     }
     if (mem.kind == MemoryKind::kGpuIpc) {

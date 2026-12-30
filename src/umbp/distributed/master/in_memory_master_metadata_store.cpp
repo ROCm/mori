@@ -337,7 +337,7 @@ bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& regis
   // A node that registers starts over.  One replaced before the reaper got to it
   // still has the keys it held back then.
   if (has_external_kv) RemoveExternalKvByNodeLocked(registration.node_id);
-  const uint64_t full_sync = ++full_syncs_;  // counts as one, of nothing
+  const uint64_t full_sync = ++full_syncs_;  // of nothing: an older one is not to undo this
   lock.unlock();
   if (replaced) RemoveBlocksByNodeInShards(registration.node_id, full_sync);
 

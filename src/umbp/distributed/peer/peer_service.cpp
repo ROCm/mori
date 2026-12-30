@@ -484,9 +484,11 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     std::shared_lock<std::shared_mutex> copying(copying_);
     // Nothing is written to a reader that has gone, or has ended this push. An older one
     // numbers none, and ends none.
-    bool copied = false;  // gRPC takes microseconds to say whether a call was cancelled
+    // Asked before each round of copies. gRPC takes microseconds to say whether a call was
+    // cancelled, so not before the first.
+    bool one_round_done = false;
     const auto over = [&] {
-      if (closing_ || (std::exchange(copied, true) && ctx != nullptr && ctx->IsCancelled()))
+      if (closing_ || (std::exchange(one_round_done, true) && ctx != nullptr && ctx->IsCancelled()))
         return true;
       if (request->number() == 0) return false;
       std::lock_guard<std::mutex> lock(ended_pushes_mutex_);

@@ -125,16 +125,16 @@ int EvictKeyDeadlineMs() {
 }
 
 // Master-owned outbound stub pool.  EvictionManager calls into this to
-// ship EvictKey to peers; the pool keeps one stub per node_id and
-// drops it when the peer's address changes or the RPC fails (so the
-// next dispatch rebuilds against a fresh channel).
+// ship EvictKey to peers; the pool keeps one stub per address, which a
+// node that restarts has again under another id, and drops it when the
+// RPC fails (so the next dispatch rebuilds against a fresh channel).
 class MasterPeerStubPool : public EvictKeyDispatcher {
  public:
   void DispatchEvictKey(const std::string& node_id, const std::string& peer_address,
                         std::vector<EvictionVictim> victims) override {
     if (victims.empty() || peer_address.empty()) return;
 
-    auto stub = GetOrCreateStub(node_id, peer_address);
+    auto stub = GetOrCreateStub(peer_address);
     if (stub == nullptr) return;
 
     // keys and tiers are parallel, so a peer that predates `tiers` still reads
@@ -157,39 +157,33 @@ class MasterPeerStubPool : public EvictKeyDispatcher {
                      status.error_message());
       // Drop the cached stub so the next dispatch picks up a fresh
       // channel (covers transient gRPC channel teardown / restart).
-      DropStub(node_id);
+      DropStub(peer_address);
       return;
     }
     MORI_UMBP_DEBUG("[Master] EvictKey to {}: {} entries acked", node_id, resp.evicted_size());
   }
 
-  void DropStub(const std::string& node_id) {
+  void DropStub(const std::string& peer_address) {
     std::lock_guard<std::mutex> lock(mutex_);
-    entries_.erase(node_id);
+    stubs_.erase(peer_address);
   }
 
  private:
-  struct Entry {
-    std::string peer_address;
-    std::shared_ptr<::umbp::UMBPPeer::Stub> stub;
-  };
-
-  std::shared_ptr<::umbp::UMBPPeer::Stub> GetOrCreateStub(const std::string& node_id,
-                                                          const std::string& peer_address) {
+  std::shared_ptr<::umbp::UMBPPeer::Stub> GetOrCreateStub(const std::string& peer_address) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = entries_.find(node_id);
-    if (it != entries_.end() && it->second.peer_address == peer_address) return it->second.stub;
+    auto it = stubs_.find(peer_address);
+    if (it != stubs_.end()) return it->second;
 
     auto channel = grpc::CreateCustomChannel(peer_address, grpc::InsecureChannelCredentials(),
                                              GrpcChannelArgs());
     if (channel == nullptr) return nullptr;
     std::shared_ptr<::umbp::UMBPPeer::Stub> stub(::umbp::UMBPPeer::NewStub(channel).release());
-    entries_[node_id] = Entry{peer_address, stub};
+    stubs_[peer_address] = stub;
     return stub;
   }
 
   std::mutex mutex_;
-  std::unordered_map<std::string, Entry> entries_;
+  std::unordered_map<std::string, std::shared_ptr<::umbp::UMBPPeer::Stub>> stubs_;
 };
 
 }  // namespace
@@ -292,14 +286,14 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     return grpc::Status::OK;
   }
 
-  // After a node unregistered or was expired.
+  // After a node unregistered or was expired. All that is kept by node id goes here: a
+  // node that restarts comes back under another one.
   void NodeLeft(const std::string& node_id) {
     peer_watch_->Remove(node_id);
     l1_.NodeLeft(node_id);
     NotePeerDriven(node_id, false);
     UpdateClientCountMetric();
-    // They would go on showing what it last had. A node that restarts comes back
-    // under another name.
+    // They would go on showing what it last had. "node" is the first label of each.
     if (metrics_) metrics_->dropSeries("node", node_id, /*gauges_only=*/true);
     DropCountersLater(node_id);
   }

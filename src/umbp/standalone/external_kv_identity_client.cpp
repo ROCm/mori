@@ -25,7 +25,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
@@ -40,16 +39,8 @@ namespace {
 
 ::umbp::UMBPMaster::Stub* Stub(void* ptr) { return static_cast<::umbp::UMBPMaster::Stub*>(ptr); }
 
-int RpcShutdownTimeoutMs() {
-  const char* raw = std::getenv("UMBP_RPC_SHUTDOWN_TIMEOUT_MS");
-  if (!raw || raw[0] == '\0') return 3000;
-  const int parsed = std::atoi(raw);
-  return parsed > 0 ? parsed : 3000;
-}
-
-void SetDeadline(grpc::ClientContext* ctx) {
-  ctx->set_deadline(std::chrono::system_clock::now() +
-                    std::chrono::milliseconds(RpcShutdownTimeoutMs()));
+void SetDeadline(grpc::ClientContext* ctx, int timeout_ms = MasterClient::RpcShutdownTimeoutMs()) {
+  ctx->set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms));
 }
 
 }  // namespace
@@ -240,7 +231,7 @@ std::vector<IUMBPClient::ExternalKvMatch> ExternalKvIdentityClient::MatchExterna
   req.set_count_as_hit(count_as_hit);
   ::umbp::MatchExternalKvResponse resp;
   grpc::ClientContext ctx;
-  SetDeadline(&ctx);
+  SetDeadline(&ctx, MasterClient::MasterRpcTimeoutMs());
   auto status = Stub(stub_.get())->MatchExternalKv(&ctx, req, &resp);
   if (!NoteAnswer(status)) return out;
 
@@ -268,7 +259,7 @@ std::vector<IUMBPClient::ExternalKvHitCountEntry> ExternalKvIdentityClient::GetE
   for (const auto& hash : hashes) req.add_hashes(hash);
   ::umbp::GetExternalKvHitCountsResponse resp;
   grpc::ClientContext ctx;
-  SetDeadline(&ctx);
+  SetDeadline(&ctx, MasterClient::MasterRpcTimeoutMs());
   auto status = Stub(stub_.get())->GetExternalKvHitCounts(&ctx, req, &resp);
   if (!NoteAnswer(status)) return out;
 

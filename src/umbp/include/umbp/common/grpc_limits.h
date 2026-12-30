@@ -87,10 +87,9 @@ inline void ApplyGrpcLimits(grpc::ChannelArguments* args) {
   args->SetMaxSendMessageSize(bytes);
 }
 
-// Every client channel: the limits above, and a server that went away is looked
-// for as often as one that restarts deserves.  gRPC's own pause between two
-// attempts grows to two minutes, and it gives an attempt at a host that does not
-// answer 20 s.
+// Every client channel: the limits above, and at most a second between two attempts
+// to reach a server that went away.  gRPC's own pause grows to two minutes, and it gives
+// an attempt at a host that does not answer 20 s.
 inline grpc::ChannelArguments GrpcChannelArgs() {
   grpc::ChannelArguments args;
   ApplyGrpcLimits(&args);
