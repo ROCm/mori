@@ -346,7 +346,7 @@ TEST(HsaBatchCopy, SizeRuleIsAFloorOfEightKiBAndNoCap) {
   EXPECT_FALSE(HsaShapeEligible(2, 2 * kHsaMinMeanFragmentBytes - 2));
   EXPECT_TRUE(HsaShapeEligible(2, 2 * kHsaMinMeanFragmentBytes));
   EXPECT_TRUE(HsaShapeEligible(793, 793 * 8448));  // an indexer row of the KV pool
-  EXPECT_TRUE(HsaShapeEligible(72, 72 * 786432));  // over the gather kernel's 128 KiB cap
+  EXPECT_TRUE(HsaShapeEligible(72, 72 * 786432));  // larger than the gather kernel takes
 }
 
 // Asked of ROCr itself: when RocrHasBatchCopy() is wrong, the other tests only skip.
@@ -574,9 +574,9 @@ TEST(HbmCopyEngineHsa, ForceTakesSmallFragmentsAndASingleOne) {
   (void)hipFree(device);
 }
 
-// Over the gather kernel's 128 KiB cap the copy engine is the better way, in both
-// directions: one batch, where hipMemcpy would be one call each.
-TEST(HbmCopyEngineHsa, FragmentsAboveTheGatherCapTakeTheBatchCopy) {
+// Fragments of 256 KiB leave in one batch, in both directions, before the gather kernel is
+// asked for them.
+TEST(HbmCopyEngineHsa, LargeFragmentsTakeTheBatchCopyFirst) {
   SKIP_UNLESS_READY()
   constexpr size_t kLarge = size_t{256} << 10;
   constexpr int kCount = 8;

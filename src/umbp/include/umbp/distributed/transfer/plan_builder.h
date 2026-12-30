@@ -138,23 +138,35 @@ std::unique_ptr<TransferPlanBuilder> MakeFilePlanBuilder(const Engine& engine,
   return std::make_unique<FilePlanBuilder<Engine>>(engine, expected_items);
 }
 
-// Which batches go to the GPU gather kernel in one launch rather than one blocking hipMemcpy after
-// another. A hipMemcpy takes 6 us (gfx1250) to 9 us (MI355X) before its first byte moves, the
-// kernel some 20 us once, so small fragments pay off from the second on and larger ones from a few
-// on: 1024 fragments of 128 KiB to the GPU take 7.7 ms one by one and 1.5 ms in one launch on
-// gfx1250, 11.7 ms and 2.4 ms on MI355X. The lead shrinks to 3x at 256 KiB and 2x at 512 KiB. From
-// there on it no longer makes up for the compute units the kernel takes from a model that runs at
-// the same time.
+// Which batches go to the GPU gather kernel in one launch rather than one hipMemcpy after another.
+//
+// A hipMemcpy to or from the host takes 6 us (gfx1250) to 9 us (MI355X) before its first byte
+// moves, the kernel some 20 us once. So small fragments pay off from the second on, and larger ones
+// when there are a few of them. Host to GPU on an idle gfx1250, one by one / in one launch:
+//
+//   fragments         8              32             1024
+//   128 KiB      55 / 22 us    229 /  54 us     7.6 / 1.3 ms
+//   256 KiB      74 / 32 us    267 /  95 us     9.0 / 2.7 ms
+//   508 KiB      91 / 53 us    361 / 177 us    12.2 / 5.3 ms
+//
+// GPU to host is the same, MI355X gains nearly as much, and between two GPUs or within one the
+// kernel is further ahead. It stops at 512 KiB, where the lead is down to 2x and no longer makes up
+// for the compute units the kernel takes from a model that runs at the same time.
+//
+// The launch gives each fragment 8 blocks at most, so one fragment that holds much of the batch
+// keeps it waiting: up to an eighth of the bytes the kernel wins everywhere, at a quarter it loses
+// between two GPUs. That also asks for 8 fragments or more.
 inline constexpr size_t kGatherFragmentThreshold = 128ULL << 10;
-inline constexpr size_t kGatherManyFragments = 8;
-inline constexpr size_t kGatherManyFragmentsThreshold = 512ULL << 10;
+inline constexpr size_t kGatherLargeFragmentThreshold = 512ULL << 10;
+inline constexpr size_t kGatherLargestFragmentShare = 8;
 
-// Real and simulated GPU copies share the registration boundaries and gather cutoff.
-inline bool GatherShapeEligible(size_t fragments, size_t bytes) {
+// Real and simulated GPU copies share the registration boundaries and gather cutoff. `largest` is
+// the biggest of the `fragments`, which hold `bytes` in all.
+inline bool GatherShapeEligible(size_t fragments, size_t bytes, size_t largest) {
   if (fragments < 2) return false;
   const size_t mean = bytes / fragments;
   return mean < kGatherFragmentThreshold ||
-         (fragments >= kGatherManyFragments && mean < kGatherManyFragmentsThreshold);
+         (mean < kGatherLargeFragmentThreshold && largest <= bytes / kGatherLargestFragmentShare);
 }
 
 // Merges adjacent ranges, but a segment never crosses a host registration piece.

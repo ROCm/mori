@@ -158,7 +158,7 @@ class HbmCopyEngine final : public TransferEngine {
                                   // registered but unreachable from this device
     kNoFragments,                 // plan contributed no segments
     kTooFewFragments,             // < 2 in the bucket; one segment is hipMemcpy's best case
-    kFragmentAtOrAboveThreshold,  // too few for their size, see GatherShapeEligible
+    kFragmentsTooLargeForKernel,  // for their number, or one of them: GatherShapeEligible
     kSetDeviceFailed,
     kNoStream,
     kLaunchFailed,

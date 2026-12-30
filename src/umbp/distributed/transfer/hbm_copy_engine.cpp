@@ -840,8 +840,8 @@ const char* HbmCopyEngine::GatherSkipName(GatherSkip reason) {
       return "no-fragments";
     case GatherSkip::kTooFewFragments:
       return "too-few-fragments";
-    case GatherSkip::kFragmentAtOrAboveThreshold:
-      return "few-large-segments";
+    case GatherSkip::kFragmentsTooLargeForKernel:
+      return "segments-too-large-for-kernel";
     case GatherSkip::kSetDeviceFailed:
       return "hipSetDevice-failed";
     case GatherSkip::kNoStream:
@@ -980,14 +980,13 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     auto note_bucket = [&bucket_plans, &note](GatherSkip reason) {
       for (size_t p : bucket_plans) note(p, reason);
     };
-    // One fragment is a plain hipMemcpy's best case, and so are a few large ones:
-    // the fallback below copies a batch one blocking hipMemcpy after another.
+    // One fragment is a plain hipMemcpy's best case; GatherShapeEligible has the rest.
     if (bucket.fragments.size() < 2) {
       note_bucket(GatherSkip::kTooFewFragments);
       continue;
     }
-    if (!GatherShapeEligible(bucket.fragments.size(), bucket.total_bytes)) {
-      note_bucket(GatherSkip::kFragmentAtOrAboveThreshold);
+    if (!GatherShapeEligible(bucket.fragments.size(), bucket.total_bytes, bucket.max_fragment)) {
+      note_bucket(GatherSkip::kFragmentsTooLargeForKernel);
       continue;
     }
     if (hipSetDevice(device_id) != hipSuccess) {

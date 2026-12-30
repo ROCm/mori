@@ -430,6 +430,7 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
   // Profiles measure submit-to-completion; model calculation consumes that same budget.
   Costs costs;
   std::map<int, Costs> gather;
+  std::map<int, size_t> gather_largest;  // the biggest fragment for each device
   const bool has_gather = paths_[8] || paths_[9] || (paths_[1] && paths_[1]->interleave_copies) ||
                           (paths_[2] && paths_[2]->interleave_copies);
   std::unique_lock<std::mutex> gather_lock(gather_mutex_, std::defer_lock);
@@ -453,6 +454,7 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
     eligible = eligible && device >= 0;
     long double plan_bytes = 0;
     size_t plan_copies = 0;
+    size_t plan_largest = 0;
     for (size_t i = 0; i < plan.sizes.size(); ++i) {
       if ((path != 12 && !RangeFits(plan.src_offsets[i], plan.sizes[i], plan.src.size)) ||
           !RangeFits(plan.dst_offsets[i], plan.sizes[i], plan.dst.size))
@@ -467,6 +469,7 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
           return std::nullopt;
       }
       plan_bytes += plan.sizes[i];
+      plan_largest = std::max(plan_largest, plan.sizes[i]);
       if (plan.sizes[i] != 0) ++plan_copies;
       if (eligible) {
         const size_t offset = path == 1 ? plan.src_offsets[i] : plan.dst_offsets[i];
@@ -486,7 +489,10 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
     };
     if (plan_bytes == 0) continue;
     add(costs[key]);
-    if (eligible) add(gather[device][key]);
+    if (eligible) {
+      add(gather[device][key]);
+      gather_largest[device] = std::max(gather_largest[device], plan_largest);
+    }
   }
   // Real HBM gathers eligible plans per device, including both H2D and D2H.
   bool eligible_gather = false;
@@ -498,7 +504,8 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
       total_copies += cost.copies;
     }
     if (total_bytes > std::numeric_limits<size_t>::max() ||
-        !GatherShapeEligible(total_copies, static_cast<size_t>(total_bytes)))
+        !GatherShapeEligible(total_copies, static_cast<size_t>(total_bytes),
+                             gather_largest[device]))
       continue;
     eligible_gather = true;
     for (const auto& [key, cost] : bucket) {
