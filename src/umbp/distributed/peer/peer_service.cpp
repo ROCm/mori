@@ -95,57 +95,70 @@ void FillPagesAndDescs(Response* resp, const std::vector<PageLocation>& pages, u
   }
 }
 
-// Unpacks the ranges of an owner-pull or owner-push request. This peer's GPU
+// Unpacks the ranges of one owner-pull or owner-push request. This peer's GPU
 // is about to read or write them, so each must be fabric-exportable HBM that
 // belongs to the engine the requester named, and lie inside its registration.
-template <typename WireRanges>
-bool DecodeFabricRanges(const WireRanges& wire, const FabricDirectPeer& peer,
-                        std::vector<FabricDirectRange>* out) {
-  if (peer.node_id.empty() || peer.engine_desc.empty()) return false;
-  try {
-    mori::io::EngineDesc engine;
-    msgpack::unpack(peer.engine_desc.data(), peer.engine_desc.size()).get().convert(engine);
-    // A key's ranges name a handful of allocations between them (an L1 block is
-    // hundreds of ranges over a few pool parts): each distinct descriptor is
-    // unpacked and checked once, not once per range.
-    struct Known {
-      mori::io::MemoryDesc mem;
-      bool valid = false;
-    };
-    std::unordered_map<std::string_view, Known> known;
-    out->reserve(out->size() + static_cast<size_t>(wire.size()));
-    for (const auto& entry : wire) {
-      const std::string_view packed(entry.desc());
-      auto found = known.find(packed);
-      if (found == known.end()) {
-        Known fresh;
-        msgpack::unpack(packed.data(), packed.size()).get().convert(fresh.mem);
-        fresh.valid = fresh.mem.engineKey == engine.key &&
-                      fresh.mem.loc == mori::io::MemoryLocationType::GPU &&
-                      !std::all_of(fresh.mem.fabricHandle.begin(), fresh.mem.fabricHandle.end(),
-                                   [](char byte) { return byte == 0; });
-        found = known.emplace(packed, std::move(fresh)).first;
+class FabricRangeDecoder {
+ public:
+  explicit FabricRangeDecoder(const FabricDirectPeer& peer) {
+    if (peer.node_id.empty() || peer.engine_desc.empty()) return;
+    try {
+      mori::io::EngineDesc engine;
+      msgpack::unpack(peer.engine_desc.data(), peer.engine_desc.size()).get().convert(engine);
+      engine_key_ = engine.key;
+      known_peer_ = true;
+    } catch (...) {
+    }
+  }
+
+  // The ranges of the request's next key. A range without a descriptor lies in
+  // the same registration as the range before it in the request.
+  template <typename WireRanges>
+  bool Decode(const WireRanges& wire, std::vector<FabricDirectRange>* out) {
+    if (!known_peer_) return false;
+    try {
+      out->reserve(out->size() + static_cast<size_t>(wire.size()));
+      for (const auto& entry : wire) {
+        if (!entry.desc().empty()) last_ = Region(entry.desc());
+        const TransferRef* const ref = last_ == nullptr ? nullptr : last_->Get();
+        if (ref == nullptr) return false;
+        const uint64_t offset = entry.offset(), size = entry.length();
+        if (size == 0 || offset > ref->size || size > ref->size - offset) return false;
+        out->push_back({entry.object_offset(), size, *last_, offset});
       }
-      if (!found->second.valid) return false;
-      FabricDirectRange range;
-      range.object_offset = entry.object_offset();
-      range.size = entry.length();
-      range.remote_offset = entry.offset();
-      auto& ref = range.remote;
-      ref.mem = found->second.mem;
+    } catch (...) {
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  // The registration a descriptor stands for; one that this peer's GPU cannot
+  // use holds no memory. A request's ranges name a handful of them between
+  // them (an L1 block is hundreds of ranges over a few pool parts): each is
+  // unpacked and checked once.
+  const FabricDirectMemory* Region(const std::string& packed) {
+    const auto [at, fresh] = known_.try_emplace(std::string_view(packed));
+    if (fresh) {
+      TransferRef ref;
+      msgpack::unpack(packed.data(), packed.size()).get().convert(ref.mem);
       ref.loc = ref.mem.loc;
       ref.size = ref.mem.size;
       ref.device = ref.mem.deviceId;
-      if (range.size == 0 || range.remote_offset > ref.size ||
-          range.size > ref.size - range.remote_offset)
-        return false;
-      out->push_back(std::move(range));
+      const auto& handle = ref.mem.fabricHandle;
+      if (ref.mem.engineKey == engine_key_ && ref.loc == mori::io::MemoryLocationType::GPU &&
+          !std::all_of(handle.begin(), handle.end(), [](char byte) { return byte == 0; }))
+        at->second = FabricDirectMemory(std::move(ref));
     }
-  } catch (...) {
-    return false;
+    return &at->second;
   }
-  return true;
-}
+
+  std::string engine_key_;
+  bool known_peer_ = false;
+  // Keyed by the bytes in the request, which outlives this.
+  std::unordered_map<std::string_view, FabricDirectMemory> known_;
+  const FabricDirectMemory* last_ = nullptr;
+};
 
 }  // namespace
 
@@ -183,6 +196,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     // Uniform across backends; BackendRegistry::Register refuses a backend that
     // disagrees, so there is one page size to report.
     if (registry_ != nullptr) response->set_page_size(registry_->PageSize());
+    response->set_ranges_share_desc(true);
     return grpc::Status::OK;
   }
 
@@ -373,6 +387,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     entries.reserve(n);
     const FabricDirectPeer writer{request->writer_id(), request->engine_desc()};
     bool any_pull = false;
+    FabricRangeDecoder decoder(writer);
     for (int i = 0; i < n; ++i) {
       PoolCommitRequest entry;
       entry.slot.backend_id = BackendIdFromSlotId(request->entries(i).slot_id());
@@ -380,7 +395,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       entry.key = request->entries(i).key();
       if (request->entries(i).pull_size() > 0) {
         // This peer's GPU will read these ranges.
-        if (!DecodeFabricRanges(request->entries(i).pull(), writer, &entry.pull))
+        if (!decoder.Decode(request->entries(i).pull(), &entry.pull))
           return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid pull source");
         any_pull = true;
       }
@@ -438,10 +453,11 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     std::vector<std::string> keys;
     std::vector<std::vector<FabricDirectRange>> ranges(n);
     keys.reserve(n);
+    FabricRangeDecoder decoder(reader);
     for (int i = 0; i < n; ++i) {
       keys.push_back(request->keys(i).key());
       // This peer's GPU will write these ranges.
-      if (!DecodeFabricRanges(request->keys(i).ranges(), reader, &ranges[i]))
+      if (!decoder.Decode(request->keys(i).ranges(), &ranges[i]))
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
     }
     uint64_t total_bytes = 0;

@@ -200,23 +200,24 @@ class CompositeTransferEngine::PlanBuilder final : public TransferPlanBuilder {
   PlanBuilder(const CompositeTransferEngine& owner, size_t expected_items)
       : owner_(owner), expected_items_(expected_items) {}
   void Add(const TransferItem& item) override {
-    TransferEngine* engine = owner_.SelectEngine(item.src, item.dst, item.size);
-    // A size-based decline means "someone behind me should take this", not "no
-    // one can".  If no one did -- two engines configured with floors that do
-    // not meet, say -- fall back to whoever can carry the pair at all, rather
-    // than failing an item every engine is able to move.
-    if (engine == nullptr) engine = owner_.SelectEngine(item.src, item.dst);
-    if (engine == nullptr) {
+    // An object is hundreds of small pieces between the same two registrations,
+    // one after the other, and the engine that took the last piece takes this
+    // one too. Asking the engines again for each of them would have every
+    // thread that plans a copy queue for their locks hundreds of times an
+    // object.
+    if (last_builder_ == nullptr || item.size != last_size_ || !SameBytes(item.src, last_src_) ||
+        !SameBytes(item.dst, last_dst_)) {
+      last_builder_ = BuilderFor(item);
+      last_src_ = item.src;
+      last_dst_ = item.dst;
+      last_size_ = item.size;
+    }
+    if (last_builder_ == nullptr) {
       rejected_.push_back(item.tag);
       owner_.rejected_items_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    auto it = builders_.find(engine);
-    if (it == builders_.end()) {
-      order_.push_back(engine);
-      it = builders_.emplace(engine, engine->CreatePlanBuilder(expected_items_)).first;
-    }
-    it->second->Add(item);
+    last_builder_->Add(item);
   }
   TransferPlanSet Finish() override {
     TransferPlanSet out;
@@ -234,11 +235,40 @@ class CompositeTransferEngine::PlanBuilder final : public TransferPlanBuilder {
   }
 
  private:
+  // The same registration, or the same unregistered range.
+  static bool SameBytes(const TransferRef& a, const TransferRef& b) {
+    return a.kind == b.kind && a.host_ptr == b.host_ptr && a.size == b.size && a.loc == b.loc &&
+           a.device == b.device && a.mem.id == b.mem.id && a.mem.size == b.mem.size &&
+           a.file_fd == b.file_fd && a.file_offset == b.file_offset &&
+           a.gds_handle == b.gds_handle && a.mem.engineKey == b.mem.engineKey;
+  }
+
+  // The builder of the engine that carries this item; null when none can.
+  TransferPlanBuilder* BuilderFor(const TransferItem& item) {
+    TransferEngine* engine = owner_.SelectEngine(item.src, item.dst, item.size);
+    // A size-based decline means "someone behind me should take this", not "no
+    // one can".  If no one did -- two engines configured with floors that do
+    // not meet, say -- fall back to whoever can carry the pair at all, rather
+    // than failing an item every engine is able to move.
+    if (engine == nullptr) engine = owner_.SelectEngine(item.src, item.dst);
+    if (engine == nullptr) return nullptr;
+    auto it = builders_.find(engine);
+    if (it == builders_.end()) {
+      order_.push_back(engine);
+      it = builders_.emplace(engine, engine->CreatePlanBuilder(expected_items_)).first;
+    }
+    return it->second.get();
+  }
+
   const CompositeTransferEngine& owner_;
   const size_t expected_items_;
   std::unordered_map<TransferEngine*, std::unique_ptr<TransferPlanBuilder>> builders_;
   std::vector<TransferEngine*> order_;
   std::vector<size_t> rejected_;
+  // Where the last item went, and between which endpoints it was.
+  TransferPlanBuilder* last_builder_ = nullptr;
+  TransferRef last_src_, last_dst_;
+  uint64_t last_size_ = 0;
 };
 
 std::unique_ptr<TransferPlanBuilder> CompositeTransferEngine::CreatePlanBuilder(

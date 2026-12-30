@@ -403,6 +403,10 @@ message L1SyncRequest {
   // The server holds blocks of a group it cannot name to the master (its
   // pools are cut in more than one way): L1Locate does not answer for it.
   bool unnamed           = 9;
+  // The last copy of a block that no other server has ever held need not be
+  // written: an ASK about one is granted.  For a decode server, whose own
+  // blocks are what it generated.
+  bool skips_unshared    = 10;
 }
 
 message L1SyncResponse {
@@ -417,6 +421,8 @@ message L1SyncResponse {
   // The master has more for this server than one reply carries: worth calling
   // again at once.
   bool more              = 4;
+  // Of `granted`, how many because no other server has ever held the block.
+  uint32 unshared        = 5;
 }
 
 message L1LocateRequest {
@@ -437,11 +443,15 @@ message L1LocateResponse {
 // some server holds too, and will write again when its copy cools.
 message L1DuplicatesRequest {
   string node_id    = 1;  // the node whose store asks
-  uint32 max_keys   = 2;
+  uint32 max_keys   = 2;  // of the blocks it has in memory
   // How long this store keeps what was looked up or read in it from eviction:
   // a block is named no sooner after it was stored, or taken into a pool.
   // 0: the master's own idea of it.
   uint32 min_age_ms = 3;
+  // It is the node's SSD that has to make room: of the blocks it has there, in
+  // place of `max_keys`, which is 0 then.  A master that does not know the
+  // field names none, and not what is in memory.
+  uint32 ssd_keys   = 4;
 }
 message L1DuplicatesResponse {
   message Keys {
