@@ -141,7 +141,8 @@ preparation or cleanup overlap between callers separately.
 With `MORI_SIM_LINK_LIB` set, the bandwidth of a copy between host and GPU is at most what that
 [link model](MORI-IO-GUIDE.md#link-model) gives for the PCIe path of the GPU. With a standalone
 server, both sides need the variable: each rank places the GPU memory that it registers, and the
-server places its host memory and asks for the rate.
+server places its host memory and asks for the rate. If the library lets transfers share the links,
+these copies take part: a copy ends later while others use its links.
 
 ## Cross-peer sharing
 

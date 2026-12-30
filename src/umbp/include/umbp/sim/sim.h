@@ -115,9 +115,15 @@ class SimTransferEngine final : public TransferEngine, public PeerDirectory {
     bool interleave_copies;
     bool per_gpu = false;  // only copies between host and GPU use the channel: a queue per GPU
   };
+  // A copy on links that other processes use too: its end can move until it is over.
+  struct Shared {
+    uint64_t id;
+    Clock::time_point end;
+  };
   struct Reservation {
     Clock::time_point finish;
     Clock::time_point local_finish;
+    std::vector<Shared> shared;  // of the local part
   };
   std::optional<Reservation> Reserve(const std::vector<TransferPlan>& plans,
                                      Clock::time_point submitted);
@@ -134,6 +140,12 @@ class SimTransferEngine final : public TransferEngine, public PeerDirectory {
   static Queue QueueOf(const Path& path, int gpu) {
     return {path.channel, path.per_gpu ? gpu : -1};
   }
+  // A copy between host and `gpu` that has its queue from start to end; adds it to `shared` when
+  // the links are shared.
+  void Share(size_t path, int gpu, long double bytes, const Clock::time_point& queue,
+             Clock::time_point start, Clock::time_point end, std::vector<Shared>* shared);
+  // Until the local part is over; what the shared links add moves both times.
+  void WaitLocal(Reservation* reservation);
   // Bytes per second that the links leave of `bandwidth` for a copy between host and `gpu`.
   double LinkBandwidth(size_t path, int gpu, double bandwidth);
   void AdvanceGds(Clock::time_point now);  // mutex_ held; work is full-bandwidth nanoseconds.

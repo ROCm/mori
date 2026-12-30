@@ -74,6 +74,8 @@ def sim_env(monkeypatch):
         "MORI_IO_SIM_GPU",
         "MORI_IO_SIM_NIC",
         "MORI_SIM_LINK_LIB",
+        "MORI_RDMA_TC",
+        "MORI_IO_TC",
         "HIP_VISIBLE_DEVICES",
         "CUDA_VISIBLE_DEVICES",
         "ROCR_VISIBLE_DEVICES",
@@ -326,6 +328,79 @@ def test_no_link_limits_a_copy_on_one_gpu(sim_env, link_model):
         assert_close_ms(
             writes_ms(a, [(gpu_mem(a, size), gpu_mem(b, size))], size), want
         )
+
+
+def shared_links(sim_env, lib, tmp_path, delay_ms):
+    """A model whose transfers share the links (a library is loaded once per path)."""
+    copy, log = str(tmp_path / "libshared.so"), tmp_path / "log"
+    shutil.copy(lib, copy)
+    sim_env.setenv("TEST_SHARED_LINKS", f"{delay_ms},{log}")
+    sim_env.setenv("MORI_SIM_LINK_LIB", copy)
+    return lambda: [line.split() for line in log.read_text().splitlines()]
+
+
+def test_shared_links_move_the_end_of_a_transfer(sim_env, link_model, tmp_path):
+    log = shared_links(sim_env, link_model, tmp_path, 20)
+    sim_env.setenv("MORI_RDMA_TC", "104")
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    size = 128 * MiB
+    src = gpu_mem(a, 1 << 30, device=1)
+    near, far = (gpu_mem(b, 1 << 30, device=d) for d in (0, 5))
+    # The bytes end 20 ms later than alone; the latency comes after them.
+    assert_close_ms(
+        writes_ms(a, [(src, near)], size), model_ms(size, 10, 5, 1, 20) + 20
+    )
+    writes_ms(a, [(src, near), (src, far)], size)
+    st = a.batch_read(
+        [src], [[0]], [far], [[0]], [[size]], [a.allocate_transfer_uid()]
+    )[0]
+    assert a.wait_all([st]) == StatusCode.SUCCESS
+
+    rows = log()
+    begins = [[int(x) for x in r[2:]] for r in rows if r[0] == "begin"]
+    assert len(begins) == 4 and sum(r[0] == "over" for r in rows) == 4
+    transport, tc = 2, 104
+    for row, (gpus, read) in zip(
+        begins, (((2, 1), 0), ((2, 1), 0), ((2, 6), 0), ((6, 2), 1))
+    ):
+        assert row[:4] == [transport, *gpus, size] and row[7:] == [read, tc]
+    # Two writes from one NIC: one queue, the second starts where the first ends alone.
+    (_, _, _, _, q1, _, end1, _, _), (_, _, _, _, q2, start2, end2, _, _) = begins[1:3]
+    assert q1 == q2 == begins[0][4] != begins[3][4]
+    assert start2 == end1 and end2 - start2 == pytest.approx(size / 45, rel=1e-3)
+
+
+def test_shared_links_and_the_posting_time(sim_env, link_model, tmp_path):
+    # Whatever is later: the bytes on the shared links, or the posting on the calling thread.
+    shared_links(sim_env, link_model, tmp_path, 10)
+    sim_env.setenv("MORI_IO_SIM_RDMA_POST_ON_HOST", "1")
+    size = 128 * MiB
+    for op_us, want in (
+        (0, model_ms(size, 10, 5) + 10),
+        (40000, 40 + model_ms(0, 1, 5)),
+    ):
+        sim_env.setenv("MORI_IO_SIM_RDMA_OP_US", str(op_us))
+        a, b = make_engine("pf"), make_engine("dc")
+        connect(a, b)
+        pair = gpu_mem(a, 1 << 30, device=1), gpu_mem(b, 1 << 30)
+        assert_close_ms(writes_ms(a, [pair], size), want)
+
+
+def test_a_transfer_that_stops_leaves_the_shared_links(sim_env, link_model, tmp_path):
+    log = shared_links(sim_env, link_model, tmp_path, 10)
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    pair = gpu_mem(a, 1 << 30), gpu_mem(b, 1 << 30)
+    st = [
+        a.batch_write(
+            [pair[0]], [[0]], [pair[1]], [[0]], [[1 << 30]], [a.allocate_transfer_uid()]
+        )[0]
+        for _ in range(2)
+    ]
+    a.fence_remote_engine(b.get_engine_desc().key)
+    assert a.wait_all(st) != StatusCode.SUCCESS
+    assert sorted(r[0] for r in log()) == ["begin", "begin", "cancel", "cancel"]
 
 
 def test_place_travels_with_the_descriptor(sim_env, link_model):

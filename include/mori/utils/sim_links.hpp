@@ -23,7 +23,11 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -89,7 +93,36 @@ class SimLinks {
     return it->second;
   }
 
+  using Clock = std::chrono::steady_clock;
+
+  // The model lets the transfers of all processes share the links.
+  bool Shares() const { return model_.begin != nullptr; }
+
+  // A transfer that holds its queue from start to end when it is alone. 0: it keeps these times.
+  uint64_t Begin(mori_sim_transfer_t transfer, Clock::time_point start, Clock::time_point end) {
+    if (!Shares() || transfer.src == 0 || transfer.dst == 0 || transfer.bytes == 0) return 0;
+    transfer.size = sizeof(transfer);
+    transfer.start_ns = Ns(start);
+    transfer.end_ns = Ns(end);
+    return model_.begin(&transfer);
+  }
+
+  // When it is over, as known now, not before `end`. Final, and the number is free, once that has
+  // passed.
+  Clock::time_point Finish(uint64_t transfer, Clock::time_point end) const {
+    return std::max(end, Clock::time_point(std::chrono::duration_cast<Clock::duration>(
+                             std::chrono::nanoseconds(model_.finish(transfer)))));
+  }
+
+  void Cancel(uint64_t transfer) const {
+    if (transfer != 0) model_.cancel(transfer);
+  }
+
  private:
+  static int64_t Ns(Clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+  }
+
   static std::shared_ptr<SimLinks> Load(const std::string& path) {
     // Never closed: the library may have threads of its own.
     void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -98,18 +131,20 @@ class SimLinks {
     const auto entry = reinterpret_cast<Entry>(dlsym(lib, "mori_sim_link_model"));
     const mori_sim_link_model_t* model = entry ? entry() : nullptr;
     if (model == nullptr || model->version != MORI_SIM_LINK_MODEL_VERSION ||
-        model->size < sizeof(mori_sim_link_model_t) || !model->place || !model->rate) {
+        model->size < offsetof(mori_sim_link_model_t, begin) || !model->place || !model->rate) {
       throw std::runtime_error("MORI_SIM_LINK_LIB: " + path + " has no link model of version " +
                                std::to_string(MORI_SIM_LINK_MODEL_VERSION));
     }
     return std::shared_ptr<SimLinks>(new SimLinks(path, *model));
   }
 
-  SimLinks(std::string path, const mori_sim_link_model_t& model)
-      : path_(std::move(path)), model_(model) {}
+  SimLinks(std::string path, const mori_sim_link_model_t& model) : path_(std::move(path)) {
+    std::memcpy(&model_, &model, std::min<size_t>(model.size, sizeof(model_)));
+    if (!model_.begin || !model_.finish || !model_.cancel) model_.begin = nullptr;
+  }
 
   std::string path_;
-  mori_sim_link_model_t model_;
+  mori_sim_link_model_t model_{};
   std::mutex mu_;
   std::map<std::tuple<uint64_t, uint64_t, int>, double> rates_;
 };

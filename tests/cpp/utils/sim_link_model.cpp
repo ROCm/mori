@@ -23,6 +23,13 @@
 #include "mori/utils/sim_link_model.h"
 
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <map>
+#include <mutex>
+#include <string>
 
 namespace {
 
@@ -47,9 +54,77 @@ double Rate(uint64_t src, uint64_t dst, int transport) {
   }
 }
 
-const mori_sim_link_model_t kModel{MORI_SIM_LINK_MODEL_VERSION, sizeof(mori_sim_link_model_t),
-                                   Place, Rate};
+// With TEST_SHARED_LINKS=<ms>,<log>: transfers share the links. Each is over that much later, half
+// of which is known only when its time is asked for again. The log has a line per call.
+std::mutex mu;
+std::map<uint64_t, int64_t> ends;
+std::string log_path;
+int64_t delay_ns = 0;
+
+int64_t Now() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+void Log(const std::string& line) {
+  if (FILE* f = std::fopen(log_path.c_str(), "a")) {
+    std::fprintf(f, "%s\n", line.c_str());
+    std::fclose(f);
+  }
+}
+
+uint64_t Begin(const mori_sim_transfer_t* t) {
+  static uint64_t next = 0;
+  std::lock_guard<std::mutex> lock(mu);
+  if (t->size != sizeof(*t)) return 0;
+  ends[++next] = t->end_ns + delay_ns / 2;
+  static std::map<uint64_t, int> queues;  // a small number for each queue
+  const int queue = queues.try_emplace(t->queue, queues.size()).first->second;
+  Log("begin " + std::to_string(next) + " " + std::to_string(t->transport) + " " +
+      std::to_string(t->src) + " " + std::to_string(t->dst) + " " + std::to_string(t->bytes) + " " +
+      std::to_string(queue) + " " + std::to_string(t->start_ns) + " " + std::to_string(t->end_ns) +
+      " " + std::to_string(t->read) + " " + std::to_string(t->traffic_class));
+  return next;
+}
+
+int64_t Finish(uint64_t id) {
+  static std::map<uint64_t, bool> moved;
+  std::lock_guard<std::mutex> lock(mu);
+  const auto it = ends.find(id);
+  if (it == ends.end()) return 0;
+  const int64_t end = it->second;
+  if (end > Now()) return end;
+  if (!moved[id]) {
+    moved[id] = true;
+    return it->second = end + delay_ns / 2;
+  }
+  ends.erase(it);
+  Log("over " + std::to_string(id));
+  return end;
+}
+
+void Cancel(uint64_t id) {
+  std::lock_guard<std::mutex> lock(mu);
+  if (ends.erase(id) != 0) Log("cancel " + std::to_string(id));
+}
+
+mori_sim_link_model_t model{MORI_SIM_LINK_MODEL_VERSION,
+                            offsetof(mori_sim_link_model_t, begin),
+                            Place,
+                            Rate,
+                            nullptr,
+                            nullptr,
+                            nullptr};
 
 }  // namespace
 
-extern "C" const mori_sim_link_model_t* mori_sim_link_model(void) { return &kModel; }
+extern "C" const mori_sim_link_model_t* mori_sim_link_model(void) {
+  if (const char* shared = std::getenv("TEST_SHARED_LINKS")) {
+    const std::string s = shared;
+    delay_ns = static_cast<int64_t>(std::stod(s) * 1e6);
+    log_path = s.substr(s.find(',') + 1);
+    model = {MORI_SIM_LINK_MODEL_VERSION, sizeof(model), Place, Rate, Begin, Finish, Cancel};
+  }
+  return &model;
+}
