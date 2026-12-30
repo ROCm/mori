@@ -297,7 +297,7 @@ TEST(RestoreScheduler, PagedRestoreWritesAllDestinations) {
   if (hipGetDeviceCount(&devices) != hipSuccess || devices < 4) GTEST_SKIP() << "needs four GPUs";
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
-  constexpr size_t kPage = 64 << 10, kBytes = 4 * kPage, kDestinationOffset = 16;
+  constexpr size_t kPage = 128 << 10, kBytes = 4 * kPage, kDestinationOffset = 16;
   constexpr size_t kChunkBytes = kPage / 4 + kDestinationOffset;
   AlignedBuffer host(kBytes);
   for (size_t i = 0; i < kBytes; ++i)
@@ -331,7 +331,9 @@ TEST(RestoreScheduler, PagedRestoreWritesAllDestinations) {
         {pointers[0], 0, kPage / 2, kPage, pointers.data(), pointers.size()},
         {next_pointers[0], 1, kPage / 2, kPage, next_pointers.data(), next_pointers.size()}};
     // A non-divisor chunk size crosses both pages and the boundary between objects.
+    const auto before = DeviceGatherLaunchCount();
     ASSERT_TRUE(TryStripedRestore({0, 2}, kPage, pages, ranges, 0, map_host, kChunkBytes));
+    EXPECT_GT(DeviceGatherLaunchCount() - before, ranges.size());
     for (int device = 0; device < 4; ++device) {
       std::vector<char> actual(kBytes), expected(kBytes, 0x5a);
       const size_t offset = kDestinationOffset + (device == 3 && unaligned_peer ? 1 : 0);

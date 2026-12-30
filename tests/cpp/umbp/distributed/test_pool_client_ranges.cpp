@@ -1063,6 +1063,23 @@ TEST_F(PoolClientRangesTest, GpuMultiDestinationRangesPreserveBytesAndFailures) 
   std::memcpy(expected.data() + kBufferBytes / 2, source.data(), kCopyBytes);
   ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
   EXPECT_EQ(actual, expected);
+
+  // A miss must neither suppress the hit nor write into the missing key's slots.
+  const std::vector<void*> missing{dst + kCopyBytes, dst + 3 * kCopyBytes};
+  for (bool miss_first : {false, true}) {
+    ASSERT_EQ(hipMemset(gpu, 0x5a, kBufferBytes), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    std::vector<std::string> batch{keys[0], "absent"};
+    std::vector<std::vector<void*>> pointers{destinations[0], missing};
+    if (miss_first) {
+      std::swap(batch[0], batch[1]);
+      std::swap(pointers[0], pointers[1]);
+    }
+    EXPECT_EQ(target_->BatchGetRanges(batch, pointers, {{kCopyBytes}, {kCopyBytes}}, {{0}, {0}}, 2),
+              std::vector<bool>({!miss_first, miss_first}));
+    ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+    EXPECT_EQ(actual, expected);
+  }
   target_->DeregisterMemory(gpu);
 }
 

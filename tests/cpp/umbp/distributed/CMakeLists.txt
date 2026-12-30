@@ -110,7 +110,12 @@ add_test(NAME umbp_tags_real_master
 
 add_executable(test_umbp_restore_scheduler test_restore_scheduler.cpp)
 target_link_libraries(test_umbp_restore_scheduler PRIVATE umbp_common gtest_main)
-add_test(NAME umbp_restore_scheduler COMMAND test_umbp_restore_scheduler)
+# The process-wide scheduler takes its chunk size from the first restore.
+add_test(NAME umbp_restore_scheduler COMMAND test_umbp_restore_scheduler
+         --gtest_filter=-RestoreScheduler.PagedRestoreWritesAllDestinations)
+add_test(NAME umbp_restore_scheduler_multi_destination
+         COMMAND test_umbp_restore_scheduler
+                 --gtest_filter=RestoreScheduler.PagedRestoreWritesAllDestinations)
 # The scheduler cannot start with every GPU hidden; the restore must be declined.
 add_test(NAME umbp_restore_scheduler_no_gpu
          COMMAND test_umbp_restore_scheduler
