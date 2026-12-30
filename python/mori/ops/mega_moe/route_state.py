@@ -19,128 +19,347 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""In-kernel multi-step hotspot balancing (Mori Fast Custom LPLB) for ``MegaMoeOp``
-and general EP MoE kernels.
+"""In-kernel multi-step hotspot balancing (LPLB) for ``MegaMoeOp``.
 
-A single flat contiguous ``int32`` GPU tensor per MoE layer (``route_state``) holds:
-1. Static topology + pre-baked multi-replica index list (refreshed only on slow-loop EPLB).
-2. Runtime-tunable policy header ``[8..15]`` (hot-swappable via :func:`set_lplb_policy`
-   with zero kernel recompilation and full CUDA Graph compatibility):
-   - ``algo``: ``0`` = Prefill water-fill, ``1`` = Decode strict no-split, ``2`` = Off.
-   - ``update_mask``: update every ``update_mask + 1`` steps (power of two; default ``3`` -> every 4).
-   - ``cd_rounds``: coupled coordinate descent iterations (default ``1``).
-   - ``ema_shift``: EMA smoothing ``alpha = 1 / 2^ema_shift`` (``0`` = no history; default ``2`` -> 1/4).
-   - ``sbm_q4``: Decode fixed weight-load cost in Q4 units (``sbm * 16``; default ``1024``).
-   - ``flags``: bit 0 enables ``>4x`` regime-shift instant EMA reset (default ``1``).
-3. Routing LUT ``lut[E_log, 16]`` and fixed-point (x16) logical demand EMA ``ema[E_log]``.
+Device-resident ``int32`` layout inside :class:`RouteState`:
 
-``v17`` hardware-roofline solver (``gfx950`` Wave0 VGPR-resident engine):
-- Holds ``rank_load[0..npes-1]`` permanently in Wave 0 VGPRs (1 lane per rank -> ZERO LDS
-  reads/writes and ZERO ``lgkmcnt`` stalls on ``rank_load`` inside the solver loop).
-- Deduplicates replicas by owner rank in parallel Step 1b.
-- Uses minimal ``v_readlane_b32`` (2 reads for ``uniq_rc==2``, 3-4 for ``uniq_rc==3/4``,
-  single-pass 8-lane reduction for ``uniq_rc>=5``), zero inner loops for ``uniq_rc<=4``,
-  and coalesced 256-thread parallel LUT flush.
+  header[0..15]:
+    [0]  e_log        number of logical experts
+    [1]  max_rep      columns in log2phy
+    [2]  lut_off      int32 offset of lut[e_log * 16]
+    [3]  l2p_off      int32 offset of log2phy[e_log * max_rep]
+    [4]  rcnt_off     int32 offset of replica_count[e_log]
+    [5]  ema_off      int32 offset of ema_q4[e_log] (Q4 fixed-point)
+    [6]  n_multi      count of experts with replica_count > 1
+    [7]  step_cnt     monotonic forward-call counter
+    [8]  algo         0=prefill, 1=decode, 2=off, 3=auto
+    [9]  update_mask  update_every - 1 (power-of-two mask)
+    [10] cd_rounds    coordinate-descent rounds after round 0
+    [11] ema_shift    EMA decay shift (0=none, 1=1/2, 2=1/4, 3=1/8)
+    [12] sbm_q4       decode HBM weight-load cost ridge in Q4 (sbm * 16)
+    [13] flags        bit 0: decode regime_reset on >4x batch jump
+    [14..15] reserved
+
+  body:
+    lut[e_log * 16]
+    log2phy[e_log * max_rep]
+    replica_count[e_log]
+    ema_q4[e_log]
+    multi_list[e_log]
 """
 
-from dataclasses import dataclass
+import dataclasses
 import functools
+from typing import TYPE_CHECKING
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import torch
+from flydsl._mlir.dialects import rocdl
+from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr
+from flydsl.expr.typing import T
 
-ROUTE_LUT_SLOTS = 16
-# Header layout (16 int32 words):
-#   [0] e_log       [1] max_rep     [2] lut_off     [3] l2p_off
-#   [4] rcnt_off    [5] ema_off     [6] n_multi     [7] step_cnt
-#   [8] algo        [9] update_mask [10] cd_rounds  [11] ema_shift
-#   [12] sbm_q4     [13] flags      [14] reserved0  [15] reserved1
+from ._vendor import comm_ops
+from ._vendor.tensor_shim import _run_compiled, ptr_buf_tensor
+
+if TYPE_CHECKING:
+    from .async_eplb import AsyncExpertMigrator
+
 ROUTE_STATE_HDR = 16
+ROUTE_LUT_SLOTS = 16
 
 LPLB_ALGO_PREFILL = 0
 LPLB_ALGO_DECODE = 1
 LPLB_ALGO_OFF = 2
+LPLB_ALGO_AUTO = 3
 
-_ALGO_NAME_TO_ID = {
+_ALGO_TO_ID = {
     "prefill": LPLB_ALGO_PREFILL,
     "decode": LPLB_ALGO_DECODE,
     "off": LPLB_ALGO_OFF,
+    "auto": LPLB_ALGO_AUTO,
 }
+_ID_TO_ALGO = {v: k for k, v in _ALGO_TO_ID.items()}
+
+_ROUTE_KERNEL_CACHE: dict = {}
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class LplbPolicy:
-    """Runtime-tunable Mori Fast Custom LPLB policy stored inside ``route_state[8..13]``.
+    """Runtime LPLB policy stored in ``RouteState`` header words ``[8..13]``.
 
-    Hot-swappable at any time via :func:`set_lplb_policy` with zero kernel recompilation
-    and full CUDA Graph compatibility.
+    Changes via :meth:`RouteState.set_policy` take effect without kernel
+    recompilation and are safe between CUDA Graph replays.
     """
 
-    algo: str = "prefill"  # "prefill" | "decode" | "off"
-    update_every: int = 4  # 1, 2, 4, 8, 16 (power of two)
-    cd_rounds: int = 1  # 0, 1, 2, 3 (coupled coordinate descent passes)
-    ema_shift: int = 2  # 0 (no EMA), 1 (1/2), 2 (1/4), 3 (1/8)
-    sbm: int = 24  # Decode HBM weight-load cost ridge (MI355X FP4 calibrated)
-    regime_reset: bool = (
-        True  # Decode solver only: instant EMA reset on >4x batch-size jump
-    )
+    algo: str = "auto"  # "auto" | "prefill" | "decode" | "off"
+    update_every: int = 4  # power of two >= 1
+    cd_rounds: int = 1  # coordinate-descent passes >= 0
+    ema_shift: int = 2  # 0 (no EMA), 1 (1/2), 2 (1/4), 3 (1/8) .. 8
+    sbm: int = 64  # decode HBM weight-load cost ridge (tokens/expert)
+    regime_reset: bool = True  # decode solver only: reset EMA on >4x batch jump
 
+    def __post_init__(self) -> None:
+        key = self.algo.lower() if isinstance(self.algo, str) else ""
+        if key not in _ALGO_TO_ID:
+            raise ValueError(
+                f"algo must be one of {tuple(_ALGO_TO_ID)}, got {self.algo!r}"
+            )
+        if self.algo != key:
+            object.__setattr__(self, "algo", key)
+        if self.update_every <= 0 or (self.update_every & (self.update_every - 1)):
+            raise ValueError(
+                f"update_every must be a power of two, got {self.update_every}"
+            )
+        if self.cd_rounds < 0:
+            raise ValueError(f"cd_rounds must be >= 0, got {self.cd_rounds}")
+        if self.ema_shift < 0 or self.ema_shift > 8:
+            raise ValueError(f"ema_shift must be in [0, 8], got {self.ema_shift}")
+        if self.sbm < 0:
+            raise ValueError(f"sbm must be >= 0, got {self.sbm}")
 
-def _parse_algo(algo: str | int) -> int:
-    if isinstance(algo, int):
-        if algo not in (LPLB_ALGO_PREFILL, LPLB_ALGO_DECODE, LPLB_ALGO_OFF):
-            raise ValueError(f"invalid algo id {algo}")
-        return algo
-    key = str(algo).lower()
-    if key not in _ALGO_NAME_TO_ID:
-        raise ValueError(f"algo must be one of {tuple(_ALGO_NAME_TO_ID)}, got {algo!r}")
-    return _ALGO_NAME_TO_ID[key]
+    @property
+    def algo_id(self) -> int:
+        return _ALGO_TO_ID[self.algo]
 
-
-def _validate_policy_fields(
-    *,
-    algo: str | int,
-    update_every: int,
-    cd_rounds: int,
-    ema_shift: int,
-    sbm: int,
-) -> int:
-    algo_id = _parse_algo(algo)
-    if update_every <= 0 or (update_every & (update_every - 1)):
-        raise ValueError(f"update_every must be a power of two, got {update_every}")
-    if cd_rounds < 0:
-        raise ValueError(f"cd_rounds must be >= 0, got {cd_rounds}")
-    if ema_shift < 0 or ema_shift > 8:
-        raise ValueError(f"ema_shift must be in [0, 8], got {ema_shift}")
-    if sbm < 0:
-        raise ValueError(f"sbm must be >= 0, got {sbm}")
-    return algo_id
-
-
-def hash_route_slot(
-    token_ids: torch.Tensor,
-    rank: int,
-    num_slots: int = ROUTE_LUT_SLOTS,
-) -> torch.Tensor:
-    """Reference slot hash matching ``fast_eplb_resolve_id`` bit-for-bit."""
-    if num_slots <= 0 or (num_slots & (num_slots - 1)):
-        raise ValueError(f"num_slots must be a power of two, got {num_slots}")
-    tok = token_ids.to(torch.int64)
-    h = ((tok + int(rank) * 5) * 1664525 + 1013904223) & 0xFFFFFFFF
-    h_i32 = torch.where(h >= 0x80000000, h - 0x100000000, h)
-    return ((h_i32 >> 16) & (num_slots - 1)).to(torch.int64)
+    def header_words(self) -> list[int]:
+        return [
+            self.algo_id,
+            int(self.update_every) - 1,
+            int(self.cd_rounds),
+            int(self.ema_shift),
+            int(self.sbm) * 16,
+            1 if self.regime_reset else 0,
+        ]
 
 
 def _fill_uniform_lut(
-    log2phy: torch.Tensor, replica_count: torch.Tensor, num_slots: int
+    log2phy: torch.Tensor, replica_count: torch.Tensor
 ) -> torch.Tensor:
-    """Initial equal-split ``int32[E_log, num_slots]`` LUT before any steps run."""
+    """Initial equal-split ``int32[E_log, 16]`` LUT before any steps run."""
     device = log2phy.device
-    s = torch.arange(num_slots, device=device, dtype=torch.int64).unsqueeze(0)
+    s = torch.arange(ROUTE_LUT_SLOTS, device=device, dtype=torch.int64).unsqueeze(0)
     rc = replica_count.to(torch.int64).clamp_min(1).unsqueeze(1)
-    rep_idx = torch.div(s * rc, num_slots, rounding_mode="floor").clamp(
+    rep_idx = torch.div(s * rc, ROUTE_LUT_SLOTS, rounding_mode="floor").clamp(
         max=log2phy.shape[1] - 1
     )
     return log2phy.gather(1, rep_idx).to(torch.int32)
+
+
+class RouteState:
+    """Per-layer device routing state for LPLB and optional Async SDMA EPLB.
+
+    Holds the GPU ``int32`` buffer alongside its Python metadata so host helpers
+    avoid synchronous ``.item()`` GPU stalls and :class:`MegaMoeOp` can validate
+    expert counts and world size before launch.
+    """
+
+    def __init__(
+        self,
+        buf: torch.Tensor,
+        *,
+        num_logical_experts: int,
+        num_physical_experts: int,
+        world_size: int,
+        max_replicas: int,
+        lut_off: int,
+        l2p_off: int,
+        rcnt_off: int,
+        ema_off: int,
+        policy: LplbPolicy,
+        migrator: "AsyncExpertMigrator | None" = None,
+        layer_id: int | None = None,
+        post_step: bool = False,
+    ) -> None:
+        if (migrator is None) != (layer_id is None):
+            raise ValueError("migrator and layer_id must be provided together")
+        if post_step and migrator is None:
+            raise ValueError("post_step=True requires a migrator")
+        self.buf = buf
+        self.num_logical_experts = int(num_logical_experts)
+        self.num_physical_experts = int(num_physical_experts)
+        self.world_size = int(world_size)
+        self.max_replicas = int(max_replicas)
+        self.lut_off = int(lut_off)
+        self.l2p_off = int(l2p_off)
+        self.rcnt_off = int(rcnt_off)
+        self.ema_off = int(ema_off)
+        self.multi_off = self.ema_off + self.num_logical_experts
+        self._policy = policy
+        self.migrator = migrator
+        self.layer_id = None if layer_id is None else int(layer_id)
+        self.post_step = bool(post_step)
+        if migrator is not None and self.layer_id is not None:
+            migrator._bind_route_state(self.layer_id, self)
+
+    @property
+    def device(self) -> torch.device:
+        return self.buf.device
+
+    @property
+    def epr(self) -> int:
+        return self.num_physical_experts // self.world_size
+
+    def data_ptr(self) -> int:
+        return int(self.buf.data_ptr())
+
+    def lut(self) -> torch.Tensor:
+        """View of the ``int32[E_log, 16]`` routing LUT."""
+        n = self.num_logical_experts * ROUTE_LUT_SLOTS
+        return self.buf[self.lut_off : self.lut_off + n].view(
+            self.num_logical_experts, ROUTE_LUT_SLOTS
+        )
+
+    def ema(self) -> torch.Tensor:
+        """View of the ``int32[E_log]`` Q4 EMA token loads."""
+        return self.buf[self.ema_off : self.ema_off + self.num_logical_experts]
+
+    def step_count(self) -> int:
+        """Read the monotonic forward-call counter from GPU (synchronizes)."""
+        return int(self.buf[7].item())
+
+    def get_policy(self) -> LplbPolicy:
+        """Return the current :class:`LplbPolicy` read from GPU header words."""
+        hdr = self.buf[8:14].detach().cpu().tolist()
+        return LplbPolicy(
+            algo=_ID_TO_ALGO.get(int(hdr[0]), "prefill"),
+            update_every=int(hdr[1]) + 1,
+            cd_rounds=int(hdr[2]),
+            ema_shift=int(hdr[3]),
+            sbm=int(hdr[4]) // 16,
+            regime_reset=bool(int(hdr[5]) & 1),
+        )
+
+    def set_policy(
+        self,
+        policy: LplbPolicy,
+        *,
+        reset_step_cnt: bool = False,
+        stream: torch.cuda.Stream | None = None,
+    ) -> "RouteState":
+        """Hot-update runtime LPLB policy fields inside ``buf[8..13]``.
+
+        Collective across all EP ranks: every rank must call this with identical
+        ``policy`` at the same forward call index on the forward ``stream``.
+        """
+        if not isinstance(policy, LplbPolicy):
+            raise TypeError(
+                f"policy must be an LplbPolicy, got {type(policy).__name__}"
+            )
+        words = policy.header_words()
+
+        def _apply() -> None:
+            if self.buf.is_cuda and torch.cuda.is_current_stream_capturing():
+                for i, w in enumerate(words):
+                    self.buf[8 + i : 9 + i].fill_(w)
+            else:
+                self.buf[8:14].copy_(
+                    torch.tensor(words, dtype=torch.int32, device=self.buf.device)
+                )
+            if reset_step_cnt:
+                self.buf[7:8].zero_()
+
+        if self.buf.is_cuda:
+            st = (
+                torch.cuda.current_stream(self.buf.device) if stream is None else stream
+            )
+            with torch.cuda.stream(st):
+                _apply()
+        else:
+            _apply()
+        self._policy = policy
+        return self
+
+    def placement(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read back the current ``(log2phy, replica_count, phy2log)`` placement.
+
+        Useful after Async EPLB migrations for weight reloads or checkpointing.
+        Synchronizes with the GPU to construct ``phy2log[E_phy]`` (entries not
+        assigned to any logical expert are ``-1``).
+        """
+        n_l2p = self.num_logical_experts * self.max_replicas
+        l2p = (
+            self.buf[self.l2p_off : self.l2p_off + n_l2p]
+            .view(self.num_logical_experts, self.max_replicas)
+            .clone()
+        )
+        rc = self.buf[self.rcnt_off : self.rcnt_off + self.num_logical_experts].clone()
+        l2p_cpu = l2p.cpu().tolist()
+        rc_cpu = rc.cpu().tolist()
+        p2l_cpu = [-1] * self.num_physical_experts
+        for e, cnt in enumerate(rc_cpu):
+            for j in range(int(cnt)):
+                pid = int(l2p_cpu[e][j])
+                if 0 <= pid < self.num_physical_experts:
+                    p2l_cpu[pid] = e
+        phy2log = torch.tensor(p2l_cpu, dtype=torch.int32, device=self.buf.device)
+        return l2p, rc, phy2log
+
+    def update_placement(
+        self,
+        log2phy: torch.Tensor,
+        replica_count: torch.Tensor,
+        *,
+        reset_ema: bool = False,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Update placement in-place (preserving buffer address for captured CUDA Graphs).
+
+        If a migrator is bound, drains any in-flight migration on this layer first.
+        """
+        if tuple(log2phy.shape) != (self.num_logical_experts, self.max_replicas):
+            raise ValueError(
+                f"log2phy shape {tuple(log2phy.shape)} != "
+                f"({self.num_logical_experts}, {self.max_replicas})"
+            )
+        if tuple(replica_count.shape) != (self.num_logical_experts,):
+            raise ValueError(
+                f"replica_count shape {tuple(replica_count.shape)} != "
+                f"({self.num_logical_experts},)"
+            )
+        if self.migrator is not None:
+            self.migrator.drain(layer_id=self.layer_id, stream=stream)
+
+        def _apply() -> None:
+            dev = self.buf.device
+            l2p_i32 = log2phy.to(device=dev, dtype=torch.int32).contiguous()
+            rc_i32 = replica_count.to(device=dev, dtype=torch.int32).contiguous()
+            multi_ids = torch.nonzero(rc_i32 > 1, as_tuple=False).reshape(-1)
+            n_multi = int(multi_ids.numel())
+            self.buf[6:7].fill_(n_multi)
+            self.buf[self.lut_off : self.l2p_off].copy_(
+                _fill_uniform_lut(l2p_i32, rc_i32).reshape(-1)
+            )
+            self.buf[self.l2p_off : self.rcnt_off].copy_(l2p_i32.reshape(-1))
+            self.buf[self.rcnt_off : self.ema_off].copy_(rc_i32)
+            if reset_ema:
+                self.buf[self.ema_off : self.multi_off].zero_()
+            self.buf[self.ema_off : self.multi_off].zero_()
+            if n_multi > 0:
+                self.buf[self.multi_off : self.multi_off + n_multi].copy_(
+                    multi_ids.to(torch.int32)
+                )
+
+        if self.buf.is_cuda:
+            st = (
+                torch.cuda.current_stream(self.buf.device) if stream is None else stream
+            )
+            with torch.cuda.stream(st):
+                _apply()
+        else:
+            _apply()
+
+    def step_layer(
+        self,
+        *,
+        allow_elect: bool = True,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Advance one post-step Async SDMA EPLB tick on the bound migrator."""
+        if self.migrator is None or self.layer_id is None:
+            raise ValueError("RouteState has no bound migrator")
+        self.migrator.step_layer(self, allow_elect=allow_elect, stream=stream)
 
 
 def make_route_state(
@@ -148,54 +367,54 @@ def make_route_state(
     replica_count: torch.Tensor,
     *,
     world_size: int,
-    num_slots: int = ROUTE_LUT_SLOTS,
-    policy: LplbPolicy | None = None,
-    algo: str | int | None = None,
-    update_every: int | None = None,
-    cd_rounds: int | None = None,
-    ema_shift: int | None = None,
-    sbm: int | None = None,
-    regime_reset: bool | None = None,
-) -> torch.Tensor:
-    """Allocate a static per-layer ``int32`` ``route_state`` buffer with embedded runtime policy."""
-    _ = world_size
+    num_physical_experts: int | None = None,
+    policy: LplbPolicy = LplbPolicy(),
+    migrator: "AsyncExpertMigrator | None" = None,
+    layer_id: int | None = None,
+    post_step: bool = False,
+) -> "RouteState":
+    """Allocate a static per-layer :class:`RouteState` with embedded runtime policy."""
     if log2phy.ndim != 2:
         raise ValueError(
             f"log2phy must be 2D [E_log, max_rep], got {tuple(log2phy.shape)}"
         )
     if replica_count.ndim != 1 or replica_count.shape[0] != log2phy.shape[0]:
         raise ValueError("replica_count must be 1D [E_log] matching log2phy")
-    if num_slots != ROUTE_LUT_SLOTS:
-        raise ValueError(f"num_slots must be {ROUTE_LUT_SLOTS}, got {num_slots}")
-    base = LplbPolicy() if policy is None else policy
-    algo = base.algo if algo is None else algo
-    update_every = base.update_every if update_every is None else update_every
-    cd_rounds = base.cd_rounds if cd_rounds is None else cd_rounds
-    ema_shift = base.ema_shift if ema_shift is None else ema_shift
-    sbm = base.sbm if sbm is None else sbm
-    regime_reset = base.regime_reset if regime_reset is None else regime_reset
-    algo_id = _validate_policy_fields(
-        algo=algo,
-        update_every=update_every,
-        cd_rounds=cd_rounds,
-        ema_shift=ema_shift,
-        sbm=sbm,
-    )
+    if world_size < 1:
+        raise ValueError(f"world_size must be >= 1, got {world_size}")
+    if not isinstance(policy, LplbPolicy):
+        raise TypeError(f"policy must be an LplbPolicy, got {type(policy).__name__}")
 
     device = log2phy.device
     e_log, max_rep = int(log2phy.shape[0]), int(log2phy.shape[1])
+    l2p_i32 = log2phy.to(device=device, dtype=torch.int32).contiguous()
+    rc_i32 = replica_count.to(device=device, dtype=torch.int32).contiguous()
+
+    if num_physical_experts is None:
+        if migrator is not None:
+            n_phy = int(migrator.world_size * migrator.epr)
+        else:
+            max_pid = int(l2p_i32.max().item()) if l2p_i32.numel() > 0 else -1
+            raw_phy = max(int(rc_i32.sum().item()), max_pid + 1)
+            n_phy = ((raw_phy + world_size - 1) // world_size) * world_size
+    else:
+        n_phy = int(num_physical_experts)
+    if n_phy <= 0 or (n_phy % world_size) != 0:
+        raise ValueError(
+            f"num_physical_experts={n_phy} must be positive and divisible by world_size={world_size}"
+        )
+
+    multi_ids = torch.nonzero(rc_i32 > 1, as_tuple=False).reshape(-1)
+    n_multi = int(multi_ids.numel())
+
     lut_off = ROUTE_STATE_HDR
-    l2p_off = lut_off + e_log * num_slots
+    l2p_off = lut_off + e_log * ROUTE_LUT_SLOTS
     rcnt_off = l2p_off + e_log * max_rep
     ema_off = rcnt_off + e_log
     multi_off = ema_off + e_log
-    total = multi_off + e_log
+    total_ints = multi_off + e_log
 
-    buf = torch.zeros(total, dtype=torch.int32, device=device)
-    l2p_i32 = log2phy.to(device=device, dtype=torch.int32).contiguous()
-    rc_i32 = replica_count.to(device=device, dtype=torch.int32).contiguous()
-    multi_idx = torch.nonzero(rc_i32 > 1, as_tuple=False).reshape(-1).to(torch.int32)
-    n_multi = int(multi_idx.numel())
+    buf = torch.zeros(total_ints, dtype=torch.int32, device=device)
     hdr = torch.tensor(
         [
             e_log,
@@ -206,12 +425,7 @@ def make_route_state(
             ema_off,
             n_multi,
             0,
-            algo_id,
-            int(update_every) - 1,
-            int(cd_rounds),
-            int(ema_shift),
-            int(sbm) * 16,
-            1 if regime_reset else 0,
+            *policy.header_words(),
             0,
             0,
         ],
@@ -219,14 +433,26 @@ def make_route_state(
         device=device,
     )
     buf[:ROUTE_STATE_HDR].copy_(hdr)
-    buf[lut_off:l2p_off].copy_(
-        _fill_uniform_lut(l2p_i32, rc_i32, num_slots).reshape(-1)
-    )
+    buf[lut_off:l2p_off].copy_(_fill_uniform_lut(l2p_i32, rc_i32).reshape(-1))
     buf[l2p_off:rcnt_off].copy_(l2p_i32.reshape(-1))
     buf[rcnt_off:ema_off].copy_(rc_i32)
     if n_multi > 0:
-        buf[multi_off : multi_off + n_multi].copy_(multi_idx)
-    return buf
+        buf[multi_off : multi_off + n_multi].copy_(multi_ids.to(torch.int32))
+    return RouteState(
+        buf,
+        num_logical_experts=e_log,
+        num_physical_experts=n_phy,
+        world_size=world_size,
+        max_replicas=max_rep,
+        lut_off=lut_off,
+        l2p_off=l2p_off,
+        rcnt_off=rcnt_off,
+        ema_off=ema_off,
+        policy=policy,
+        migrator=migrator,
+        layer_id=layer_id,
+        post_step=post_step,
+    )
 
 
 def make_route_state_from_phy2log(
@@ -235,21 +461,12 @@ def make_route_state_from_phy2log(
     *,
     world_size: int,
     max_replicas: int | None = None,
-    num_slots: int = ROUTE_LUT_SLOTS,
-    policy: LplbPolicy | None = None,
-    algo: str | int | None = None,
-    update_every: int | None = None,
-    cd_rounds: int | None = None,
-    ema_shift: int | None = None,
-    sbm: int | None = None,
-    regime_reset: bool | None = None,
-) -> torch.Tensor:
-    """Construct a ``route_state`` directly from a vLLM / SGLang 1D ``phy2log[E_phy]`` tensor.
-
-    Converts ``phy2log`` (mapping each physical expert slot ``0..E_phy-1`` to its logical
-    expert ID ``0..num_logical_experts-1``) into ``(log2phy, replica_count)`` and delegates
-    to :func:`make_route_state`.
-    """
+    policy: LplbPolicy = LplbPolicy(),
+    migrator: "AsyncExpertMigrator | None" = None,
+    layer_id: int | None = None,
+    post_step: bool = False,
+) -> "RouteState":
+    """Construct a :class:`RouteState` directly from a 1D ``phy2log[E_phy]`` tensor."""
     if phy2log.ndim != 1:
         raise ValueError(
             f"phy2log must be 1D [E_phy], got shape {tuple(phy2log.shape)}"
@@ -286,321 +503,366 @@ def make_route_state_from_phy2log(
         log2phy,
         replica_count,
         world_size=world_size,
-        num_slots=num_slots,
+        num_physical_experts=int(phy2log.shape[0]),
         policy=policy,
-        algo=algo,
-        update_every=update_every,
-        cd_rounds=cd_rounds,
-        ema_shift=ema_shift,
-        sbm=sbm,
-        regime_reset=regime_reset,
+        migrator=migrator,
+        layer_id=layer_id,
+        post_step=post_step,
     )
-
-
-def set_lplb_policy(
-    state: torch.Tensor,
-    policy: LplbPolicy | None = None,
-    *,
-    algo: str | int | None = None,
-    update_every: int | None = None,
-    cd_rounds: int | None = None,
-    ema_shift: int | None = None,
-    sbm: int | None = None,
-    regime_reset: bool | None = None,
-    reset_step_cnt: bool = False,
-    stream: torch.cuda.Stream | None = None,
-) -> torch.Tensor:
-    """Hot-update runtime LPLB policy fields inside ``state[8..13]`` on GPU.
-
-    Collective across all EP ranks: every rank must invoke this with identical
-    values at the same forward call index and ordered on the forward ``stream``
-    (e.g. between CUDA Graph replays on that stream) so ranks never diverge in
-    routing or EPLB election. ``regime_reset`` applies to the Decode solver only.
-    """
-    if state.numel() < ROUTE_STATE_HDR or state.dtype != torch.int32:
-        raise ValueError(
-            "state must be a route_state int32 tensor from make_route_state()"
-        )
-    if policy is not None:
-        algo = policy.algo if algo is None else algo
-        update_every = policy.update_every if update_every is None else update_every
-        cd_rounds = policy.cd_rounds if cd_rounds is None else cd_rounds
-        ema_shift = policy.ema_shift if ema_shift is None else ema_shift
-        sbm = policy.sbm if sbm is None else sbm
-        regime_reset = policy.regime_reset if regime_reset is None else regime_reset
-
-    def _apply() -> None:
-        capturing = state.is_cuda and torch.cuda.is_current_stream_capturing()
-        if (
-            algo is not None
-            and update_every is not None
-            and cd_rounds is not None
-            and ema_shift is not None
-            and sbm is not None
-            and regime_reset is not None
-            and not capturing
-        ):
-            algo_id = _validate_policy_fields(
-                algo=algo,
-                update_every=update_every,
-                cd_rounds=cd_rounds,
-                ema_shift=ema_shift,
-                sbm=sbm,
-            )
-            vals = torch.tensor(
-                [
-                    algo_id,
-                    int(update_every) - 1,
-                    int(cd_rounds),
-                    int(ema_shift),
-                    int(sbm) * 16,
-                    1 if regime_reset else 0,
-                ],
-                dtype=torch.int32,
-            )
-            state[8:14].copy_(vals)
-        else:
-            if algo is not None:
-                state[8:9].fill_(_parse_algo(algo))
-            if update_every is not None:
-                if update_every <= 0 or (update_every & (update_every - 1)):
-                    raise ValueError(
-                        f"update_every must be a power of two, got {update_every}"
-                    )
-                state[9:10].fill_(int(update_every) - 1)
-            if cd_rounds is not None:
-                if cd_rounds < 0:
-                    raise ValueError(f"cd_rounds must be >= 0, got {cd_rounds}")
-                state[10:11].fill_(int(cd_rounds))
-            if ema_shift is not None:
-                if ema_shift < 0 or ema_shift > 8:
-                    raise ValueError(f"ema_shift must be in [0, 8], got {ema_shift}")
-                state[11:12].fill_(int(ema_shift))
-            if sbm is not None:
-                if sbm < 0:
-                    raise ValueError(f"sbm must be >= 0, got {sbm}")
-                state[12:13].fill_(int(sbm) * 16)
-            if regime_reset is not None:
-                state[13:14].fill_(1 if regime_reset else 0)
-        if reset_step_cnt:
-            state[7:8].zero_()
-
-    if state.is_cuda:
-        st = torch.cuda.current_stream(state.device) if stream is None else stream
-        with torch.cuda.stream(st):
-            _apply()
-    else:
-        _apply()
-    return state
-
-
-def get_lplb_policy(state: torch.Tensor) -> LplbPolicy:
-    """Read back the active runtime :class:`LplbPolicy` from ``state[8..13]``."""
-    vals = state[8:14].detach().cpu().tolist()
-    inv = {v: k for k, v in _ALGO_NAME_TO_ID.items()}
-    return LplbPolicy(
-        algo=inv.get(vals[0], str(vals[0])),
-        update_every=vals[1] + 1,
-        cd_rounds=vals[2],
-        ema_shift=vals[3],
-        sbm=vals[4] // 16,
-        regime_reset=bool(vals[5] & 1),
-    )
-
-
-def route_state_lut(state: torch.Tensor) -> torch.Tensor:
-    """Zero-copy ``[E_log, 16]`` view of the current routing LUT inside ``state``."""
-    e_log = int(state[0].item())
-    lut_off = int(state[2].item())
-    return state[lut_off : lut_off + e_log * ROUTE_LUT_SLOTS].view(
-        e_log, ROUTE_LUT_SLOTS
-    )
-
-
-def route_state_ema(state: torch.Tensor) -> torch.Tensor:
-    """Zero-copy ``[E_log]`` view of the fixed-point (x16) multi-step EMA hotness."""
-    e_log = int(state[0].item())
-    ema_off = int(state[5].item())
-    return state[ema_off : ema_off + e_log]
-
-
-def update_route_state_placement(
-    state: torch.Tensor,
-    log2phy: torch.Tensor,
-    replica_count: torch.Tensor,
-    *,
-    reset_ema: bool = False,
-    migrator=None,
-    layer_id: int | None = None,
-    stream: torch.cuda.Stream | None = None,
-) -> torch.Tensor:
-    """Update ``log2phy``, ``replica_count``, and pre-baked ``multi_list`` in-place
-    after slow-loop EPLB migration.
-
-    Collective across all EP ranks on the forward ``stream``. If an
-    ``AsyncExpertMigrator`` is active on this ``state``, pass ``migrator`` (and
-    optional ``layer_id``) so any in-flight migration is drained before the
-    placement table is overwritten.
-    """
-    if migrator is not None:
-        migrator.drain(layer_id=layer_id, stream=stream)
-
-    def _apply() -> None:
-        e_log = int(state[0].item())
-        max_rep = int(state[1].item())
-        if tuple(log2phy.shape) != (e_log, max_rep):
-            raise ValueError(
-                f"expected log2phy shape {(e_log, max_rep)}, got {tuple(log2phy.shape)}"
-            )
-        lut_off = int(state[2].item())
-        l2p_off = int(state[3].item())
-        rcnt_off = int(state[4].item())
-        ema_off = int(state[5].item())
-        l2p_i32 = log2phy.to(device=state.device, dtype=torch.int32).contiguous()
-        rc_i32 = replica_count.to(device=state.device, dtype=torch.int32).contiguous()
-        state[l2p_off:rcnt_off].copy_(l2p_i32.reshape(-1))
-        state[rcnt_off:ema_off].copy_(rc_i32)
-        state[lut_off:l2p_off].copy_(
-            _fill_uniform_lut(l2p_i32, rc_i32, ROUTE_LUT_SLOTS).reshape(-1)
-        )
-        multi_off = ema_off + e_log
-        multi_idx = (
-            torch.nonzero(rc_i32 > 1, as_tuple=False).reshape(-1).to(torch.int32)
-        )
-        n_multi = int(multi_idx.numel())
-        state[6] = n_multi
-        if n_multi > 0:
-            state[multi_off : multi_off + n_multi].copy_(multi_idx)
-        if reset_ema:
-            state[ema_off : ema_off + e_log].zero_()
-
-    if state.is_cuda:
-        st = torch.cuda.current_stream(state.device) if stream is None else stream
-        with torch.cuda.stream(st):
-            _apply()
-    else:
-        _apply()
-    return state
 
 
 # ---------------------------------------------------------------------------
-# FlyDSL v17 Wave0 VGPR-Resident Minimal-Readlane Hardware-Roofline Solver
+# FlyDSL device functions: routing, shared decode cost, prefill & decode solvers
 # ---------------------------------------------------------------------------
-
-_FAST_EPLB_CACHE: dict[tuple, object] = {}
-_TRACED_PREFILL_SOLVE = None
-_TRACED_DECODE_SOLVE = None
-_TRACED_DEVICE_ENTRY = None
-fx = None
-comm_ops = None
-ptr_buf_tensor = None
-const_expr = None
-rocdl = None
-T = None
-
-
-def _ensure_flydsl_globals():
-    global fx, comm_ops, ptr_buf_tensor, const_expr, rocdl, T
-    if fx is None:
-        import flydsl.expr as _fx
-        from flydsl.expr import const_expr as _ce
-        from flydsl.expr import rocdl as _rocdl
-        from flydsl.expr.typing import T as _T
-
-        from ._vendor import comm_ops as _comm_ops
-        from ._vendor.tensor_shim import ptr_buf_tensor as _pbt
-
-        fx = _fx
-        comm_ops = _comm_ops
-        ptr_buf_tensor = _pbt
-        const_expr = _ce
-        rocdl = _rocdl
-        T = _T
 
 
 def fast_eplb_lds_ints(
     npes: int,
     epr: int,
-    e_log: int,
-    max_rep: int = 1,
+    e_log: int | None = None,
     max_multi: int | None = None,
 ) -> int:
     """Number of ``int32`` LDS words required by :func:`fast_eplb_update_device`.
 
-    Compact ``v17`` layout (independent of ``max_rep``!):
-      ``[0..npes)`` rank_load | ``[npes..npes+3)`` sums | ``phys_cnt[npes*epr]`` |
+    Layout:
+      ``rank_load[npes]`` | ``sums[3]`` | ``phys_cnt[npes*epr]`` |
       ``ema[e_log]`` | ``old_ema[e_log]`` | ``rc_own[e_log]`` |
       ``multi[M]`` | ``pack[M]`` | ``aux[M]`` | ``k0[M]`` |
       ``rep_pid[M * npes]`` | ``mk[M * npes]``.
     """
-    _ = max_rep
-    m_cap = (
-        int(min(e_log, max(1, npes * epr - e_log)))
-        if max_multi is None
-        else int(max_multi)
-    )
-    return (
-        int(npes)
-        + 3
-        + int(npes) * int(epr)
-        + int(e_log) * 3
-        + m_cap * (4 + 2 * int(npes))
-    )
+    total_phy = int(npes) * int(epr)
+    el = total_phy if e_log is None else int(e_log)
+    # Without knowing e_log at compile time, bound M conservatively by min(el, total_phy // 2)
+    m_cap = min(el, max(1, total_phy // 2)) if max_multi is None else int(max_multi)
+    return int(npes) + 3 + total_phy + el * 3 + m_cap * (4 + 2 * int(npes))
 
 
-def fast_eplb_resolve_id(
-    state_buf,
-    lid,
-    tok,
-    *,
-    rank,
-    num_slots: int = ROUTE_LUT_SLOTS,
-):
-    """FlyDSL device function: map logical expert ``lid`` + token index ``tok`` -> physical expert ID."""
-    _ensure_flydsl_globals()
-    slot_mask = int(num_slots) - 1
+def fast_eplb_resolve_id(state_buf, lid, tok, *, rank):
+    """Map logical expert ``lid`` + token index ``tok`` to a physical expert ID."""
     r_off = fx.Int32(rank * 5) if isinstance(rank, int) else rank * fx.Int32(5)
     h = (tok + r_off) * fx.Int32(1664525) + fx.Int32(1013904223)
-    slot = (h >> fx.Int32(16)) & fx.Int32(slot_mask)
+    slot = (h >> fx.Int32(16)) & fx.Int32(ROUTE_LUT_SLOTS - 1)
     lut_off = state_buf[fx.Int32(2)]
-    safe_lid = (lid >= fx.Int32(0)).select(lid, fx.Int32(0))
-    pid = state_buf[lut_off + safe_lid * fx.Int32(int(num_slots)) + slot]
-    return (lid >= fx.Int32(0)).select(pid, lid)
+    valid = lid >= fx.Int32(0)
+    safe_lid = valid.select(lid, fx.Int32(0))
+    phys = state_buf[lut_off + safe_lid * fx.Int32(ROUTE_LUT_SLOTS) + slot]
+    return valid.select(phys, lid)
+
+
+@comm_ops.traced
+def decode_cost_q4(em, sbm_q4, *, is_i64: bool = False):
+    """Smooth Poisson HBM activation + compute cost in Q4 units (em=16 => 1 tok/step).
+
+    Computes ``sbm_q4 * em / (em + 12) + em`` for ``em > 0`` using float reciprocal
+    (avoiding 64-bit integer division), else ``0``.
+    """
+    if const_expr(is_i64):
+        pos = em > fx.Int64(0)
+        em_safe = pos.select(em, fx.Int64(0))
+        em_f = em_safe.to(fx.Float32)
+        rcp = fx.Float32(rocdl.rcp(T.f32, (em_f + fx.Float32(12.0)).ir_value()))
+        hbm = (sbm_q4.to(fx.Float32) * em_f * rcp).to(fx.Int64)
+        return pos.select(hbm + em_safe, fx.Int64(0))
+    pos = em > fx.Int32(0)
+    em_safe = pos.select(em, fx.Int32(0))
+    em_f = em_safe.to(fx.Float32)
+    rcp = fx.Float32(rocdl.rcp(T.f32, (em_f + fx.Float32(12.0)).ir_value()))
+    hbm = (sbm_q4.to(fx.Float32) * em_f * rcp).to(fx.Int32)
+    return pos.select(hbm + em_safe, fx.Int32(0))
 
 
 def _wave_argmin_lane(val, npes: int):
-    """Smallest-value lane index ``0..npes-1`` via ``v_readlane_b32`` (8 instructions for EP8)."""
-    best_v = fx.Int32(rocdl.readlane(T.i32, val.ir_value(), fx.Int32(0).ir_value()))
-    best_i = fx.Int32(0)
-    for j in range(1, npes):
-        vj = fx.Int32(rocdl.readlane(T.i32, val.ir_value(), fx.Int32(j).ir_value()))
-        better = vj < best_v
-        best_v = better.select(vj, best_v)
-        best_i = better.select(fx.Int32(j), best_i)
-    return best_i
+    """Smallest lane ``0..npes-1`` achieving ``min(val)`` inside Wave 0."""
+    best_v = val
+    best_r = fx.Int32(fx.thread_idx.x)
+    step = 1
+    while step < npes:
+        ov = fx.Int32(
+            rocdl.ds_bpermute(
+                T.i32,
+                (
+                    (fx.Int32(fx.thread_idx.x) ^ fx.Int32(step)) << fx.Int32(2)
+                ).ir_value(),
+                best_v.ir_value(),
+            )
+        )
+        or_ = fx.Int32(
+            rocdl.ds_bpermute(
+                T.i32,
+                (
+                    (fx.Int32(fx.thread_idx.x) ^ fx.Int32(step)) << fx.Int32(2)
+                ).ir_value(),
+                best_r.ir_value(),
+            )
+        )
+        take = (ov < best_v) | ((ov == best_v) & (or_ < best_r))
+        best_v = take.select(ov, best_v)
+        best_r = take.select(or_, best_r)
+        step <<= 1
+    return fx.Int32(rocdl.readlane(T.i32, best_r.ir_value(), fx.Int32(0).ir_value()))
 
 
 def _wave_sum_i32(val, npes: int):
-    """SALU sum across lanes ``0..npes-1`` via ``v_readlane_b32``."""
-    acc = fx.Int32(rocdl.readlane(T.i32, val.ir_value(), fx.Int32(0).ir_value()))
-    for j in range(1, npes):
-        acc = acc + fx.Int32(
-            rocdl.readlane(T.i32, val.ir_value(), fx.Int32(j).ir_value())
+    """Sum ``val`` across lanes ``0..npes-1`` inside Wave 0."""
+    acc = val
+    step = 1
+    while step < npes:
+        ov = fx.Int32(
+            rocdl.ds_bpermute(
+                T.i32,
+                (
+                    (fx.Int32(fx.thread_idx.x) ^ fx.Int32(step)) << fx.Int32(2)
+                ).ir_value(),
+                acc.ir_value(),
+            )
         )
-    return acc
+        acc = acc + ov
+        step <<= 1
+    return fx.Int32(rocdl.readlane(T.i32, acc.ir_value(), fx.Int32(0).ir_value()))
 
 
 def _wave_rank_lt(cand, tid, npes: int):
-    """1-shot ZERO-LOOP residual rank via ``v_readlane_b32``."""
+    """Rank of lane ``tid`` among lanes ``0..npes-1`` ordered by ``(cand, lane)``."""
     rk = fx.Int32(0)
-    for j in range(0, npes):
-        cj = fx.Int32(rocdl.readlane(T.i32, cand.ir_value(), fx.Int32(j).ir_value()))
-        smaller = (cj < cand) | ((cj == cand) & (fx.Int32(j) < tid))
-        rk = rk + smaller.select(fx.Int32(1), fx.Int32(0))
+    for j in range_constexpr(npes):
+        vj = fx.Int32(rocdl.readlane(T.i32, cand.ir_value(), fx.Int32(j).ir_value()))
+        lt = (vj < cand) | ((vj == cand) & (fx.Int32(j) < tid))
+        rk = rk + lt.select(fx.Int32(1), fx.Int32(0))
     return rk
 
 
-# --- Prefill solver (v17: Wave0 VGPR rank_load + 2-readlane rc=2 + 4-readlane rc=3/4) ---
+# --- Prefill solver helpers ------------------------------------------------
+
+
+@comm_ops.traced
+def _prefill_undo_one(
+    pack, old_k, chunk, my_rl, tid, in_ep, lds_base, o_mk, m, npes: int
+):
+    """Reverse one prefill expert placement from ``my_rl`` during coordinate descent."""
+    res = my_rl
+    if (pack >= fx.Int32(0)) & (pack < fx.Int32(0x40000000)):
+        o0 = pack & fx.Int32(0xFFFF)
+        o1 = pack >> fx.Int32(16)
+        res = (tid == o0).select(
+            my_rl - (o0 == o1).select(fx.Int32(ROUTE_LUT_SLOTS) * chunk, old_k * chunk),
+            (tid == o1).select(
+                my_rl - (fx.Int32(ROUTE_LUT_SLOTS) - old_k) * chunk, my_rl
+            ),
+        )
+    elif pack >= fx.Int32(0x40000000):
+        o0 = pack & fx.Int32(0x7F)
+        o1 = (pack >> fx.Int32(7)) & fx.Int32(0x7F)
+        o2 = (pack >> fx.Int32(14)) & fx.Int32(0x7F)
+        is4 = (pack & fx.Int32(1 << 28)) != fx.Int32(0)
+        o3 = (pack >> fx.Int32(21)) & fx.Int32(0x7F)
+        k0 = old_k & fx.Int32(0xFF)
+        k1 = (old_k >> fx.Int32(8)) & fx.Int32(0xFF)
+        k2 = (old_k >> fx.Int32(16)) & fx.Int32(0xFF)
+        k3 = (old_k >> fx.Int32(24)) & fx.Int32(0xFF)
+        res = (tid == o0).select(
+            my_rl - k0 * chunk,
+            (tid == o1).select(
+                my_rl - k1 * chunk,
+                (tid == o2).select(
+                    my_rl - k2 * chunk,
+                    (is4 & (tid == o3)).select(my_rl - k3 * chunk, my_rl),
+                ),
+            ),
+        )
+    else:
+        base_mk = o_mk + m * fx.Int32(npes)
+        if in_ep:
+            old_my_k = fx.Int32(
+                comm_ops.load_i32_lds(lds_base + fx.Int64(base_mk + tid) * fx.Int64(4))
+            )
+            res = my_rl - old_my_k * chunk
+    return res
+
+
+@comm_ops.traced
+def _prefill_place_one(
+    pack, chunk, my_rl, my_bit, tid, in_ep, lds_base, o_mk, m, npes: int
+):
+    """Place one multi-replica prefill expert across its owning ranks via water-filling.
+
+    Returns ``(k_packed, new_my_rl)``. For ``uniq_rc >= 5`` (``pack < 0``), writes the
+    per-rank slot counts ``my_k`` to ``lds[o_mk + m * npes + tid]``.
+    """
+    k_out = fx.Int32(0)
+    if (pack >= fx.Int32(0)) & (pack < fx.Int32(0x40000000)):
+        o0 = pack & fx.Int32(0xFFFF)
+        o1 = pack >> fx.Int32(16)
+        l0 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value()))
+        l1 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value()))
+        rhs = l1 - l0 + fx.Int32(ROUTE_LUT_SLOTS + 1) * chunk
+        rhs_pos = (rhs > fx.Int32(0)).select(rhs, fx.Int32(0))
+        c2 = chunk << fx.Int32(1)
+        rcp2 = fx.Float32(rocdl.rcp(T.f32, c2.to(fx.Float32).ir_value()))
+        k0 = (rhs_pos.to(fx.Float32) * rcp2).to(fx.Int32)
+        k0 = (k0 > fx.Int32(ROUTE_LUT_SLOTS)).select(fx.Int32(ROUTE_LUT_SLOTS), k0)
+        k0 = (
+            (k0 < fx.Int32(ROUTE_LUT_SLOTS)) & (rhs_pos >= (k0 + fx.Int32(1)) * c2)
+        ).select(k0 + fx.Int32(1), k0)
+        k0 = ((k0 > fx.Int32(0)) & (rhs_pos < k0 * c2)).select(k0 - fx.Int32(1), k0)
+        my_rl = (tid == o0).select(
+            l0 + (o0 == o1).select(fx.Int32(ROUTE_LUT_SLOTS) * chunk, k0 * chunk),
+            (tid == o1).select(l1 + (fx.Int32(ROUTE_LUT_SLOTS) - k0) * chunk, my_rl),
+        )
+        k_out = k0
+    elif pack >= fx.Int32(0x40000000):
+        o0 = pack & fx.Int32(0x7F)
+        o1 = (pack >> fx.Int32(7)) & fx.Int32(0x7F)
+        o2 = (pack >> fx.Int32(14)) & fx.Int32(0x7F)
+        is4 = (pack & fx.Int32(1 << 28)) != fx.Int32(0)
+        o3 = (pack >> fx.Int32(21)) & fx.Int32(0x7F)
+        l0 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value()))
+        l1 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value()))
+        l2 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o2.ir_value()))
+        l3 = is4.select(
+            fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o3.ir_value())),
+            fx.Int32(0x7FFFFFFF),
+        )
+        tot_w = fx.Int32(ROUTE_LUT_SLOTS) * chunk
+        sum_ld = l0 + l1 + l2 + is4.select(l3, fx.Int32(0))
+        rc_inv = is4.select(fx.Float32(0.25), fx.Float32(1.0 / 3.0))
+        lvl = ((sum_ld + tot_w).to(fx.Float32) * rc_inv).to(fx.Int32)
+        a0 = l0 < lvl
+        a1 = l1 < lvl
+        a2 = l2 < lvl
+        a3 = is4 & (l3 < lvl)
+        act_n = (
+            a0.select(fx.Int32(1), fx.Int32(0))
+            + a1.select(fx.Int32(1), fx.Int32(0))
+            + a2.select(fx.Int32(1), fx.Int32(0))
+            + a3.select(fx.Int32(1), fx.Int32(0))
+        )
+        if act_n > fx.Int32(0):
+            act_s = (
+                a0.select(l0, fx.Int32(0))
+                + a1.select(l1, fx.Int32(0))
+                + a2.select(l2, fx.Int32(0))
+                + a3.select(l3, fx.Int32(0))
+            )
+            lvl = (
+                (act_s + tot_w).to(fx.Float32)
+                * fx.Float32(rocdl.rcp(T.f32, act_n.to(fx.Float32).ir_value()))
+            ).to(fx.Int32)
+        rcp_c = fx.Float32(rocdl.rcp(T.f32, chunk.to(fx.Float32).ir_value()))
+        k0 = (
+            ((lvl - l0) > fx.Int32(0)).select(lvl - l0, fx.Int32(0)).to(fx.Float32)
+            * rcp_c
+        ).to(fx.Int32)
+        k0 = (k0 > fx.Int32(ROUTE_LUT_SLOTS)).select(fx.Int32(ROUTE_LUT_SLOTS), k0)
+        c1 = fx.Int32(ROUTE_LUT_SLOTS) - k0
+        k1 = (
+            ((lvl - l1) > fx.Int32(0)).select(lvl - l1, fx.Int32(0)).to(fx.Float32)
+            * rcp_c
+        ).to(fx.Int32)
+        k1 = (k1 > c1).select(c1, k1)
+        c2 = c1 - k1
+        k2 = (
+            ((lvl - l2) > fx.Int32(0)).select(lvl - l2, fx.Int32(0)).to(fx.Float32)
+            * rcp_c
+        ).to(fx.Int32)
+        k2 = (k2 > c2).select(c2, k2)
+        k3 = fx.Int32(0)
+        if is4:
+            c3 = c2 - k2
+            k3 = (
+                ((lvl - l3) > fx.Int32(0)).select(lvl - l3, fx.Int32(0)).to(fx.Float32)
+                * rcp_c
+            ).to(fx.Int32)
+            k3 = (k3 > c3).select(c3, k3)
+        l0 = l0 + k0 * chunk
+        l1 = l1 + k1 * chunk
+        l2 = l2 + k2 * chunk
+        l3 = is4.select(l3 + k3 * chunk, fx.Int32(0x7FFFFFFF))
+        rem = fx.Int32(ROUTE_LUT_SLOTS) - (k0 + k1 + k2 + k3)
+        for _ in range(fx.Int32(0), rem, fx.Int32(1)):
+            b_id = fx.Int32(0)
+            b_ld = l0
+            w1 = l1 < b_ld
+            b_id = w1.select(fx.Int32(1), b_id)
+            b_ld = w1.select(l1, b_ld)
+            w2 = l2 < b_ld
+            b_id = w2.select(fx.Int32(2), b_id)
+            b_ld = w2.select(l2, b_ld)
+            w3 = is4 & (l3 < b_ld)
+            b_id = w3.select(fx.Int32(3), b_id)
+            k0 = (b_id == fx.Int32(0)).select(k0 + fx.Int32(1), k0)
+            l0 = (b_id == fx.Int32(0)).select(l0 + chunk, l0)
+            k1 = (b_id == fx.Int32(1)).select(k1 + fx.Int32(1), k1)
+            l1 = (b_id == fx.Int32(1)).select(l1 + chunk, l1)
+            k2 = (b_id == fx.Int32(2)).select(k2 + fx.Int32(1), k2)
+            l2 = (b_id == fx.Int32(2)).select(l2 + chunk, l2)
+            k3 = (b_id == fx.Int32(3)).select(k3 + fx.Int32(1), k3)
+            l3 = (b_id == fx.Int32(3)).select(l3 + chunk, l3)
+        my_rl = (tid == o0).select(
+            l0,
+            (tid == o1).select(
+                l1,
+                (tid == o2).select(l2, (is4 & (tid == o3)).select(l3, my_rl)),
+            ),
+        )
+        k_out = k0 | (k1 << fx.Int32(8)) | (k2 << fx.Int32(16)) | (k3 << fx.Int32(24))
+    else:
+        mask = fx.Int32(0) - pack
+        has = (mask & my_bit) != fx.Int32(0)
+        tot_w = fx.Int32(ROUTE_LUT_SLOTS) * chunk
+        cnt_has = _wave_sum_i32(has.select(fx.Int32(1), fx.Int32(0)), npes)
+        sum_has = _wave_sum_i32(has.select(my_rl, fx.Int32(0)), npes)
+        lvl = (
+            (sum_has + tot_w).to(fx.Float32)
+            * fx.Float32(
+                rocdl.rcp(
+                    T.f32,
+                    ((cnt_has > fx.Int32(0)).select(cnt_has, fx.Int32(1)))
+                    .to(fx.Float32)
+                    .ir_value(),
+                )
+            )
+        ).to(fx.Int32)
+        for _ in range_constexpr(2):
+            act = has & (my_rl < lvl)
+            act_n = _wave_sum_i32(act.select(fx.Int32(1), fx.Int32(0)), npes)
+            act_s = _wave_sum_i32(act.select(my_rl, fx.Int32(0)), npes)
+            if act_n > fx.Int32(0):
+                lvl = (
+                    (act_s + tot_w).to(fx.Float32)
+                    * fx.Float32(rocdl.rcp(T.f32, act_n.to(fx.Float32).ir_value()))
+                ).to(fx.Int32)
+        rcp_c = fx.Float32(rocdl.rcp(T.f32, chunk.to(fx.Float32).ir_value()))
+        diff = lvl - my_rl
+        my_k = (
+            (has & (diff > fx.Int32(0))).select(diff, fx.Int32(0)).to(fx.Float32)
+            * rcp_c
+        ).to(fx.Int32)
+        my_k = (my_k > fx.Int32(ROUTE_LUT_SLOTS)).select(
+            fx.Int32(ROUTE_LUT_SLOTS), my_k
+        )
+        # Clamp if rounding overshoots 16 slots
+        sum_k = _wave_sum_i32(my_k, npes)
+        if sum_k > fx.Int32(ROUTE_LUT_SLOTS):
+            excess = sum_k - fx.Int32(ROUTE_LUT_SLOTS)
+            can_dec = my_k > fx.Int32(0)
+            rk_hi = _wave_rank_lt(
+                can_dec.select(fx.Int32(0) - my_rl, fx.Int32(0x7FFFFFFF)), tid, npes
+            )
+            sub1 = can_dec & (rk_hi < excess)
+            my_k = sub1.select(my_k - fx.Int32(1), my_k)
+        my_rl = my_rl + my_k * chunk
+        rem = fx.Int32(ROUTE_LUT_SLOTS) - _wave_sum_i32(my_k, npes)
+        if rem > fx.Int32(0):
+            rk = _wave_rank_lt(has.select(my_rl, fx.Int32(0x7FFFFFFF)), tid, npes)
+            add1 = has & (rk < rem)
+            my_k = add1.select(my_k + fx.Int32(1), my_k)
+            my_rl = add1.select(my_rl + chunk, my_rl)
+        base_mk = o_mk + m * fx.Int32(npes)
+        if in_ep:
+            comm_ops.store_i32_lds(
+                lds_base + fx.Int64(base_mk + tid) * fx.Int64(4), my_k
+            )
+    return k_out, my_rl
 
 
 def _emit_prefill_solve(
@@ -629,19 +891,17 @@ def _emit_prefill_solve(
     o_mk,
     npes: int,
     epr: int,
-    num_slots: int,
     pb: int,
 ):
-    """Prefill hardware-roofline LPLB solver (3 barriers total):
-    - Wave 0 keeps ``rank_load[0..npes-1]`` permanently in VGPR ``my_rl`` (ZERO LDS ``rank_load`` R/W!).
-    - ``pack`` tag encoding (parallel rank-dedup in Step 1b):
-        * ``0 <= pack < 0x40000000``: ``uniq_rc <= 2`` -> ``o0 | (o1 << 16)`` (ONLY **2** ``v_readlane``!)
-        * ``pack >= 0x40000000``    : ``uniq_rc == 3/4`` -> 4x7b owners + ``is4`` (ONLY **3-4** ``v_readlane``!)
-        * ``pack < 0``              : ``uniq_rc >= 5`` -> ``-(rank_mask)`` (wave-parallel 8-lane water-fill!)
+    """Prefill coupled coordinate-descent LPLB solver.
+
+    ``pack`` encoding per multi-replica expert:
+      * ``0 <= pack < 0x40000000``: ``uniq_rc <= 2`` -> ``o0 | (o1 << 16)``
+      * ``pack >= 0x40000000``:     ``uniq_rc in (3, 4)`` -> 4x7b owners + ``is4``
+      * ``pack < 0``:               ``uniq_rc >= 5`` -> ``-rank_mask``
     """
     _ = (o_old, o_rc_own)
     TOTAL_PHY = int(npes * epr)
-    RLUT_SLOTS = int(num_slots)
     ema_w = (fx.Int32(1) << ema_shift) - fx.Int32(1)
     safe_sh = (ema_shift > fx.Int32(0)).select(ema_shift - fx.Int32(1), fx.Int32(0))
     ema_half = (ema_shift > fx.Int32(0)).select(fx.Int32(1) << safe_sh, fx.Int32(0))
@@ -664,8 +924,7 @@ def _emit_prefill_solve(
             old_ema = buf[rs_ema_off + e]
             cur_s = cnt_e * fx.Int32(16)
             new_ema = ((old_ema == fx.Int32(0)) | (ema_shift == fx.Int32(0))).select(
-                cur_s,
-                (old_ema * ema_w + cur_s + ema_half) >> ema_shift,
+                cur_s, (old_ema * ema_w + cur_s + ema_half) >> ema_shift
             )
             comm_ops.store_i32_lds(
                 lds_base + fx.Int64(o_ema + e) * fx.Int64(4), new_ema
@@ -674,7 +933,7 @@ def _emit_prefill_solve(
                 own = p0 // fx.Int32(epr)
                 comm_ops.atomic_add_lds(lds_base + fx.Int64(own) * fx.Int64(4), new_ema)
 
-    # 1b. Parallel rank-dedup + compact pack encoding for ALL M multi-replica experts.
+    # 1b. Multi-replica rank dedup + pack encoding.
     for m in range(tid, n_multi, fx.Int32(pb)):
         m = fx.Int32(m)
         e = fx.Int32(
@@ -720,8 +979,7 @@ def _emit_prefill_solve(
             uo3 = fx.Int32(0)
             for r in range(fx.Int32(0), rc, fx.Int32(1)):
                 pid = buf[b_l2p + r]
-                valid = (pid >= fx.Int32(0)) & (pid < fx.Int32(TOTAL_PHY))
-                if valid:
+                if (pid >= fx.Int32(0)) & (pid < fx.Int32(TOTAL_PHY)):
                     cnt_e = cnt_e + fx.Int32(
                         comm_ops.load_i32_lds(
                             lds_base + fx.Int64(o_phys + pid) * fx.Int64(4)
@@ -768,21 +1026,17 @@ def _emit_prefill_solve(
             comm_ops.atomic_add_lds(lds_base + fx.Int64(npes) * fx.Int64(4), cnt_e)
         cur_s = cnt_e * fx.Int32(16)
         new_ema = ((old_ema == fx.Int32(0)) | (ema_shift == fx.Int32(0))).select(
-            cur_s,
-            (old_ema * ema_w + cur_s + ema_half) >> ema_shift,
+            cur_s, (old_ema * ema_w + cur_s + ema_half) >> ema_shift
         )
         comm_ops.store_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4), new_ema)
-        chunk = (new_ema + fx.Int32(RLUT_SLOTS - 1)) >> fx.Int32(4)
+        chunk = (new_ema + fx.Int32(ROUTE_LUT_SLOTS - 1)) >> fx.Int32(4)
         chunk = (chunk > fx.Int32(0)).select(chunk, fx.Int32(1))
         comm_ops.store_i32_lds(lds_base + fx.Int64(o_aux + m) * fx.Int64(4), chunk)
     fx.barrier()
 
     step_sum = fx.Int32(comm_ops.load_i32_lds(lds_base + fx.Int64(npes) * fx.Int64(4)))
-
     if step_sum > fx.Int32(0):
-        # 2. Wave 0 100%-VGPR-resident solver (v19):
-        #    - Hoists n_multi <= 64 OUTSIDE loop -> ZERO s_waitcnt, ZERO in_reg branches!
-        #    - Splits Round 0 (no undo) vs CD rounds (always undo) -> ZERO rnd>0 branch inside m!
+        # 2. Wave 0 solver (VGPR-cached when n_multi <= 64, LDS-backed otherwise).
         if tid < fx.Int32(64):
             in_ep = tid < fx.Int32(npes)
             my_rl = fx.Int32(0x7FFFFFFF)
@@ -806,7 +1060,6 @@ def _emit_prefill_solve(
                             lds_base + fx.Int64(o_aux + tid) * fx.Int64(4)
                         )
                     )
-                # Round 0 (no undo, straight-line VGPR/SALU)
                 for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
                     pack = fx.Int32(
                         rocdl.readlane(T.i32, v_pack.ir_value(), fx.Int32(m).ir_value())
@@ -814,243 +1067,10 @@ def _emit_prefill_solve(
                     chunk = fx.Int32(
                         rocdl.readlane(T.i32, v_aux.ir_value(), fx.Int32(m).ir_value())
                     )
-                    if (pack >= fx.Int32(0)) & (pack < fx.Int32(0x40000000)):
-                        o0 = pack & fx.Int32(0xFFFF)
-                        o1 = pack >> fx.Int32(16)
-                        l0 = fx.Int32(
-                            rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value())
-                        )
-                        l1 = fx.Int32(
-                            rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value())
-                        )
-                        rhs = l1 - l0 + fx.Int32(RLUT_SLOTS + 1) * chunk
-                        rhs_pos = (rhs > fx.Int32(0)).select(rhs, fx.Int32(0))
-                        c2 = chunk << fx.Int32(1)
-                        rcp2 = fx.Float32(
-                            rocdl.rcp(T.f32, c2.to(fx.Float32).ir_value())
-                        )
-                        k0 = (rhs_pos.to(fx.Float32) * rcp2).to(fx.Int32)
-                        k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(
-                            fx.Int32(RLUT_SLOTS), k0
-                        )
-                        k0 = (
-                            (k0 < fx.Int32(RLUT_SLOTS))
-                            & (rhs_pos >= (k0 + fx.Int32(1)) * c2)
-                        ).select(k0 + fx.Int32(1), k0)
-                        k0 = ((k0 > fx.Int32(0)) & (rhs_pos < k0 * c2)).select(
-                            k0 - fx.Int32(1), k0
-                        )
-                        my_rl = (tid == o0).select(
-                            l0
-                            + (o0 == o1).select(
-                                fx.Int32(RLUT_SLOTS) * chunk, k0 * chunk
-                            ),
-                            (tid == o1).select(
-                                l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk, my_rl
-                            ),
-                        )
-                        v_k0 = (tid == m).select(k0, v_k0)
-                    elif pack >= fx.Int32(0x40000000):
-                        o0 = pack & fx.Int32(0x7F)
-                        o1 = (pack >> fx.Int32(7)) & fx.Int32(0x7F)
-                        o2 = (pack >> fx.Int32(14)) & fx.Int32(0x7F)
-                        is4 = (pack & fx.Int32(1 << 28)) != fx.Int32(0)
-                        o3 = (pack >> fx.Int32(21)) & fx.Int32(0x7F)
-                        l0 = fx.Int32(
-                            rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value())
-                        )
-                        l1 = fx.Int32(
-                            rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value())
-                        )
-                        l2 = fx.Int32(
-                            rocdl.readlane(T.i32, my_rl.ir_value(), o2.ir_value())
-                        )
-                        l3 = is4.select(
-                            fx.Int32(
-                                rocdl.readlane(T.i32, my_rl.ir_value(), o3.ir_value())
-                            ),
-                            fx.Int32(0x7FFFFFFF),
-                        )
-                        tot_w = fx.Int32(RLUT_SLOTS) * chunk
-                        sum_ld = l0 + l1 + l2 + is4.select(l3, fx.Int32(0))
-                        rc_inv = is4.select(fx.Float32(0.25), fx.Float32(1.0 / 3.0))
-                        lvl = ((sum_ld + tot_w).to(fx.Float32) * rc_inv).to(fx.Int32)
-                        a0 = l0 < lvl
-                        a1 = l1 < lvl
-                        a2 = l2 < lvl
-                        a3 = is4 & (l3 < lvl)
-                        act_n = (
-                            a0.select(fx.Int32(1), fx.Int32(0))
-                            + a1.select(fx.Int32(1), fx.Int32(0))
-                            + a2.select(fx.Int32(1), fx.Int32(0))
-                            + a3.select(fx.Int32(1), fx.Int32(0))
-                        )
-                        if act_n > fx.Int32(0):
-                            act_s = (
-                                a0.select(l0, fx.Int32(0))
-                                + a1.select(l1, fx.Int32(0))
-                                + a2.select(l2, fx.Int32(0))
-                                + a3.select(l3, fx.Int32(0))
-                            )
-                            lvl = (
-                                (act_s + tot_w).to(fx.Float32)
-                                * fx.Float32(
-                                    rocdl.rcp(T.f32, act_n.to(fx.Float32).ir_value())
-                                )
-                            ).to(fx.Int32)
-                        rcp_c = fx.Float32(
-                            rocdl.rcp(T.f32, chunk.to(fx.Float32).ir_value())
-                        )
-                        k0 = (
-                            ((lvl - l0) > fx.Int32(0))
-                            .select(lvl - l0, fx.Int32(0))
-                            .to(fx.Float32)
-                            * rcp_c
-                        ).to(fx.Int32)
-                        k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(
-                            fx.Int32(RLUT_SLOTS), k0
-                        )
-                        c1 = fx.Int32(RLUT_SLOTS) - k0
-                        k1 = (
-                            ((lvl - l1) > fx.Int32(0))
-                            .select(lvl - l1, fx.Int32(0))
-                            .to(fx.Float32)
-                            * rcp_c
-                        ).to(fx.Int32)
-                        k1 = (k1 > c1).select(c1, k1)
-                        c2 = c1 - k1
-                        k2 = (
-                            ((lvl - l2) > fx.Int32(0))
-                            .select(lvl - l2, fx.Int32(0))
-                            .to(fx.Float32)
-                            * rcp_c
-                        ).to(fx.Int32)
-                        k2 = (k2 > c2).select(c2, k2)
-                        k3 = fx.Int32(0)
-                        if is4:
-                            c3 = c2 - k2
-                            k3 = (
-                                ((lvl - l3) > fx.Int32(0))
-                                .select(lvl - l3, fx.Int32(0))
-                                .to(fx.Float32)
-                                * rcp_c
-                            ).to(fx.Int32)
-                            k3 = (k3 > c3).select(c3, k3)
-                        l0 = l0 + k0 * chunk
-                        l1 = l1 + k1 * chunk
-                        l2 = l2 + k2 * chunk
-                        l3 = is4.select(l3 + k3 * chunk, l3)
-                        rem = fx.Int32(RLUT_SLOTS) - (k0 + k1 + k2 + k3)
-                        for _s in range(fx.Int32(0), rem, fx.Int32(1)):
-                            b_id = fx.Int32(0)
-                            b_ld = l0
-                            w1 = l1 < b_ld
-                            b_id = w1.select(fx.Int32(1), b_id)
-                            b_ld = w1.select(l1, b_ld)
-                            w2 = l2 < b_ld
-                            b_id = w2.select(fx.Int32(2), b_id)
-                            b_ld = w2.select(l2, b_ld)
-                            w3 = is4 & (l3 < b_ld)
-                            b_id = w3.select(fx.Int32(3), b_id)
-                            k0 = (b_id == fx.Int32(0)).select(k0 + fx.Int32(1), k0)
-                            l0 = (b_id == fx.Int32(0)).select(l0 + chunk, l0)
-                            k1 = (b_id == fx.Int32(1)).select(k1 + fx.Int32(1), k1)
-                            l1 = (b_id == fx.Int32(1)).select(l1 + chunk, l1)
-                            k2 = (b_id == fx.Int32(2)).select(k2 + fx.Int32(1), k2)
-                            l2 = (b_id == fx.Int32(2)).select(l2 + chunk, l2)
-                            k3 = (b_id == fx.Int32(3)).select(k3 + fx.Int32(1), k3)
-                            l3 = (b_id == fx.Int32(3)).select(l3 + chunk, l3)
-                        my_rl = (tid == o0).select(
-                            l0,
-                            (tid == o1).select(
-                                l1,
-                                (tid == o2).select(
-                                    l2, (is4 & (tid == o3)).select(l3, my_rl)
-                                ),
-                            ),
-                        )
-                        v_k0 = (tid == m).select(
-                            k0
-                            | (k1 << fx.Int32(8))
-                            | (k2 << fx.Int32(16))
-                            | (k3 << fx.Int32(24)),
-                            v_k0,
-                        )
-                    else:
-                        mask = fx.Int32(0) - pack
-                        has = (mask & my_bit) != fx.Int32(0)
-                        base_mk = o_mk + m * fx.Int32(npes)
-                        tot_w = fx.Int32(RLUT_SLOTS) * chunk
-                        s_ld = _wave_sum_i32(has.select(my_rl, fx.Int32(0)), npes)
-                        rc_n = _wave_sum_i32(has.select(fx.Int32(1), fx.Int32(0)), npes)
-                        rc_safe = (rc_n > fx.Int32(0)).select(rc_n, fx.Int32(1))
-                        lvl = (
-                            (s_ld + tot_w).to(fx.Float32)
-                            * fx.Float32(
-                                rocdl.rcp(T.f32, rc_safe.to(fx.Float32).ir_value())
-                            )
-                        ).to(fx.Int32)
-                        act1 = has & (my_rl < lvl)
-                        as1 = _wave_sum_i32(act1.select(my_rl, fx.Int32(0)), npes)
-                        an1 = _wave_sum_i32(act1.select(fx.Int32(1), fx.Int32(0)), npes)
-                        if an1 > fx.Int32(0):
-                            lvl = (
-                                (as1 + tot_w).to(fx.Float32)
-                                * fx.Float32(
-                                    rocdl.rcp(T.f32, an1.to(fx.Float32).ir_value())
-                                )
-                            ).to(fx.Int32)
-                        rcp_c = fx.Float32(
-                            rocdl.rcp(T.f32, chunk.to(fx.Float32).ir_value())
-                        )
-                        diff = has.select(lvl - my_rl, fx.Int32(0))
-                        my_k = has.select(
-                            (
-                                ((diff > fx.Int32(0)).select(diff, fx.Int32(0))).to(
-                                    fx.Float32
-                                )
-                                * rcp_c
-                            ).to(fx.Int32),
-                            fx.Int32(0),
-                        )
-                        my_k = (my_k > fx.Int32(RLUT_SLOTS)).select(
-                            fx.Int32(RLUT_SLOTS), my_k
-                        )
-                        my_rl = has.select(my_rl + my_k * chunk, my_rl)
-                        rem = fx.Int32(RLUT_SLOTS) - _wave_sum_i32(my_k, npes)
-                        if rem > fx.Int32(0):
-                            rk = _wave_rank_lt(
-                                has.select(my_rl, fx.Int32(0x7FFFFFFF)), tid, npes
-                            )
-                            add1 = has & (rk < rem)
-                            my_k = add1.select(my_k + fx.Int32(1), my_k)
-                            my_rl = add1.select(my_rl + chunk, my_rl)
-                            rem2 = fx.Int32(RLUT_SLOTS) - _wave_sum_i32(my_k, npes)
-                            if rem2 > fx.Int32(0):
-                                for _s in range(fx.Int32(0), rem2, fx.Int32(1)):
-                                    win_r = _wave_argmin_lane(
-                                        has.select(my_rl, fx.Int32(0x7FFFFFFF)), npes
-                                    )
-                                    hit = tid == win_r
-                                    my_k = hit.select(my_k + fx.Int32(1), my_k)
-                                    my_rl = hit.select(my_rl + chunk, my_rl)
-                        if rem < fx.Int32(0):
-                            exc = fx.Int32(0) - rem
-                            rk_hi = _wave_rank_lt(
-                                (my_k > fx.Int32(0)).select(
-                                    fx.Int32(0) - my_rl, fx.Int32(0x7FFFFFFF)
-                                ),
-                                tid,
-                                npes,
-                            )
-                            sub1 = (my_k > fx.Int32(0)) & (rk_hi < exc)
-                            my_k = sub1.select(my_k - fx.Int32(1), my_k)
-                            my_rl = sub1.select(my_rl - chunk, my_rl)
-                        if in_ep:
-                            comm_ops.store_i32_lds(
-                                lds_base + fx.Int64(base_mk + tid) * fx.Int64(4), my_k
-                            )
-                # CD Rounds 1..cd_rounds (always undo, ZERO rnd>0 branch inside m loop!)
+                    k_new, my_rl = _prefill_place_one(
+                        pack, chunk, my_rl, my_bit, tid, in_ep, lds_base, o_mk, m, npes
+                    )
+                    v_k0 = (tid == m).select(k_new, v_k0)
                 for _rnd in range(fx.Int32(0), cd_rounds, fx.Int32(1)):
                     for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
                         pack = fx.Int32(
@@ -1063,303 +1083,41 @@ def _emit_prefill_solve(
                                 T.i32, v_aux.ir_value(), fx.Int32(m).ir_value()
                             )
                         )
-                        if (pack >= fx.Int32(0)) & (pack < fx.Int32(0x40000000)):
-                            o0 = pack & fx.Int32(0xFFFF)
-                            o1 = pack >> fx.Int32(16)
-                            old_k0 = fx.Int32(
-                                rocdl.readlane(
-                                    T.i32, v_k0.ir_value(), fx.Int32(m).ir_value()
-                                )
+                        old_k = fx.Int32(
+                            rocdl.readlane(
+                                T.i32, v_k0.ir_value(), fx.Int32(m).ir_value()
                             )
-                            l0 = (
-                                fx.Int32(
-                                    rocdl.readlane(
-                                        T.i32, my_rl.ir_value(), o0.ir_value()
-                                    )
-                                )
-                                - old_k0 * chunk
-                            )
-                            l1 = (
-                                fx.Int32(
-                                    rocdl.readlane(
-                                        T.i32, my_rl.ir_value(), o1.ir_value()
-                                    )
-                                )
-                                - (fx.Int32(RLUT_SLOTS) - old_k0) * chunk
-                            )
-                            rhs = l1 - l0 + fx.Int32(RLUT_SLOTS + 1) * chunk
-                            rhs_pos = (rhs > fx.Int32(0)).select(rhs, fx.Int32(0))
-                            c2 = chunk << fx.Int32(1)
-                            rcp2 = fx.Float32(
-                                rocdl.rcp(T.f32, c2.to(fx.Float32).ir_value())
-                            )
-                            k0 = (rhs_pos.to(fx.Float32) * rcp2).to(fx.Int32)
-                            k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(
-                                fx.Int32(RLUT_SLOTS), k0
-                            )
-                            k0 = (
-                                (k0 < fx.Int32(RLUT_SLOTS))
-                                & (rhs_pos >= (k0 + fx.Int32(1)) * c2)
-                            ).select(k0 + fx.Int32(1), k0)
-                            k0 = ((k0 > fx.Int32(0)) & (rhs_pos < k0 * c2)).select(
-                                k0 - fx.Int32(1), k0
-                            )
-                            my_rl = (tid == o0).select(
-                                l0
-                                + (o0 == o1).select(
-                                    fx.Int32(RLUT_SLOTS) * chunk, k0 * chunk
-                                ),
-                                (tid == o1).select(
-                                    l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk, my_rl
-                                ),
-                            )
-                            v_k0 = (tid == m).select(k0, v_k0)
-                        elif pack >= fx.Int32(0x40000000):
-                            o0 = pack & fx.Int32(0x7F)
-                            o1 = (pack >> fx.Int32(7)) & fx.Int32(0x7F)
-                            o2 = (pack >> fx.Int32(14)) & fx.Int32(0x7F)
-                            is4 = (pack & fx.Int32(1 << 28)) != fx.Int32(0)
-                            o3 = (pack >> fx.Int32(21)) & fx.Int32(0x7F)
-                            pk = fx.Int32(
-                                rocdl.readlane(
-                                    T.i32, v_k0.ir_value(), fx.Int32(m).ir_value()
-                                )
-                            )
-                            l0 = (
-                                fx.Int32(
-                                    rocdl.readlane(
-                                        T.i32, my_rl.ir_value(), o0.ir_value()
-                                    )
-                                )
-                                - (pk & fx.Int32(0xFF)) * chunk
-                            )
-                            l1 = (
-                                fx.Int32(
-                                    rocdl.readlane(
-                                        T.i32, my_rl.ir_value(), o1.ir_value()
-                                    )
-                                )
-                                - ((pk >> fx.Int32(8)) & fx.Int32(0xFF)) * chunk
-                            )
-                            l2 = (
-                                fx.Int32(
-                                    rocdl.readlane(
-                                        T.i32, my_rl.ir_value(), o2.ir_value()
-                                    )
-                                )
-                                - ((pk >> fx.Int32(16)) & fx.Int32(0xFF)) * chunk
-                            )
-                            l3 = is4.select(
-                                fx.Int32(
-                                    rocdl.readlane(
-                                        T.i32, my_rl.ir_value(), o3.ir_value()
-                                    )
-                                )
-                                - ((pk >> fx.Int32(24)) & fx.Int32(0xFF)) * chunk,
-                                fx.Int32(0x7FFFFFFF),
-                            )
-                            tot_w = fx.Int32(RLUT_SLOTS) * chunk
-                            sum_ld = l0 + l1 + l2 + is4.select(l3, fx.Int32(0))
-                            rc_inv = is4.select(fx.Float32(0.25), fx.Float32(1.0 / 3.0))
-                            lvl = ((sum_ld + tot_w).to(fx.Float32) * rc_inv).to(
-                                fx.Int32
-                            )
-                            a0 = l0 < lvl
-                            a1 = l1 < lvl
-                            a2 = l2 < lvl
-                            a3 = is4 & (l3 < lvl)
-                            act_n = (
-                                a0.select(fx.Int32(1), fx.Int32(0))
-                                + a1.select(fx.Int32(1), fx.Int32(0))
-                                + a2.select(fx.Int32(1), fx.Int32(0))
-                                + a3.select(fx.Int32(1), fx.Int32(0))
-                            )
-                            if act_n > fx.Int32(0):
-                                act_s = (
-                                    a0.select(l0, fx.Int32(0))
-                                    + a1.select(l1, fx.Int32(0))
-                                    + a2.select(l2, fx.Int32(0))
-                                    + a3.select(l3, fx.Int32(0))
-                                )
-                                lvl = (
-                                    (act_s + tot_w).to(fx.Float32)
-                                    * fx.Float32(
-                                        rocdl.rcp(
-                                            T.f32, act_n.to(fx.Float32).ir_value()
-                                        )
-                                    )
-                                ).to(fx.Int32)
-                            rcp_c = fx.Float32(
-                                rocdl.rcp(T.f32, chunk.to(fx.Float32).ir_value())
-                            )
-                            k0 = (
-                                ((lvl - l0) > fx.Int32(0))
-                                .select(lvl - l0, fx.Int32(0))
-                                .to(fx.Float32)
-                                * rcp_c
-                            ).to(fx.Int32)
-                            k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(
-                                fx.Int32(RLUT_SLOTS), k0
-                            )
-                            c1 = fx.Int32(RLUT_SLOTS) - k0
-                            k1 = (
-                                ((lvl - l1) > fx.Int32(0))
-                                .select(lvl - l1, fx.Int32(0))
-                                .to(fx.Float32)
-                                * rcp_c
-                            ).to(fx.Int32)
-                            k1 = (k1 > c1).select(c1, k1)
-                            c2 = c1 - k1
-                            k2 = (
-                                ((lvl - l2) > fx.Int32(0))
-                                .select(lvl - l2, fx.Int32(0))
-                                .to(fx.Float32)
-                                * rcp_c
-                            ).to(fx.Int32)
-                            k2 = (k2 > c2).select(c2, k2)
-                            k3 = fx.Int32(0)
-                            if is4:
-                                c3 = c2 - k2
-                                k3 = (
-                                    ((lvl - l3) > fx.Int32(0))
-                                    .select(lvl - l3, fx.Int32(0))
-                                    .to(fx.Float32)
-                                    * rcp_c
-                                ).to(fx.Int32)
-                                k3 = (k3 > c3).select(c3, k3)
-                            l0 = l0 + k0 * chunk
-                            l1 = l1 + k1 * chunk
-                            l2 = l2 + k2 * chunk
-                            l3 = is4.select(l3 + k3 * chunk, l3)
-                            rem = fx.Int32(RLUT_SLOTS) - (k0 + k1 + k2 + k3)
-                            for _s in range(fx.Int32(0), rem, fx.Int32(1)):
-                                b_id = fx.Int32(0)
-                                b_ld = l0
-                                w1 = l1 < b_ld
-                                b_id = w1.select(fx.Int32(1), b_id)
-                                b_ld = w1.select(l1, b_ld)
-                                w2 = l2 < b_ld
-                                b_id = w2.select(fx.Int32(2), b_id)
-                                b_ld = w2.select(l2, b_ld)
-                                w3 = is4 & (l3 < b_ld)
-                                b_id = w3.select(fx.Int32(3), b_id)
-                                k0 = (b_id == fx.Int32(0)).select(k0 + fx.Int32(1), k0)
-                                l0 = (b_id == fx.Int32(0)).select(l0 + chunk, l0)
-                                k1 = (b_id == fx.Int32(1)).select(k1 + fx.Int32(1), k1)
-                                l1 = (b_id == fx.Int32(1)).select(l1 + chunk, l1)
-                                k2 = (b_id == fx.Int32(2)).select(k2 + fx.Int32(1), k2)
-                                l2 = (b_id == fx.Int32(2)).select(l2 + chunk, l2)
-                                k3 = (b_id == fx.Int32(3)).select(k3 + fx.Int32(1), k3)
-                                l3 = (b_id == fx.Int32(3)).select(l3 + chunk, l3)
-                            my_rl = (tid == o0).select(
-                                l0,
-                                (tid == o1).select(
-                                    l1,
-                                    (tid == o2).select(
-                                        l2, (is4 & (tid == o3)).select(l3, my_rl)
-                                    ),
-                                ),
-                            )
-                            v_k0 = (tid == m).select(
-                                k0
-                                | (k1 << fx.Int32(8))
-                                | (k2 << fx.Int32(16))
-                                | (k3 << fx.Int32(24)),
-                                v_k0,
-                            )
-                        else:
-                            mask = fx.Int32(0) - pack
-                            has = (mask & my_bit) != fx.Int32(0)
-                            base_mk = o_mk + m * fx.Int32(npes)
-                            if in_ep:
-                                old_k = fx.Int32(
-                                    comm_ops.load_i32_lds(
-                                        lds_base + fx.Int64(base_mk + tid) * fx.Int64(4)
-                                    )
-                                )
-                                my_rl = has.select(my_rl - old_k * chunk, my_rl)
-                            tot_w = fx.Int32(RLUT_SLOTS) * chunk
-                            s_ld = _wave_sum_i32(has.select(my_rl, fx.Int32(0)), npes)
-                            rc_n = _wave_sum_i32(
-                                has.select(fx.Int32(1), fx.Int32(0)), npes
-                            )
-                            rc_safe = (rc_n > fx.Int32(0)).select(rc_n, fx.Int32(1))
-                            lvl = (
-                                (s_ld + tot_w).to(fx.Float32)
-                                * fx.Float32(
-                                    rocdl.rcp(T.f32, rc_safe.to(fx.Float32).ir_value())
-                                )
-                            ).to(fx.Int32)
-                            act1 = has & (my_rl < lvl)
-                            as1 = _wave_sum_i32(act1.select(my_rl, fx.Int32(0)), npes)
-                            an1 = _wave_sum_i32(
-                                act1.select(fx.Int32(1), fx.Int32(0)), npes
-                            )
-                            if an1 > fx.Int32(0):
-                                lvl = (
-                                    (as1 + tot_w).to(fx.Float32)
-                                    * fx.Float32(
-                                        rocdl.rcp(T.f32, an1.to(fx.Float32).ir_value())
-                                    )
-                                ).to(fx.Int32)
-                            rcp_c = fx.Float32(
-                                rocdl.rcp(T.f32, chunk.to(fx.Float32).ir_value())
-                            )
-                            diff = has.select(lvl - my_rl, fx.Int32(0))
-                            my_k = has.select(
-                                (
-                                    ((diff > fx.Int32(0)).select(diff, fx.Int32(0))).to(
-                                        fx.Float32
-                                    )
-                                    * rcp_c
-                                ).to(fx.Int32),
-                                fx.Int32(0),
-                            )
-                            my_k = (my_k > fx.Int32(RLUT_SLOTS)).select(
-                                fx.Int32(RLUT_SLOTS), my_k
-                            )
-                            my_rl = has.select(my_rl + my_k * chunk, my_rl)
-                            rem = fx.Int32(RLUT_SLOTS) - _wave_sum_i32(my_k, npes)
-                            if rem > fx.Int32(0):
-                                rk = _wave_rank_lt(
-                                    has.select(my_rl, fx.Int32(0x7FFFFFFF)), tid, npes
-                                )
-                                add1 = has & (rk < rem)
-                                my_k = add1.select(my_k + fx.Int32(1), my_k)
-                                my_rl = add1.select(my_rl + chunk, my_rl)
-                                rem2 = fx.Int32(RLUT_SLOTS) - _wave_sum_i32(my_k, npes)
-                                if rem2 > fx.Int32(0):
-                                    for _s in range(fx.Int32(0), rem2, fx.Int32(1)):
-                                        win_r = _wave_argmin_lane(
-                                            has.select(my_rl, fx.Int32(0x7FFFFFFF)),
-                                            npes,
-                                        )
-                                        hit = tid == win_r
-                                        my_k = hit.select(my_k + fx.Int32(1), my_k)
-                                        my_rl = hit.select(my_rl + chunk, my_rl)
-                            if rem < fx.Int32(0):
-                                exc = fx.Int32(0) - rem
-                                rk_hi = _wave_rank_lt(
-                                    (my_k > fx.Int32(0)).select(
-                                        fx.Int32(0) - my_rl, fx.Int32(0x7FFFFFFF)
-                                    ),
-                                    tid,
-                                    npes,
-                                )
-                                sub1 = (my_k > fx.Int32(0)) & (rk_hi < exc)
-                                my_k = sub1.select(my_k - fx.Int32(1), my_k)
-                                my_rl = sub1.select(my_rl - chunk, my_rl)
-                            if in_ep:
-                                comm_ops.store_i32_lds(
-                                    lds_base + fx.Int64(base_mk + tid) * fx.Int64(4),
-                                    my_k,
-                                )
+                        )
+                        my_rl = _prefill_undo_one(
+                            pack,
+                            old_k,
+                            chunk,
+                            my_rl,
+                            tid,
+                            in_ep,
+                            lds_base,
+                            o_mk,
+                            m,
+                            npes,
+                        )
+                        k_new, my_rl = _prefill_place_one(
+                            pack,
+                            chunk,
+                            my_rl,
+                            my_bit,
+                            tid,
+                            in_ep,
+                            lds_base,
+                            o_mk,
+                            m,
+                            npes,
+                        )
+                        v_k0 = (tid == m).select(k_new, v_k0)
                 if tid < n_multi:
                     comm_ops.store_i32_lds(
                         lds_base + fx.Int64(o_k0 + tid) * fx.Int64(4), v_k0
                     )
             else:
-                # Fallback for n_multi > 64 (LDS-backed o_pack/o_aux/o_k0)
                 total_rounds = fx.Int32(1) + cd_rounds
                 for rnd in range(fx.Int32(0), total_rounds, fx.Int32(1)):
                     for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
@@ -1373,145 +1131,52 @@ def _emit_prefill_solve(
                                 lds_base + fx.Int64(o_aux + m) * fx.Int64(4)
                             )
                         )
-                        if (pack >= fx.Int32(0)) & (pack < fx.Int32(0x40000000)):
-                            o0 = pack & fx.Int32(0xFFFF)
-                            o1 = pack >> fx.Int32(16)
-                            l0 = fx.Int32(
-                                rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value())
-                            )
-                            l1 = fx.Int32(
-                                rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value())
-                            )
-                            if rnd > fx.Int32(0):
-                                old_k0 = fx.Int32(
-                                    comm_ops.load_i32_lds(
-                                        lds_base + fx.Int64(o_k0 + m) * fx.Int64(4)
-                                    )
+                        if rnd > fx.Int32(0):
+                            old_k = fx.Int32(
+                                comm_ops.load_i32_lds(
+                                    lds_base + fx.Int64(o_k0 + m) * fx.Int64(4)
                                 )
-                                l0 = l0 - old_k0 * chunk
-                                l1 = l1 - (fx.Int32(RLUT_SLOTS) - old_k0) * chunk
-                            rhs = l1 - l0 + fx.Int32(RLUT_SLOTS + 1) * chunk
-                            rhs_pos = (rhs > fx.Int32(0)).select(rhs, fx.Int32(0))
-                            c2 = chunk << fx.Int32(1)
-                            k0 = (
-                                rhs_pos.to(fx.Float32)
-                                * fx.Float32(
-                                    rocdl.rcp(T.f32, c2.to(fx.Float32).ir_value())
-                                )
-                            ).to(fx.Int32)
-                            k0 = (k0 > fx.Int32(RLUT_SLOTS)).select(
-                                fx.Int32(RLUT_SLOTS), k0
                             )
-                            k0 = (
-                                (k0 < fx.Int32(RLUT_SLOTS))
-                                & (rhs_pos >= (k0 + fx.Int32(1)) * c2)
-                            ).select(k0 + fx.Int32(1), k0)
-                            k0 = ((k0 > fx.Int32(0)) & (rhs_pos < k0 * c2)).select(
-                                k0 - fx.Int32(1), k0
+                            my_rl = _prefill_undo_one(
+                                pack,
+                                old_k,
+                                chunk,
+                                my_rl,
+                                tid,
+                                in_ep,
+                                lds_base,
+                                o_mk,
+                                m,
+                                npes,
                             )
-                            my_rl = (tid == o0).select(
-                                l0
-                                + (o0 == o1).select(
-                                    fx.Int32(RLUT_SLOTS) * chunk, k0 * chunk
-                                ),
-                                (tid == o1).select(
-                                    l1 + (fx.Int32(RLUT_SLOTS) - k0) * chunk, my_rl
-                                ),
+                        k_new, my_rl = _prefill_place_one(
+                            pack,
+                            chunk,
+                            my_rl,
+                            my_bit,
+                            tid,
+                            in_ep,
+                            lds_base,
+                            o_mk,
+                            m,
+                            npes,
+                        )
+                        if tid == fx.Int32(0):
+                            comm_ops.store_i32_lds(
+                                lds_base + fx.Int64(o_k0 + m) * fx.Int64(4), k_new
                             )
-                            if tid == fx.Int32(0):
-                                comm_ops.store_i32_lds(
-                                    lds_base + fx.Int64(o_k0 + m) * fx.Int64(4), k0
-                                )
-                        else:
-                            # General wave-parallel fallback for rc >= 3 when n_multi > 64
-                            is34 = pack >= fx.Int32(0x40000000)
-                            mask = is34.select(
-                                (fx.Int32(1) << (pack & fx.Int32(0x7F)))
-                                | (
-                                    fx.Int32(1)
-                                    << ((pack >> fx.Int32(7)) & fx.Int32(0x7F))
-                                )
-                                | (
-                                    fx.Int32(1)
-                                    << ((pack >> fx.Int32(14)) & fx.Int32(0x7F))
-                                )
-                                | (
-                                    ((pack & fx.Int32(1 << 28)) != fx.Int32(0)).select(
-                                        fx.Int32(1)
-                                        << ((pack >> fx.Int32(21)) & fx.Int32(0x7F)),
-                                        fx.Int32(0),
-                                    )
-                                ),
-                                fx.Int32(0) - pack,
-                            )
-                            has = (mask & my_bit) != fx.Int32(0)
-                            base_mk = o_mk + m * fx.Int32(npes)
-                            if (rnd > fx.Int32(0)) & in_ep:
-                                old_k = fx.Int32(
-                                    comm_ops.load_i32_lds(
-                                        lds_base + fx.Int64(base_mk + tid) * fx.Int64(4)
-                                    )
-                                )
-                                my_rl = has.select(my_rl - old_k * chunk, my_rl)
-                            tot_w = fx.Int32(RLUT_SLOTS) * chunk
-                            s_ld = _wave_sum_i32(has.select(my_rl, fx.Int32(0)), npes)
-                            rc_n = _wave_sum_i32(
-                                has.select(fx.Int32(1), fx.Int32(0)), npes
-                            )
-                            rc_safe = (rc_n > fx.Int32(0)).select(rc_n, fx.Int32(1))
-                            lvl = (
-                                (s_ld + tot_w).to(fx.Float32)
-                                * fx.Float32(
-                                    rocdl.rcp(T.f32, rc_safe.to(fx.Float32).ir_value())
-                                )
-                            ).to(fx.Int32)
-                            rcp_c = fx.Float32(
-                                rocdl.rcp(T.f32, chunk.to(fx.Float32).ir_value())
-                            )
-                            diff = has.select(lvl - my_rl, fx.Int32(0))
-                            my_k = has.select(
-                                (
-                                    ((diff > fx.Int32(0)).select(diff, fx.Int32(0))).to(
-                                        fx.Float32
-                                    )
-                                    * rcp_c
-                                ).to(fx.Int32),
-                                fx.Int32(0),
-                            )
-                            my_k = (my_k > fx.Int32(RLUT_SLOTS)).select(
-                                fx.Int32(RLUT_SLOTS), my_k
-                            )
-                            my_rl = has.select(my_rl + my_k * chunk, my_rl)
-                            rem = fx.Int32(RLUT_SLOTS) - _wave_sum_i32(my_k, npes)
-                            if rem > fx.Int32(0):
-                                rk = _wave_rank_lt(
-                                    has.select(my_rl, fx.Int32(0x7FFFFFFF)), tid, npes
-                                )
-                                add1 = has & (rk < rem)
-                                my_k = add1.select(my_k + fx.Int32(1), my_k)
-                                my_rl = add1.select(my_rl + chunk, my_rl)
-                            if in_ep:
-                                comm_ops.store_i32_lds(
-                                    lds_base + fx.Int64(base_mk + tid) * fx.Int64(4),
-                                    my_k,
-                                )
-                            if is34 & (tid == fx.Int32(0)):
-                                comm_ops.store_i32_lds(
-                                    lds_base + fx.Int64(o_pack + m) * fx.Int64(4),
-                                    fx.Int32(0) - mask,
-                                )
         fx.barrier()
 
-        # 3. Coalesced 256-thread parallel flush: updated EMA + ALL M*16 LUT entries!
+        # 3. Parallel flush of EMA and M * 16 LUT entries.
         for e in range(tid, rs_e_log, fx.Int32(pb)):
             e = fx.Int32(e)
             buf[rs_ema_off + e] = fx.Int32(
                 comm_ops.load_i32_lds(lds_base + fx.Int64(o_ema + e) * fx.Int64(4))
             )
-        total_mlut = n_multi * fx.Int32(RLUT_SLOTS)
+        total_mlut = n_multi * fx.Int32(ROUTE_LUT_SLOTS)
         for idx in range(tid, total_mlut, fx.Int32(pb)):
             m = idx >> fx.Int32(4)
-            s = idx & fx.Int32(RLUT_SLOTS - 1)
+            s = idx & fx.Int32(ROUTE_LUT_SLOTS - 1)
             e = fx.Int32(
                 comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4))
             )
@@ -1519,6 +1184,7 @@ def _emit_prefill_solve(
                 comm_ops.load_i32_lds(lds_base + fx.Int64(o_pack + m) * fx.Int64(4))
             )
             base_rpid = o_rep_pid + m * fx.Int32(npes)
+            own = fx.Int32(0)
             if (pack >= fx.Int32(0)) & (pack < fx.Int32(0x40000000)):
                 k0 = fx.Int32(
                     comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4))
@@ -1526,12 +1192,6 @@ def _emit_prefill_solve(
                 o0 = pack & fx.Int32(0xFFFF)
                 o1 = pack >> fx.Int32(16)
                 own = (s < k0).select(o0, o1)
-                pid = fx.Int32(
-                    comm_ops.load_i32_lds(
-                        lds_base + fx.Int64(base_rpid + own) * fx.Int64(4)
-                    )
-                )
-                buf[rs_lut_off + e * fx.Int32(RLUT_SLOTS) + s] = pid
             elif pack >= fx.Int32(0x40000000):
                 pk = fx.Int32(
                     comm_ops.load_i32_lds(lds_base + fx.Int64(o_k0 + m) * fx.Int64(4))
@@ -1546,16 +1206,10 @@ def _emit_prefill_solve(
                 own = (s < k0).select(
                     o0, (s < k01).select(o1, (s < k012).select(o2, o3))
                 )
-                pid = fx.Int32(
-                    comm_ops.load_i32_lds(
-                        lds_base + fx.Int64(base_rpid + own) * fx.Int64(4)
-                    )
-                )
-                buf[rs_lut_off + e * fx.Int32(RLUT_SLOTS) + s] = pid
             else:
                 base_mk = o_mk + m * fx.Int32(npes)
                 acc = fx.Int32(0)
-                picked_r = fx.Int32(0)
+                own = fx.Int32(0)
                 found = fx.Int32(0)
                 for r in range(0, npes):
                     kr = fx.Int32(
@@ -1565,108 +1219,86 @@ def _emit_prefill_solve(
                     )
                     acc = acc + kr
                     hit = (found == fx.Int32(0)) & (s < acc)
-                    picked_r = hit.select(fx.Int32(r), picked_r)
+                    own = hit.select(fx.Int32(r), own)
                     found = hit.select(fx.Int32(1), found)
-                pid = fx.Int32(
-                    comm_ops.load_i32_lds(
-                        lds_base + fx.Int64(base_rpid + picked_r) * fx.Int64(4)
-                    )
+            pid = fx.Int32(
+                comm_ops.load_i32_lds(
+                    lds_base + fx.Int64(base_rpid + own) * fx.Int64(4)
                 )
-                buf[rs_lut_off + e * fx.Int32(RLUT_SLOTS) + s] = pid
+            )
+            buf[rs_lut_off + e * fx.Int32(ROUTE_LUT_SLOTS) + s] = pid
 
     return step_sum
 
 
-# --- Decode solver (v21: Smooth Poisson HBM + Wave0 LPT + Adaptive 2-Way Mega-Hot Split) ---
+# --- Decode solver helpers -------------------------------------------------
 
 
-def _decode_cost_q4(em, sbm_q4):
-    """Smooth Poisson HBM activation + compute cost in Q4 units (em=16 => 1.0 tok/step).
-
-    hbm_q4(em) = (sbm_q4 * em) // (em + 12)   for em > 0, else 0
-    cost(em)   = hbm_q4(em) + em
-
-    Approximates exact Poisson P(active) = 1 - exp(-em/16) within ~2% around 1 tok/step,
-    eliminates the discontinuous em=1 flat-floor cliff that diluted low-batch Decode skew,
-    and uses 64-bit intermediate multiplication so large em never overflows int32.
-    """
-    pos = em > fx.Int32(0)
-    em_safe = pos.select(em, fx.Int32(0))
-    hbm = fx.Int32(
-        (fx.Int64(sbm_q4) * fx.Int64(em_safe)) // fx.Int64(em_safe + fx.Int32(12))
-    )
-    return pos.select(hbm + em_safe, fx.Int32(0))
-
-
+@comm_ops.traced
 def _decode_place_one(pack, cost1, em, my_rl, my_bit, tid, sbm_q4, npes: int):
-    """Branchless placement of one multi-replica Decode expert on its best 1 rank
-    (HBM-bound) or 2 ranks (compute-bound mega-hot: em >= 3 * sbm_q4 when 2-way split
-    strictly beats 1-replica).
+    """Place one multi-replica decode expert on its best 1 rank (HBM-bound) or 2 ranks
+    (when ``em >= 2 * sbm_q4`` and a 2-way split strictly reduces makespan).
 
-    Returns ``(dec, new_my_rl)`` where:
-    - ``dec >= 0``: single-primary rank ``win_r`` (all 16 LUT slots -> ``win_r``).
-    - ``dec < 0``: 2-way split encoded as ``-1 - (r0 | (r1 << 6) | (k0 << 12))``, where
-      slots ``0..k0-1`` route to ``r0`` and slots ``k0..15`` route to ``r1``.
+    ``pack``, ``em``, and ``sbm_q4`` are wave-uniform, so the ``rc == 2`` fast path
+    and the 2-way split evaluation branch uniformly without wasting instructions on
+    HBM-bound experts.
     """
-    is_pair = pack >= fx.Int32(0)
-    # Fast rc<=2 path (safe lane indices in 0..npes-1)
-    o0_raw = pack & fx.Int32(0xFFFF)
-    o1_raw = pack >> fx.Int32(16)
-    o0 = is_pair.select(o0_raw, fx.Int32(0))
-    o1 = is_pair.select(o1_raw, fx.Int32(0))
-    la = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value()))
-    lb = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value()))
-    a_le = la <= lb
-    pr0 = a_le.select(o0, o1)
-    pr1 = a_le.select(o1, o0)
-    pl0 = a_le.select(la, lb)
-    pl1 = a_le.select(lb, la)
-    p_two = o0 != o1
+    r0 = fx.Int32(0)
+    r1 = fx.Int32(0)
+    l0 = fx.Int32(0)
+    l1 = fx.Int32(0)
+    has_two = fx.Int32(0) == fx.Int32(1)
+    if pack >= fx.Int32(0):
+        o0 = pack & fx.Int32(0xFFFF)
+        o1 = pack >> fx.Int32(16)
+        la = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o0.ir_value()))
+        lb = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), o1.ir_value()))
+        a_le = la <= lb
+        r0 = a_le.select(o0, o1)
+        r1 = a_le.select(o1, o0)
+        l0 = a_le.select(la, lb)
+        l1 = a_le.select(lb, la)
+        has_two = o0 != o1
+    else:
+        mask = fx.Int32(0) - pack
+        has = (mask & my_bit) != fx.Int32(0)
+        r0 = _wave_argmin_lane(has.select(my_rl, fx.Int32(0x7FFFFFFF)), npes)
+        l0 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), r0.ir_value()))
+        has2 = has & (tid != r0)
+        r1 = _wave_argmin_lane(has2.select(my_rl, fx.Int32(0x7FFFFFFF)), npes)
+        l1 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), r1.ir_value()))
+        has_two = (l1 < fx.Int32(0x7FFFFFFF)) & (r1 != r0)
 
-    # General rc>=3 mask path
-    mask = is_pair.select(fx.Int32(1), fx.Int32(0) - pack)
-    has = (mask & my_bit) != fx.Int32(0)
-    mr0 = _wave_argmin_lane(has.select(my_rl, fx.Int32(0x7FFFFFFF)), npes)
-    ml0 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), mr0.ir_value()))
-    has2 = has & (tid != mr0)
-    mr1 = _wave_argmin_lane(has2.select(my_rl, fx.Int32(0x7FFFFFFF)), npes)
-    ml1 = fx.Int32(rocdl.readlane(T.i32, my_rl.ir_value(), mr1.ir_value()))
-    m_two = (ml1 < fx.Int32(0x7FFFFFFF)) & (mr1 != mr0)
-
-    r0 = is_pair.select(pr0, mr0)
-    r1 = is_pair.select(pr1, mr1)
-    l0 = is_pair.select(pl0, ml0)
-    l1 = is_pair.select(pl1, ml1)
-    has_two = is_pair.select(p_two, m_two)
-
-    # Adaptive 2-way split candidate (purely branchless)
-    mk1 = l0 + cost1
-    chunk = em >> fx.Int32(4)
-    chunk_safe = (chunk > fx.Int32(0)).select(chunk, fx.Int32(1))
-    rhs = l1 - l0 + fx.Int32(17) * chunk_safe
-    rhs_pos = (rhs > fx.Int32(0)).select(rhs, fx.Int32(0))
-    c2 = chunk_safe << fx.Int32(1)
-    k0 = rhs_pos // c2
-    k0 = (k0 < fx.Int32(1)).select(fx.Int32(1), k0)
-    k0 = (k0 > fx.Int32(15)).select(fx.Int32(15), k0)
-    em0 = fx.Int32((fx.Int64(em) * fx.Int64(k0)) >> fx.Int64(4))
-    em1 = em - em0
-    c0 = _decode_cost_q4(em0, sbm_q4)
-    c1 = _decode_cost_q4(em1, sbm_q4)
-    t0 = l0 + c0
-    t1 = l1 + c1
-    mk2 = (t0 >= t1).select(t0, t1)
-    do_split = (
-        (sbm_q4 > fx.Int32(0)) & (em >= (sbm_q4 << fx.Int32(1))) & has_two & (mk2 < mk1)
-    )
-    enc = (
-        (r0 & fx.Int32(0x3F))
-        | ((r1 & fx.Int32(0x3F)) << fx.Int32(6))
-        | ((k0 & fx.Int32(0xF)) << fx.Int32(12))
-    )
-    dec = do_split.select(fx.Int32(-1) - enc, r0)
-    add0 = do_split.select(c0, cost1)
-    add1 = do_split.select(c1, fx.Int32(0))
+    dec = r0
+    add0 = cost1
+    add1 = fx.Int32(0)
+    if (sbm_q4 > fx.Int32(0)) & (em >= (sbm_q4 << fx.Int32(1))) & has_two:
+        mk1 = l0 + cost1
+        chunk = em >> fx.Int32(4)
+        chunk_safe = (chunk > fx.Int32(0)).select(chunk, fx.Int32(1))
+        rhs = l1 - l0 + fx.Int32(17) * chunk_safe
+        rhs_pos = (rhs > fx.Int32(0)).select(rhs, fx.Int32(0))
+        c2 = chunk_safe << fx.Int32(1)
+        rcp2 = fx.Float32(rocdl.rcp(T.f32, c2.to(fx.Float32).ir_value()))
+        k0 = (rhs_pos.to(fx.Float32) * rcp2).to(fx.Int32)
+        k0 = (k0 < fx.Int32(1)).select(fx.Int32(1), k0)
+        k0 = (k0 > fx.Int32(15)).select(fx.Int32(15), k0)
+        em0 = fx.Int32((fx.Int64(em) * fx.Int64(k0)) >> fx.Int64(4))
+        em1 = em - em0
+        c0 = decode_cost_q4(em0, sbm_q4)
+        c1 = decode_cost_q4(em1, sbm_q4)
+        t0 = l0 + c0
+        t1 = l1 + c1
+        mk2 = (t0 >= t1).select(t0, t1)
+        if mk2 < mk1:
+            enc = (
+                (r0 & fx.Int32(0x3F))
+                | ((r1 & fx.Int32(0x3F)) << fx.Int32(6))
+                | ((k0 & fx.Int32(0xF)) << fx.Int32(12))
+            )
+            dec = fx.Int32(-1) - enc
+            add0 = c0
+            add1 = c1
 
     new_rl = (tid == r0).select(
         my_rl + add0,
@@ -1675,23 +1307,26 @@ def _decode_place_one(pack, cost1, em, my_rl, my_bit, tid, sbm_q4, npes: int):
     return dec, new_rl
 
 
+@comm_ops.traced
 def _decode_undo_one(old_dec, cost1, em, my_rl, tid, sbm_q4):
-    """Branchless reverse of ``_decode_place_one`` during coordinate descent."""
-    is_single = old_dec >= fx.Int32(0)
-    enc = is_single.select(fx.Int32(0), fx.Int32(-1) - old_dec)
-    r0 = enc & fx.Int32(0x3F)
-    r1 = (enc >> fx.Int32(6)) & fx.Int32(0x3F)
-    k0 = (enc >> fx.Int32(12)) & fx.Int32(0xF)
-    em0 = fx.Int32((fx.Int64(em) * fx.Int64(k0)) >> fx.Int64(4))
-    em1 = em - em0
-    c0 = _decode_cost_q4(em0, sbm_q4)
-    c1 = _decode_cost_q4(em1, sbm_q4)
-    rl_single = (tid == old_dec).select(my_rl - cost1, my_rl)
-    rl_split = (tid == r0).select(
-        my_rl - c0,
-        (tid == r1).select(my_rl - c1, my_rl),
-    )
-    return is_single.select(rl_single, rl_split)
+    """Reverse ``_decode_place_one`` during coordinate descent."""
+    res = my_rl
+    if old_dec >= fx.Int32(0):
+        res = (tid == old_dec).select(my_rl - cost1, my_rl)
+    else:
+        enc = fx.Int32(-1) - old_dec
+        r0 = enc & fx.Int32(0x3F)
+        r1 = (enc >> fx.Int32(6)) & fx.Int32(0x3F)
+        k0 = (enc >> fx.Int32(12)) & fx.Int32(0xF)
+        em0 = fx.Int32((fx.Int64(em) * fx.Int64(k0)) >> fx.Int64(4))
+        em1 = em - em0
+        c0 = decode_cost_q4(em0, sbm_q4)
+        c1 = decode_cost_q4(em1, sbm_q4)
+        res = (tid == r0).select(
+            my_rl - c0,
+            (tid == r1).select(my_rl - c1, my_rl),
+        )
+    return res
 
 
 def _emit_decode_solve(
@@ -1722,19 +1357,10 @@ def _emit_decode_solve(
     o_mk,
     npes: int,
     epr: int,
-    num_slots: int,
     pb: int,
 ):
-    """Decode hardware-roofline LPLB solver (v21):
-    - Smooth Poisson HBM weight-load probability ``sbm_q4 * em / (em + 12) + em``
-      eliminates the discontinuous em=1 flat floor.
-    - Wave 0 exact descending LPT ordering (``n_multi <= 64``) + coupled CD.
-    - Strict single-primary for HBM-bound experts (``em < 2 * sbm_q4``); adaptive
-      2-way split for compute-bound mega-hot experts (``em >= 2 * sbm_q4``) when
-      splitting strictly reduces makespan.
-    - Coalesced 256-thread O(1) LUT flush."""
+    """Decode LPLB solver: smooth Poisson HBM cost, LPT ordering, and adaptive 2-way split."""
     TOTAL_PHY = int(npes * epr)
-    RLUT_SLOTS = int(num_slots)
     ema_w = (fx.Int32(1) << ema_shift) - fx.Int32(1)
     safe_sh = (ema_shift > fx.Int32(0)).select(ema_shift - fx.Int32(1), fx.Int32(0))
     ema_half = (ema_shift > fx.Int32(0)).select(fx.Int32(1) << safe_sh, fx.Int32(0))
@@ -1815,8 +1441,7 @@ def _emit_decode_solve(
             mask = fx.Int32(0)
             for r in range(fx.Int32(0), rc, fx.Int32(1)):
                 pid = buf[b_l2p + r]
-                valid = (pid >= fx.Int32(0)) & (pid < fx.Int32(TOTAL_PHY))
-                if valid:
+                if (pid >= fx.Int32(0)) & (pid < fx.Int32(TOTAL_PHY)):
                     cnt_e = cnt_e + fx.Int32(
                         comm_ops.load_i32_lds(
                             lds_base + fx.Int64(o_phys + pid) * fx.Int64(4)
@@ -1856,7 +1481,7 @@ def _emit_decode_solve(
             )
         )
 
-        # 2a. Single-replica EMA + smooth Poisson weight-load baseline.
+        # 2a. Single-replica EMA + baseline rank cost.
         for e in range(tid, rs_e_log, fx.Int32(pb)):
             e = fx.Int32(e)
             own = fx.Int32(
@@ -1871,17 +1496,16 @@ def _emit_decode_solve(
                 )
                 cur_s = acc_e * fx.Int32(16)
                 new_ema = regime_shift.select(
-                    cur_s,
-                    (old_ema * ema_w + cur_s + ema_half) >> ema_shift,
+                    cur_s, (old_ema * ema_w + cur_s + ema_half) >> ema_shift
                 )
                 buf[rs_ema_off + e] = new_ema
                 if (new_ema > fx.Int32(0)) & (own >= fx.Int32(0)):
-                    c_single = _decode_cost_q4(new_ema, sbm_q4)
                     comm_ops.atomic_add_lds(
-                        lds_base + fx.Int64(own) * fx.Int64(4), c_single
+                        lds_base + fx.Int64(own) * fx.Int64(4),
+                        decode_cost_q4(new_ema, sbm_q4),
                     )
 
-        # 2b. Multi-replica EMA + smooth Poisson cost1 (and store raw em in o_mk[0..n_multi)).
+        # 2b. Multi-replica EMA + cost1.
         for m in range(tid, n_multi, fx.Int32(pb)):
             m = fx.Int32(m)
             e = fx.Int32(
@@ -1895,18 +1519,17 @@ def _emit_decode_solve(
             )
             cur_s = acc_e * fx.Int32(16)
             new_ema = regime_shift.select(
-                cur_s,
-                (old_ema * ema_w + cur_s + ema_half) >> ema_shift,
+                cur_s, (old_ema * ema_w + cur_s + ema_half) >> ema_shift
             )
             buf[rs_ema_off + e] = new_ema
             cost1 = (new_ema > fx.Int32(0)).select(
-                _decode_cost_q4(new_ema, sbm_q4), fx.Int32(1)
+                decode_cost_q4(new_ema, sbm_q4), fx.Int32(1)
             )
             comm_ops.store_i32_lds(lds_base + fx.Int64(o_aux + m) * fx.Int64(4), cost1)
             comm_ops.store_i32_lds(lds_base + fx.Int64(o_mk + m) * fx.Int64(4), new_ema)
         fx.barrier()
 
-        # 3. Wave 0 100%-VGPR-resident LPT + Adaptive 2-Way Split Decode solver (v21):
+        # 3. Wave 0 LPT + coordinate-descent solver.
         if tid < fx.Int32(64):
             in_ep = tid < fx.Int32(npes)
             my_rl = fx.Int32(0x7FFFFFFF)
@@ -1937,7 +1560,7 @@ def _emit_decode_solve(
                             lds_base + fx.Int64(o_mk + tid) * fx.Int64(4)
                         )
                     )
-                # Wave0 descending LPT permutation (exact Graham 4/3 bound on Round 0).
+                # Descending LPT order for Round 0.
                 if n_multi > fx.Int32(1):
                     r_desc = fx.Int32(0)
                     for j in range(fx.Int32(0), n_multi, fx.Int32(1)):
@@ -1982,7 +1605,6 @@ def _emit_decode_solve(
                                 lds_base + fx.Int64(o_k0 + tid) * fx.Int64(4)
                             )
                         )
-                # Round 0 (LPT order, no undo!)
                 for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
                     pack = fx.Int32(
                         rocdl.readlane(T.i32, v_pack.ir_value(), fx.Int32(m).ir_value())
@@ -1997,7 +1619,6 @@ def _emit_decode_solve(
                         pack, cost1, em_m, my_rl, my_bit, tid, sbm_q4, npes
                     )
                     v_win = (tid == m).select(dec, v_win)
-                # CD Rounds 1..cd_rounds (always undo!)
                 for _rnd in range(fx.Int32(0), cd_rounds, fx.Int32(1)):
                     for m in range(fx.Int32(0), n_multi, fx.Int32(1)):
                         pack = fx.Int32(
@@ -2068,11 +1689,11 @@ def _emit_decode_solve(
                             )
         fx.barrier()
 
-        # 4. Coalesced 256-thread O(1) parallel flush of ALL M*16 LUT entries!
-        total_mlut = n_multi * fx.Int32(RLUT_SLOTS)
+        # 4. Parallel flush of M * 16 LUT entries.
+        total_mlut = n_multi * fx.Int32(ROUTE_LUT_SLOTS)
         for idx in range(tid, total_mlut, fx.Int32(pb)):
             m = idx >> fx.Int32(4)
-            s = idx & fx.Int32(RLUT_SLOTS - 1)
+            s = idx & fx.Int32(ROUTE_LUT_SLOTS - 1)
             e = fx.Int32(
                 comm_ops.load_i32_lds(lds_base + fx.Int64(o_multi + m) * fx.Int64(4))
             )
@@ -2092,50 +1713,47 @@ def _emit_decode_solve(
                     + fx.Int64(o_rep_pid + m * fx.Int32(npes) + use_r) * fx.Int64(4)
                 )
             )
-            buf[rs_lut_off + e * fx.Int32(RLUT_SLOTS) + s] = pid
+            buf[rs_lut_off + e * fx.Int32(ROUTE_LUT_SLOTS) + s] = pid
 
     return step_sum
 
 
 def _emit_device_entry(
     *,
-    mode_override: int,
     tid,
     lds_base,
     arg_state,
     npes: int,
     epr: int,
-    arg_phys_cnt=None,
-    arg_p2p_phys=None,
-    arg_expected=None,
-    phys_cnt_stride: int = 0,
-    num_slots: int = ROUTE_LUT_SLOTS,
+    arg_p2p_phys,
+    arg_expected,
+    phys_cnt_stride: int,
     pb: int = 256,
     slot_direct: bool = False,
     arg_algo_override=None,
-    arg_sbm_q4_override=None,
     arg_num_passes=None,
 ):
-    """Unified traced prologue reading runtime policy from ``state[8..13]``."""
+    """Traced device prologue reading policy from ``state[8..13]`` and dispatching solver."""
     TOTAL_PHY = int(npes * epr)
     PHYS_STRIDE = int(phys_cnt_stride)
 
     buf = ptr_buf_tensor(arg_state, fx.Int32)
-    if const_expr(mode_override >= 0):
-        algo = fx.Int32(mode_override)
-    elif const_expr(arg_algo_override is not None):
+    if const_expr(arg_algo_override is not None):
         algo = (arg_algo_override >= fx.Int32(0)).select(
             arg_algo_override, buf[fx.Int32(8)]
         )
     else:
         algo = buf[fx.Int32(8)]
+    # Resolve "auto" stored in state[8] using the path that called us (slot_direct => decode)
+    algo = (algo == fx.Int32(LPLB_ALGO_AUTO)).select(
+        fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL), algo
+    )
     umask = buf[fx.Int32(9)]
     step_cnt = buf[fx.Int32(7)]
 
     is_active = algo != fx.Int32(LPLB_ALGO_OFF)
     do_update = is_active & ((step_cnt & umask) == fx.Int32(0))
-    # Synchronize all 4 waves after reading buf[7] (step_cnt) so Wave 0 cannot
-    # increment buf[7] and exit before Waves 1..3 load step_cnt and diverge into do_update.
+    # Synchronize all 4 waves after reading buf[7] before tid==0 writes step_cnt + 1.
     fx.barrier()
     if not do_update:
         if is_active & (tid == fx.Int32(0)):
@@ -2150,13 +1768,7 @@ def _emit_device_entry(
         n_multi = buf[fx.Int32(6)]
         cd_rounds = buf[fx.Int32(10)]
         ema_shift = buf[fx.Int32(11)]
-        sbm_hdr = buf[fx.Int32(12)]
-        if const_expr(arg_sbm_q4_override is not None):
-            sbm_q4 = (arg_sbm_q4_override > fx.Int32(0)).select(
-                arg_sbm_q4_override, sbm_hdr
-            )
-        else:
-            sbm_q4 = sbm_hdr
+        sbm_q4 = buf[fx.Int32(12)]
         flags = buf[fx.Int32(13)]
         rs_multi_off = rs_ema_off + rs_e_log
 
@@ -2179,50 +1791,38 @@ def _emit_device_entry(
                 buf[rs_multi_off + m],
             )
 
-        if const_expr(arg_p2p_phys is not None):
-            exp_t = ptr_buf_tensor(arg_expected, fx.Int32)
-            if const_expr(slot_direct):
-                call_epoch = exp_t[fx.Int32(0)]
-            else:
-                call_epoch = exp_t[fx.Int32(npes)] // fx.Int32(epr)
-            p2p = ptr_buf_tensor(arg_p2p_phys, fx.Int64)
-            n_pass = (
-                arg_num_passes
-                if const_expr(arg_num_passes is not None)
-                else fx.Int32(1)
-            )
-            for p in range(tid, fx.Int32(TOTAL_PHY), fx.Int32(pb)):
-                p = fx.Int32(p)
-                peer = p // fx.Int32(epr)
-                loc = p - peer * fx.Int32(epr)
-                peer_ptr = p2p[peer]
-                c_sum = fx.Int32(0)
-                for pass_off in range(fx.Int32(0), n_pass, fx.Int32(1)):
-                    ep = call_epoch - fx.Int32(pass_off)
-                    slot = ep & fx.Int32(15)
-                    addr = (
-                        peer_ptr
-                        + fx.Int64(slot * fx.Int32(PHYS_STRIDE))
-                        + fx.Int64(loc) * fx.Int64(8)
-                    )
+        exp_t = ptr_buf_tensor(arg_expected, fx.Int32)
+        if const_expr(slot_direct):
+            call_epoch = exp_t[fx.Int32(0)]
+        else:
+            call_epoch = exp_t[fx.Int32(npes)] // fx.Int32(epr)
+        p2p = ptr_buf_tensor(arg_p2p_phys, fx.Int64)
+        n_pass = (
+            arg_num_passes if const_expr(arg_num_passes is not None) else fx.Int32(1)
+        )
+        for p in range(tid, fx.Int32(TOTAL_PHY), fx.Int32(pb)):
+            p = fx.Int32(p)
+            peer = p // fx.Int32(epr)
+            loc = p - peer * fx.Int32(epr)
+            peer_ptr = p2p[peer]
+            c_sum = fx.Int32(0)
+            for pass_off in range(fx.Int32(0), n_pass, fx.Int32(1)):
+                ep = call_epoch - fx.Int32(pass_off)
+                slot = ep & fx.Int32(15)
+                addr = (
+                    peer_ptr
+                    + fx.Int64(slot * fx.Int32(PHYS_STRIDE))
+                    + fx.Int64(loc) * fx.Int64(8)
+                )
+                seen = fx.Int64(comm_ops.load_i64_acquire(addr))
+                while fx.Int32(seen >> fx.Int64(32)) != ep:
+                    rocdl.s_sleep(1)
                     seen = fx.Int64(comm_ops.load_i64_acquire(addr))
-                    while fx.Int32(seen >> fx.Int64(32)) != ep:
-                        rocdl.s_sleep(1)
-                        seen = fx.Int64(comm_ops.load_i64_acquire(addr))
-                    c_sum = c_sum + fx.Int32(seen & fx.Int64(0xFFFFFFFF))
-                comm_ops.store_i32_lds(
-                    lds_base + fx.Int64(o_phys + p) * fx.Int64(4), c_sum
-                )
-        elif const_expr(arg_phys_cnt is not None):
-            phys_t = ptr_buf_tensor(arg_phys_cnt, fx.Int32)
-            for p in range(tid, fx.Int32(TOTAL_PHY), fx.Int32(pb)):
-                p = fx.Int32(p)
-                comm_ops.store_i32_lds(
-                    lds_base + fx.Int64(o_phys + p) * fx.Int64(4), phys_t[p]
-                )
+                c_sum = c_sum + fx.Int32(seen & fx.Int64(0xFFFFFFFF))
+            comm_ops.store_i32_lds(lds_base + fx.Int64(o_phys + p) * fx.Int64(4), c_sum)
         fx.barrier()
 
-        if const_expr(mode_override == LPLB_ALGO_DECODE):
+        if algo == fx.Int32(LPLB_ALGO_DECODE):
             _TRACED_DECODE_SOLVE(
                 tid=tid,
                 lds_base=lds_base,
@@ -2250,10 +1850,9 @@ def _emit_device_entry(
                 o_mk=o_mk,
                 npes=npes,
                 epr=epr,
-                num_slots=num_slots,
                 pb=pb,
             )
-        elif const_expr(mode_override == LPLB_ALGO_PREFILL):
+        else:
             _TRACED_PREFILL_SOLVE(
                 tid=tid,
                 lds_base=lds_base,
@@ -2279,82 +1878,16 @@ def _emit_device_entry(
                 o_mk=o_mk,
                 npes=npes,
                 epr=epr,
-                num_slots=num_slots,
                 pb=pb,
             )
-        else:
-            if algo == fx.Int32(LPLB_ALGO_DECODE):
-                _TRACED_DECODE_SOLVE(
-                    tid=tid,
-                    lds_base=lds_base,
-                    buf=buf,
-                    rs_e_log=rs_e_log,
-                    rs_max_rep=rs_max_rep,
-                    rs_lut_off=rs_lut_off,
-                    rs_l2p_off=rs_l2p_off,
-                    rs_rcnt_off=rs_rcnt_off,
-                    rs_ema_off=rs_ema_off,
-                    n_multi=n_multi,
-                    cd_rounds=cd_rounds,
-                    ema_shift=ema_shift,
-                    sbm_q4=sbm_q4,
-                    flags=flags,
-                    o_phys=o_phys,
-                    o_ema=o_ema,
-                    o_old=o_old,
-                    o_rc_own=o_rc_own,
-                    o_multi=o_multi,
-                    o_pack=o_pack,
-                    o_aux=o_aux,
-                    o_k0=o_k0,
-                    o_rep_pid=o_rep_pid,
-                    o_mk=o_mk,
-                    npes=npes,
-                    epr=epr,
-                    num_slots=num_slots,
-                    pb=pb,
-                )
-            else:
-                _TRACED_PREFILL_SOLVE(
-                    tid=tid,
-                    lds_base=lds_base,
-                    buf=buf,
-                    rs_e_log=rs_e_log,
-                    rs_max_rep=rs_max_rep,
-                    rs_lut_off=rs_lut_off,
-                    rs_l2p_off=rs_l2p_off,
-                    rs_rcnt_off=rs_rcnt_off,
-                    rs_ema_off=rs_ema_off,
-                    n_multi=n_multi,
-                    cd_rounds=cd_rounds,
-                    ema_shift=ema_shift,
-                    o_phys=o_phys,
-                    o_ema=o_ema,
-                    o_old=o_old,
-                    o_rc_own=o_rc_own,
-                    o_multi=o_multi,
-                    o_pack=o_pack,
-                    o_aux=o_aux,
-                    o_k0=o_k0,
-                    o_rep_pid=o_rep_pid,
-                    o_mk=o_mk,
-                    npes=npes,
-                    epr=epr,
-                    num_slots=num_slots,
-                    pb=pb,
-                )
 
         if tid == fx.Int32(0):
             buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
 
 
-def _init_traced_devices():
-    global _TRACED_PREFILL_SOLVE, _TRACED_DECODE_SOLVE, _TRACED_DEVICE_ENTRY
-    _ensure_flydsl_globals()
-    if _TRACED_DEVICE_ENTRY is None:
-        _TRACED_PREFILL_SOLVE = comm_ops.traced(_emit_prefill_solve)
-        _TRACED_DECODE_SOLVE = comm_ops.traced(_emit_decode_solve)
-        _TRACED_DEVICE_ENTRY = comm_ops.traced(_emit_device_entry)
+_TRACED_PREFILL_SOLVE = comm_ops.traced(_emit_prefill_solve)
+_TRACED_DECODE_SOLVE = comm_ops.traced(_emit_decode_solve)
+_TRACED_DEVICE_ENTRY = comm_ops.traced(_emit_device_entry)
 
 
 def fast_eplb_update_device(
@@ -2364,113 +1897,29 @@ def fast_eplb_update_device(
     *,
     npes: int,
     epr: int,
-    arg_phys_cnt=None,
-    arg_p2p_phys=None,
-    arg_expected=None,
-    phys_cnt_stride: int = 0,
-    num_slots: int = ROUTE_LUT_SLOTS,
+    arg_p2p_phys,
+    arg_expected,
+    phys_cnt_stride: int,
     pb: int = 256,
     slot_direct: bool = False,
     arg_algo_override=None,
-    arg_sbm_q4_override=None,
     arg_num_passes=None,
 ):
-    """Unified inline FlyDSL device function reading policy parameters at runtime
-    from ``route_state[8..13]`` with optional per-call runtime overrides (for captured graphs).
-    """
-    _init_traced_devices()
+    """Inline FlyDSL device entry reading policy from ``route_state[8..13]``."""
     _TRACED_DEVICE_ENTRY(
-        mode_override=-1,
         tid=tid,
         lds_base=lds_base,
         arg_state=arg_state,
         npes=npes,
         epr=epr,
-        arg_phys_cnt=arg_phys_cnt,
         arg_p2p_phys=arg_p2p_phys,
         arg_expected=arg_expected,
         phys_cnt_stride=phys_cnt_stride,
-        num_slots=num_slots,
         pb=pb,
         slot_direct=slot_direct,
         arg_algo_override=arg_algo_override,
-        arg_sbm_q4_override=arg_sbm_q4_override,
         arg_num_passes=arg_num_passes,
     )
-
-
-def fast_eplb_prefill_update_device(
-    tid,
-    lds_base,
-    arg_state,
-    *,
-    npes: int,
-    epr: int,
-    arg_phys_cnt=None,
-    arg_p2p_phys=None,
-    arg_expected=None,
-    phys_cnt_stride: int = 0,
-    num_slots: int = ROUTE_LUT_SLOTS,
-    pb: int = 256,
-    update_mask: int | None = None,
-):
-    """Inline FlyDSL device function specialized for Prefill water-filling."""
-    _ = update_mask
-    _init_traced_devices()
-    _TRACED_DEVICE_ENTRY(
-        mode_override=LPLB_ALGO_PREFILL,
-        tid=tid,
-        lds_base=lds_base,
-        arg_state=arg_state,
-        npes=npes,
-        epr=epr,
-        arg_phys_cnt=arg_phys_cnt,
-        arg_p2p_phys=arg_p2p_phys,
-        arg_expected=arg_expected,
-        phys_cnt_stride=phys_cnt_stride,
-        num_slots=num_slots,
-        pb=pb,
-    )
-
-
-def fast_eplb_decode_update_device(
-    tid,
-    lds_base,
-    arg_state,
-    *,
-    npes: int,
-    epr: int,
-    arg_phys_cnt=None,
-    arg_p2p_phys=None,
-    arg_expected=None,
-    phys_cnt_stride: int = 0,
-    num_slots: int = ROUTE_LUT_SLOTS,
-    sbm: int | None = None,
-    pb: int = 256,
-    update_mask: int | None = None,
-):
-    """Inline FlyDSL device function specialized for Decode strict no-split consolidation."""
-    _ = (sbm, update_mask)
-    _init_traced_devices()
-    _TRACED_DEVICE_ENTRY(
-        mode_override=LPLB_ALGO_DECODE,
-        tid=tid,
-        lds_base=lds_base,
-        arg_state=arg_state,
-        npes=npes,
-        epr=epr,
-        arg_phys_cnt=arg_phys_cnt,
-        arg_p2p_phys=arg_p2p_phys,
-        arg_expected=arg_expected,
-        phys_cnt_stride=phys_cnt_stride,
-        num_slots=num_slots,
-        pb=pb,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Thin standalone @flyc.kernel wrappers (single compiled kernel per topology!)
-# ---------------------------------------------------------------------------
 
 
 @functools.lru_cache(maxsize=None)
@@ -2479,282 +1928,99 @@ def compile_route_state_update(
     npes: int,
     epr: int,
     phys_cnt_stride: int,
-    num_slots: int = ROUTE_LUT_SLOTS,
-    mode: str = "runtime",
-    sbm: int = 64,
-    update_mask: int = 3,
     slot_direct: bool = False,
 ):
     """Compile the single-CTA ``MegaMoeOp`` LPLB solver kernel."""
-    _ = (sbm, update_mask)
-    if mode not in ("runtime", "prefill", "decode"):
-        raise ValueError(
-            f"mode must be 'runtime', 'prefill', or 'decode', got {mode!r}"
-        )
-    import flydsl.compiler as flyc
-    import flydsl.expr as _fx
+    pb = 256
+    lds_ints = min(16000, max(256, fast_eplb_lds_ints(npes, epr)))
 
-    PB = 256
-    MAX_LDS_INTS = 8192
-
-    @_fx.struct
+    @fx.struct
     class RouteUpdateLds:
-        mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
+        mem: fx.Array[fx.Int32, lds_ints, 16]
 
     @flyc.kernel(
-        name=f"mega_moe_lplb_{mode}_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_s{int(num_slots)}_d{int(slot_direct)}_v21",
-        known_block_size=[PB, 1, 1],
+        name=f"mega_moe_lplb_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_d{int(slot_direct)}",
+        known_block_size=[pb, 1, 1],
     )
     def _route_update(
-        arg_state: _fx.Int64,
-        arg_p2p_phys: _fx.Int64,
-        arg_expected: _fx.Int64,
-        arg_algo_override: _fx.Int32,
-        arg_sbm_q4_override: _fx.Int32,
-        arg_num_passes: _fx.Int32,
+        arg_state: fx.Int64,
+        arg_p2p_phys: fx.Int64,
+        arg_expected: fx.Int64,
+        arg_algo_override: fx.Int32,
+        arg_num_passes: fx.Int32,
     ):
-        lds_ = _fx.SharedAllocator().allocate(RouteUpdateLds).peek()
-        lds_base = _fx.Int64(_fx.ptrtoint(lds_.mem.ptr))
-        tid = _fx.thread_idx.x
-        if mode == "runtime":
-            fast_eplb_update_device(
-                tid,
-                lds_base,
-                arg_state,
-                npes=npes,
-                epr=epr,
-                arg_p2p_phys=arg_p2p_phys,
-                arg_expected=arg_expected,
-                phys_cnt_stride=phys_cnt_stride,
-                num_slots=num_slots,
-                pb=PB,
-                slot_direct=slot_direct,
-                arg_algo_override=arg_algo_override,
-                arg_sbm_q4_override=arg_sbm_q4_override,
-                arg_num_passes=arg_num_passes,
-            )
-        elif mode == "decode":
-            fast_eplb_decode_update_device(
-                tid,
-                lds_base,
-                arg_state,
-                npes=npes,
-                epr=epr,
-                arg_p2p_phys=arg_p2p_phys,
-                arg_expected=arg_expected,
-                phys_cnt_stride=phys_cnt_stride,
-                num_slots=num_slots,
-                pb=PB,
-            )
-        else:
-            fast_eplb_prefill_update_device(
-                tid,
-                lds_base,
-                arg_state,
-                npes=npes,
-                epr=epr,
-                arg_p2p_phys=arg_p2p_phys,
-                arg_expected=arg_expected,
-                phys_cnt_stride=phys_cnt_stride,
-                num_slots=num_slots,
-                pb=PB,
-            )
+        lds_ = fx.SharedAllocator().allocate(RouteUpdateLds).peek()
+        lds_base = fx.Int64(fx.ptrtoint(lds_.mem.ptr))
+        fast_eplb_update_device(
+            fx.thread_idx.x,
+            lds_base,
+            arg_state,
+            npes=npes,
+            epr=epr,
+            arg_p2p_phys=arg_p2p_phys,
+            arg_expected=arg_expected,
+            phys_cnt_stride=phys_cnt_stride,
+            pb=pb,
+            slot_direct=slot_direct,
+            arg_algo_override=arg_algo_override,
+            arg_num_passes=arg_num_passes,
+        )
 
     @flyc.jit
     def launch(
-        arg_state: _fx.Int64,
-        arg_p2p_phys: _fx.Int64,
-        arg_expected: _fx.Int64,
-        arg_algo_override: _fx.Int32,
-        arg_sbm_q4_override: _fx.Int32,
-        arg_num_passes: _fx.Int32,
-        stream: _fx.Stream,
+        arg_state: fx.Int64,
+        arg_p2p_phys: fx.Int64,
+        arg_expected: fx.Int64,
+        arg_algo_override: fx.Int32,
+        arg_num_passes: fx.Int32,
+        stream: fx.Stream,
     ):
         _route_update(
             arg_state,
             arg_p2p_phys,
             arg_expected,
             arg_algo_override,
-            arg_sbm_q4_override,
             arg_num_passes,
-        ).launch(grid=(1, 1, 1), block=(PB, 1, 1), stream=stream)
+        ).launch(grid=(1, 1, 1), block=(pb, 1, 1), stream=stream)
 
     return launch
 
 
 @functools.lru_cache(maxsize=None)
-def compile_fast_eplb_kernel(
-    *,
-    npes: int,
-    epr: int,
-    num_slots: int = ROUTE_LUT_SLOTS,
-    mode: str = "runtime",
-    sbm: int = 64,
-    update_mask: int = 0,
-):
-    """Compile a standalone single-CTA FlyDSL LPLB solver consuming a flat global
-    ``phys_cnt[npes * epr]`` int32 tensor (policy read at runtime from ``state[8..13]``).
-    """
-    _ = (sbm, update_mask)
-    if mode not in ("runtime", "prefill", "decode"):
-        raise ValueError(
-            f"mode must be 'runtime', 'prefill', or 'decode', got {mode!r}"
-        )
-    import flydsl.compiler as flyc
-    import flydsl.expr as _fx
+def compile_fast_eplb_route_kernel():
+    """Compile the standalone LUT routing kernel."""
+    pb = 256
 
-    PB = 256
-    MAX_LDS_INTS = 8192
-
-    @_fx.struct
-    class FastEplbLds:
-        mem: _fx.Array[_fx.Int32, MAX_LDS_INTS, 16]
-
-    @flyc.kernel(
-        name=f"fast_eplb_{mode}_w{npes}_e{epr}_s{int(num_slots)}_v21",
-        known_block_size=[PB, 1, 1],
-    )
-    def _fast_eplb(arg_state: _fx.Int64, arg_phys_cnt: _fx.Int64):
-        lds_ = _fx.SharedAllocator().allocate(FastEplbLds).peek()
-        lds_base = _fx.Int64(_fx.ptrtoint(lds_.mem.ptr))
-        tid = _fx.thread_idx.x
-        if mode == "runtime":
-            fast_eplb_update_device(
-                tid,
-                lds_base,
-                arg_state,
-                npes=npes,
-                epr=epr,
-                arg_phys_cnt=arg_phys_cnt,
-                num_slots=num_slots,
-                pb=PB,
-            )
-        elif mode == "decode":
-            fast_eplb_decode_update_device(
-                tid,
-                lds_base,
-                arg_state,
-                npes=npes,
-                epr=epr,
-                arg_phys_cnt=arg_phys_cnt,
-                num_slots=num_slots,
-                pb=PB,
-            )
-        else:
-            fast_eplb_prefill_update_device(
-                tid,
-                lds_base,
-                arg_state,
-                npes=npes,
-                epr=epr,
-                arg_phys_cnt=arg_phys_cnt,
-                num_slots=num_slots,
-                pb=PB,
-            )
-
-    @flyc.jit
-    def launch(arg_state: _fx.Int64, arg_phys_cnt: _fx.Int64, stream: _fx.Stream):
-        _fast_eplb(arg_state, arg_phys_cnt).launch(
-            grid=(1, 1, 1), block=(PB, 1, 1), stream=stream
-        )
-
-    return launch
-
-
-def fast_eplb_step(
-    state: torch.Tensor,
-    phys_cnt: torch.Tensor,
-    *,
-    npes: int,
-    epr: int,
-    mode: str | None = None,
-    sbm: int | None = None,
-    update_every: int | None = None,
-    cd_rounds: int | None = None,
-    ema_shift: int | None = None,
-    stream: torch.cuda.Stream | None = None,
-) -> torch.Tensor:
-    """Run one standalone Mori Fast Custom LPLB update step on GPU (CUDA Graph safe)."""
-    if (
-        phys_cnt.dtype != torch.int32
-        or not phys_cnt.is_contiguous()
-        or phys_cnt.numel() != npes * epr
-    ):
-        raise ValueError(f"phys_cnt must be contiguous int32[{npes * epr}]")
-    import flydsl.expr as _fx
-
-    from ._vendor.tensor_shim import _run_compiled
-
-    if any(v is not None for v in (mode, sbm, update_every, cd_rounds, ema_shift)):
-        set_lplb_policy(
-            state,
-            algo=mode,
-            update_every=update_every,
-            cd_rounds=cd_rounds,
-            ema_shift=ema_shift,
-            sbm=sbm,
-        )
-    key = ("step", int(npes), int(epr))
-    exe = _FAST_EPLB_CACHE.get(key)
-    if exe is None:
-        exe = compile_fast_eplb_kernel(
-            npes=npes, epr=epr, num_slots=ROUTE_LUT_SLOTS, mode="runtime"
-        )
-        _FAST_EPLB_CACHE[key] = exe
-    st = torch.cuda.current_stream(state.device) if stream is None else stream
-    _run_compiled(
-        exe,
-        _fx.Int64(state.data_ptr()),
-        _fx.Int64(phys_cnt.data_ptr()),
-        _fx.Stream(st.cuda_stream),
-    )
-    return state
-
-
-@functools.lru_cache(maxsize=None)
-def compile_fast_eplb_route_kernel(num_slots: int = ROUTE_LUT_SLOTS):
-    """Thin ``@flyc.kernel`` wrapper around :func:`fast_eplb_resolve_id` for standalone LUT routing."""
-    import flydsl.compiler as flyc
-    import flydsl.expr as _fx
-
-    from ._vendor.tensor_shim import ptr_buf_tensor as _pbt
-
-    PB = 256
-
-    @flyc.kernel(
-        name=f"fast_eplb_route_s{int(num_slots)}_v2", known_block_size=[PB, 1, 1]
-    )
+    @flyc.kernel(name="mega_moe_lplb_route", known_block_size=[pb, 1, 1])
     def _route_lut(
-        arg_in_ids: _fx.Int64,
-        arg_out_ids: _fx.Int64,
-        arg_state: _fx.Int64,
-        n_total: _fx.Int32,
-        topk: _fx.Int32,
-        rank: _fx.Int32,
+        arg_in_ids: fx.Int64,
+        arg_out_ids: fx.Int64,
+        arg_state: fx.Int64,
+        n_total: fx.Int32,
+        topk: fx.Int32,
+        rank: fx.Int32,
     ):
-        idx = _fx.block_idx.x * _fx.Int32(PB) + _fx.thread_idx.x
+        idx = fx.block_idx.x * fx.Int32(pb) + fx.thread_idx.x
         if idx < n_total:
-            in_t = _pbt(arg_in_ids, _fx.Int32)
-            out_t = _pbt(arg_out_ids, _fx.Int32)
-            st = _pbt(arg_state, _fx.Int32)
+            in_t = ptr_buf_tensor(arg_in_ids, fx.Int32)
+            out_t = ptr_buf_tensor(arg_out_ids, fx.Int32)
+            st = ptr_buf_tensor(arg_state, fx.Int32)
             tok = idx // topk
-            out_t[idx] = fast_eplb_resolve_id(
-                st, in_t[idx], tok, rank=rank, num_slots=num_slots
-            )
+            out_t[idx] = fast_eplb_resolve_id(st, in_t[idx], tok, rank=rank)
 
     @flyc.jit
     def launch(
-        arg_in_ids: _fx.Int64,
-        arg_out_ids: _fx.Int64,
-        arg_state: _fx.Int64,
-        n_total: _fx.Int32,
-        topk: _fx.Int32,
-        rank: _fx.Int32,
-        grid_x: _fx.Int32,
-        stream: _fx.Stream,
+        arg_in_ids: fx.Int64,
+        arg_out_ids: fx.Int64,
+        arg_state: fx.Int64,
+        n_total: fx.Int32,
+        topk: fx.Int32,
+        rank: fx.Int32,
+        grid_x: fx.Int32,
+        stream: fx.Stream,
     ):
         _route_lut(arg_in_ids, arg_out_ids, arg_state, n_total, topk, rank).launch(
-            grid=(grid_x, 1, 1), block=(PB, 1, 1), stream=stream
+            grid=(grid_x, 1, 1), block=(pb, 1, 1), stream=stream
         )
 
     return launch
@@ -2762,45 +2028,42 @@ def compile_fast_eplb_route_kernel(num_slots: int = ROUTE_LUT_SLOTS):
 
 def fast_eplb_route(
     logical_ids: torch.Tensor,
-    state: torch.Tensor,
+    state: RouteState,
     *,
     rank: int,
     out: torch.Tensor | None = None,
     stream: torch.cuda.Stream | None = None,
 ) -> torch.Tensor:
-    """Standalone GPU LUT lookup mapping ``logical_ids[T, K]`` -> ``physical_ids[T, K]``."""
-    import flydsl.expr as _fx
-
-    from ._vendor.tensor_shim import _run_compiled
-
+    """Map ``logical_ids[T, K]`` to physical expert IDs using ``state``'s LUT."""
     if (
         logical_ids.ndim != 2
         or logical_ids.dtype != torch.int32
         or not logical_ids.is_contiguous()
     ):
         raise ValueError("logical_ids must be a contiguous 2D int32 tensor [T, K]")
+    if not isinstance(state, RouteState):
+        raise TypeError(f"state must be a RouteState, got {type(state).__name__}")
     tokens, topk = int(logical_ids.shape[0]), int(logical_ids.shape[1])
     if out is None:
         out = torch.empty_like(logical_ids)
     n_total = tokens * topk
     if n_total == 0:
         return out
-    key = ("route", ROUTE_LUT_SLOTS)
-    exe = _FAST_EPLB_CACHE.get(key)
+    exe = _ROUTE_KERNEL_CACHE.get("route")
     if exe is None:
-        exe = compile_fast_eplb_route_kernel(num_slots=ROUTE_LUT_SLOTS)
-        _FAST_EPLB_CACHE[key] = exe
+        exe = compile_fast_eplb_route_kernel()
+        _ROUTE_KERNEL_CACHE["route"] = exe
     st = torch.cuda.current_stream(logical_ids.device) if stream is None else stream
     grid_x = (n_total + 255) // 256
     _run_compiled(
         exe,
-        _fx.Int64(logical_ids.data_ptr()),
-        _fx.Int64(out.data_ptr()),
-        _fx.Int64(state.data_ptr()),
-        _fx.Int32(n_total),
-        _fx.Int32(topk),
-        _fx.Int32(int(rank)),
-        _fx.Int32(grid_x),
-        _fx.Stream(st.cuda_stream),
+        fx.Int64(logical_ids.data_ptr()),
+        fx.Int64(out.data_ptr()),
+        fx.Int64(state.data_ptr()),
+        fx.Int32(n_total),
+        fx.Int32(topk),
+        fx.Int32(int(rank)),
+        fx.Int32(grid_x),
+        fx.Stream(st.cuda_stream),
     )
     return out

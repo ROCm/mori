@@ -100,12 +100,11 @@ from .shared_small import (
 )
 from .tuning import (
     MINIMAX_M3_EP8,
-    MINIMAX_M3_EP8_E18,
-    MINIMAX_M3_EP8_E20,
     SHARED_MX,
     V4_PRO_EP8,
     V41_FLASH_EP8,
     Layout,
+    base_layout,
 )
 
 # --- what the shared expert's big-path phases share (also shared_bf16) ------------------------------
@@ -867,13 +866,7 @@ def make_shared_phase(
 # --- the op's side ------------------------------------------------------------------------------------------------
 
 #: calls of at least these many tokens a rank take ``shared_dense`` where given: the dense GEMMs beat the tiles
-DENSE_FROM = {
-    MINIMAX_M3_EP8: 8192,
-    MINIMAX_M3_EP8_E18: 8192,
-    MINIMAX_M3_EP8_E20: 8192,
-    V4_PRO_EP8: 8192,
-    V41_FLASH_EP8: 6144,
-}
+DENSE_FROM = {MINIMAX_M3_EP8: 8192, V4_PRO_EP8: 8192, V41_FLASH_EP8: 6144}
 
 
 class SharedMx:
@@ -882,7 +875,7 @@ class SharedMx:
     def __init__(
         self, shape: Layout, *, act, swiglu_limit, swiglu_alpha, max_tok, num_cu, device
     ):
-        self.shape = shape
+        self.shape = shape = base_layout(shape)
         self.grid, group = SHARED_MX[shape]
         rows, u8 = sh_rows(max_tok), dict(dtype=torch.uint8, device=device)
         # MXFP8 rows and scales of x and of the activation, the phase's counters, per-workgroup call scalars

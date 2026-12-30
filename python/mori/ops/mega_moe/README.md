@@ -379,20 +379,43 @@ BF16 rows:
 | 8192 | +29% | +67% | +23% | +145% | +121% | +127% | +23% |
 | 16384 | +32% | +71% | +24% | +145% | +135% | +137% | - |
 
-## LPLB and Kernel-Initiated Async SDMA EPLB
+## LPLB and Async SDMA EPLB
 
-`MegaMoeOp` supports two complementary, CUDA-Graph-safe load balancers that share a single per-layer device tensor (`route_state`) and read exact per-expert landed row counts directly from the `MegaMoeOp` dispatch windows (`phys_cnt` 16-slot epoch-tagged `int64` ring on both the big and small paths, including multi-pass big calls and `epr > 64` layouts):
+`MegaMoeOp` supports CUDA-Graph-safe load balancing on top of per-expert
+received row counts written to the `phys_cnt` ring in both the big and small
+dispatch windows.
 
-1. **Fast-loop LPLB (`route_state.py`)**: redirects logical expert IDs across existing physical replicas (`fast_eplb_route`) and updates the per-layer routing LUT and demand EMA in-kernel right after each `MegaMoeOp` call (`route_state=rs, route_mode="auto" | "prefill" | "decode" | "off"`). Per-call `route_mode` overrides are passed as kernel arguments so captured small and big CUDA Graphs sharing one `route_state` each honor their own mode.
-   - `make_route_state(log2phy, replica_count, world_size=ep_size, policy=LplbPolicy(...))`: allocates the flat `int32` device state tensor.
-   - `set_lplb_policy(state, ..., stream=...)` / `get_lplb_policy(state)`: hot-swaps policy fields (`algo`, `update_every`, `cd_rounds`, `ema_shift`, `sbm`, `regime_reset` — `regime_reset` applies to the Decode solver only) with zero recompilation. Collective across all EP ranks at the same call index on the forward `stream`.
-   - `update_route_state_placement(state, log2phy, replica_count, migrator=..., layer_id=..., stream=...)`: drains any in-flight migration via `migrator.drain(...)` and refreshes static replica topology.
-   - `MegaMoeOp.warmup(..., use_route_state=True)` executes and caches both `fast_eplb_route` and the runtime `route_state_update` kernels before CUDA Graph capture.
+1. **LPLB (`route_state.py`)**: redirects logical expert IDs across existing
+   physical replicas (`fast_eplb_route`) and updates the routing LUT and demand
+   EMA after each `MegaMoeOp` call (`route=rs`).
+   - `make_route_state(log2phy, replica_count, world_size=ep_size, policy=LplbPolicy(...))`
+     returns a `RouteState` wrapping the device buffer, policy, and optional
+     migrator/layer binding (`migrator=`, `layer_id=`, `post_step=`).
+   - `LplbPolicy(algo="auto", sbm=64, ...)` defaults `"auto"` to the decode
+     solver on the small path and the prefill solver on the big path. Call
+     `rs.set_policy(policy, stream=...)` collectively across all EP ranks to
+     switch policy without recompilation, `rs.placement()` to read back
+     `(log2phy, replica_count, phy2log)`, and `rs.update_placement(...)` to
+     drain any bound migrator and refresh static topology.
 
-2. **Slow-loop Kernel-Initiated Async SDMA EPLB (`async_eplb.py`)**: `AsyncExpertMigrator` migrates hot logical experts onto cold replica slots entirely on GPU with **zero host scheduling logic** after initialization, using a dedicated CCO SDMA queue (`queue_id=2` by default, isolated from dispatch/combine) via **zero-staging direct HIP IPC** (0 MiB staging VRAM, 1-WG fused kernel with epoch-tagged destination `drain_ack` retirement handshake for immediate same-step direct SDMA submission):
-   - **Initialization order**: initialize `AsyncExpertMigrator` (or create a `dev_comm` with `sdma_queue_count >= queue_id + 1`) **before** constructing `MegaMoeOp` on the same communicator (CCO freezes `sdma_num_queue` on the first `create_dev_comm`), and compute per-expert byte sizes via `tuple(t.numel() * t.element_size() // epr for t in (w.w1, w.w1_scale, w.w2, w.w2_scale))` (since `preshuffle_weights` flattens scales to 2-D).
-   - **Single-launch fused mode**: register each layer via `migrator.register_layer(layer_id, w.w1, w.w1_scale, w.w2, w.w2_scale)` (keeps strong tensor references and drains if re-registering) and call `op.warmup(expert_weights=w, use_route_state=True, migrator=migrator)`. On every forward pass (inside or outside CUDA Graph), pass `op(..., route_state=rs, route_mode="auto", migrator=migrator, layer_id=layer_id)` (`layer_id` is required and validated against registered layer IDs and `expert_weights` pointers). One 1-WG fused GPU kernel executes LPLB (`route_state_update`) + O(1) commit (SDMA signal wait + system acquire + publish) + regime-aware 4-gate 0-comm election (Prefill equal-share vs Decode primary-replica affine `sbm_q4 + ema` HBM cost with raw-EMA idle-step filtering and zero-cost inactive-secondary victim reclamation) + immediate `drain_ack`-gated direct SDMA submission.
-   - **Collective policy & lifecycle**: `migrator.set_policy(..., stream=...)` hot-swaps GPU-side policy knobs (`min_ratio_num/den`, `commit_delay`, `skew_num/den`, `min_skew_streak`, `min_total_ema`, `cooldown_steps`, `elect_interval`, `max_inflight=8`) collectively at the same call index on the forward `stream` with zero recompilation. `migrator.drain(layer_id=..., stream=...)` drains pending SDMA transfers before re-registration, `update_route_state_placement`, or `close()`. `snapshot_telemetry()` reports hardware `s_memrealtime` tick timings.
+2. **Async SDMA EPLB (`async_eplb.py`)**: `AsyncExpertMigrator` migrates hot
+   logical experts onto cold physical slots over a dedicated CCO SDMA queue
+   (`queue_id=2` by default) using direct HIP IPC between rank weight buffers.
+   - Construct `AsyncExpertMigrator` (or create a `dev_comm` with
+     `sdma_queue_count >= queue_id + 1`) before `MegaMoeOp` on the same
+     communicator, register each layer with `migrator.register_layer(layer_id, weights)`,
+     and call `op.warmup(expert_weights=w, use_route_state=True, migrator=migrator)`.
+   - **Fused mode (`post_step=False`, recommended for prefill)**: pass
+     `op(..., route=rs)` where `rs` binds `migrator` and `layer_id`. A single
+     kernel runs LPLB, commits landed copies, elects a migration, and submits
+     the direct SDMA transfer.
+   - **Post-step mode (`post_step=True`, recommended for decode graphs)**:
+     `op(..., route=rs)` runs only LPLB inside the decode CUDA Graph; call
+     `rs.step_layer(stream=...)` (or `migrator.step_layer(rs, stream=...)`)
+     outside the graph to commit, elect, and submit SDMA.
+   - Call `migrator.set_policy(..., stream=...)` collectively to update
+     migration thresholds, and `migrator.drain(layer_id=..., stream=...)`
+     before re-registering weights, changing placement, or closing.
 
 ## Files
 
@@ -408,7 +431,7 @@ BF16 rows:
 | `combine.py` | the return window and the combine |
 | `small.py` | the small path: its window, capacity rule and launches |
 | `shared_small.py`, `shared_mx.py`, `shared_bf16.py` | the shared expert: small path; big path in MXFP8 / MXFP4; Kimi K3's in BF16 |
-| `route_state.py` | device-resident `route_state`, `LplbPolicy`, `fast_eplb_route`, and the in-kernel LPLB solver |
+| `route_state.py` | `RouteState`, `LplbPolicy`, `fast_eplb_route`, and the in-kernel LPLB solver |
 | `async_eplb.py` | `AsyncExpertMigrator`: kernel-initiated async SDMA hot-expert weight migration FSM |
 | `device.py` | device helpers of the big path: barriers, lane moves, the row tiles' ready counters |
 | `internode/` | `MegaMoeInternodeOp` (`op.py`): the rail window, posts and landing checks (`rail.py`), regime D (`decode.py`), the legs of O and P (`prefill.py`), the shared expert (`shared.py`) |

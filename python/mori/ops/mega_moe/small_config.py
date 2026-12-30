@@ -32,18 +32,13 @@ from .tuning import (
     ACT,
     KIMI_K3_EP8,
     MINIMAX_M3_EP4,
-    MINIMAX_M3_EP4_E34,
-    MINIMAX_M3_EP4_E36,
-    MINIMAX_M3_EP4_E40,
     MINIMAX_M3_EP8,
-    MINIMAX_M3_EP8_E18,
-    MINIMAX_M3_EP8_E20,
     SHARED_MX,
     V4_PRO_EP4,
     V4_PRO_EP8,
     V41_FLASH_EP4,
     V41_FLASH_EP8,
-    V41_FLASH_EP8_E52,
+    base_layout,
 )
 
 #: token capacities a rank
@@ -54,7 +49,7 @@ CAPACITIES = (256, 512, 1024)
 ARRIVE_MAX_EPR = 64
 #: with ``comb_rows="fp8"``, a rank that receives many rows returns them as FP8 on these layouts; the others send
 #: BF16 rows
-FP8_ROWS = (V4_PRO_EP8, V4_PRO_EP4, V41_FLASH_EP8, V41_FLASH_EP8_E52, V41_FLASH_EP4)
+FP8_ROWS = (V4_PRO_EP8, V4_PRO_EP4, V41_FLASH_EP8, V41_FLASH_EP4)
 
 #: token buckets
 BUCKETS = (1, 4, 8, 16, 32, 64, 128, 256, 512)
@@ -245,27 +240,12 @@ SHARED = {
 
 #: up to this many tokens a rank given ``shared_dense`` runs the routed kernel and the dense shared expert (MXFP8
 #: weights)
-ROUTED[V41_FLASH_EP8_E52] = ROUTED[V41_FLASH_EP8]
-SHARED[V41_FLASH_EP8_E52] = SHARED[V41_FLASH_EP8]
-for _lay in (MINIMAX_M3_EP4_E34, MINIMAX_M3_EP4_E36, MINIMAX_M3_EP4_E40):
-    ROUTED[_lay] = ROUTED[MINIMAX_M3_EP4]
-    SHARED[_lay] = SHARED[MINIMAX_M3_EP4]
-for _lay in (MINIMAX_M3_EP8_E18, MINIMAX_M3_EP8_E20):
-    ROUTED[_lay] = ROUTED[MINIMAX_M3_EP8]
-    SHARED[_lay] = SHARED[MINIMAX_M3_EP8]
-
 DENSE_TOKENS = {
     MINIMAX_M3_EP8: 2,
     MINIMAX_M3_EP4: 2,
-    MINIMAX_M3_EP4_E34: 2,
-    MINIMAX_M3_EP4_E36: 2,
-    MINIMAX_M3_EP4_E40: 2,
-    MINIMAX_M3_EP8_E18: 2,
-    MINIMAX_M3_EP8_E20: 2,
     V4_PRO_EP8: 1,
     V4_PRO_EP4: 1,
     V41_FLASH_EP8: 1,
-    V41_FLASH_EP8_E52: 1,
     V41_FLASH_EP4: 2,
 }
 
@@ -356,10 +336,11 @@ def kernel_kwargs(
     """The layer and bucket arguments of ``compile_small_kernel``. ``ksplit`` 0: the routed experts alone; 1, 2 or
     4: with the shared expert at that GEMM1 K split, ``fp4``: from MXFP4 weights."""
     shared = ksplit > 0
-    kw = dict((SHARED if shared else ROUTED)[layout][bucket])
+    base = base_layout(layout)
+    kw = dict((SHARED if shared else ROUTED)[base][bucket])
     tile = dict(sh_tile=(32, 64, 128), sh_ring=(), sh_group=32, sh_turns=0)
     if shared:
-        tile = _shared_tile(layout, bucket, ksplit, fp4)
+        tile = _shared_tile(base, bucket, ksplit, fp4)
     world, epr, hidden, inter, topk = layout
     return dict(
         npes=world,

@@ -22,8 +22,8 @@
 """8-GPU torchrun test & benchmark for asynchronous GPU-initiated SDMA hot-expert migration.
 
 Run:
-    MORI_ENABLE_SDMA=1 torchrun --nproc_per_node=8 tests/python/ops/test_async_sdma_eplb.py
-    MORI_ENABLE_SDMA=1 torchrun --nproc_per_node=8 tests/python/ops/test_async_sdma_eplb.py --small
+    MORI_ENABLE_SDMA=1 torchrun --nproc_per_node=8 tests/python/cco/test_async_sdma_eplb.py
+    MORI_ENABLE_SDMA=1 torchrun --nproc_per_node=8 tests/python/cco/test_async_sdma_eplb.py --small
 """
 
 
@@ -33,6 +33,12 @@ import os
 
 os.environ.setdefault("MORI_ENABLE_SDMA", "1")
 
+if __name__ != "__main__":
+    import pytest as _pytest_skip
+
+    _pytest_skip.importorskip("torch")
+    _pytest_skip.importorskip("flydsl")
+
 import torch
 import torch.distributed as dist
 
@@ -40,25 +46,22 @@ from mori.cco import (
     Communicator,
     UniqueId,
 )
-from mori.ops.mega_moe import AsyncExpertMigrator, LplbPolicy
+import json
+import pathlib
+
+from mori.ops.mega_moe import AsyncExpertMigrator, LplbPolicy, RouteState
 from mori.ops.mega_moe.async_eplb import (
     MIG_COPYING,
-    MIG_F_COPY_ACTIVE,
     MIG_F_DST_RANK,
     MIG_F_HOT_LOGICAL,
     MIG_F_SRC_RANK,
     MIG_F_STATE,
-    MIG_F_VICTIM_LOGICAL,
-    MIG_F_WG_DONE,
+    MIG_F_VICTIM_SLOT,
     MIG_IDLE,
 )
 from mori.ops.mega_moe.route_state import (
     make_route_state,
     make_route_state_from_phy2log,
-    route_state_lut,
-    route_state_ema,
-    set_lplb_policy,
-    update_route_state_placement,
 )
 from mori.tensor_utils import from_gpu_ptr
 
@@ -271,10 +274,17 @@ def init_dist_and_cco(backend: str) -> tuple[int, int, torch.device, Communicato
     return rank, world_size, device, comm
 
 
-def all_ranks_equal(t: torch.Tensor, world_size: int) -> bool:
+def all_ranks_equal(t: torch.Tensor | RouteState, world_size: int) -> bool:
+    buf = t.buf if isinstance(t, RouteState) else t
     gathered = [None] * world_size
-    dist.all_gather_object(gathered, t.detach().cpu().tolist())
+    dist.all_gather_object(gathered, buf.detach().cpu().tolist())
     return all(g == gathered[0] for g in gathered[1:])
+
+
+def _emit_result(rank: int, case: str, **info) -> None:
+    if rank == 0:
+        rec = {"case": case, "ok": True, **info}
+        print(f"RESULT_JSON {json.dumps(rec)}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +334,7 @@ class _SyntheticPhysCntRing:
 
 
 def _reset_migrator_state(migrator: AsyncExpertMigrator) -> None:
-    migrator.mig_state.zero_()
+    # Keep migrator.mig_seq monotonic so drain_ack checks stay valid across sub-tests.
     migrator.layer_mig_state.zero_()
     migrator.layer_mig_sig.zero_()
     migrator.inflight_state.zero_()
@@ -355,17 +365,17 @@ def run_test_1_bit_exactness(
     )
     w0 = make_layer_weights(rank, epr, hidden, inter, device)
     w1_other = make_layer_weights(rank, epr, hidden, inter, device)
-    migrator.register_layer(0, *w0)
-    migrator.register_layer(1, *w1_other)
+    migrator.register_layer(0, w0)
+    migrator.register_layer(1, w1_other)
 
     # P1 validation checks on host (out-of-range, unregistered, mismatched pointers).
     try:
-        migrator.validate_layer_id(-1)
+        migrator._validate_layer_id(-1)
         raise AssertionError("negative layer_id should fail")
     except ValueError:
         pass
     try:
-        migrator.validate_layer_id(migrator.num_layers)
+        migrator._validate_layer_id(migrator.num_layers)
         raise AssertionError("layer_id >= num_layers should fail")
     except ValueError:
         pass
@@ -374,9 +384,9 @@ def run_test_1_bit_exactness(
         def __init__(self, tup):
             self.w1, self.w1_scale, self.w2, self.w2_scale = tup
 
-    migrator.validate_layer_weights(0, _WObj(w0))
+    migrator._validate_layer_weights(0, _WObj(w0))
     try:
-        migrator.validate_layer_weights(0, _WObj(w1_other))
+        migrator._validate_layer_weights(0, _WObj(w1_other))
         raise AssertionError("mismatched layer 0 vs layer 1 weights should fail")
     except ValueError:
         pass
@@ -396,7 +406,7 @@ def run_test_1_bit_exactness(
         comm, migrator.weight_dev_comm, epr, world_size, device
     )
     try:
-        migrator.warmup_fused(
+        migrator._warmup_fused(
             phys_cnt_stride=ring.stride,
             slot_direct=True,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -439,7 +449,7 @@ def run_test_1_bit_exactness(
         comm.barrier()
 
         # Step 0: elect + drain_ack + immediate direct SDMA write (MIG_COPYING).
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -448,7 +458,7 @@ def run_test_1_bit_exactness(
             slot_direct=True,
         )
         # Step 1: SDMA wait + fence_system_acquire() + publish route_state (MIG_IDLE).
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -457,11 +467,11 @@ def run_test_1_bit_exactness(
             slot_direct=True,
         )
         # Immediately read destination slot on GPU WITHOUT any extra L2 flush!
-        rc_off = int(rs[4].item())
-        l2p_off = int(rs[3].item())
-        m_rep = int(rs[1].item())
-        assert int(rs[rc_off + hot_e].item()) == 2, "Test 1A: hot_e not replicated"
-        new_pid = int(rs[l2p_off + hot_e * m_rep + 1].item())
+        l2p_out, rc_out, p2l_out = rs.placement()
+        assert int(rc_out[hot_e].item()) == 2, "Test 1A: hot_e not replicated"
+        assert int(rc_out.sum().item()) == world_size * epr
+        new_pid = int(l2p_out[hot_e, 1].item())
+        assert int(p2l_out[new_pid].item()) == hot_e
         dst_r, dst_s = new_pid // epr, new_pid % epr
         if rank == dst_r:
             for region_id, (cur_t, sh) in enumerate(zip(w0, shapes)):
@@ -480,18 +490,20 @@ def run_test_1_bit_exactness(
                     ), f"Test 1A non-victim slot {s} corrupted"
         assert all_ranks_equal(rs, world_size), "Test 1A route_state diverged"
 
-        # ---- 1B: P2 drain() cancels in-flight migration cleanly (also via update_route_state_placement & re-register) ----
+        # ---- 1B: drain() publishes landed in-flight slot (no lost slot) & update_placement() resets cleanly ----
         rs_drain = make_route_state(
             log2phy,
             rc,
             world_size=world_size,
             policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
+            migrator=migrator,
+            layer_id=0,
         )
         _reset_migrator_state(migrator)
         migrator.set_policy(
             commit_delay=4, min_skew_streak=1, elect_interval=1, cooldown_steps=0
         )
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_drain,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -503,20 +515,31 @@ def run_test_1_bit_exactness(
         assert int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_COPYING
         assert int(migrator.inflight_state[0].item()) == 1
 
-        # Calling update_route_state_placement(..., migrator=migrator, layer_id=0) drains the in-flight move!
-        update_route_state_placement(
-            rs_drain, log2phy, rc, reset_ema=True, migrator=migrator, layer_id=0
-        )
+        # P2 regression: drain() must publish the landed migration into rs_drain (zero lost slots).
+        migrator.drain(layer_id=0)
+        assert int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_IDLE
+        assert int(migrator.inflight_state[0].item()) == 0
+        _, rc_after_drain, _ = rs_drain.placement()
+        assert (
+            int(rc_after_drain[hot_e].item()) == 2
+        ), f"drain() must publish landed copy for hot_e={hot_e}"
+        assert (
+            int(rc_after_drain.sum().item()) == world_size * epr
+        ), f"drain() lost a physical slot: sum(rc)={int(rc_after_drain.sum().item())}"
+        assert all_ranks_equal(rs_drain, world_size)
+
+        # Calling rs_drain.update_placement(...) resets topology cleanly and drains if needed.
+        rs_drain.update_placement(log2phy, rc, reset_ema=True)
         assert int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_IDLE
         assert int(migrator.inflight_state[0].item()) == 0
 
-        # Re-registering layer 0 with fresh weights also drains cleanly and updates tensor refs.
+        # Re-registering layer 0 with fresh weights updates tensor refs cleanly.
         w0_fresh = make_layer_weights(rank, epr, hidden, inter, device)
-        migrator.register_layer(0, *w0_fresh)
-        migrator.validate_layer_weights(0, _WObj(w0_fresh))
-        # Verify stale migration does NOT commit on the next step when load is balanced.
+        migrator.register_layer(0, w0_fresh)
+        migrator._validate_layer_weights(0, _WObj(w0_fresh))
+        # Verify drained move does NOT commit again on the next step when load is balanced.
         ring.set_epoch_counts(2, [16] * epr)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_drain,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -525,19 +548,177 @@ def run_test_1_bit_exactness(
             slot_direct=True,
         )
         torch.cuda.synchronize()
-        assert (
-            int(rs_drain[rc_off + hot_e].item()) == 1
-        ), "Drained stale move must not commit"
+        _, rc_post, _ = rs_drain.placement()
+        assert int(rc_post[hot_e].item()) == 1, "Drained move must not double-commit"
+
+        # ---- 1C: P1 regression — move after full drain() still waits for delayed dst drain_ack ----
+        w0_p1 = make_layer_weights(rank, epr, hidden, inter, device)
+        migrator.register_layer(0, w0_p1)
+        rs_p1 = make_route_state(
+            log2phy,
+            rc,
+            world_size=world_size,
+            policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
+            migrator=migrator,
+            layer_id=0,
+        )
+        migrator.drain()  # full drain (layer_id=None) — mig_seq MUST remain monotonic!
+        seq_after_drain = int(migrator.mig_seq.item())
+        assert seq_after_drain > 0, "mig_seq must remain monotonic across full drain()"
+        migrator.set_policy(
+            commit_delay=1, min_skew_streak=1, elect_interval=1, cooldown_steps=0
+        )
+        ring.set_epoch_counts(3, counts)
+        torch.cuda.synchronize()
+        comm.barrier()
+        if rank != 0:
+            gpu_busy_wait_us(500.0)
+        migrator._launch_fused_step(
+            rs_p1,
+            layer_id=0,
+            p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
+            expected_ptr=ring.expected.data_ptr(),
+            phys_cnt_stride=ring.stride,
+            slot_direct=True,
+        )
+        migrator._launch_fused_step(
+            rs_p1,
+            layer_id=0,
+            p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
+            expected_ptr=ring.expected.data_ptr(),
+            phys_cnt_stride=ring.stride,
+            slot_direct=True,
+        )
+        torch.cuda.synchronize()
+        comm.barrier()
+        assert int(migrator.mig_seq.item()) > seq_after_drain
+        l2p_p1, rc_p1, _ = rs_p1.placement()
+        assert int(rc_p1[hot_e].item()) == 2, "P1 post-drain move did not commit"
+        pid_p1 = int(l2p_p1[hot_e, 1].item())
+        dst_r1, dst_s1 = pid_p1 // epr, pid_p1 % epr
+        if rank == dst_r1:
+            for region_id, (cur_t, sh) in enumerate(zip(w0_p1, shapes)):
+                exp_pat = make_expert_pattern(0, hot_slot, region_id, sh, device)
+                assert torch.equal(
+                    cur_t[dst_s1], exp_pat
+                ), f"P1 post-drain move corrupted dst_r={dst_r1} s={dst_s1} reg={region_id}"
+        assert all_ranks_equal(rs_p1, world_size)
         comm.barrier()
     finally:
         ring.close()
 
     if rank == 0:
         print(
-            f"[PASS] Test 1: Fused direct-IPC bit-exactness, L2 coherency probe, P1 layer_id/weights "
-            f"& P2 drain() (hot={hot_e} r0:s{hot_slot}->r{dst_r}:s{dst_s})",
+            f"[PASS] Test 1: Fused direct-IPC bit-exactness, L2 coherency, drain() publish "
+            f"& monotonic mig_seq (hot={hot_e} r0:s{hot_slot}->r{dst_r}:s{dst_s})",
             flush=True,
         )
+    _emit_result(rank, "test_1_bit_exactness")
+
+
+def run_test_1b_two_region_weights(
+    comm: Communicator,
+    rank: int,
+    world_size: int,
+    epr: int,
+    e_log: int,
+    max_rep: int,
+    hidden: int,
+    inter: int,
+    device: torch.device,
+) -> None:
+    """P2 regression: 2-region layer weights (no scales) + auto-computed expert_byte_sizes."""
+    shapes_2 = ((2 * inter, hidden // 2), (hidden, inter // 2))
+    w_full = make_layer_weights(rank, epr, hidden, inter, device)
+    w_two = (w_full[0], w_full[2])
+    log2phy, rc = make_initial_placement(e_log, world_size, epr, max_rep, device)
+    l2p_cpu, rc_cpu = log2phy.cpu(), rc.cpu()
+    r0_singles = [
+        (e, int(l2p_cpu[e, 0].item()) % epr)
+        for e in range(e_log)
+        if int(rc_cpu[e].item()) == 1 and (int(l2p_cpu[e, 0].item()) // epr) == 0
+    ]
+    hot_e, hot_slot = r0_singles[0]
+    _hot_e2, hot_slot2 = r0_singles[1]
+
+    with AsyncExpertMigrator(
+        comm,
+        world_size=world_size,
+        epr=epr,
+        num_layers=1,
+        expert_byte_sizes=None,
+        queue_id=2,
+        device=device,
+        min_ratio_num=5,
+        min_ratio_den=4,
+        commit_delay=1,
+        skew_num=5,
+        skew_den=4,
+        min_skew_streak=1,
+        min_total_ema=128,
+        cooldown_steps=0,
+        elect_interval=1,
+    ) as mig2:
+        mig2.register_layer(0, w_two)
+        assert mig2.num_regions == 2
+        ring = _SyntheticPhysCntRing(
+            comm, mig2.weight_dev_comm, epr, world_size, device
+        )
+        try:
+            mig2._warmup_fused(
+                phys_cnt_stride=ring.stride,
+                slot_direct=True,
+                p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
+                expected_ptr=ring.expected.data_ptr(),
+            )
+            counts = [16] * epr
+            if rank == 0:
+                counts[hot_slot] = 1200
+                counts[hot_slot2] = 1000
+            ring.set_epoch_counts(1, counts)
+            rs = make_route_state(
+                log2phy,
+                rc,
+                world_size=world_size,
+                policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
+                migrator=mig2,
+                layer_id=0,
+            )
+            torch.cuda.synchronize()
+            comm.barrier()
+            for _ in range(2):
+                mig2._launch_fused_step(
+                    rs,
+                    layer_id=0,
+                    p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
+                    expected_ptr=ring.expected.data_ptr(),
+                    phys_cnt_stride=ring.stride,
+                    slot_direct=True,
+                )
+            torch.cuda.synchronize()
+            comm.barrier()
+            l2p_out, rc_out, _ = rs.placement()
+            assert int(rc_out[hot_e].item()) == 2, "2-region migration did not commit"
+            pid = int(l2p_out[hot_e, 1].item())
+            dst_r, dst_s = pid // epr, pid % epr
+            if rank == dst_r:
+                for reg_i, (cur_t, sh, orig_reg) in enumerate(
+                    zip(w_two, shapes_2, (0, 2))
+                ):
+                    exp_pat = make_expert_pattern(0, hot_slot, orig_reg, sh, device)
+                    assert torch.equal(
+                        cur_t[dst_s], exp_pat
+                    ), f"2-region copy mismatch reg={reg_i}"
+            assert all_ranks_equal(rs, world_size)
+        finally:
+            ring.close()
+    if rank == 0:
+        print(
+            f"[PASS] Test 1B: 2-region layer weights + auto expert_byte_sizes "
+            f"(hot={hot_e} -> r{dst_r}:s{dst_s})",
+            flush=True,
+        )
+    _emit_result(rank, "test_1b_two_region_weights")
 
 
 def run_test_2_election_consensus(
@@ -583,8 +764,8 @@ def run_test_2_election_consensus(
             policy=LplbPolicy(algo="prefill", update_every=1, ema_shift=0),
         )
         # Exercise stream-ordered collective policy updates on a non-default stream.
-        set_lplb_policy(
-            rs, algo="prefill", update_every=1, ema_shift=0, stream=aux_stream
+        rs.set_policy(
+            LplbPolicy(algo="prefill", update_every=1, ema_shift=0), stream=aux_stream
         )
         _reset_migrator_state(migrator)
         migrator.set_policy(
@@ -605,8 +786,8 @@ def run_test_2_election_consensus(
             counts[r0_singles[0][1]] = 2000
         ring.set_epoch_counts(1, counts)
         # step_before = 1 (not multiple of 4) -> must NOT elect!
-        rs[7] = 1
-        migrator.launch_fused_step(
+        rs.buf[7] = 1
+        migrator._launch_fused_step(
             rs,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -620,8 +801,8 @@ def run_test_2_election_consensus(
             int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_IDLE
         ), "Test 2A failed: elect_interval=4 elected on step_before=1"
         # step_before = 4 -> MUST elect identically across all 8 ranks!
-        rs[7] = 4
-        migrator.launch_fused_step(
+        rs.buf[7] = 4
+        migrator._launch_fused_step(
             rs,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -636,7 +817,7 @@ def run_test_2_election_consensus(
             migrator.layer_mig_state[0], world_size
         ), "Test 2A consensus diverged"
         hot_2a = int(migrator.layer_mig_state[0, MIG_F_HOT_LOGICAL].item())
-        vic_2a = int(migrator.layer_mig_state[0, MIG_F_VICTIM_LOGICAL].item())
+        vic_2a = int(migrator.layer_mig_state[0, MIG_F_VICTIM_SLOT].item())
         assert hot_2a == r0_singles[0][0]
         migrator.drain(layer_id=0, stream=aux_stream)
 
@@ -654,7 +835,7 @@ def run_test_2_election_consensus(
             counts_tie[r0_singles[0][1]] = 1000
             counts_tie[r0_singles[1][1]] = 1000
         ring.set_epoch_counts(2, counts_tie)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_tie,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -698,7 +879,7 @@ def run_test_2_election_consensus(
         elif rank == 2:
             counts_hot[0] = 600  # rank 2 above mean
         ring.set_epoch_counts(3, counts_hot)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_hot,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -727,7 +908,7 @@ def run_test_2_election_consensus(
             for _e, s in r0_singles[:6]:
                 counts_di[s] = 4
         ring.set_epoch_counts(4, counts_di)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_di,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -757,7 +938,7 @@ def run_test_2_election_consensus(
         elif rank == 1:
             counts_dh[r1_singles[0][1]] = 220
         ring.set_epoch_counts(5, counts_dh)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_dh,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -797,7 +978,7 @@ def run_test_2_election_consensus(
             counts_same[s_same0] = 500
             counts_same[s_same1] = 500
         ring.set_epoch_counts(6, counts_same)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_same,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -806,7 +987,7 @@ def run_test_2_election_consensus(
             slot_direct=True,
         )
         torch.cuda.synchronize()
-        assert int(route_state_ema(rs_same)[e_same].item()) == 1000 * 16
+        assert int(rs_same.ema()[e_same].item()) == 1000 * 16
         assert all_ranks_equal(rs_same, world_size)
 
         # ---- 2F-1: Pass 3B Zero-Downtime Recycle-Swap breaks full-redundant-slot deadlock ----
@@ -842,7 +1023,7 @@ def run_test_2_election_consensus(
             counts_sw[epr - 1] = 900  # expert 0 on rank 1 -> rank 1 above mean
         # Step 1: Pass 3B Recycle-Swap fires (cold rc==1 on min_r=2 -> rank 0 slot 0)
         ring.set_epoch_counts(7, counts_sw)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_sw,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -860,7 +1041,7 @@ def run_test_2_election_consensus(
         assert all_ranks_equal(rs_sw, world_size)
         # Step 2: Commit Recycle-Swap (cold expert now rc==2 on {2, 0})
         ring.set_epoch_counts(8, counts_sw)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_sw,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -871,7 +1052,7 @@ def run_test_2_election_consensus(
         # Step 3..4: Fast swap cooldown expires -> Pass 2+3 migrates hot e=world_size from rank 0 -> rank 2!
         for ep_i in (9, 10):
             ring.set_epoch_counts(ep_i, counts_sw)
-            migrator.launch_fused_step(
+            migrator._launch_fused_step(
                 rs_sw,
                 layer_id=0,
                 p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -880,10 +1061,10 @@ def run_test_2_election_consensus(
                 slot_direct=True,
             )
         torch.cuda.synchronize()
-        rc_off_sw = int(rs_sw[4].item())
-        assert int(rs_sw[rc_off_sw + world_size].item()) == 2, (
+        rc_off_sw = rs_sw.rcnt_off
+        assert int(rs_sw.buf[rc_off_sw + world_size].item()) == 2, (
             f"Test 2F-1 failed: hot expert {world_size} did not replicate after Recycle-Swap "
-            f"(rc={int(rs_sw[rc_off_sw + world_size].item())})"
+            f"(rc={int(rs_sw.buf[rc_off_sw + world_size].item())})"
         )
         assert all_ranks_equal(rs_sw, world_size)
         migrator.drain(layer_id=0)
@@ -915,7 +1096,7 @@ def run_test_2_election_consensus(
                 200  # >= 3*24=72 -> compute-bound mega-hot -> 2-way split!
             )
         ring.set_epoch_counts(11, counts_sp)
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs_sp,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -924,7 +1105,7 @@ def run_test_2_election_consensus(
             slot_direct=True,
         )
         torch.cuda.synchronize()
-        lut_sp = route_state_lut(rs_sp).cpu()
+        lut_sp = rs_sp.lut().cpu()
         med_unique = set(lut_sp[e_med].tolist())
         big_unique = set(lut_sp[e_big].tolist())
         assert (
@@ -947,15 +1128,14 @@ def run_test_2_election_consensus(
         )
         rs_ref = make_route_state(log2phy, rc, world_size=world_size)
         # Verify same replica counts and per-expert physical sets
-        rc_off_r = int(rs_ref[4].item())
-        assert torch.equal(
-            rs_from_p2l[rc_off_r : rc_off_r + e_log],
-            rs_ref[rc_off_r : rc_off_r + e_log],
-        )
+        _, rc_p2l, _ = rs_from_p2l.placement()
+        _, rc_ref_t, _ = rs_ref.placement()
+        assert torch.equal(rc_p2l, rc_ref_t)
         comm.barrier()
     finally:
         ring.close()
 
+    _emit_result(rank, "test_2_election_consensus")
     if rank == 0:
         print(
             f"[PASS] Test 2: Fused 8-rank consensus, elect_interval, tie-break, cold-rank, "
@@ -1023,7 +1203,7 @@ def run_test_3_queue_isolation(
         st = torch.cuda.current_stream(device)
 
         # Launch q=2 migration submit, interleave q=0,1 probe traffic, then commit q=2!
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1039,7 +1219,7 @@ def run_test_3_queue_isolation(
             fx.Int64(512),
             fx.Stream(st.cuda_stream),
         )
-        migrator.launch_fused_step(
+        migrator._launch_fused_step(
             rs,
             layer_id=0,
             p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1050,8 +1230,8 @@ def run_test_3_queue_isolation(
         torch.cuda.synchronize()
         comm.barrier()
 
-        rc_off = int(rs[4].item())
-        assert int(rs[rc_off + hot_e].item()) == 2
+        _, rc_3, _ = rs.placement()
+        assert int(rc_3[hot_e].item()) == 2
         prev_rank = (rank - 1) % world_size
         assert torch.all(probe_buf[512:1024] == (prev_rank + 1))
     finally:
@@ -1059,6 +1239,7 @@ def run_test_3_queue_isolation(
         probe_win.close()
         probe_mem.close()
 
+    _emit_result(rank, "test_3_queue_isolation")
     if rank == 0:
         print(
             f"[PASS] Test 3: Queue isolation (q={migrator.queue_id} fused direct-IPC alongside q=0,1)",
@@ -1105,7 +1286,8 @@ def run_test_4_timing_and_cudagraph(
             world_size=world_size,
             policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
         )
-        rs = rs_init.clone()
+        rs_init_buf = rs_init.buf.clone()
+        rs = rs_init
         migrator.set_policy(
             commit_delay=1,
             min_skew_streak=1,
@@ -1116,10 +1298,10 @@ def run_test_4_timing_and_cudagraph(
 
         # Warmup 2 iterations
         for _ in range(2):
-            rs.copy_(rs_init)
+            rs.buf.copy_(rs_init_buf)
             _reset_migrator_state(migrator)
             for _s in range(2):
-                migrator.launch_fused_step(
+                migrator._launch_fused_step(
                     rs,
                     layer_id=0,
                     p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1136,12 +1318,12 @@ def run_test_4_timing_and_cudagraph(
         )
         raw_us = []
         for _ in range(iters):
-            rs.copy_(rs_init)
+            rs.buf.copy_(rs_init_buf)
             _reset_migrator_state(migrator)
             torch.cuda.synchronize()
             comm.barrier()
             ev0.record()
-            migrator.launch_fused_step(
+            migrator._launch_fused_step(
                 rs,
                 layer_id=0,
                 p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1149,7 +1331,7 @@ def run_test_4_timing_and_cudagraph(
                 phys_cnt_stride=ring.stride,
                 slot_direct=True,
             )
-            migrator.launch_fused_step(
+            migrator._launch_fused_step(
                 rs,
                 layer_id=0,
                 p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1167,12 +1349,12 @@ def run_test_4_timing_and_cudagraph(
             enable_timing=True
         )
         for _ in range(iters):
-            rs.copy_(rs_init)
+            rs.buf.copy_(rs_init_buf)
             _reset_migrator_state(migrator)
             torch.cuda.synchronize()
             comm.barrier()
             ev0.record()
-            migrator.launch_fused_step(
+            migrator._launch_fused_step(
                 rs,
                 layer_id=0,
                 p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1183,7 +1365,7 @@ def run_test_4_timing_and_cudagraph(
             ev1.record()
             gpu_busy_wait_us(2000.0)
             ev2.record()
-            migrator.launch_fused_step(
+            migrator._launch_fused_step(
                 rs,
                 layer_id=0,
                 p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1206,12 +1388,12 @@ def run_test_4_timing_and_cudagraph(
         # CUDA Graph capture & 3x replay of fused step pair
         cap_st = torch.cuda.Stream(device=device)
         g = torch.cuda.CUDAGraph()
-        rs.copy_(rs_init)
+        rs.buf.copy_(rs_init_buf)
         _reset_migrator_state(migrator)
         torch.cuda.synchronize()
         comm.barrier()
         with torch.cuda.graph(g, stream=cap_st):
-            migrator.launch_fused_step(
+            migrator._launch_fused_step(
                 rs,
                 layer_id=0,
                 p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1220,7 +1402,7 @@ def run_test_4_timing_and_cudagraph(
                 slot_direct=True,
                 stream=cap_st,
             )
-            migrator.launch_fused_step(
+            migrator._launch_fused_step(
                 rs,
                 layer_id=0,
                 p2p_phys_cnt_ptr=ring.p2p.data_ptr(),
@@ -1229,16 +1411,16 @@ def run_test_4_timing_and_cudagraph(
                 slot_direct=True,
                 stream=cap_st,
             )
-        rc_off = int(rs[4].item())
+        rc_off = rs.rcnt_off
         for _ in range(3):
-            rs.copy_(rs_init)
+            rs.buf.copy_(rs_init_buf)
             _reset_migrator_state(migrator)
             torch.cuda.synchronize()
             comm.barrier()
             g.replay()
             torch.cuda.synchronize()
             comm.barrier()
-            assert int(rs[rc_off + hot_e].item()) == 2
+            assert int(rs.buf[rc_off + hot_e].item()) == 2
             assert all_ranks_equal(rs, world_size)
     finally:
         ring.close()
@@ -1255,6 +1437,7 @@ def run_test_4_timing_and_cudagraph(
             "[PASS] Test 4: Fused async overlap timing & CUDA Graph capture/replay (3x)",
             flush=True,
         )
+    _emit_result(rank, "test_4_timing_and_cudagraph")
 
 
 def run_test_5_fused_single_launch_and_cudagraph(
@@ -1342,7 +1525,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
             weights_list = []
             for lid in range(n_layers_5a):
                 w1, w1s, w2, w2s = make_layer_weights(rank, epr, hidden, inter, device)
-                mig.register_layer(lid, w1, w1s, w2, w2s)
+                mig.register_layer(lid, (w1, w1s, w2, w2s))
                 weights_list.append((w1, w1s, w2, w2s))
 
             # Pick two 1-replica experts on rank 0 so rank 0 is strongly skewed and hot_e
@@ -1368,7 +1551,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
                 pc_local[1, hot_slot] = epoch_tag | 1200
                 pc_local[1, hot_slot2] = epoch_tag | 1000
 
-            mig.warmup_fused(
+            mig._warmup_fused(
                 phys_cnt_stride=pc_stride,
                 slot_direct=True,
                 p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
@@ -1377,13 +1560,11 @@ def run_test_5_fused_single_launch_and_cudagraph(
             torch.cuda.synchronize()
             comm.barrier()
 
-            assert (
-                mig.direct_ipc and mig.window_bytes == 0
-            ), "expected zero-staging direct IPC mode"
+            assert mig.num_regions == 4
             # ---- 5A: Multi-layer concurrent inflight & max_inflight throttling ----
             for _step in range(2):
                 for lid in range(n_layers_5a):
-                    mig.launch_fused_step(
+                    mig._launch_fused_step(
                         rs_list[lid],
                         layer_id=lid,
                         p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
@@ -1397,12 +1578,12 @@ def run_test_5_fused_single_launch_and_cudagraph(
             assert (
                 inf_cap2 == 2
             ), f"5A expected exactly 2 inflight layers under max_inflight=2, got {inf_cap2}"
-            assert int(mig.mig_state[MIG_F_STATE].item()) == MIG_COPYING
+            assert int(mig.layer_mig_state[0, MIG_F_STATE].item()) == MIG_COPYING
 
             mig.set_policy(max_inflight=4)
             for _step in range(6):
                 for lid in range(n_layers_5a):
-                    mig.launch_fused_step(
+                    mig._launch_fused_step(
                         rs_list[lid],
                         layer_id=lid,
                         p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
@@ -1421,27 +1602,24 @@ def run_test_5_fused_single_launch_and_cudagraph(
                 tel["commit_active"] >= n_layers_5a
             ), f"expected >={n_layers_5a} autonomous commits, got {tel}"
             assert int(mig.inflight_state[0].item()) == 0
-            assert int(mig.mig_state[MIG_F_STATE].item()) == MIG_IDLE
-            assert int(mig.mig_state[MIG_F_WG_DONE].item()) == 0
-            assert int(mig.mig_state[MIG_F_COPY_ACTIVE].item()) == 0
+            assert (
+                int((mig.layer_mig_state[:, MIG_F_STATE] != MIG_IDLE).sum().item()) == 0
+            )
 
             # Verify 8-rank bit-for-bit consensus + bit-exact weight copy on ALL 4 layers.
             for lid in range(n_layers_5a):
-                rs_all = [torch.empty_like(rs_list[lid]) for _ in range(world_size)]
-                dist.all_gather(rs_all, rs_list[lid])
-                for r in range(1, world_size):
-                    assert torch.equal(
-                        rs_all[0], rs_all[r]
-                    ), f"5A layer {lid} route_state diverged on rank {r}"
+                assert all_ranks_equal(
+                    rs_list[lid], world_size
+                ), f"5A layer {lid} route_state diverged"
 
-                rc_off = int(rs_list[lid][4].item())
-                l2p_off = int(rs_list[lid][3].item())
-                m_rep = int(rs_list[lid][1].item())
-                new_rc = int(rs_list[lid][rc_off + hot_e].item())
+                rc_off = rs_list[lid].rcnt_off
+                l2p_off = rs_list[lid].l2p_off
+                m_rep = rs_list[lid].max_replicas
+                new_rc = int(rs_list[lid].buf[rc_off + hot_e].item())
                 assert (
                     new_rc >= 2
                 ), f"5A layer {lid} hot_e={hot_e} was not replicated (rc={new_rc})"
-                new_pid = int(rs_list[lid][l2p_off + hot_e * m_rep + 1].item())
+                new_pid = int(rs_list[lid].buf[l2p_off + hot_e * m_rep + 1].item())
                 dst_r, dst_s = new_pid // epr, new_pid % epr
                 if rank == dst_r:
                     for region_id, (cur_t, sh) in enumerate(
@@ -1460,16 +1638,16 @@ def run_test_5_fused_single_launch_and_cudagraph(
             mig.layer_mig_state.zero_()
             mig.inflight_state.zero_()
             for lid in range(n_layers_5a):
-                rs_list[lid].copy_(
+                rs_list[lid].buf.copy_(
                     make_route_state(
                         log2phy,
                         rc,
                         world_size=world_size,
                         policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
-                    )
+                    ).buf
                 )
             for lid in range(n_layers_5a):
-                mig.launch_fused_step(
+                mig._launch_fused_step(
                     rs_list[lid],
                     layer_id=lid,
                     p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
@@ -1483,7 +1661,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
                 int(mig.inflight_state[0].item()) == n_layers_5a
             ), f"5A expected {n_layers_5a} concurrent inflight layers, got {int(mig.inflight_state[0].item())}"
             for lid in range(n_layers_5a):
-                mig.launch_fused_step(
+                mig._launch_fused_step(
                     rs_list[lid],
                     layer_id=lid,
                     p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
@@ -1506,8 +1684,9 @@ def run_test_5_fused_single_launch_and_cudagraph(
                 policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
             )
             w1, w1s, w2, w2s = make_layer_weights(rank, epr, hidden, inter, device)
-            mig.register_layer(0, w1, w1s, w2, w2s)
-            mig.mig_state.zero_()
+            mig.register_layer(0, (w1, w1s, w2, w2s))
+            mig.layer_mig_state.zero_()
+            mig.inflight_state.zero_()
             mig.layer_gate_state.zero_()
             mig.telemetry.zero_()
             torch.cuda.synchronize()
@@ -1516,7 +1695,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
             capture_stream = torch.cuda.Stream(device=device)
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=capture_stream):
-                mig.launch_fused_step(
+                mig._launch_fused_step(
                     rs_cg,
                     layer_id=0,
                     p2p_phys_cnt_ptr=p2p_pc.data_ptr(),
@@ -1539,25 +1718,21 @@ def run_test_5_fused_single_launch_and_cudagraph(
             assert (
                 tel_cg["commit_active"] >= 1
             ), f"5B CUDA Graph commit did not fire: {tel_cg}"
-            assert int(mig.mig_state[MIG_F_STATE].item()) == MIG_IDLE
-            assert int(mig.mig_state[MIG_F_WG_DONE].item()) == 0
-            assert int(mig.mig_state[MIG_F_COPY_ACTIVE].item()) == 0
+            assert (
+                int((mig.layer_mig_state[:, MIG_F_STATE] != MIG_IDLE).sum().item()) == 0
+            )
 
-            rs_all = [torch.empty_like(rs_cg) for _ in range(world_size)]
-            dist.all_gather(rs_all, rs_cg)
-            for r in range(1, world_size):
-                assert torch.equal(
-                    rs_all[0], rs_all[r]
-                ), f"5B CUDA Graph route_state diverged on rank {r}"
-
-            rc_off = int(rs_cg[4].item())
-            l2p_off = int(rs_cg[3].item())
-            m_rep = int(rs_cg[1].item())
-            new_rc = int(rs_cg[rc_off + hot_e].item())
+            assert all_ranks_equal(
+                rs_cg, world_size
+            ), "5B CUDA Graph route_state diverged"
+            rc_off = rs_cg.rcnt_off
+            l2p_off = rs_cg.l2p_off
+            m_rep = rs_cg.max_replicas
+            new_rc = int(rs_cg.buf[rc_off + hot_e].item())
             assert (
                 new_rc >= 2
             ), f"5B CUDA Graph hot_e={hot_e} not replicated (rc={new_rc})"
-            new_pid = int(rs_cg[l2p_off + hot_e * m_rep + 1].item())
+            new_pid = int(rs_cg.buf[l2p_off + hot_e * m_rep + 1].item())
             dst_r, dst_s = new_pid // epr, new_pid % epr
             if rank == dst_r:
                 for region_id, (cur_t, sh) in enumerate(
@@ -1572,7 +1747,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
                 print(
                     f"[PASS] Test 5: Fused single-launch LPLB+AsyncEPLB (5A multi-layer={int(tel['commit_active'])} commits, "
                     f"5B CUDA-Graph={int(tel_cg['commit_active'])} commit, "
-                    f"wait={tel_cg['commit_wait_avg_us']:.2f}us, copy={tel_cg['commit_copy_avg_us']:.2f}us)",
+                    f"wait={tel_cg['commit_wait_avg_us']:.2f}us)",
                     flush=True,
                 )
     finally:
@@ -1580,55 +1755,21 @@ def run_test_5_fused_single_launch_and_cudagraph(
         pc_mem.close()
 
 
-def run_test_6_megamoe_e2e(
-    comm: Communicator,
-    rank: int,
-    world_size: int,
-    device: torch.device,
-) -> None:
-    """Test 6: End-to-end MegaMoeOp + LPLB + AsyncExpertMigrator on 8 GPUs.
+def _build_megamoe_e2e_context(
+    rank: int, world_size: int, device: torch.device
+) -> dict:
+    """Shared deterministic weights & inputs for the MegaMoE E2E cases (Test 6A..6D)."""
+    from mori.ops.mega_moe import preshuffle_weights
 
-    6A: Real MegaMoeOp small-path CUDA Graph replay with:
-        - Live dispatch counts (64-bit epoch-tagged phys_cnt ring)
-        - Intentionally delayed rank 1 (500 us GPU busy-wait before each replay)
-        - Reference output equivalence BEFORE, DURING (quiesced/copying), and AFTER migration
-        - Bit-exact 8-rank route_state consensus and verified weight migration
-    6B: Shared route_state across captured small-path + 2-pass big-path CUDA Graphs with
-        route_mode="auto" and header algo="off":
-        - Verifies captured graphs honor per-graph route_mode overrides
-        - Verifies multi-pass _call_big accumulates telemetry across ALL passes
-    """
-    from mori.ops.mega_moe import (
-        LplbPolicy,
-        MegaMoeOp,
-        make_route_state,
-        preshuffle_weights,
-        route_state_ema,
-    )
-
-    if world_size != 8:
-        if rank == 0:
-            print("[SKIP] Test 6 requires world_size == 8", flush=True)
-        return
-
-    # Tuned redundant layout: MINIMAX_M3_EP8_E20 (160 physical experts = 128 logical + 32 redundant)
-    epr = 20
-    experts = world_size * epr  # 160
-    e_log = 128
-    max_rep = 4
-    topk = 4
-    hidden = 6144
-    inter = 3072
-
+    epr, e_log, max_rep, topk, hidden, inter = 20, 128, 4, 4, 6144, 3072
+    experts = world_size * epr
     log2phy, rc = make_initial_placement(e_log, world_size, epr, max_rep, device)
     l2p_cpu, rc_cpu = log2phy.cpu(), rc.cpu()
     phy2log = [-1] * experts
     for e in range(e_log):
         for j in range(int(rc_cpu[e].item())):
             phy2log[int(l2p_cpu[e, j].item())] = e
-    assert all(
-        x >= 0 for x in phy2log
-    ), "every physical slot must map to a logical expert"
+    assert all(x >= 0 for x in phy2log)
 
     gen = torch.Generator(device=device).manual_seed(20250410)
     q1_log = torch.randint(
@@ -1663,26 +1804,642 @@ def run_test_6_megamoe_e2e(
         device=device,
         generator=gen,
     )
-
     local_log_ids = [phy2log[rank * epr + s] for s in range(epr)]
     idx_t = torch.tensor(local_log_ids, dtype=torch.long, device=device)
-    w = preshuffle_weights(
-        q1_log[idx_t].contiguous(),
-        s1_log[idx_t].reshape(-1, hidden // 32).contiguous(),
-        q2_log[idx_t].contiguous(),
-        s2_log[idx_t].reshape(-1, inter // 32).contiguous(),
+
+    def _fresh_weights():
+        return preshuffle_weights(
+            q1_log[idx_t].contiguous(),
+            s1_log[idx_t].reshape(-1, hidden // 32).contiguous(),
+            q2_log[idx_t].contiguous(),
+            s2_log[idx_t].reshape(-1, inter // 32).contiguous(),
+        )
+
+    hot_e = next(
+        e
+        for e in range(e_log)
+        if int(rc_cpu[e].item()) == 1 and (int(l2p_cpu[e, 0].item()) // epr) == 0
     )
-    expert_byte_sizes = tuple(
-        t.numel() * t.element_size() // epr
-        for t in (w.w1, w.w1_scale, w.w2, w.w2_scale)
+    r0_others = [
+        e
+        for e in range(e_log)
+        if e != hot_e
+        and int(rc_cpu[e].item()) == 1
+        and (int(l2p_cpu[e, 0].item()) // epr) == 0
+    ]
+    other_non_r0 = [
+        e
+        for e in range(e_log)
+        if e != hot_e
+        and int(rc_cpu[e].item()) == 1
+        and (int(l2p_cpu[e, 0].item()) // epr) != 0
+    ]
+    t_small = 32
+    g_in = torch.Generator(device=device).manual_seed(9001 + rank)
+    x_s = (
+        torch.randn(
+            (t_small, hidden), dtype=torch.bfloat16, device=device, generator=g_in
+        )
+        * 0.25
+    )
+    wts_s = torch.full((t_small, topk), 1.0 / topk, dtype=torch.float32, device=device)
+    ids_log_s = torch.empty((t_small, topk), dtype=torch.int32, device=device)
+    ids_log_s[:, 0] = hot_e
+    ids_log_s[: t_small - 4, 1] = r0_others[0]
+    ids_log_s[t_small - 4 :, 1] = r0_others[2]
+    ids_log_s[: t_small - 4, 2] = r0_others[1]
+    ids_log_s[t_small - 4 :, 2] = r0_others[3]
+    for t in range(t_small):
+        ids_log_s[t, 3] = other_non_r0[(t + rank) % min(len(other_non_r0), 8)]
+
+    return dict(
+        epr=epr,
+        experts=experts,
+        e_log=e_log,
+        max_rep=max_rep,
+        topk=topk,
+        hidden=hidden,
+        inter=inter,
+        log2phy=log2phy,
+        rc=rc,
+        l2p_cpu=l2p_cpu,
+        hot_e=hot_e,
+        t_small=t_small,
+        g_in=g_in,
+        x_s=x_s,
+        wts_s=wts_s,
+        ids_log_s=ids_log_s,
+        fresh_weights=_fresh_weights,
     )
 
+
+def run_test_6a_delayed_rank_cg(
+    comm: Communicator,
+    op,
+    mig: AsyncExpertMigrator,
+    w,
+    ctx: dict,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """6A: Small-path CG + delayed rank 1 + output equivalence + route validation."""
+    epr, topk, hidden = ctx["epr"], ctx["topk"], ctx["hidden"]
+    t_small, hot_e = ctx["t_small"], ctx["hot_e"]
+    x_s, wts_s, ids_log_s = ctx["x_s"], ctx["wts_s"], ctx["ids_log_s"]
+    log2phy, rc = ctx["log2phy"], ctx["rc"]
+
+    x_chk = torch.zeros((1, hidden), dtype=torch.bfloat16, device=device)
+    wts_chk = torch.zeros((1, topk), dtype=torch.float32, device=device)
+    ids_chk = torch.full((1, topk), -1, dtype=torch.int32, device=device)
+    try:
+        make_route_state(
+            log2phy, rc, world_size=world_size, migrator=mig, layer_id=None
+        )
+        raise AssertionError(
+            "make_route_state must require layer_id when migrator is set"
+        )
+    except ValueError:
+        pass
+    try:
+        make_route_state(log2phy, rc, world_size=world_size, migrator=mig, layer_id=99)
+        raise AssertionError("make_route_state must reject out-of-range layer_id")
+    except ValueError:
+        pass
+    try:
+        op(x_chk, wts_chk, ids_chk, expert_weights=w, max_tokens=1, route=torch.zeros(4, device=device))  # type: ignore[arg-type]
+        raise AssertionError("MegaMoeOp must reject raw tensor for route=")
+    except TypeError:
+        pass
+
+    init_pid_map = ctx["l2p_cpu"][:, 0].to(device=device, dtype=torch.int32)
+    ids_phys_ref = init_pid_map[ids_log_s.long()]
+    y_ref = op(x_s, wts_s, ids_phys_ref, expert_weights=w, max_tokens=t_small).clone()
+    torch.cuda.synchronize()
+    comm.barrier()
+
+    rs_a = make_route_state(
+        log2phy,
+        rc,
+        world_size=world_size,
+        policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
+        migrator=mig,
+        layer_id=0,
+    )
+    out_cg = torch.empty_like(y_ref)
+    cap_stream = torch.cuda.Stream(device=device)
+    g_small = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_small, stream=cap_stream):
+        y_cap = op(
+            x_s,
+            wts_s,
+            ids_log_s,
+            expert_weights=w,
+            max_tokens=t_small,
+            route=rs_a,
+            stream=cap_stream,
+        )
+        out_cg.copy_(y_cap)
+    torch.cuda.synchronize()
+    comm.barrier()
+
+    saw_copying = False
+    saw_migrated = False
+    for step in range(12):
+        if rank == 1:
+            gpu_busy_wait_us(500.0)
+        g_small.replay()
+        torch.cuda.synchronize()
+        comm.barrier()
+        assert all_ranks_equal(rs_a, world_size), f"6A step={step} route_state diverged"
+        rel_l2 = float(
+            (
+                (out_cg.float() - y_ref.float()).norm()
+                / y_ref.float().norm().clamp(min=1e-6)
+            ).item()
+        )
+        assert rel_l2 < 1e-2, f"6A step={step} rank={rank} rel_l2={rel_l2:.5f}"
+        if int(mig.layer_mig_state[0, MIG_F_STATE].item()) == MIG_COPYING:
+            saw_copying = True
+        if int(rs_a.buf[rs_a.rcnt_off + hot_e].item()) >= 2:
+            saw_migrated = True
+
+    tel_6a = mig.snapshot_telemetry()
+    assert tel_6a["elections_ok"] >= 1, f"6A expected >=1 election, got {tel_6a}"
+    assert tel_6a["commit_active"] >= 1, f"6A expected >=1 commit, got {tel_6a}"
+    assert saw_copying, "6A never observed in-flight MIG_COPYING phase"
+    assert saw_migrated, "6A hot_e was not replicated"
+
+    l2p_a, _, _ = rs_a.placement()
+    orig_pid = int(l2p_a[hot_e, 0].item())
+    new_pid = int(l2p_a[hot_e, 1].item())
+    assert new_pid != orig_pid and (new_pid // epr) != (orig_pid // epr)
+    ids_orig = torch.full((t_small, topk), -1, dtype=torch.int32, device=device)
+    ids_new = torch.full((t_small, topk), -1, dtype=torch.int32, device=device)
+    ids_orig[:, 0] = orig_pid
+    ids_new[:, 0] = new_pid
+    y_orig = op(x_s, wts_s, ids_orig, expert_weights=w, max_tokens=t_small).clone()
+    y_new = op(x_s, wts_s, ids_new, expert_weights=w, max_tokens=t_small).clone()
+    torch.cuda.synchronize()
+    rel_hot = float(
+        (
+            (y_new.float() - y_orig.float()).norm()
+            / y_orig.float().norm().clamp(min=1e-6)
+        ).item()
+    )
+    assert rel_hot < 1e-4, f"6A migrated replica mismatch rel_l2={rel_hot:.6f}"
+    if rank == 0:
+        print(
+            f"[PASS] Test 6A: Delayed-rank small-path CG (rel_l2_hot={rel_hot:.2e}, "
+            f"commits={int(tel_6a['commit_active'])})",
+            flush=True,
+        )
+    _emit_result(rank, "test_6a_delayed_rank_cg", rel_l2_hot=rel_hot)
+    return y_ref, y_orig
+
+
+def run_test_6b_shared_state_multipass(
+    comm: Communicator,
+    op,
+    w,
+    ctx: dict,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+) -> None:
+    """6B: Shared RouteState (algo='auto') across 2-pass big CG + small CG + decode update timing."""
+    topk, hidden, t_small = ctx["topk"], ctx["hidden"], ctx["t_small"]
+    log2phy, rc = ctx["log2phy"], ctx["rc"]
+    x_s, wts_s, ids_log_s = ctx["x_s"], ctx["wts_s"], ctx["ids_log_s"]
+
+    assert op.decode_sbm == 64, f"expected layout decode_sbm=64, got {op.decode_sbm}"
+    rs_b = make_route_state(
+        log2phy,
+        rc,
+        world_size=world_size,
+        policy=LplbPolicy(algo="auto", update_every=1, ema_shift=0, sbm=op.decode_sbm),
+    )
+    t_big = 1024
+    e_a, e_b = 5, 67
+    x_b = (
+        torch.randn(
+            (t_big, hidden), dtype=torch.bfloat16, device=device, generator=ctx["g_in"]
+        )
+        * 0.1
+    )
+    wts_b = torch.full((t_big, topk), 1.0 / topk, dtype=torch.float32, device=device)
+    ids_b = torch.full((t_big, topk), -1, dtype=torch.int32, device=device)
+    ids_b[:512, 0] = e_a
+    ids_b[512:, 0] = e_b
+
+    cap_stream = torch.cuda.Stream(device=device)
+    orig_max_tok = op.max_tok
+    op.max_tok = 512
+    try:
+        g_big2 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_big2, stream=cap_stream):
+            op(
+                x_b,
+                wts_b,
+                ids_b,
+                expert_weights=w,
+                max_tokens=t_big,
+                route=rs_b,
+                stream=cap_stream,
+            )
+    finally:
+        op.max_tok = orig_max_tok
+
+    g_small_b = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_small_b, stream=cap_stream):
+        op(
+            x_s,
+            wts_s,
+            ids_log_s,
+            expert_weights=w,
+            max_tokens=t_small,
+            route=rs_b,
+            stream=cap_stream,
+        )
+    torch.cuda.synchronize()
+    comm.barrier()
+
+    g_big2.replay()
+    torch.cuda.synchronize()
+    comm.barrier()
+    ema_after_big = rs_b.ema().cpu()
+    assert rs_b.step_count() == 1
+    assert int(ema_after_big[e_a].item()) > 0
+    assert int(ema_after_big[e_a].item()) == int(ema_after_big[e_b].item())
+
+    g_small_b.replay()
+    torch.cuda.synchronize()
+    comm.barrier()
+    assert rs_b.step_count() == 2
+
+    rs_b.set_policy(LplbPolicy(algo="off", update_every=1, ema_shift=0))
+    g_small_b.replay()
+    torch.cuda.synchronize()
+    comm.barrier()
+    assert rs_b.step_count() == 2, "algo='off' must skip route_state_update"
+
+    rs_b.set_policy(
+        LplbPolicy(algo="decode", update_every=1, ema_shift=0, sbm=op.decode_sbm)
+    )
+    torch.cuda.synchronize()
+    comm.barrier()
+    g_upd = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_upd, stream=cap_stream):
+        for _ in range(50):
+            op._run_route_state_update(rs_b, True, cap_stream, num_passes=1)
+    torch.cuda.synchronize()
+    ev0 = torch.cuda.Event(enable_timing=True)
+    ev1 = torch.cuda.Event(enable_timing=True)
+    with torch.cuda.stream(cap_stream):
+        ev0.record(cap_stream)
+        g_upd.replay()
+        ev1.record(cap_stream)
+    cap_stream.synchronize()
+    decode_upd_us = ev0.elapsed_time(ev1) * 1000.0 / 50.0
+    if rank == 0:
+        print(
+            f"[PASS] Test 6B: Shared RouteState (2-pass big ema={int(ema_after_big[e_a])}, "
+            f"decode_sbm={op.decode_sbm}, decode_update={decode_upd_us:.1f} us)",
+            flush=True,
+        )
+    _emit_result(
+        rank, "test_6b_shared_state_multipass", decode_update_us=round(decode_upd_us, 2)
+    )
+
+
+def run_test_6c_backtoback_direct_ipc(
+    comm: Communicator,
+    op,
+    ctx: dict,
+    y_ref: torch.Tensor,
+    y_orig: torch.Tensor,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+) -> None:
+    """6C: Back-to-back queued CG replays with NO host barrier + delayed dst_rank."""
+    epr, topk, t_small, hot_e = ctx["epr"], ctx["topk"], ctx["t_small"], ctx["hot_e"]
+    log2phy, rc = ctx["log2phy"], ctx["rc"]
+    x_s, wts_s, ids_log_s = ctx["x_s"], ctx["wts_s"], ctx["ids_log_s"]
+
+    w_c = ctx["fresh_weights"]()
     with AsyncExpertMigrator(
         comm,
         world_size=world_size,
         epr=epr,
         num_layers=1,
-        expert_byte_sizes=expert_byte_sizes,
+        expert_byte_sizes=None,
+        queue_id=2,
+        device=device,
+        min_ratio_num=5,
+        min_ratio_den=4,
+        commit_delay=1,
+        skew_num=5,
+        skew_den=4,
+        min_skew_streak=1,
+        min_total_ema=128,
+        cooldown_steps=64,
+        elect_interval=4,
+    ) as mig_c:
+        mig_c.register_layer(0, w_c)
+        op.warmup(expert_weights=w_c, use_route_state=True, migrator=mig_c)
+        torch.cuda.synchronize()
+        comm.barrier()
+
+        rs_c = make_route_state(
+            log2phy,
+            rc,
+            world_size=world_size,
+            policy=LplbPolicy(algo="decode", update_every=4, ema_shift=0),
+            migrator=mig_c,
+            layer_id=0,
+        )
+        out_c = torch.empty_like(y_ref)
+        cap_stream_c = torch.cuda.Stream(device=device)
+        g_6c = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_6c, stream=cap_stream_c):
+            y_cap_c = op(
+                x_s,
+                wts_s,
+                ids_log_s,
+                expert_weights=w_c,
+                max_tokens=t_small,
+                route=rs_c,
+                stream=cap_stream_c,
+            )
+            out_c.copy_(y_cap_c)
+        torch.cuda.synchronize()
+        comm.barrier()
+
+        n_burst = 16
+        out_hist_c = torch.empty(
+            (n_burst,) + tuple(y_ref.shape), dtype=y_ref.dtype, device=device
+        )
+        with torch.cuda.stream(cap_stream_c):
+            for step in range(n_burst):
+                if rank != 0:
+                    gpu_busy_wait_us(150.0, stream=cap_stream_c)
+                g_6c.replay()
+                out_hist_c[step].copy_(out_c)
+        cap_stream_c.synchronize()
+        comm.barrier()
+
+        assert all_ranks_equal(rs_c, world_size), "6C route_state diverged"
+        ref_norm_c = y_ref.float().norm().clamp(min=1e-6)
+        for step in range(n_burst):
+            rel_c = float(
+                ((out_hist_c[step].float() - y_ref.float()).norm() / ref_norm_c).item()
+            )
+            assert rel_c < 1e-2, f"6C step={step} rank={rank} rel_l2={rel_c:.5f}"
+
+        tel_6c = mig_c.snapshot_telemetry()
+        assert tel_6c["elections_ok"] >= 1, f"6C expected >=1 election, got {tel_6c}"
+        assert tel_6c["commit_active"] >= 1, f"6C expected >=1 commit, got {tel_6c}"
+        l2p_c, rc_c, _ = rs_c.placement()
+        assert int(rc_c[hot_e].item()) >= 2 or (int(l2p_c[hot_e, 0].item()) // epr) != 0
+
+        w_c_init = ctx["fresh_weights"]()
+        w_c.w1.copy_(w_c_init.w1)
+        w_c.w1_scale.copy_(w_c_init.w1_scale)
+        w_c.w2.copy_(w_c_init.w2)
+        w_c.w2_scale.copy_(w_c_init.w2_scale)
+        _reset_migrator_state(mig_c)
+        rs_c.update_placement(log2phy, rc, reset_ema=True)
+        rs_c.set_policy(
+            LplbPolicy(algo="decode", update_every=4, ema_shift=0), reset_step_cnt=True
+        )
+        torch.cuda.synchronize()
+        comm.barrier()
+
+        ev_t = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+        with torch.cuda.stream(cap_stream_c):
+            ev_t[0].record(cap_stream_c)
+            for step in range(3):
+                g_6c.replay()
+                ev_t[step + 1].record(cap_stream_c)
+        cap_stream_c.synchronize()
+        comm.barrier()
+        l2p_c2, rc_c2, _ = rs_c.placement()
+        assert (
+            int(rc_c2[hot_e].item()) >= 2
+        ), "6C must commit & expose new replica within 3 steps"
+        elect_to_first_use_us = ev_t[0].elapsed_time(ev_t[3]) * 1000.0
+        tel_6c_after = mig_c.snapshot_telemetry()
+
+        ids_new_c = torch.full((t_small, topk), -1, dtype=torch.int32, device=device)
+        ids_new_c[:, 0] = int(l2p_c2[hot_e, 1].item())
+        y_new_c = op(
+            x_s, wts_s, ids_new_c, expert_weights=w_c, max_tokens=t_small
+        ).clone()
+        rel_hot_c = float(
+            (
+                (y_new_c.float() - y_orig.float()).norm()
+                / y_orig.float().norm().clamp(min=1e-6)
+            ).item()
+        )
+        assert rel_hot_c < 1e-2, f"6C migrated replica mismatch rel_l2={rel_hot_c:.5f}"
+
+    if rank == 0:
+        print(
+            f"[PASS] Test 6C: Back-to-back 16x no-barrier CG (rel_l2_hot={rel_hot_c:.2e}, "
+            f"3-step={elect_to_first_use_us:.1f}us, commit_wait={tel_6c_after['commit_wait_avg_us']:.1f}us)",
+            flush=True,
+        )
+    _emit_result(rank, "test_6c_backtoback_direct_ipc", rel_l2_hot=rel_hot_c)
+
+
+def run_test_6d_post_step_cg_no_eager(
+    comm: Communicator, ctx: dict, rank: int, world_size: int, device: torch.device
+) -> None:
+    """6D (P2 regression): Fresh op.warmup(..., migrator=mig) -> direct post-step CG capture with ZERO eager calls."""
+    from mori.ops.mega_moe import MegaMoeOp
+
+    epr, experts, topk, hidden, inter = (
+        ctx["epr"],
+        ctx["experts"],
+        ctx["topk"],
+        ctx["hidden"],
+        ctx["inter"],
+    )
+    t_small, log2phy, rc = ctx["t_small"], ctx["log2phy"], ctx["rc"]
+    x_s, wts_s, ids_log_s = ctx["x_s"], ctx["wts_s"], ctx["ids_log_s"]
+
+    w_d0 = ctx["fresh_weights"]()
+    w_d1 = ctx["fresh_weights"]()
+    with AsyncExpertMigrator(
+        comm,
+        world_size=world_size,
+        epr=epr,
+        num_layers=2,
+        expert_byte_sizes=None,
+        queue_id=2,
+        device=device,
+    ) as mig_f:
+        mig_f.register_layer(0, w_d0)
+        mig_f.register_layer(1, w_d1)
+        mig_f.set_policy(
+            min_total_ema=1,
+            skew_num=11,
+            skew_den=10,
+            min_ratio_num=11,
+            min_ratio_den=10,
+            cooldown_steps=4,
+            elect_interval=1,
+            min_skew_streak=1,
+            commit_delay=1,
+        )
+        op_f = MegaMoeOp(
+            comm,
+            experts=experts,
+            topk=topk,
+            hidden=hidden,
+            inter=inter,
+            m_max=1024,
+            act="swigluoai",
+            swiglu_limit=7.0,
+            small=256,
+        )
+        try:
+            op_f.warmup(expert_weights=w_d0, use_route_state=True, migrator=mig_f)
+            torch.cuda.synchronize()
+            comm.barrier()
+
+            pol = LplbPolicy(
+                algo="decode", update_every=1, ema_shift=0, sbm=op_f.decode_sbm
+            )
+            rs_f0 = make_route_state(
+                log2phy,
+                rc,
+                world_size=world_size,
+                policy=pol,
+                migrator=mig_f,
+                layer_id=0,
+                post_step=True,
+            )
+            rs_f1 = make_route_state(
+                log2phy,
+                rc,
+                world_size=world_size,
+                policy=pol,
+                migrator=mig_f,
+                layer_id=1,
+                post_step=True,
+            )
+            out_f0 = torch.empty((t_small, hidden), dtype=torch.bfloat16, device=device)
+            out_f1 = torch.empty((t_small, hidden), dtype=torch.bfloat16, device=device)
+
+            cap_f = torch.cuda.Stream(device=device)
+            g_6f = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(cap_f):
+                g_6f.capture_begin()
+                op_f(
+                    x_s,
+                    wts_s,
+                    ids_log_s,
+                    expert_weights=w_d0,
+                    out=out_f0,
+                    max_tokens=t_small,
+                    route=rs_f0,
+                    stream=cap_f,
+                )
+                op_f(
+                    x_s,
+                    wts_s,
+                    ids_log_s,
+                    expert_weights=w_d1,
+                    out=out_f1,
+                    max_tokens=t_small,
+                    route=rs_f1,
+                    stream=cap_f,
+                )
+                g_6f.capture_end()
+            cap_f.synchronize()
+            comm.barrier()
+
+            rss_f = (rs_f0, rs_f1)
+            with torch.cuda.stream(cap_f):
+                for step_f in range(16):
+                    g_6f.replay()
+                    if step_f >= 2:
+                        rss_f[(step_f - 2) % 2].step_layer(
+                            allow_elect=False, stream=cap_f
+                        )
+                    if step_f >= 1:
+                        rss_f[(step_f - 1) % 2].step_layer(
+                            allow_elect=False, stream=cap_f
+                        )
+                    rss_f[step_f % 2].step_layer(allow_elect=True, stream=cap_f)
+            cap_f.synchronize()
+            comm.barrier()
+
+            out_f1_ref = op_f(
+                x_s,
+                wts_s,
+                ids_log_s,
+                expert_weights=w_d1,
+                max_tokens=t_small,
+                route=rs_f1,
+            )
+            torch.cuda.synchronize()
+            comm.barrier()
+            rel_6f = float(
+                (
+                    (out_f1.float() - out_f1_ref.float()).norm()
+                    / out_f1_ref.float().norm().clamp(min=1e-6)
+                ).item()
+            )
+            assert (
+                rel_6f == 0.0
+            ), f"6D post-step step_layer mismatch: rel_l2={rel_6f:.2e}"
+            assert all_ranks_equal(rs_f0, world_size), "6D post-step L0 diverged"
+            assert all_ranks_equal(rs_f1, world_size), "6D post-step L1 diverged"
+            assert rs_f0.step_count() == 16, f"6D L0 step_count={rs_f0.step_count()}"
+            assert rs_f1.step_count() == 17, f"6D L1 step_count={rs_f1.step_count()}"
+            tel_6f = mig_f.snapshot_telemetry()
+            assert (
+                int(tel_6f["commit_active"]) > 0
+            ), f"6D expected >=1 post-step commit, got {tel_6f}"
+        finally:
+            op_f.close()
+
+    if rank == 0:
+        print(
+            f"[PASS] Test 6D: Post-step CG (0 eager calls, rel_l2={rel_6f:.2e}, "
+            f"commits={int(tel_6f['commit_active'])})",
+            flush=True,
+        )
+    _emit_result(
+        rank, "test_6d_post_step_cg_no_eager", commits=int(tel_6f["commit_active"])
+    )
+
+
+def run_test_6_megamoe_e2e(
+    comm: Communicator,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+) -> None:
+    """Run the 4 split MegaMoE E2E cases (6A, 6B, 6C, 6D)."""
+    from mori.ops.mega_moe import MegaMoeOp
+
+    if world_size != 8:
+        if rank == 0:
+            print("[SKIP] Test 6 requires world_size == 8", flush=True)
+        return
+
+    ctx = _build_megamoe_e2e_context(rank, world_size, device)
+    w = ctx["fresh_weights"]()
+    with AsyncExpertMigrator(
+        comm,
+        world_size=world_size,
+        epr=ctx["epr"],
+        num_layers=1,
+        expert_byte_sizes=None,
         queue_id=2,
         device=device,
         min_ratio_num=5,
@@ -1695,13 +2452,13 @@ def run_test_6_megamoe_e2e(
         cooldown_steps=64,
         elect_interval=1,
     ) as mig:
-        mig.register_layer(0, w.w1, w.w1_scale, w.w2, w.w2_scale)
+        mig.register_layer(0, w)
         op = MegaMoeOp(
             comm,
-            experts=experts,
-            topk=topk,
-            hidden=hidden,
-            inter=inter,
+            experts=ctx["experts"],
+            topk=ctx["topk"],
+            hidden=ctx["hidden"],
+            inter=ctx["inter"],
             m_max=1024,
             act="swigluoai",
             swiglu_limit=7.0,
@@ -1711,642 +2468,18 @@ def run_test_6_megamoe_e2e(
             op.warmup(expert_weights=w, use_route_state=True, migrator=mig)
             torch.cuda.synchronize()
             comm.barrier()
-
-            # P1: MegaMoeOp must reject missing / unregistered / wrong-weights layer_id on host!
-            rs_chk = make_route_state(log2phy, rc, world_size=world_size)
-            x_chk = torch.zeros((1, hidden), dtype=torch.bfloat16, device=device)
-            wts_chk = torch.zeros((1, topk), dtype=torch.float32, device=device)
-            ids_chk = torch.full((1, topk), -1, dtype=torch.int32, device=device)
-            try:
-                op(
-                    x_chk,
-                    wts_chk,
-                    ids_chk,
-                    expert_weights=w,
-                    max_tokens=1,
-                    route_state=rs_chk,
-                    migrator=mig,
-                )
-                raise AssertionError(
-                    "MegaMoeOp must require layer_id when migrator is passed"
-                )
-            except ValueError:
-                pass
-            try:
-                op(
-                    x_chk,
-                    wts_chk,
-                    ids_chk,
-                    expert_weights=w,
-                    max_tokens=1,
-                    route_state=rs_chk,
-                    migrator=mig,
-                    layer_id=99,
-                )
-                raise AssertionError("MegaMoeOp must reject out-of-range layer_id")
-            except ValueError:
-                pass
-
-            # ---- 6A: Small-path CUDA Graph + delayed rank 1 + output equivalence ----
-            hot_e = -1
-            for e in range(e_log):
-                if (
-                    int(rc_cpu[e].item()) == 1
-                    and (int(l2p_cpu[e, 0].item()) // epr) == 0
-                ):
-                    hot_e = e
-                    break
-            assert hot_e >= 0, "no 1-replica logical expert on rank 0"
-
-            r0_others = [
-                e
-                for e in range(e_log)
-                if e != hot_e
-                and int(rc_cpu[e].item()) == 1
-                and (int(l2p_cpu[e, 0].item()) // epr) == 0
-            ]
-            other_non_r0 = [
-                e
-                for e in range(e_log)
-                if e != hot_e
-                and int(rc_cpu[e].item()) == 1
-                and (int(l2p_cpu[e, 0].item()) // epr) != 0
-            ]
-            T_small = 32
-            g_in = torch.Generator(device=device).manual_seed(9001 + rank)
-            x_s = (
-                torch.randn(
-                    (T_small, hidden),
-                    dtype=torch.bfloat16,
-                    device=device,
-                    generator=g_in,
-                )
-                * 0.25
+            y_ref, y_orig = run_test_6a_delayed_rank_cg(
+                comm, op, mig, w, ctx, rank, world_size, device
             )
-            wts_s = torch.full(
-                (T_small, topk), 1.0 / topk, dtype=torch.float32, device=device
+            run_test_6b_shared_state_multipass(
+                comm, op, w, ctx, rank, world_size, device
             )
-
-            ids_log_s = torch.empty((T_small, topk), dtype=torch.int32, device=device)
-            ids_log_s[:, 0] = hot_e
-            ids_log_s[: T_small - 4, 1] = r0_others[0]
-            ids_log_s[T_small - 4 :, 1] = r0_others[2]
-            ids_log_s[: T_small - 4, 2] = r0_others[1]
-            ids_log_s[T_small - 4 :, 2] = r0_others[3]
-            for t in range(T_small):
-                ids_log_s[t, 3] = other_non_r0[(t + rank) % min(len(other_non_r0), 8)]
-
-            init_pid_map = l2p_cpu[:, 0].to(device=device, dtype=torch.int32)
-            ids_phys_ref = init_pid_map[ids_log_s.long()]
-            y_ref = op(
-                x_s, wts_s, ids_phys_ref, expert_weights=w, max_tokens=T_small
-            ).clone()
-            torch.cuda.synchronize()
-            comm.barrier()
-
-            rs_a = make_route_state(
-                log2phy,
-                rc,
-                world_size=world_size,
-                policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
+            run_test_6c_backtoback_direct_ipc(
+                comm, op, ctx, y_ref, y_orig, rank, world_size, device
             )
-            out_cg = torch.empty_like(y_ref)
-            cap_stream = torch.cuda.Stream(device=device)
-            g_small = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_small, stream=cap_stream):
-                y_cap = op(
-                    x_s,
-                    wts_s,
-                    ids_log_s,
-                    expert_weights=w,
-                    max_tokens=T_small,
-                    route_state=rs_a,
-                    route_mode="auto",
-                    migrator=mig,
-                    layer_id=0,
-                    stream=cap_stream,
-                )
-                out_cg.copy_(y_cap)
-            torch.cuda.synchronize()
-            comm.barrier()
-
-            saw_copying = False
-            saw_migrated = False
-            for step in range(12):
-                if rank == 1:
-                    gpu_busy_wait_us(500.0)
-                g_small.replay()
-                torch.cuda.synchronize()
-                comm.barrier()
-
-                rs_all = [torch.empty_like(rs_a) for _ in range(world_size)]
-                dist.all_gather(rs_all, rs_a)
-                for r in range(1, world_size):
-                    assert torch.equal(
-                        rs_all[0], rs_all[r]
-                    ), f"6A step={step} route_state diverged on rank {r}"
-
-                diff = (out_cg.float() - y_ref.float()).norm()
-                ref_norm = y_ref.float().norm().clamp(min=1e-6)
-                rel_l2 = float((diff / ref_norm).item())
-                assert (
-                    rel_l2 < 1e-2
-                ), f"6A step={step} rank={rank} output mismatch rel_l2={rel_l2:.5f}"
-
-                st_now = int(mig.mig_state[MIG_F_STATE].item())
-                if st_now == MIG_COPYING:
-                    saw_copying = True
-                rc_off = int(rs_a[4].item())
-                if int(rs_a[rc_off + hot_e].item()) >= 2:
-                    saw_migrated = True
-
-            tel_6a = mig.snapshot_telemetry()
-            assert (
-                tel_6a["elections_ok"] >= 1
-            ), f"6A expected >=1 election, got {tel_6a}"
-            assert tel_6a["commit_active"] >= 1, f"6A expected >=1 commit, got {tel_6a}"
-            assert saw_copying, "6A never observed in-flight MIG_COPYING phase"
-            assert saw_migrated, "6A hot_e was not replicated"
-
-            l2p_off = int(rs_a[3].item())
-            m_rep = int(rs_a[1].item())
-            orig_pid = int(rs_a[l2p_off + hot_e * m_rep + 0].item())
-            new_pid = int(rs_a[l2p_off + hot_e * m_rep + 1].item())
-            assert new_pid != orig_pid and (new_pid // epr) != (orig_pid // epr)
-            ids_orig = torch.full((T_small, topk), -1, dtype=torch.int32, device=device)
-            ids_new = torch.full((T_small, topk), -1, dtype=torch.int32, device=device)
-            ids_orig[:, 0] = orig_pid
-            ids_new[:, 0] = new_pid
-            y_orig = op(
-                x_s, wts_s, ids_orig, expert_weights=w, max_tokens=T_small
-            ).clone()
-            y_new = op(
-                x_s, wts_s, ids_new, expert_weights=w, max_tokens=T_small
-            ).clone()
-            torch.cuda.synchronize()
-            rel_hot = float(
-                (
-                    (y_new.float() - y_orig.float()).norm()
-                    / y_orig.float().norm().clamp(min=1e-6)
-                ).item()
-            )
-            assert (
-                rel_hot < 1e-4
-            ), f"6A migrated replica output mismatch rel_l2={rel_hot:.6f}"
-
-            # ---- 6B: Shared route_state (header algo=OFF) across captured small + 2-pass big graphs ----
-            op.warmup(expert_weights=w, use_route_state=True, migrator=None)
-            torch.cuda.synchronize()
-            comm.barrier()
-
-            rs_b = make_route_state(
-                log2phy,
-                rc,
-                world_size=world_size,
-                policy=LplbPolicy(algo="off", update_every=1, ema_shift=0),
-            )
-            T_big = 1024  # max_tok=512 -> 2 passes in _call_big!
-            e_a, e_b = 5, 67
-            x_b = (
-                torch.randn(
-                    (T_big, hidden), dtype=torch.bfloat16, device=device, generator=g_in
-                )
-                * 0.1
-            )
-            wts_b = torch.full(
-                (T_big, topk), 1.0 / topk, dtype=torch.float32, device=device
-            )
-            ids_b = torch.full((T_big, topk), -1, dtype=torch.int32, device=device)
-            ids_b[:512, 0] = e_a
-            ids_b[512:, 0] = e_b
-
-            orig_max_tok = op.max_tok
-            op.max_tok = 512
-            try:
-                g_big2 = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_big2, stream=cap_stream):
-                    op(
-                        x_b,
-                        wts_b,
-                        ids_b,
-                        expert_weights=w,
-                        max_tokens=T_big,
-                        route_state=rs_b,
-                        route_mode="auto",
-                        stream=cap_stream,
-                    )
-            finally:
-                op.max_tok = orig_max_tok
-
-            g_small_b = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_small_b, stream=cap_stream):
-                op(
-                    x_s,
-                    wts_s,
-                    ids_log_s,
-                    expert_weights=w,
-                    max_tokens=T_small,
-                    route_state=rs_b,
-                    route_mode="auto",
-                    stream=cap_stream,
-                )
-            torch.cuda.synchronize()
-            comm.barrier()
-
-            g_big2.replay()
-            torch.cuda.synchronize()
-            comm.barrier()
-            ema_after_big = route_state_ema(rs_b).cpu()
-            step_after_big = int(rs_b[7].item())
-            assert (
-                step_after_big == 1
-            ), f"6B big graph ignored route_mode='auto' (step_cnt={step_after_big})"
-            assert (
-                int(rs_b[8].item()) == 2
-            ), "6B header algo should remain OFF (not clobbered by capture)"
-            assert (
-                int(ema_after_big[e_a].item()) > 0
-            ), f"6B missed pass-1 telemetry for e_a={e_a} (ema={ema_after_big[e_a]})"
-            assert (
-                int(ema_after_big[e_b].item()) > 0
-            ), f"6B missed pass-2 telemetry for e_b={e_b} (ema={ema_after_big[e_b]})"
-            assert int(ema_after_big[e_a].item()) == int(
-                ema_after_big[e_b].item()
-            ), f"6B pass-1 vs pass-2 count mismatch: e_a={ema_after_big[e_a]}, e_b={ema_after_big[e_b]}"
-
-            g_small_b.replay()
-            torch.cuda.synchronize()
-            comm.barrier()
-            step_after_small = int(rs_b[7].item())
-            assert (
-                step_after_small == 2
-            ), f"6B small graph ignored route_mode='auto' (step_cnt={step_after_small})"
-
-            # ---- 6C: Direct-path E2E with update_every=4, elect_interval=4, delayed dst_rank,
-            # back-to-back queued CUDA Graph replays with NO host barrier between replays ----
-            w_c = preshuffle_weights(
-                q1_log[idx_t].contiguous(),
-                s1_log[idx_t].contiguous(),
-                q2_log[idx_t].contiguous(),
-                s2_log[idx_t].contiguous(),
-            )
-            mig_c = mig
-            mig_c.set_policy(
-                min_ratio_num=5,
-                min_ratio_den=4,
-                commit_delay=1,
-                skew_num=5,
-                skew_den=4,
-                min_skew_streak=1,
-                min_total_ema=1,
-                cooldown_steps=1,
-                elect_interval=4,
-            )
-            mig_c.layer_gate_state.zero_()
-            mig_c.layer_mig_state.zero_()
-            mig_c.inflight_state.zero_()
-            mig_c.telemetry.zero_()
-            mig_c.mig_state[MIG_F_STATE] = MIG_IDLE
-            try:
-                mig_c.register_layer(0, w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
-                op.warmup(expert_weights=w_c, use_route_state=True, migrator=mig_c)
-                torch.cuda.synchronize()
-                comm.barrier()
-
-                rs_c = make_route_state(
-                    log2phy,
-                    rc,
-                    world_size=world_size,
-                    policy=LplbPolicy(algo="decode", update_every=4, ema_shift=0),
-                )
-                # Identify expected dst_rank (coldest rank holding a redundant replica != rank 0).
-                dst_rank_6c = 1
-                for ve in (
-                    torch.nonzero(rc_cpu >= 2, as_tuple=False).reshape(-1).tolist()
-                ):
-                    for ri in range(int(rc_cpu[ve].item())):
-                        r_cand = int(l2p_cpu[ve, ri].item()) // epr
-                        if r_cand != 0:
-                            dst_rank_6c = r_cand
-                            break
-                    if dst_rank_6c != 1:
-                        break
-
-                out_cg_c = torch.empty_like(y_ref)
-                n_burst = 16
-                out_hist_c = torch.empty(
-                    (n_burst, *y_ref.shape), dtype=y_ref.dtype, device=device
-                )
-                cap_stream_c = torch.cuda.Stream(device=device)
-                g_6c = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_6c, stream=cap_stream_c):
-                    y_cap_c = op(
-                        x_s,
-                        wts_s,
-                        ids_log_s,
-                        expert_weights=w_c,
-                        max_tokens=T_small,
-                        route_state=rs_c,
-                        route_mode="auto",
-                        migrator=mig_c,
-                        layer_id=0,
-                        stream=cap_stream_c,
-                    )
-                    out_cg_c.copy_(y_cap_c)
-                torch.cuda.synchronize()
-                comm.barrier()
-
-                # Queue 16 back-to-back replays WITHOUT any host sync or barrier between them,
-                # with dst_rank intentionally delayed 500 us on every step.
-                ev_steps = [
-                    torch.cuda.Event(enable_timing=True) for _ in range(n_burst + 1)
-                ]
-                with torch.cuda.stream(cap_stream_c):
-                    ev_steps[0].record(cap_stream_c)
-                    for step in range(n_burst):
-                        if rank == dst_rank_6c:
-                            gpu_busy_wait_us(500.0, stream=cap_stream_c)
-                        g_6c.replay()
-                        out_hist_c[step].copy_(out_cg_c)
-                        ev_steps[step + 1].record(cap_stream_c)
-                cap_stream_c.synchronize()
-                comm.barrier()
-
-                rs_c_all = [torch.empty_like(rs_c) for _ in range(world_size)]
-                dist.all_gather(rs_c_all, rs_c)
-                for r in range(1, world_size):
-                    assert torch.equal(
-                        rs_c_all[0], rs_c_all[r]
-                    ), f"6C route_state diverged on rank {r}"
-
-                ref_norm_c = y_ref.float().norm().clamp(min=1e-6)
-                for step in range(n_burst):
-                    rel_c = float(
-                        (
-                            (out_hist_c[step].float() - y_ref.float()).norm()
-                            / ref_norm_c
-                        ).item()
-                    )
-                    assert (
-                        rel_c < 1e-2
-                    ), f"6C back-to-back replay step={step} rank={rank} rel_l2={rel_c:.5f}"
-
-                tel_6c = mig_c.snapshot_telemetry()
-                assert (
-                    tel_6c["elections_ok"] >= 1
-                ), f"6C expected >=1 election with update_every=4, elect_interval=4, got {tel_6c}"
-                assert (
-                    tel_6c["commit_active"] >= 1
-                ), f"6C expected >=1 commit, got {tel_6c}"
-                rc_off_c = int(rs_c[4].item())
-                l2p_off_c = int(rs_c[3].item())
-                m_rep_c = int(rs_c[1].item())
-                hot_rc_6c = int(rs_c[rc_off_c + hot_e].item())
-                hot_r0_6c = int(rs_c[l2p_off_c + hot_e * m_rep_c].item()) // epr
-                assert (
-                    hot_rc_6c >= 2 or hot_r0_6c != 0
-                ), f"6C hot_e was not migrated off rank 0 (rc={hot_rc_6c}, primary_rank={hot_r0_6c})"
-
-                # Measure election-to-first-use end-to-end latency on a clean no-delay burst.
-                # With same-step drain_ack submit: step 0 elects + drains + submits direct SDMA,
-                # step 1 commits (commit_delay=1), and step 2 routes tokens onto the new replica (3 steps)!
-                w_c_init = preshuffle_weights(
-                    q1_log[idx_t].contiguous(),
-                    s1_log[idx_t].contiguous(),
-                    q2_log[idx_t].contiguous(),
-                    s2_log[idx_t].contiguous(),
-                )
-                w_c.w1.copy_(w_c_init.w1)
-                w_c.w1_scale.copy_(w_c_init.w1_scale)
-                w_c.w2.copy_(w_c_init.w2)
-                w_c.w2_scale.copy_(w_c_init.w2_scale)
-                mig_c.layer_gate_state.zero_()
-                mig_c.layer_mig_state.zero_()
-                mig_c.inflight_state.zero_()
-                mig_c.mig_state[MIG_F_STATE] = MIG_IDLE
-                rs_c.copy_(
-                    make_route_state(
-                        log2phy,
-                        rc,
-                        world_size=world_size,
-                        policy=LplbPolicy(algo="decode", update_every=4, ema_shift=0),
-                    )
-                )
-                torch.cuda.synchronize()
-                comm.barrier()
-                ev_t = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
-                with torch.cuda.stream(cap_stream_c):
-                    ev_t[0].record(cap_stream_c)
-                    for step in range(3):
-                        g_6c.replay()
-                        ev_t[step + 1].record(cap_stream_c)
-                cap_stream_c.synchronize()
-                comm.barrier()
-                assert (
-                    int(rs_c[rc_off_c + hot_e].item()) >= 2
-                ), "6C same-step drain_ack submit should commit & expose new replica within 3 steps!"
-                elect_to_first_use_us = ev_t[0].elapsed_time(ev_t[3]) * 1000.0
-                tel_6c_after = mig_c.snapshot_telemetry()
-
-                l2p_off_c = int(rs_c[3].item())
-                m_rep_c = int(rs_c[1].item())
-                new_pid_c = int(rs_c[l2p_off_c + hot_e * m_rep_c + 1].item())
-                ids_new_c = torch.full(
-                    (T_small, topk), -1, dtype=torch.int32, device=device
-                )
-                ids_new_c[:, 0] = new_pid_c
-                y_new_c = op(
-                    x_s, wts_s, ids_new_c, expert_weights=w_c, max_tokens=T_small
-                ).clone()
-                rel_hot_c = float(
-                    (
-                        (y_new_c.float() - y_orig.float()).norm()
-                        / y_orig.float().norm().clamp(min=1e-6)
-                    ).item()
-                )
-                assert (
-                    rel_hot_c < 1e-2
-                ), f"6C migrated replica mismatch rel_l2={rel_hot_c:.5f}"
-
-            finally:
-                pass
-
-            # ---- 6D: Post-step outside-CG 3-stage step_layer() pipeline (zero migrator in CG) ----
-            exp_sizes_6d = tuple(
-                int(t.numel() * t.element_size() // epr)
-                for t in (w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
-            )
-            with AsyncExpertMigrator(
-                comm,
-                world_size=world_size,
-                epr=epr,
-                num_layers=2,
-                expert_byte_sizes=exp_sizes_6d,
-                queue_id=2,
-                device=device,
-            ) as mig_f:
-                mig_f.register_layer(0, w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
-                mig_f.register_layer(1, w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
-                mig_f.set_policy(
-                    min_total_ema=1,
-                    skew_num=11,
-                    skew_den=10,
-                    min_ratio_num=11,
-                    min_ratio_den=10,
-                    cooldown_steps=4,
-                    elect_interval=1,
-                    min_skew_streak=1,
-                    commit_delay=1,
-                )
-                rs_f0 = make_route_state(
-                    log2phy,
-                    rc,
-                    world_size=world_size,
-                    policy=LplbPolicy(
-                        algo="decode", update_every=1, ema_shift=0, sbm=64
-                    ),
-                )
-                rs_f1 = make_route_state(
-                    log2phy,
-                    rc,
-                    world_size=world_size,
-                    policy=LplbPolicy(
-                        algo="decode", update_every=1, ema_shift=0, sbm=64
-                    ),
-                )
-                out_f0 = torch.empty(
-                    (T_small, hidden), dtype=torch.bfloat16, device=device
-                )
-                out_f1 = torch.empty(
-                    (T_small, hidden), dtype=torch.bfloat16, device=device
-                )
-                cap_f = torch.cuda.Stream(device=device)
-                with torch.cuda.stream(cap_f):
-                    mig_f.warmup_post_step(stream=cap_f)
-                    for _ in range(2):
-                        op(
-                            x_s,
-                            wts_s,
-                            ids_log_s,
-                            expert_weights=w_c,
-                            out=out_f0,
-                            max_tokens=T_small,
-                            route_state=rs_f0,
-                            route_mode="decode",
-                        )
-                        op(
-                            x_s,
-                            wts_s,
-                            ids_log_s,
-                            expert_weights=w_c,
-                            out=out_f1,
-                            max_tokens=T_small,
-                            route_state=rs_f1,
-                            route_mode="decode",
-                        )
-                cap_f.synchronize()
-                comm.barrier()
-                g_6f = torch.cuda.CUDAGraph()
-                with torch.cuda.stream(cap_f):
-                    g_6f.capture_begin()
-                    op(
-                        x_s,
-                        wts_s,
-                        ids_log_s,
-                        expert_weights=w_c,
-                        out=out_f0,
-                        max_tokens=T_small,
-                        route_state=rs_f0,
-                        route_mode="decode",
-                    )
-                    op(
-                        x_s,
-                        wts_s,
-                        ids_log_s,
-                        expert_weights=w_c,
-                        out=out_f1,
-                        max_tokens=T_small,
-                        route_state=rs_f1,
-                        route_mode="decode",
-                    )
-                    g_6f.capture_end()
-                cap_f.synchronize()
-                comm.barrier()
-                rss_f = (rs_f0, rs_f1)
-                with torch.cuda.stream(cap_f):
-                    for step_f in range(16):
-                        g_6f.replay()
-                        if step_f >= 2:
-                            plid2 = (step_f - 2) % 2
-                            mig_f.step_layer(
-                                rss_f[plid2],
-                                layer_id=plid2,
-                                allow_elect=False,
-                                stream=cap_f,
-                            )
-                        if step_f >= 1:
-                            plid1 = (step_f - 1) % 2
-                            mig_f.step_layer(
-                                rss_f[plid1],
-                                layer_id=plid1,
-                                allow_elect=False,
-                                stream=cap_f,
-                            )
-                        lid0 = step_f % 2
-                        mig_f.step_layer(
-                            rss_f[lid0],
-                            layer_id=lid0,
-                            allow_elect=True,
-                            stream=cap_f,
-                        )
-                cap_f.synchronize()
-                comm.barrier()
-                out_f1_ref = op(
-                    x_s,
-                    wts_s,
-                    ids_log_s,
-                    expert_weights=w_c,
-                    max_tokens=T_small,
-                    route_state=rs_f1,
-                    route_mode="decode",
-                )
-                torch.cuda.synchronize()
-                comm.barrier()
-                rel_6f = (
-                    (out_f1.float() - out_f1_ref.float()).norm()
-                    / out_f1_ref.float().norm().clamp(min=1e-6)
-                ).item()
-                assert (
-                    rel_6f == 0.0
-                ), f"6D post-step step_layer mismatch: rel_l2={rel_6f:.2e}"
-                assert all_ranks_equal(rs_f0, world_size), "6D post-step L0 diverged!"
-                assert all_ranks_equal(rs_f1, world_size), "6D post-step L1 diverged!"
-                assert (
-                    int(rs_f0[7].item()) == 18
-                ), f"6D L0 step_count={int(rs_f0[7].item())} (step_layer must not bump st[7])"
-                assert (
-                    int(rs_f1[7].item()) == 19
-                ), f"6D L1 step_count={int(rs_f1[7].item())} (18 CG + 1 ref)"
-                tel_6f = mig_f.snapshot_telemetry()
-                assert (
-                    int(tel_6f["commit_active"]) > 0
-                ), f"6D expected >=1 post-step commit, got {tel_6f}"
-
-            if rank == 0:
-                print(
-                    f"[PASS] Test 6: MegaMoeOp E2E (6A delayed-rank CG rel_l2_hot={rel_hot:.2e}, "
-                    f"commits={int(tel_6a['commit_active'])}; "
-                    f"6B 2-pass big ema[e_a]={int(ema_after_big[e_a])}, ema[e_b]={int(ema_after_big[e_b])}, "
-                    f"shared-state auto steps={step_after_small}; "
-                    f"6C direct update_every=4 elect_interval=4 16x no-barrier delayed-dst={dst_rank_6c} "
-                    f"rel_l2_hot={rel_hot_c:.2e}, elect->first_use(3 steps)={elect_to_first_use_us:.1f}us, "
-                    f"commit_wait={tel_6c_after['commit_wait_avg_us']:.1f}us; "
-                    f"6D post_step_cg rel_l2={rel_6f:.2e}, steps={int(rs_f0[7].item())}/{int(rs_f1[7].item())}, "
-                    f"commits={int(tel_6f['commit_active'])})",
-                    flush=True,
-                )
         finally:
             op.close()
+    run_test_6d_post_step_cg_no_eager(comm, ctx, rank, world_size, device)
 
 
 def main() -> None:
@@ -2372,7 +2505,6 @@ def main() -> None:
     if args.small:
         epr, hidden, inter, e_log, max_rep = 16, 512, 256, 96, 4
     else:
-        # Exact DeepSeek-V4.1-Flash MXFP4 shapes (17.93 MiB / expert).
         epr, hidden, inter, e_log, max_rep = 52, 5120, 2304, 384, 8
 
     expert_byte_sizes = (
@@ -2448,6 +2580,9 @@ def main() -> None:
                 device,
                 iters=args.iters,
             )
+        run_test_1b_two_region_weights(
+            comm, rank, world_size, epr, e_log, max_rep, hidden, inter, device
+        )
         run_test_5_fused_single_launch_and_cudagraph(
             comm, rank, world_size, epr, e_log, max_rep, hidden, inter, device
         )
@@ -2464,30 +2599,55 @@ if __name__ == "__main__":
     main()
 
 
-def test_async_sdma_eplb_small() -> None:
-    """Pytest entry point: launch the 8-rank fused direct-IPC EPLB suite (--small)."""
-    import pathlib
-    import subprocess
-    import sys
+# ---------------------------------------------------------------------------
+# Pytest entry points (launched via kfd_settle.torchrun, like test_mega_moe_op.py)
+# ---------------------------------------------------------------------------
 
-    import pytest
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+_SCRIPT = pathlib.Path(__file__).resolve()
+_ALL_CASES = (
+    "test_1_bit_exactness",
+    "test_1b_two_region_weights",
+    "test_2_election_consensus",
+    "test_3_queue_isolation",
+    "test_4_timing_and_cudagraph",
+    "test_5_fused_single_launch",
+    "test_6a_delayed_rank_cg",
+    "test_6b_shared_state_multipass",
+    "test_6c_backtoback_direct_ipc",
+    "test_6d_post_step_cg_no_eager",
+)
 
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 8:
-        pytest.skip("Async SDMA EPLB test requires 8 ROCm GPUs")
 
-    env = os.environ.copy()
-    env["MORI_ENABLE_SDMA"] = "1"
-    env.setdefault("MORI_SOCKET_IFNAME", "lo")
-    cmd = [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--standalone",
-        "--nproc_per_node=8",
-        str(pathlib.Path(__file__).resolve()),
-        "--small",
-    ]
-    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
-    assert (
-        res.returncode == 0
-    ), f"torchrun failed (rc={res.returncode}):\n{res.stdout[-3000:]}\n{res.stderr[-3000:]}"
+try:
+    import pytest as _pytest
+
+    from . import kfd_settle as _kfd_settle
+
+    @_pytest.fixture(scope="module")
+    def eplb_results() -> dict[str, dict]:
+        output = _kfd_settle.torchrun(
+            _SCRIPT,
+            "--small",
+            world=8,
+            env={"MORI_ENABLE_SDMA": "1"},
+            timeout=600,
+            cwd=_REPO_ROOT,
+        )
+        results: dict[str, dict] = {}
+        for ln in output.splitlines():
+            if ln.startswith("RESULT_JSON "):
+                rec = json.loads(ln.removeprefix("RESULT_JSON "))
+                results[rec["case"]] = rec
+        assert results, output[-4000:]
+        return results
+
+    @_kfd_settle.need_gpus(8)
+    @_pytest.mark.parametrize("case", _ALL_CASES)
+    def test_async_sdma_eplb(eplb_results: dict[str, dict], case: str) -> None:
+        assert case in eplb_results and eplb_results[case].get(
+            "ok"
+        ), f"case {case!r} missing or failed; got {sorted(eplb_results)}"
+
+except ImportError:
+    pass

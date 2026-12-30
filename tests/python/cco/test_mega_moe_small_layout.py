@@ -78,7 +78,7 @@ def test_window_regions(cap, layout):
     meta = 2 * E * slots + 256
     need = dict(
         rows=slots * H, scales=slots * H // 32, srcmap=4 * meta, wts=4 * meta, running=8 * E * W, count_done=8 * W,
-        comb_inp=cap * K * 2 * H, tok_done=8 * cap, xdb=8 * W,
+        comb_inp=cap * K * 2 * H, tok_done=8 * cap, xdb=8 * W, phys_cnt=16 * (((E * 8 + 127) // 128) * 128),
     )  # fmt: skip
     if E <= C.ARRIVE_MAX_EPR:
         need.update(headers=8 * W * E, arrived=8 * E * slots)

@@ -75,7 +75,9 @@ from .tuning import (
     Build,
     Builds,
     Layout,
+    base_layout,
     small_top,
+    tuning,
 )
 from .weights import MegaMoeWeights
 
@@ -489,7 +491,7 @@ class MegaMoeOp:
         self.shared_inter, self.shared_hidden = inter, hidden
         self._second_inter = 0
         if hidden:
-            if SHARED_BF16.get(self.shape) != (hidden, inter) or self.situ_betas != SITU:
+            if SHARED_BF16.get(base_layout(self.shape)) != (hidden, inter) or self.situ_betas != SITU:
                 names = ", ".join(
                     f"{NAMES[k]} (shared_hidden={h}, shared_inter={i})"
                     for k, (h, i) in SHARED_BF16.items()
@@ -505,12 +507,13 @@ class MegaMoeOp:
                     f"shared_inter={inter}: Kimi K3's shared expert takes the full hidden states and is added after the "
                     "routed sum's norm and up-projection: pass shared_hidden=7168 too, for a second output"
                 )
-            if self.shape not in SHARED_MX:
+            base = base_layout(self.shape)
+            if base not in SHARED_MX:
                 raise ValueError(
                     f"shared_inter={inter}: the fused shared expert supports {', '.join(NAMES[k] for k in SHARED_MX)} "
                     f"only, got {self.shape}"
                 )
-            want = ACT[self.shape]
+            want = ACT[base]
             if inter != self.inter or self.swiglu_limit is None or self.act != want:
                 raise ValueError(
                     f"shared_inter={inter}: the shared expert needs shared_inter == inter ({self.inter}), act={want!r} "
@@ -557,6 +560,7 @@ class MegaMoeOp:
         self.p2p_phys_cnt = torch.tensor(p2p_pc, dtype=torch.int64, device=self.device)
         self._rs_ids_buf = torch.empty((self.m_max, self.topk), dtype=torch.int32, device=self.device)
         self._route_update: dict = {}
+        self.decode_sbm: int = int(tuning(self.shape, self._b16).decode_sbm)
         self.cdone = torch.zeros(cdone_words(self.tables.nvm), **i32)
         # [rows past the end of S, rows outside their cell's run], read by stats()
         self.row_stats = torch.zeros(2, **i32)
@@ -725,9 +729,7 @@ class MegaMoeOp:
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, max_tokens: int | None = None,
                  out: torch.Tensor | None = None, shared_dense=None, shared_x: torch.Tensor | None = None,
-                 shared_out: torch.Tensor | None = None,
-                 route_state: torch.Tensor | None = None, route_mode: str | None = None,
-                 migrator=None, layer_id: int | None = None,
+                 shared_out: torch.Tensor | None = None, route: _rs.RouteState | None = None,
                  stream: torch.cuda.Stream | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """One layer call. Collective: every rank calls, in the same order, with the same layer.
 
@@ -761,6 +763,11 @@ class MegaMoeOp:
           an order the fused tiles do not reproduce (without it the rank fuses, and the op warns once), or where they are
           faster.
 
+        ``route``: optional :class:`RouteState` for per-step LPLB remapping and optional async SDMA EPLB.
+        When ``route.migrator`` is set and ``route.post_step`` is false, the fused LPLB + EPLB kernel runs
+        after the layer; when ``route.post_step`` is true, only LPLB runs here and the caller invokes
+        ``route.step_layer()`` outside the graph.
+
         The first call in a range of T compiles a kernel variant: call :meth:`warmup` first, at load time and before
         capturing a CUDA graph. Then any T and ``out`` can be captured."""
         if self.state is None:
@@ -775,12 +782,18 @@ class MegaMoeOp:
                 w = self._bind(expert_weights)
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
-        if migrator is not None:
-            if route_state is None:
-                raise ValueError("migrator requires route_state to be provided")
-            if layer_id is None:
-                raise ValueError("layer_id is required when migrator is provided")
-            migrator.validate_layer_weights(layer_id, w)
+        if route is not None:
+            if not isinstance(route, _rs.RouteState):
+                raise TypeError(f"route must be a RouteState, got {type(route).__name__}")
+            if route.world_size != self.world_size or route.num_physical_experts != self.world_size * self.epr:
+                raise ValueError(
+                    f"route shape ({route.world_size} ranks, {route.num_physical_experts} physical experts) "
+                    f"does not match op ({self.world_size} ranks, {self.world_size * self.epr} physical experts)"
+                )
+            if route.migrator is not None:
+                if route.layer_id is None:
+                    raise ValueError("route.layer_id is required when route.migrator is set")
+                route.migrator._validate_layer_weights(route.layer_id, w)
         tokens = self._check_inputs(x, topk_ids, topk_weights)
         if max_tokens is not None:
             max_tokens = int(max_tokens)
@@ -805,9 +818,9 @@ class MegaMoeOp:
                     stacklevel=2,
                 )
             dense = not fuse
-        if route_state is not None and tokens > 0:
+        if route is not None and tokens > 0:
             topk_ids = _rs.fast_eplb_route(
-                topk_ids, route_state, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
+                topk_ids, route, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
             )
         num_passes = 1
         if small:
@@ -821,17 +834,8 @@ class MegaMoeOp:
             num_passes = self._call_big(
                 x, topk_weights, topk_ids, w, out, st, max_tokens, fuse, second
             )
-        if route_state is not None:
-            self._run_route_state_update(
-                route_state,
-                route_mode,
-                tokens,
-                small,
-                st,
-                num_passes=num_passes,
-                migrator=migrator,
-                layer_id=layer_id,
-            )
+        if route is not None:
+            self._run_route_state_update(route, small, st, num_passes=num_passes)
         if dense:
             with torch.cuda.stream(st):
                 out.add_(shared_dense(x))
@@ -892,28 +896,12 @@ class MegaMoeOp:
 
     def _run_route_state_update(
         self,
-        route_state: torch.Tensor,
-        route_mode: str | None,
-        tokens: int,
+        route: _rs.RouteState,
         small: bool,
         st: torch.cuda.Stream,
         *,
         num_passes: int = 1,
-        migrator=None,
-        layer_id: int | None = None,
     ) -> None:
-        if small and route_mode == "prefill":
-            # Never pollute or slow down small-m Decode with route_state_update when in prefill-only LPLB mode.
-            return
-        algo_override = -1
-        sbm_q4_override = 0
-        if route_mode is not None:
-            rmode = ("decode" if small else "prefill") if route_mode == "auto" else route_mode
-            algo_override = _rs._parse_algo(rmode)
-            if route_mode == "auto":
-                sbm = 24 if small else self._choose.tile_m(max(tokens, 1))
-                sbm_q4_override = int(sbm) * 16
-        # Ring holds 16 passes; clamp defensively if a synthetic call ever exceeds 16 passes.
         n_passes = max(1, min(int(num_passes), 16))
         if small:
             assert self._small is not None and self._small.p2p_phys_cnt is not None
@@ -924,39 +912,32 @@ class MegaMoeOp:
             p2p_ptr = self.p2p_phys_cnt.data_ptr()
             exp_ptr = self.state.expected.data_ptr()
             stride = self.state.arena.phys_cnt_stride
-        if migrator is not None:
-            migrator.launch_fused_step(
-                route_state,
-                layer_id=layer_id,
+        if route.migrator is not None and not route.post_step:
+            route.migrator._launch_fused_step(
+                route,
                 p2p_phys_cnt_ptr=p2p_ptr,
                 expected_ptr=exp_ptr,
                 phys_cnt_stride=stride,
                 slot_direct=small,
-                algo_override=algo_override,
-                sbm_q4_override=sbm_q4_override,
                 num_passes=n_passes,
                 stream=st,
             )
             return
-        key = ("runtime", small, stride)
+        key = (small, stride)
         ru = self._route_update.get(key)
         if ru is None:
             ru = _rs.compile_route_state_update(
                 npes=self.world_size,
                 epr=self.epr,
                 phys_cnt_stride=stride,
-                num_slots=_rs.ROUTE_LUT_SLOTS,
-                mode="runtime",
                 slot_direct=small,
             )
             self._route_update[key] = ru
         _run_compiled(
             ru,
-            fx.Int64(route_state.data_ptr()),
+            fx.Int64(route.data_ptr()),
             fx.Int64(p2p_ptr),
             fx.Int64(exp_ptr),
-            fx.Int32(algo_override),
-            fx.Int32(sbm_q4_override),
             fx.Int32(n_passes),
             fx.Stream(st.cuda_stream),
         )
@@ -970,45 +951,45 @@ class MegaMoeOp:
         w = self._weights if expert_weights is None else self._bind(expert_weights)
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
-        calls = []  # (tokens, max_tokens, with shared_dense)
-        small_to = self._small_top
+        ids = torch.full((1, self.topk), -1, dtype=torch.int32, device=self.device)
+        wts = torch.zeros(1, self.topk, dtype=torch.float32, device=self.device)
+        x = torch.zeros(1, self.hidden, dtype=torch.bfloat16, device=self.device)
+        sx = (
+            torch.zeros(1, self.shared_hidden, dtype=torch.bfloat16, device=self.device)
+            if self.shared_hidden
+            else None
+        )
+        # every T below is 1, so only the small path's shared dense-rows check can vary with it;
+        # the big path's shared build is chosen by bound, which max_tokens sets.
+        warned = self._warned
+        self._warned = True
+        st = torch.cuda.current_stream(self.device)
         if self._small is not None:
-            fp4 = w.shared is not None and w.shared.fmt == "mxfp4"
-            calls += [(t, small_to, False) for t in self._small.warm_tokens(small_to, fp4=fp4)]
-            calls += [(t, small_to, True) for t in self._small.warm_tokens(small_to, routed_only=True, fp4=fp4)]
-        if self.m_max > small_to:
-            second = self._second
-            phase = second and (second.phase_key, second.phase_steps)
-            calls += [(t, mt, False) for t, mt in self._choose.warm_calls(small_to + 1, phase)]
-        warned, self._warned = self._warned, True  # these calls' outputs are nobody's
-        for tokens, max_tokens, dense in calls:
-            x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
-            ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
-            wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
-            sx = None
-            if self._second is not None:
-                sx = torch.zeros((tokens, self.shared_hidden), dtype=torch.bfloat16, device=self.device)
-            self(x, wts, ids, expert_weights=w, max_tokens=max_tokens, shared_x=sx,
-                 shared_dense=torch.zeros_like if dense else None)  # fmt: skip
+            fp4 = bool(self.shared_inter) and w.shared.fmt == "mxfp4"
+            for m, ro in self._small.warm_tokens(self._small_top, bool(self.shared_inter), fp4):
+                xm = x if m == 1 else torch.zeros(m, self.hidden, dtype=torch.bfloat16, device=self.device)
+                wm = wts if m == 1 else torch.zeros(m, self.topk, dtype=torch.float32, device=self.device)
+                im = ids if m == 1 else torch.full((m, self.topk), -1, dtype=torch.int32, device=self.device)
+                side = (sx, self.shared_buf[:1]) if sx is not None else None
+                self._small(xm, wm, im, m, w, self.out_buf.data_ptr(), st, routed_only=ro, side=side)
+        for b in self._choose.warm_bounds(self.max_tok, self._small_top):
+            self(x, wts, ids, expert_weights=w, max_tokens=b, shared_x=sx)
+            if self.shared_inter:
+                self(x, wts, ids, expert_weights=w, max_tokens=b, shared_dense=lambda t: t)
         self._warned = warned
         if self._second is not None and self._small is not None:
             self._second.warmup(w.shared)
         if use_route_state or migrator is not None:
             st_cur = torch.cuda.current_stream(self.device)
-            # Execute remap and update kernels on a side-effect-free scratch state (algo=OFF)
-            # so FlyDSL JIT compilation finishes before any CUDA Graph capture.
-            scratch_rs = torch.zeros(
-                _rs.ROUTE_STATE_HDR + _rs.ROUTE_LUT_SLOTS + 4,
-                dtype=torch.int32,
-                device=self.device,
+            n_phys = self.world_size * self.epr
+            scratch_l2p = torch.arange(n_phys, dtype=torch.int32, device=self.device).unsqueeze(1)
+            scratch_rc = torch.ones(n_phys, dtype=torch.int32, device=self.device)
+            scratch_rs = _rs.make_route_state(
+                scratch_l2p,
+                scratch_rc,
+                world_size=self.world_size,
+                policy=_rs.LplbPolicy(algo="off"),
             )
-            scratch_rs[0] = 1
-            scratch_rs[1] = 1
-            scratch_rs[2] = _rs.ROUTE_STATE_HDR
-            scratch_rs[3] = _rs.ROUTE_STATE_HDR + _rs.ROUTE_LUT_SLOTS
-            scratch_rs[4] = _rs.ROUTE_STATE_HDR + _rs.ROUTE_LUT_SLOTS + 1
-            scratch_rs[5] = _rs.ROUTE_STATE_HDR + _rs.ROUTE_LUT_SLOTS + 2
-            scratch_rs[8] = _rs.LPLB_ALGO_OFF
             scratch_ids = torch.zeros((1, self.topk), dtype=torch.int32, device=self.device)
             _rs.fast_eplb_route(
                 scratch_ids,
@@ -1017,65 +998,52 @@ class MegaMoeOp:
                 out=self._rs_ids_buf[:1],
                 stream=st_cur,
             )
+            paths = [
+                (
+                    False,
+                    self.state.arena.phys_cnt_stride,
+                    self.p2p_phys_cnt.data_ptr(),
+                    self.state.expected.data_ptr(),
+                )
+            ]
             if self._small is not None and self._small.p2p_phys_cnt is not None:
-                stride = self._small.phys_cnt_stride
-                if migrator is not None:
-                    migrator.warmup_fused(
-                        phys_cnt_stride=stride,
-                        slot_direct=True,
-                        p2p_phys_cnt_ptr=self._small.p2p_phys_cnt.data_ptr(),
-                        expected_ptr=self._small.epoch_word.data_ptr(),
-                        stream=st_cur,
+                paths.append(
+                    (
+                        True,
+                        self._small.phys_cnt_stride,
+                        self._small.p2p_phys_cnt.data_ptr(),
+                        self._small.epoch_word.data_ptr(),
                     )
-                else:
-                    ru_s = _rs.compile_route_state_update(
+                )
+            for slot_direct, stride, p2p_ptr, exp_ptr in paths:
+                key = (slot_direct, stride)
+                ru = self._route_update.get(key)
+                if ru is None:
+                    ru = _rs.compile_route_state_update(
                         npes=self.world_size,
                         epr=self.epr,
                         phys_cnt_stride=stride,
-                        num_slots=_rs.ROUTE_LUT_SLOTS,
-                        mode="runtime",
-                        slot_direct=True,
+                        slot_direct=slot_direct,
                     )
-                    self._route_update[("runtime", True, stride)] = ru_s
-                    _run_compiled(
-                        ru_s,
-                        fx.Int64(scratch_rs.data_ptr()),
-                        fx.Int64(self._small.p2p_phys_cnt.data_ptr()),
-                        fx.Int64(self._small.epoch_word.data_ptr()),
-                        fx.Int32(-1),
-                        fx.Int32(0),
-                        fx.Int32(1),
-                        fx.Stream(st_cur.cuda_stream),
-                    )
-            stride = self.state.arena.phys_cnt_stride
-            if migrator is not None:
-                migrator.warmup_fused(
-                    phys_cnt_stride=stride,
-                    slot_direct=False,
-                    p2p_phys_cnt_ptr=self.p2p_phys_cnt.data_ptr(),
-                    expected_ptr=self.state.expected.data_ptr(),
-                    stream=st_cur,
-                )
-            else:
-                ru_b = _rs.compile_route_state_update(
-                    npes=self.world_size,
-                    epr=self.epr,
-                    phys_cnt_stride=stride,
-                    num_slots=_rs.ROUTE_LUT_SLOTS,
-                    mode="runtime",
-                    slot_direct=False,
-                )
-                self._route_update[("runtime", False, stride)] = ru_b
+                    self._route_update[key] = ru
                 _run_compiled(
-                    ru_b,
+                    ru,
                     fx.Int64(scratch_rs.data_ptr()),
-                    fx.Int64(self.p2p_phys_cnt.data_ptr()),
-                    fx.Int64(self.state.expected.data_ptr()),
-                    fx.Int32(-1),
-                    fx.Int32(0),
+                    fx.Int64(p2p_ptr),
+                    fx.Int64(exp_ptr),
                     fx.Int32(1),
                     fx.Stream(st_cur.cuda_stream),
                 )
+                if migrator is not None:
+                    migrator._warmup_fused(
+                        phys_cnt_stride=stride,
+                        slot_direct=slot_direct,
+                        p2p_phys_cnt_ptr=p2p_ptr,
+                        expected_ptr=exp_ptr,
+                        stream=st_cur,
+                    )
+            if migrator is not None:
+                migrator.warmup_post_step(stream=st_cur)
         torch.cuda.synchronize(self.device)
 
     def stats(self, reset: bool = True) -> dict[str, int]:
