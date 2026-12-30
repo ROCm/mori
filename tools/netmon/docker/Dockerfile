@@ -4,7 +4,7 @@
 #   docker build -f tools/netmon/docker/Dockerfile -t ainic-netmon tools/netmon
 # Record (privileged: all sources; --network host is required for NIC discovery and ethtool):
 #   docker run --rm --privileged --network host -v /shared/run1:/shared/run1 ainic-netmon \
-#     record -o /shared/run1/{host} -d 60s --tag role=D
+#     record -o /shared/run1/{host} -d 60s --tag role=D --yes
 # Report:
 #   docker run --rm -v /shared/run1:/shared/run1 --entrypoint ainic-netmon-report ainic-netmon \
 #     report /shared/run1/nodeA /shared/run1/nodeB -o /shared/run1/report.html

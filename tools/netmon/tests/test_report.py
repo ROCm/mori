@@ -236,6 +236,40 @@ class ReportTests(unittest.TestCase):
         self.assertIn("gone (ionic_3)", out.getvalue())
         self.assertIn("flags: no_data", out.getvalue())
 
+    def test_a_host_without_rdma_samples_does_not_hide_the_others(self):
+        t0, rtt, real, err, v = steady(200)
+        spec = {"netdev": "n0", "source": "rdma", "names": [R.RDMA_TX, R.RDMA_RX],
+                "t0": t0, "rtt": rtt, "real": real, "err": err,
+                "values": np.stack([v, v], axis=1)}  # fmt: skip
+        good, bad = self.tmp + "/good", self.tmp + "/bad"
+        write_run(good, [spec])
+        port = {**spec, "source": "ethtool", "names": R.PAUSE[:2]}
+        write_run(bad, [port], host="bad")
+        with open(bad + "/meta.json") as fh:
+            meta = json.load(fh)
+        for at, i in (("start", 0), ("end", -1)):
+            meta[at] = {"realtime_ns": int(real[i])}
+        with open(bad + "/meta.json", "w") as fh:
+            json.dump(meta, fh)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            R.main(["summary", "--json", "--bins", "0.1", bad, good])
+        recs = {r["host"]: r for r in json.loads(out.getvalue())["recordings"]}
+        self.assertEqual(recs["h"]["nics"][0]["flags"], [])
+        self.assertAlmostEqual(recs["bad"]["seconds"], 0.398)
+        (nic,) = recs["bad"]["nics"]
+        self.assertEqual(nic["flags"][0], "no_data")
+        self.assertEqual(nic["bins"], {"seconds": 0.1})
+        with contextlib.redirect_stdout(out):
+            R.main(["summary", bad])
+        self.assertIn("n0: no rdma stream", out.getvalue())
+        with self.assertRaisesRegex(SystemExit, "bad: no rdma/ipc samples"):
+            R.run_span(R.Run(bad))  # `report`: nothing to plot
+        with open(bad + "/meta.json", "w") as fh:
+            json.dump({**meta, "end": None}, fh)  # and not finished
+        with self.assertRaisesRegex(SystemExit, "bad: no rdma/ipc samples"):
+            R.main(["summary", bad])
+
     def one(self, t0, rtt, real, err, v, interval=2 * MS, name="x"):
         run = write_run(
             self.tmp + "/" + name,

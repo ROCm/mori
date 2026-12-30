@@ -1,7 +1,7 @@
 name: tools unit tests
 
-# tests/tools: the read-only `mori check` and `mori setup` against faked hosts. They
-# need no GPU, no NIC and no mori build.
+# tests/tools: the read-only `mori check` and `mori setup` against faked hosts, and the skills
+# in the package. They need no GPU, no NIC and no mori build.
 on:
   push:
     branches: [main]
@@ -11,6 +11,8 @@ on:
       - tools/env_setup.sh
       - tools/mori.conf
       - python/mori/cli.py
+      - setup.py
+      - .claude/skills/**
       - tests/tools/**
       - .github/workflows/tools.yml
   pull_request:
@@ -21,6 +23,8 @@ on:
       - tools/env_setup.sh
       - tools/mori.conf
       - python/mori/cli.py
+      - setup.py
+      - .claude/skills/**
       - tests/tools/**
       - .github/workflows/tools.yml
   workflow_dispatch:

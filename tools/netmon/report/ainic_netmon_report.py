@@ -807,9 +807,10 @@ def plotted_streams(runs, nics):
     return out
 
 
-def run_span(r):
+def run_span(r, whole=False):
     """Wall-clock window of one recording: the span of its plotted (rdma/ipc) streams.
     ethtool samples once per second and is not plotted, so it must not shrink the window.
+    whole: without such a stream, all of the recording.
     """
     ws = [
         s.times()[1]
@@ -818,6 +819,8 @@ def run_span(r):
     ]
     ws = [w[np.isfinite(w)] for w in ws]
     ws = [w for w in ws if len(w) > 1]
+    if not ws and whole and r.meta.get("end"):  # null: not finished
+        return tuple(float(r.meta[at]["realtime_ns"]) for at in ("start", "end"))
     if not ws:
         raise SystemExit(f"{r.dir}: no rdma/ipc samples")
     return min(w[0] for w in ws), max(w[-1] for w in ws)
@@ -1093,7 +1096,8 @@ def cmd_summary(args):
     out = []
     for d in args.run_dirs:
         r = Run(d)
-        origin, w1 = run_span(r)
+        # a host whose RDMA counters cannot be read must not hide the others
+        origin, w1 = run_span(r, whole=True)
         w0 = origin
         if args.window:
             w0, w1 = parse_window(args.window, w0, w1)

@@ -93,6 +93,8 @@ def _probe():
 
 
 def _cmd_check(rest: List[str]) -> int:
+    if "--schema" in rest:  # the script does not know the version
+        return _cmd_schema(["check"])
     return _run_script("check", rest)
 
 

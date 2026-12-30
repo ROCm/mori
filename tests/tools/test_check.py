@@ -24,9 +24,11 @@
 python -m unittest discover -s tests/tools
 """
 
+import ast
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import pty
@@ -464,6 +466,17 @@ class ProbeTests(Base):
         self.assertEqual(c["status"], "warn")
         self.assertIn("DSCP 0 on ionic_1", c["summary"])
         self.assertEqual(probe.dscps("0-2, 27"), {0, 1, 2, 27})
+
+        # a NIC whose QoS nicctl does not show: unknown, which is not lossy
+        self.a.qos["ionic_1"] = ""
+        c = self.check(self.a.probe(qps=True), "qos.in_use")
+        self.assertEqual((c["status"], c["reason"]), ("skipped", "unparsed"))
+        self.assertIn("ionic_1", c["summary"])
+        self.a.qps.append(("ionic_0", ip, "RTS", 0))
+        c = self.check(self.a.probe(qps=True), "qos.in_use")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("lossy class: DSCP 0 on ionic_0 (", c["summary"])
+        self.assertIn("not in nicctl's output: ionic_1", c["summary"])
 
     def test_json_goes_to_a_file_on_a_terminal(self):
         res = self.a.probe()
@@ -905,6 +918,46 @@ class ConnectTests(Base):
         self.assertEqual(c["status"], "warn")
         self.assertIn("rail-only", c["summary"])
 
+    def test_rail_only_with_a_nic_missing_or_not_tested(self):
+        def judge(a_lacks=(), b_lacks=(), broken=(), untested=()):
+            """rdma.connect and bw.inter of 8 NICs, where only equal numbers are connected."""
+            res = {}
+            for x, y in itertools.product(range(8), repeat=2):
+                if x not in a_lacks and y not in b_lacks:
+                    status = "pass" if x == y and x not in broken else "fail"
+                    status = "skipped" if x == y and x in untested else status
+                    res[f"ionic_{x}", f"ionic_{y}"] = [status, "why"]
+            rows = [(*p, "371" if r[0] == "pass" else "x", "") for p, r in res.items()]
+            ends = ("{} of A", "{} of B")
+            bw = probe.judge_bw({("bw.inter", "host"): rows}, False, ends)
+            return *probe.judge_connect("A", "B", res), bw
+
+        for lacks in ({"b_lacks": [3]}, {"a_lacks": [2], "b_lacks": [5]}):
+            status, text, bw = judge(**lacks)
+            self.assertEqual((status, bw["status"]), ("warn", "warn"), lacks)
+            self.assertIn("rail-only", text)
+            # ionic_3 of A has no counterpart: nothing is known about it
+            self.assertNotIn("failed_nics", bw["evidence"])
+            self.assertNotIn("same number that fail", bw["summary"])
+        status, text, bw = judge(b_lacks=[3], broken=[5])
+        self.assertEqual((status, bw["status"]), ("fail", "fail"))
+        self.assertIn("every pair with ionic_5 of A, ionic_5 of B", text)
+        both = ["ionic_5 of A", "ionic_5 of B"]
+        self.assertEqual(bw["evidence"]["failed_nics"], both)
+        self.assertIn("same number that fail: ionic_5 -> ionic_5;", bw["summary"])
+
+        status, text, _ = judge(untested=[5])
+        self.assertEqual(status, "warn")
+        self.assertIn("same number work as far as tested, 56 of 56 other", text)
+        self.assertIn("rail-only", text)
+        self.assertTrue(text.endswith("; 1 could not be tested"), text)
+        status, text, _ = judge(untested=range(8))  # nothing works
+        self.assertEqual(status, "fail")
+        self.assertIn("56 of 64 NIC pairs do not work; 8 could not be tested", text)
+        # hosts that name their NICs differently: in order
+        pairs = [("a0", "b1"), ("a0", "b2"), ("a7", "b1"), ("a7", "b2")]
+        self.assertEqual(probe.rails(pairs), [("a0", "b1"), ("a7", "b2")])
+
     def test_a_nic_that_fails_by_itself_is_named_from_both_ends(self):
         why = {
             "ill": "Couldn't allocate MR with error=19",
@@ -1316,7 +1369,7 @@ class RecordTests(Base):
         + HERE
     )
 
-    def record(self, *argv, ssh=PEER):
+    def record(self, *argv, ssh=PEER, refuses=None):
         bin_ = self.tmp / "bin"
         bin_.mkdir(exist_ok=True)
         script(bin_ / "ssh", "#!/bin/bash\n" + ssh)
@@ -1326,13 +1379,19 @@ class RecordTests(Base):
             '#!/bin/bash\nmkdir "$4" && echo "${PEER:-} $*" >"$4/nic_meta.json"\n',
         )
         reports = []
+
+        def report(argv):
+            reports.append(argv)
+            if refuses:
+                raise SystemExit(refuses)
+
         err = io.StringIO()
         env = {"PATH": f"{bin_}:{os.environ['PATH']}", "TMPDIR": str(self.tmp / "t")}
         (self.tmp / "t").mkdir(exist_ok=True)
         with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(err):
             with mock.patch.object(probe.sys, "stdin", io.StringIO()):
                 rc = probe.record_main(
-                    [*argv, "-o", str(self.tmp / "out")], tool, reports.append
+                    [*argv, "-o", str(self.tmp / "out")], tool, report
                 )
         return rc, reports, err.getvalue()
 
@@ -1410,6 +1469,29 @@ class RecordTests(Base):
         )
         self.assertEqual((rc, reports), (4, []))
         self.assertIn("Permission denied", err)
+
+    def test_a_host_that_hangs_after_the_login(self):
+        with mock.patch.object(probe, "RUNNING_TIMEOUT", 0.3):
+            rc, reports, err = self.record("peer", "--yes", ssh="exec sleep 9")
+        self.assertEqual((rc, reports), (4, []))
+        self.assertIn("peer: no answer within 0.3 s", err)
+        self.assertFalse((self.tmp / "out").exists())
+
+    def test_a_summary_that_fails(self):
+        argv = ("p1", "p2", "--no-local", "--yes", "--json", "-d", "1s")
+        for refuses in ("p2: unsupported format_version 1", 1):  # 1: numpy is missing
+            rc, _, err = self.record(*argv, refuses=refuses)
+            last = json.loads(err.splitlines()[-1])["error"]
+            self.assertEqual((rc, last["kind"]), (4, "no_summary"))
+            self.assertEqual(len(last["details"]["recordings"]), 2)
+            self.assertIn(str(refuses), err)
+            shutil.rmtree(self.tmp / "out")
+        # a host that was not recorded is still reported
+        ssh = "[[ $* != *tar* || $* != *p2* ]] || exit 9; " + self.PEER
+        rc, _, err = self.record(*argv, refuses="p1: no", ssh=ssh)
+        last = json.loads(err.splitlines()[-1])["error"]
+        self.assertEqual((rc, last["kind"]), (4, "host_failed"))
+        self.assertEqual(list(last["details"]["hosts"]), ["p2"])
 
     def test_json_errors(self):
         rc, _, err = self.record("peer", "--json")
@@ -1712,11 +1794,7 @@ class SetupTests(Base):
         self.assertTrue(out.endswith("rc=0 TC=104\ndeclare -f ionic_reset_qos\n"), out)
 
     def test_mori_setup_hands_dry_run_over(self):
-        path = TOOLS.parent / "python/mori/cli.py"
-        spec = importlib.util.spec_from_file_location("mori_cli", path)
-        cli = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cli)
-        said = io.StringIO()
+        cli, said = load_cli(), io.StringIO()
         with mock.patch.object(cli, "_run_script", return_value=0) as run:
             with mock.patch.object(cli, "_script_path"):
                 with contextlib.redirect_stderr(said):
@@ -1730,6 +1808,78 @@ class SetupTests(Base):
         self.assertIn("will be applied", said.getvalue())
         # sourcing the script for its variables is a second setup: said, not implied
         self.assertIn("configures the NICs once more", said.getvalue())
+
+
+def load_cli(path=TOOLS.parent / "python/mori/cli.py"):
+    spec = importlib.util.spec_from_file_location("mori_cli", path)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    return cli
+
+
+class PackageTests(Base):
+    """What only the installed `mori` has: its version and the skills."""
+
+    def test_both_ways_to_the_schema_agree(self):
+        cli, said = load_cli(), []
+        for command, argv in (("schema", ["check"]), ("check", ["--json", "--schema"])):
+            out = io.StringIO()
+            with (
+                mock.patch.object(cli, "_version", return_value="1.2.3"),
+                mock.patch.object(cli, "_probe", return_value=probe),
+                contextlib.redirect_stdout(out),
+            ):
+                cli._COMMANDS[command][0](argv)
+            said.append(json.loads(out.getvalue()))
+        self.assertEqual(said[0], said[1])
+        self.assertEqual(said[0]["version"], "1.2.3")
+
+    def test_the_skills_get_into_the_package_and_out_of_it(self):
+        # of setup.py only what copies them: the rest builds mori
+        setup = (TOOLS.parent / "setup.py").read_text()
+        tree, here = ast.parse(setup), {"Path": Path, "os": os, "shutil": shutil}
+        wanted = ("_BUNDLED_TOOL_FILES", "_BUNDLED_SKILLS", "_sync_bundled_scripts")
+        named = [(getattr(n, "targets", [n])[0], n) for n in tree.body]
+        named = [(getattr(t, "id", getattr(t, "name", "")), n) for t, n in named]
+        tree.body = [n for name, n in named if name in wanted]
+        self.assertEqual(len(tree.body), len(wanted))
+        here["__file__"] = str(self.tmp / "setup.py")
+        exec(compile(tree, "setup.py", "exec"), here)
+        (self.tmp / ".claude").symlink_to(TOOLS.parent / ".claude")
+        here["_sync_bundled_scripts"]()
+        package = self.tmp / "python/mori"
+        files = [p for p in package.glob("skills/**/*") if p.is_file()]
+        self.assertIn('"skills/*/*"', setup)  # the package data, which must cover them
+        self.assertEqual(sorted(files), sorted(package.glob("skills/*/*")))
+
+        shutil.copy(TOOLS.parent / "python/mori/cli.py", package)
+        cli, to = load_cli(package / "cli.py"), self.tmp / "to"
+
+        def skills(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    rc = cli._cmd_skills([*argv, *(["--dir", str(to)] if argv else [])])
+                except SystemExit as exc:
+                    rc = exc.code
+            return rc, out.getvalue() + err.getvalue()
+
+        have = sorted(here["_BUNDLED_SKILLS"])
+        self.assertEqual(skills(), (0, "\n".join(have) + "\n"))  # none is missing
+        self.assertEqual(skills("install", "mori-check")[0], 0)
+        self.assertEqual([p.name for p in to.iterdir()], ["mori-check"])
+        mine = to / "mori-check/SKILL.md"
+        mine.write_text("changed by the user")
+        rc, said = skills("install")  # the others; this one is kept, and said to be
+        self.assertEqual((rc, sorted(p.name for p in to.iterdir())), (1, have))
+        self.assertIn(f"kept {to / 'mori-check'} (use --force", said)
+        self.assertEqual(mine.read_text(), "changed by the user")
+        self.assertEqual(skills("install", "mori-check", "--force")[0], 0)
+        shipped = TOOLS.parent / ".claude/skills/mori-check/SKILL.md"
+        self.assertEqual(mine.read_text(), shipped.read_text())
+        rc, said = skills("install", "nope")
+        self.assertEqual(rc, 2)
+        self.assertIn("no such skill: nope", said)
 
 
 if __name__ == "__main__":

@@ -298,6 +298,7 @@ fi
 # (it used to go on, find no perftest "on the peer", and end with "no failures").
 ssh_warm() {
     local host="$1" said
+    # $( ) does not wait for the master left behind: ssh points its stderr at /dev/null
     said=$("${SSH_PREFIX[@]}" ssh $SSH_OPTS "$SSH_USER@$host" true 2>&1) \
         || die "cannot ssh to $SSH_USER@$host, which the tests with it need: ${said:-ssh said nothing}"
 }

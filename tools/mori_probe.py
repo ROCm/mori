@@ -784,7 +784,7 @@ def check_qps(h):
     if err or qos_err:
         h.skip(check_qps.ids, *(err or qos_err))
         return
-    use, lossy, peers = {}, {}, {}
+    use, lossy, peers, unread = {}, {}, {}, set()
     for d, text in blocks.items():
         q = parse_qos(qos.get(d, ""))
         safe = {x for p in q["no_drop"] or [] for x in dscps(q["dscp"].get(p, ""))}
@@ -798,7 +798,9 @@ def check_qps(h):
             use.setdefault(d, {}).setdefault(dscp, 0)
             use[d][dscp] += 1
             peers[f[7]] = peers.get(f[7], 0) + 1
-            if dscp not in safe:
+            if q["no_drop"] is None:
+                unread.add(d)
+            elif dscp not in safe:
                 lossy.setdefault(dscp, set()).add(d)
     if not use:
         h.skip(
@@ -812,6 +814,8 @@ def check_qps(h):
     h.facts["qp_dscp"], h.facts["qp_peers"] = total, peers
     ev = {"connections_by_dscp": use}
     text = ", ".join(f"{n} with DSCP {d}" for d, n in sorted(total.items()))
+    if unread:
+        text += f"; QoS not in nicctl's output: {names(unread)}"
     if lossy:
         where = "; ".join(f"DSCP {d} on {names(v)}" for d, v in sorted(lossy.items()))
         note = "deliberate for KV in its own class, else set MORI_RDMA_TC / MORI_IO_TC (DSCP x 4)"
@@ -822,6 +826,9 @@ def check_qps(h):
             ev,
             next={"note": note},
         )
+    elif unread:
+        text = f"not known whether every connection is lossless (open: {text})"
+        h.add("qos.in_use", "skipped", text, ev, reason="unparsed")
     else:
         h.add("qos.in_use", "pass", f"open connections are lossless: {text}")
 
@@ -1055,6 +1062,7 @@ ERRORS = {
     ),
     "no_recorder": (2, "the ainic-netmon binary was not found"),
     "host_failed": (4, "a host could not be reached or recorded; see details"),
+    "no_summary": (4, "recorded, and the files are kept, but summarizing them failed"),
     "internal": (5, "a bug in the tool; the traceback is on stderr"),
 }
 
@@ -1361,33 +1369,53 @@ def test_pair(a, b, ssh):
     return {p: got[p] if p not in sent or got[p][2:] else sent[p] for p in pairs}
 
 
+def rails(pairs):
+    """Of the pairs (NIC of one host, NIC of the other), those of the same number. By name: a
+    NIC that is down is in no pair, and must not shift the ones after it. In order where the
+    hosts name their NICs differently."""
+    left, right = (list(dict.fromkeys(p[i] for p in pairs)) for i in (0, 1))
+    return [(x, x) for x in left if x in right] or list(zip(left, right))
+
+
+def failed_nics(works, bad, same):
+    """{(0, NIC of the one host), (1, NIC of the other)}: those that work in no pair; same: the
+    rails(). If nothing else works, as on a rail-only network, only a NIC's rail tells.
+    """
+    if works <= same:
+        bad = bad & same
+    works, bad = ({(i, p[i]) for p in pairs for i in (0, 1)} for pairs in (works, bad))
+    return bad - works
+
+
 def judge_connect(a, b, results):
     """(status, summary) of one pair of hosts; results: from test_pair()."""
-    bad = {p for p, r in results.items() if r[0] == "fail"}
-    unknown = [r[1] for r in results.values() if r[0] == "skipped"]
-    n = len(results)
+    works, bad, unknown = (
+        {p for p, r in results.items() if r[0] == status}
+        for status in ("pass", "fail", "skipped")
+    )
+    n, same = len(results), set(rails(results))
     if unknown and not bad:
-        text = f"{a} -> {b}: {len(unknown)} of {n} NIC pairs could not be tested: {unknown[0]}"
+        why = next(r[1] for r in results.values() if r[0] == "skipped")
+        text = f"{a} -> {b}: {len(unknown)} of {n} NIC pairs could not be tested: {why}"
         return "skipped", text
     if not bad:
         return "pass", f"{a} -> {b}: all {n} NIC pairs work"
-    # NIC i of both hosts is one rail, as in env_check.sh
-    left, right = (list(dict.fromkeys(p[i] for p in results)) for i in (0, 1))
-    rails = set(zip(left, right))
-    also = f"; {len(unknown)} could not be tested" if unknown else ""
     if len(bad) == n:
         return "fail", f"no NIC of {a} reaches a NIC of {b} over RDMA"
-    if any(results[r][0] != "pass" for r in rails):
-        broken = ", ".join(f"{x} -> {y}" for x, y in sorted(bad & rails or bad))
+    also = f"; {len(unknown)} could not be tested" if unknown else ""
+    dead = failed_nics(works, bad, same)
+    if dead or bad & same or not works:
         text = f"{a} -> {b}: {len(bad)} of {n} NIC pairs do not work"
-        ends = [f"{y} of {b}" for y in right if all((x, y) in bad for x in left)]
-        ends += [f"{x} of {a}" for x in left if all((x, y) in bad for y in right)]
-        text += (
-            f"; every pair with {', '.join(ends)}" if ends else f", among them {broken}"
-        )
+        if dead:
+            ends = (f"{nic} of {(a, b)[i]}" for i, nic in sorted(dead))
+            text += f"; every pair with {', '.join(ends)}"
+        elif bad & same:
+            text += f", among them {names(f'{x} -> {y}' for x, y in bad & same)}"
         return "fail", text + also
-    text = f"{a} -> {b}: NICs of the same number work, {len(bad)} of {n - len(rails)} other pairs do not"
-    if len(bad) == n - len(rails):
+    text = f"{a} -> {b}: NICs of the same number work"
+    text += " as far as tested" if unknown & same else ""
+    text += f", {len(bad)} of {n - len(same)} other pairs do not"
+    if works <= same:
         text += " (looks like a rail-only network: MORI-EP v1 does not support it)"
     return "warn", text + also
 
@@ -1400,8 +1428,7 @@ def route(a, b, facts_a, facts_b, results):
         own = {f"{p[r[2]]} of {(a, b)[r[2]]}" for p, r in results.items() if r[2:]}
         text = f"{names(own)} failed before any packet was sent: not the network. See "
         return {"note": text + "rdma.register and host.memlock of that host"}
-    left, right = (list(dict.fromkeys(p[i] for p in results)) for i in (0, 1))
-    x, y = next((p for p in zip(left, right) if p in bad), bad[0])
+    x, y = next((p for p in rails(results) if p in bad), bad[0])
     ips = [ipaddress.ip_address(f["gids"][n]) for f, n in ((facts_a, x), (facts_b, y))]
     src, dst = (getattr(ip, "ipv4_mapped", None) or ip for ip in ips)
     return {
@@ -1542,12 +1569,6 @@ def table_pairs(rows):
     return good, [f"{a} -> {b}" for a, b, v, _ in rows if v == "x"]
 
 
-def table_rails(rows):
-    """The pairs of NICs with the same number."""
-    left, right = (list(dict.fromkeys(r[i] for r in rows)) for i in (0, 1))
-    return [f"{a} -> {b}" for a, b in zip(left, right)]
-
-
 SLOW = 0.8  # of what the other NICs reach at best
 ENDS = ("from {}", "to {}")  # the two NICs of a pair, where both are of one host
 
@@ -1556,14 +1577,12 @@ def pair_ends(pair, ends):
     return [end.format(nic) for end, nic in zip(ends, pair.split(" -> "))]
 
 
-def failed_nics(good, bad, ends):
-    """The NICs that work in no pair, named as in `ends`; without "from" and "to" if both."""
-    works = {nic for pair in good for nic in pair_ends(pair, ends)}
-    out = {nic for pair in bad for nic in pair_ends(pair, ends)} - works
-    if ends is ENDS:
-        both = {x[3:] for x in out if x.startswith("to ") and f"from {x[3:]}" in out}
-        out = {x for x in out if x.split(" ", 1)[1] not in both} | both
-    return sorted(out)
+def table_failed(rows, ends):
+    """The failed_nics() of a table, named as in `ends`; without "from" and "to" if both."""
+    works, bad = ({tuple(p.split(" -> ")) for p in x} for x in table_pairs(rows))
+    dead = failed_nics(works, bad, set(rails([r[:2] for r in rows])))
+    both = {nic for i, nic in dead if ends is ENDS and (1 - i, nic) in dead}
+    return sorted(both | {ends[i].format(nic) for i, nic in dead if nic not in both})
 
 
 def slow_nics(good, ends):
@@ -1600,7 +1619,7 @@ def judge_mesh(cid, rows, unit, ends=ENDS):
         ev.update(slow_nics=slow, nic_best_median=ref)
         text += f"; slow in every pair: {', '.join(slow)} "
         text += f"({span(slow.values(), unit)} at best, the other NICs {ref:g})"
-    failed = failed_nics(good, bad, ends)
+    failed = table_failed(rows, ends)
     if failed:
         ev["failed_nics"] = failed
         text += f"; failed in every pair: {', '.join(failed)}"
@@ -1618,7 +1637,9 @@ def judge_bw(rows, gpu, ends):
     c = judge_mesh("bw.inter", rows["bw.inter", "host"], "Gb/s", ends)
     if "evidence" not in c:  # nothing works
         return c
-    straight = table_rails(rows["bw.inter", "host"])
+    straight = [
+        " -> ".join(p) for p in rails([r[:2] for r in rows["bw.inter", "host"]])
+    ]
     broken = [x for x in c["evidence"].get("failed", []) if x in straight]
     if broken:
         c["status"] = "fail"
@@ -2197,6 +2218,7 @@ def command(target, user, script):
     return ["ssh", *SSH_OPTS, "--", dest, "bash -c " + shlex.quote(script)]
 
 
+RUNNING_TIMEOUT = 30  # s; `ps` can hang on a process that hangs in its driver
 RUNNING_SCRIPT = """echo; echo "boot_id $(cat /proc/sys/kernel/random/boot_id)"
 ps -eo user:32=,args= | grep '[a]inic-netmon record' || :"""
 
@@ -2204,12 +2226,16 @@ ps -eo user:32=,args= | grep '[a]inic-netmon record' || :"""
 def running(target, user):
     """(which machine it is, recorders already running there, None) or (None, [], why the host
     is not reachable)."""
-    p = subprocess.run(
-        command(target, user, RUNNING_SCRIPT),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    try:
+        p = subprocess.run(
+            command(target, user, RUNNING_SCRIPT),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=RUNNING_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return None, [], f"no answer within {RUNNING_TIMEOUT} s"
     if p.returncode:
         return None, [], ssh_error(p.returncode, p.stderr.decode(errors="replace"))[1]
     # a login banner may come first
@@ -2275,7 +2301,8 @@ def record_parser(binary=None):
     p = Parser(
         prog="mori record",
         description=RECORD_HELP,
-        epilog="Exit status: 0 recorded, 2 usage or not confirmed, 4 a host failed, 5 internal error.",
+        epilog="Exit status: 0 recorded, 2 usage or not confirmed, 4 a host or the summary failed, "
+        "5 internal error.",
     )
     p.add_argument("peers", nargs="*", metavar="PEER", help="hosts to reach over ssh")
     p.add_argument("--no-local", action="store_true", help="only the PEERs")
@@ -2357,12 +2384,22 @@ def record_body(args, p, report):
                 zip(targets, dirs),
             )
         )
-    good = [str(d) for d, w in zip(dirs, why) if not w]
+    good, bad = [str(d) for d, w in zip(dirs, why) if not w], None
     if good:
         say(f"Recordings: {' '.join(good)}")
-        report(["summary", *good, *(["--json"] if args.json else [])])
+        try:
+            bad = report(["summary", *good, *(["--json"] if args.json else [])])
+        except SystemExit as exc:  # the report tool refuses a recording
+            bad = exc.code
     lost = {name[t]: w for t, w in zip(targets, why) if w}
-    return failed(p, lost) if lost else 0
+    if isinstance(bad, str):
+        say(bad)
+    if lost:
+        return failed(p, lost)
+    if bad:
+        text = f"recorded, but not summarized: {' '.join(good)}"
+        return p.fail("no_summary", text, details={"recordings": good})
+    return 0
 
 
 def record_main(argv=None, binary=None, report=source_report):
