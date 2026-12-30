@@ -938,6 +938,7 @@ class MegaMoeOp:
             fx.Int64(route.data_ptr()),
             fx.Int64(p2p_ptr),
             fx.Int64(exp_ptr),
+            fx.Int32(-1),
             fx.Int32(n_passes),
             fx.Stream(st.cuda_stream),
         )
@@ -1026,6 +1027,7 @@ class MegaMoeOp:
                     fx.Int64(scratch_rs.data_ptr()),
                     fx.Int64(p2p_ptr),
                     fx.Int64(exp_ptr),
+                    fx.Int32(-1),
                     fx.Int32(1),
                     fx.Stream(st_cur.cuda_stream),
                 )
