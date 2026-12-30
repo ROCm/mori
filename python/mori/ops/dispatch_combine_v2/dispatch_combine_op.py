@@ -792,6 +792,24 @@ class EpDispatchCombineConfig:
         return (self.combine_scale_dim * size + 3) // 4 * 4
 
     @property
+    def dispatch_wire_nbytes(self):
+        """Bytes of one row that dispatch sends: tokens, scales, and the weights, expert
+        ids and source of the row."""
+        scales = self.scale_dim * self.scale_type_size
+        return self.token_nbytes + scales + self.num_experts_per_token * 8 + 4
+
+    @property
+    def combine_wire_nbytes(self):
+        """Bytes of one row that combine moves: tokens, the scales of the fp8 wire, and
+        the forwarded weights."""
+        tokens = (
+            self.hidden_dim * self.wire_elem_size + self.combine_scale_bytes
+            if self.is_scatter
+            else self.combine_token_nbytes
+        )
+        return tokens + self.num_experts_per_token * 4
+
+    @property
     def wire_elem_size(self):
         """comb_inp transport element size: 1 byte for fp8_blockwise, else elem_size."""
         return 1 if self.fp8_blockwise else self.elem_size
@@ -1682,6 +1700,10 @@ class EpDispatchCombineOp:
 
         recv_views = None
         if routing is not None:
+            if getattr(self, "_sim_rt", False):
+                raise NotImplementedError(
+                    "MORI_EP_SIM_ENABLE does not simulate routing replay"
+                )
             table = self._kernels.dispatch_replay
             if table is None:
                 raise NotImplementedError(

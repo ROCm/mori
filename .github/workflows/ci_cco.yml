@@ -175,6 +175,7 @@ jobs:
               tests/python/ops/dispatch_combine_v2/test_asyncll_options.py \
               tests/python/ops/dispatch_combine_v2/test_v2_sdma_options.py \
               tests/python/ops/dispatch_combine_v2/test_tuning_profile.py \
+              tests/python/ops/dispatch_combine_v2/test_any_shape_rows.py \
               tests/python/ops/dispatch_combine_v2/test_quant_types.py"
 
       - name: Run CCO unit tests (fork mode, 4 ranks)
@@ -764,6 +765,12 @@ jobs:
             cd /tmp && \
             timeout 1800 python -m pytest -v \
               $GITHUB_WORKSPACE/tests/python/cco/test_triton_fused.py"
+
+      - name: Run UlyssesA2AOp tests (2, 4 and 8 ranks)
+        run: |
+          $CT exec $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 900 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_ulysses_a2a_op.py"
 
       # After the other 8-rank steps for the same reason: test_mega_moe_op.py
       # settles and retries around slow-to-return SDMA queues (anvil.cpp).

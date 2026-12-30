@@ -214,9 +214,6 @@ __device__ __forceinline__ gfx1250_TDM_GROUP1 TdmSplitShape(const TdmSplit128& s
 
 #define CUSPLIT_POOL_SLOTS (MORI_EP_WORLD_SIZE * MORI_EP_MAX_RECV)
 #define CUSPLIT_MAX_BLOCKS 512
-#define CUSPLIT_MAX_TOPK 16
-static_assert(CUSPLIT_MAX_TOPK == EpStagingMaxTopk,
-              "CUSPLIT_MAX_TOPK and EpStagingMaxTopk must agree");
 static_assert(CUSPLIT_MAX_BLOCKS == EpStagingMaxBlocks,
               "CUSPLIT_MAX_BLOCKS and EpStagingMaxBlocks must agree");
 
@@ -433,7 +430,7 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
   // Spins before a wait reports itself. It then keeps waiting, as the cross-device barrier
   // does: a peer still compiling its expert kernels can be seconds late.
   constexpr unsigned kSpinWarn = 1u << 22;
-  constexpr bool kSendFlat = topk % 2 == 0 && kScB % 8 == 0;
+  constexpr bool kSendFlat = topk > 1 && kScB % 8 == 0;
   constexpr bool kSkip = npes >= 8;
   static_assert(!kSkip || npes <= 32, "the routing mask is one bit a rank");
   static_assert(EpStageOk<kCfg, T>(), "the LL128 dispatch serves this shape");
@@ -531,11 +528,26 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
                                      : (h < kMetaB ? pTok
                                                    : (h < kMetaB + kTokB ? pTok + (h - kMetaB)
                                                                          : (pad ? pTok : pSc))));
-    const uint2 x = *reinterpret_cast<const uint2*>(p);
+    // An odd topk puts the last id and the first weight in one half: `line` loads that one.
+    const bool split = topk % 2 == 1 && h == 4 * (topk - 1);
+    const uint2 x = *reinterpret_cast<const uint2*>(split ? pTok : p);
     return pad ? make_uint2(0u, 0u) : x;
   };
-  constexpr bool kTdmSend =
-      kScB == 0 && (kCfg.ll128Dedup || (kCfg.maxTokPerRank > 64 && !EpCombinePush(kCfg)));
+  auto line = [&](int t, int c) -> uint4 {
+    const int h = (c * kLinesU + lg) * kLinePay + lp * 16;
+    uint2 a = kSendFlat ? half8(t, h) : half(t, h);
+    uint2 b = lp == 7 ? make_uint2((unsigned)flag, (unsigned)(flag >> 32))
+                      : (kSendFlat ? half8(t, h + 8) : half(t, h + 8));
+    if constexpr (kSendFlat && topk % 2 == 1) {
+      constexpr int kSplit = 4 * (topk - 1);
+      if (c == 0 && h / 16 == kSplit / 16)
+        (kSplit % 16 == 0 ? a : b) = make_uint2((unsigned)args.tokenIndices[t * topk + topk - 1],
+                                                __float_as_uint(wSrc[t * topk]));
+    }
+    return make_uint4(a.x, a.y, b.x, b.y);
+  };
+  constexpr bool kTdmSend = kUnits > 1 && kScB == 0 &&
+                            (kCfg.ll128Dedup || (kCfg.maxTokPerRank > 64 && !EpCombinePush(kCfg)));
   const bool tdmSend = kTdmSend && N > kEpLlTdmMinTok;
   if constexpr (kTdmSend) {
     constexpr int kTU = (kUnits - 1 + kEpLlTdmParts - 1) / kEpLlTdmParts;
@@ -544,13 +556,6 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
                   "a warp's units fit its share of the block's LDS");
     extern __shared__ char _tdmBatchSmem[];
     char* const tile = _tdmBatchSmem + __builtin_amdgcn_readfirstlane(warpId) * kTileB;
-    auto line = [&](int t, int c) -> uint4 {
-      const int h = (c * kLinesU + lg) * kLinePay + lp * 16;
-      const uint2 a = kSendFlat ? half8(t, h) : half(t, h);
-      const uint2 b = lp == 7 ? make_uint2((unsigned)flag, (unsigned)(flag >> 32))
-                              : (kSendFlat ? half8(t, h + 8) : half(t, h + 8));
-      return make_uint4(a.x, a.y, b.x, b.y);
-    };
     bool used = false;
     for (int it = wv; tdmSend && it < N * (1 + kEpLlTdmParts); it += nWaves) {
       const int t = it < N ? it : (it - N) / kEpLlTdmParts;
@@ -563,6 +568,7 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
         continue;
       }
       const int c0 = 1 + (it - N - t * kEpLlTdmParts) * kTU;
+      if (c0 >= kUnits) continue;  // a short row fills fewer parts
       unsigned m = npes >= 32 ? ~0u : (1u << (npes & 31)) - 1u;
       if (route) {
         m = 0u;
@@ -629,11 +635,7 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
           dm[ib] = m;
         }
       }
-      const int h = (c * kLinesU + lg) * kLinePay + lp * 16;
-      const uint2 a = kSendFlat ? half8(t, h) : half(t, h);
-      const uint2 b = lp == 7 ? make_uint2((unsigned)flag, (unsigned)(flag >> 32))
-                              : (kSendFlat ? half8(t, h + 8) : half(t, h + 8));
-      vb[ib] = make_uint4(a.x, a.y, b.x, b.y);
+      vb[ib] = line(t, c);
       ob[ib] = ((par * npes + myPe) * kT + t) * kLlRowB + (size_t)c * kUnitB + laneId * 16;
     }
     if (kAlwaysRoute || (kSkip && route)) {
@@ -757,7 +759,8 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
             __ballot(e >= 0 && e / kEpr == (myPe ^ 1)) != 0ull;
     [[maybe_unused]] char* const fRow = EpPeer<char>(wr, myPe ^ 1, stOff) + kRowsOff +
                                         ((par * npes + s) * kT + t) * kLlRowB + laneId * 16;
-    constexpr bool kRx2 = kUnits > kRB && kUnits <= 2 * kRB;
+    // The rest of the row is read ahead of the slot counter; up to 24 units fit the registers.
+    constexpr bool kRx2 = kUnits > kRB && kUnits <= kRB + 24;
     uint4 v2[kRx2 ? kUnits - kRB : 1];
     if constexpr (kRx2) {
 #pragma unroll
@@ -781,15 +784,17 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
     for (int c0 = 0; c0 < kUnits; c0 += kRB) {
       bool pre = false;
       if constexpr (kRx2) {
-        if (c0 == kRB) {
+#pragma unroll
+        for (int b = 0; b < kUnits - kRB; b += kRB) {
+          if (c0 != b + kRB) continue;
           bool b2 = false;
 #pragma unroll
-          for (int i = 0; i < kUnits - kRB; ++i)
+          for (int i = b; i < b + kRB && i < kUnits - kRB; ++i)
             if (lp == 7 && ((((unsigned long long)v2[i].w) << 32) | v2[i].z) != flag) b2 = true;
           pre = __ballot(b2) == 0ull;
           if (pre) {
 #pragma unroll
-            for (int i = 0; i < kUnits - kRB; ++i) v[i] = v2[i];
+            for (int i = b; i < b + kRB && i < kUnits - kRB; ++i) v[i - b] = v2[i];
           }
         }
       }
@@ -807,31 +812,32 @@ __device__ __forceinline__ void EpDispatchLl1250x(const EpArgs& args) {
           }
         }
       }
-      constexpr bool kFlatCopy =
-          kTdmSend && kLogB == kLines * kLinePay && kLines == kUnits * kLinesU;
-      if constexpr (kFlatCopy) {
+      // Units 1 to kFlatEnd - 1 hold token bytes only, so their lanes store without a check. The
+      // ids and weights are in unit 0, and padding can only be past kFlatEnd.
+      constexpr int kUPay = kLinesU * kLinePay;
+      constexpr int kFlatEnd = kTdmSend ? (kMetaB + kTokB) / kUPay : 0;
+      if constexpr (kFlatEnd > 1) {
         using Half = __attribute__((address_space(1))) uint2;
-        constexpr int kUPay = kLinesU * kLinePay;
         const auto og = EpUniG(dOut + (size_t)slot * kTokB + (kUPay - kMetaB));
         const unsigned h0 = (unsigned)(lg * kLinePay + lp * 16);
         const unsigned h1 = lp == 7 ? h0 : h0 + 8u;
 #pragma unroll
         for (int i = 0; i < kRB; ++i) {
           const int c = c0 + i;
-          if (c == 0 || c >= kUnits) continue;
+          if (c == 0 || c >= kFlatEnd) continue;
           *reinterpret_cast<Half*>(og + h0 + (c - 1) * kUPay) = make_uint2(v[i].x, v[i].y);
         }
 #pragma unroll
         for (int i = 0; i < kRB; ++i) {
           const int c = c0 + i;
-          if (c == 0 || c >= kUnits) continue;
+          if (c == 0 || c >= kFlatEnd) continue;
           const uint2 x = lp == 7 ? make_uint2(v[i].x, v[i].y) : make_uint2(v[i].z, v[i].w);
           *reinterpret_cast<Half*>(og + h1 + (c - 1) * kUPay) = x;
         }
       }
 #pragma unroll
       for (int i = 0; i < kRB; ++i) {
-        if (c0 + i >= kUnits || (kFlatCopy && c0 + i > 0)) continue;
+        if (c0 + i >= kUnits || (c0 + i > 0 && c0 + i < kFlatEnd)) continue;
         const int h = ((c0 + i) * kLinesU + lg) * kLinePay + lp * 16;
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
@@ -1040,6 +1046,8 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
   assert(args.stagingBase != nullptr &&
          "ep_dispatch: stagingBase is null -- bind staging_base (EpStagingTotalBytes)");
   char* _stgBase = static_cast<char*>(args.stagingBase);
+  constexpr int kStgTopk = EpStagingRowTopk(kCfg);
+  static_assert(kCfg.numExpertPerToken <= kStgTopk, "a staged row must hold the token's experts");
   index_t* _cusplit_stgIdx = reinterpret_cast<index_t*>(_stgBase + EpStagingIdxOffset(kCfg));
   float* _cusplit_stgWt = reinterpret_cast<float*>(_stgBase + EpStagingWtOffset(kCfg));
   index_t* _cusplit_stgSrc = reinterpret_cast<index_t*>(_stgBase + EpStagingSrcOffset(kCfg));
@@ -1584,7 +1592,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
           const int dd = __builtin_amdgcn_readlane(d, l);
           const index_t dt = __builtin_amdgcn_readlane(myDestTokId, l);
           if (dt >= _stgCap) continue;
-          const size_t row = (size_t)dd * _stgCap * CUSPLIT_MAX_TOPK + (size_t)dt * topk;
+          const size_t row = (size_t)dd * _stgCap * kStgTopk + (size_t)dt * topk;
           if (laneId < topk) {
             _cusplit_stgIdx[row + laneId] = _mI[k];
             if constexpr (kCfg.useWeights) {
@@ -1649,7 +1657,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
             const int d = __builtin_amdgcn_readlane(myDestPe, l);
             const index_t dt = __builtin_amdgcn_readlane(myDestTokId, l);
             if (dt >= _stgCap) continue;
-            const size_t row = (size_t)d * _stgCap * CUSPLIT_MAX_TOPK + (size_t)dt * topk;
+            const size_t row = (size_t)d * _stgCap * kStgTopk + (size_t)dt * topk;
             if (laneId < topk) {
               _cusplit_stgIdx[row + laneId] = rI;
               if constexpr (kCfg.useWeights) {
@@ -1747,9 +1755,8 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
           }
           if (srcLane < 0) continue;
           if (dt < 0 || dt >= _stgCap) continue;
-          index_t* sIdx =
-              _cusplit_stgIdx + (size_t)d * _stgCap * CUSPLIT_MAX_TOPK + (size_t)dt * topk;
-          float* sWt = _cusplit_stgWt + (size_t)d * _stgCap * CUSPLIT_MAX_TOPK + (size_t)dt * topk;
+          index_t* sIdx = _cusplit_stgIdx + (size_t)d * _stgCap * kStgTopk + (size_t)dt * topk;
+          float* sWt = _cusplit_stgWt + (size_t)d * _stgCap * kStgTopk + (size_t)dt * topk;
           if (_preKOk) {
             if (myE < topk) {
               sIdx[myE] = pickIdx(_k);
@@ -1994,10 +2001,9 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
               auto pcLoad = [&](int rk, index_t ab, int (&v)[5]) {
                 const int peer = rk & 0xff, cc = rk >> 8, n = cc * tkM;
                 const int* qI = reinterpret_cast<const int*>(
-                    _cusplit_stgIdx + (size_t)peer * _stgCapM * CUSPLIT_MAX_TOPK +
-                    (size_t)ab * tkM);
+                    _cusplit_stgIdx + (size_t)peer * _stgCapM * kStgTopk + (size_t)ab * tkM);
                 const int* qW = reinterpret_cast<const int*>(
-                    _cusplit_stgWt + (size_t)peer * _stgCapM * CUSPLIT_MAX_TOPK + (size_t)ab * tkM);
+                    _cusplit_stgWt + (size_t)peer * _stgCapM * kStgTopk + (size_t)ab * tkM);
                 const int* qR = reinterpret_cast<const int*>(_cusplit_stgSrc +
                                                              (size_t)peer * _stgCapM + (size_t)ab);
                 if (laneId < n) v[0] = qI[laneId];
@@ -2038,10 +2044,10 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                   const index_t ab = k ? abB : abA;
                   const int nIdxB = cc * tkM, nWtB = cc * tkM;
                   char* const pb = wB + (((uint64_t)peer * wS) << 32);
-                  index_t* sI = _cusplit_stgIdx + (size_t)peer * _stgCapM * CUSPLIT_MAX_TOPK +
-                                (size_t)ab * tkM;
-                  float* sW = _cusplit_stgWt + (size_t)peer * _stgCapM * CUSPLIT_MAX_TOPK +
-                              (size_t)ab * tkM;
+                  index_t* sI =
+                      _cusplit_stgIdx + (size_t)peer * _stgCapM * kStgTopk + (size_t)ab * tkM;
+                  float* sW =
+                      _cusplit_stgWt + (size_t)peer * _stgCapM * kStgTopk + (size_t)ab * tkM;
                   index_t* sR = _cusplit_stgSrc + (size_t)peer * _stgCapM + (size_t)ab;
                   index_t* dI = reinterpret_cast<index_t*>(pb + args.offOutIdx) + (size_t)ab * tkM;
                   float* dW =
@@ -2159,10 +2165,8 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
               if (ab + cc > recvCapM) continue;
               if (ab + cc > _stgCapM) continue;
               const int nIdxB = cc * tkM, nWtB = cc * tkM;
-              index_t* sI =
-                  _cusplit_stgIdx + (size_t)peer * _stgCapM * CUSPLIT_MAX_TOPK + (size_t)ab * tkM;
-              float* sW =
-                  _cusplit_stgWt + (size_t)peer * _stgCapM * CUSPLIT_MAX_TOPK + (size_t)ab * tkM;
+              index_t* sI = _cusplit_stgIdx + (size_t)peer * _stgCapM * kStgTopk + (size_t)ab * tkM;
+              float* sW = _cusplit_stgWt + (size_t)peer * _stgCapM * kStgTopk + (size_t)ab * tkM;
               index_t* sR = _cusplit_stgSrc + (size_t)peer * _stgCapM + (size_t)ab;
               index_t* dI = EpPeer<index_t>(win, peer, args.offOutIdx) + (size_t)ab * tkM;
               float* dW = (kCfg.useWeights && args.weightsBuf)
@@ -2351,13 +2355,11 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
           if (ab + cnt > recvCapM) continue;
           if (ab + cnt > _stgCapM) continue;
           if (field == 0) {
-            index_t* src =
-                _cusplit_stgIdx + (size_t)peer * _stgCapM * CUSPLIT_MAX_TOPK + (size_t)ab * tkM;
+            index_t* src = _cusplit_stgIdx + (size_t)peer * _stgCapM * kStgTopk + (size_t)ab * tkM;
             index_t* dst = EpPeer<index_t>(win, peer, args.offOutIdx) + (size_t)ab * tkM;
             for (int i = laneId; i < (int)cnt * tkM; i += WS) dst[i] = src[i];
           } else if (field == 1) {
-            float* src =
-                _cusplit_stgWt + (size_t)peer * _stgCapM * CUSPLIT_MAX_TOPK + (size_t)ab * tkM;
+            float* src = _cusplit_stgWt + (size_t)peer * _stgCapM * kStgTopk + (size_t)ab * tkM;
             float* dst = EpPeer<float>(win, peer, args.offOutWts) + (size_t)ab * tkM;
             for (int i = laneId; i < (int)cnt * tkM; i += WS) dst[i] = src[i];
           } else if (field == 2) {
@@ -2578,13 +2580,13 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                 int c, off;
                 if (g < gI) {
                   d = EpPeer<unsigned>(wc, p, args.offOutIdx) + (size_t)lo * topk;
-                  s = reinterpret_cast<const unsigned*>(_cusplit_stgIdx) + so * CUSPLIT_MAX_TOPK +
+                  s = reinterpret_cast<const unsigned*>(_cusplit_stgIdx) + so * kStgTopk +
                       (size_t)lo * topk;
                   c = nI;
                   off = g * kCh;
                 } else if (g < gI + gW) {
                   d = EpPeer<unsigned>(wc, p, args.offOutWts) + (size_t)lo * topk;
-                  s = reinterpret_cast<const unsigned*>(_cusplit_stgWt) + so * CUSPLIT_MAX_TOPK +
+                  s = reinterpret_cast<const unsigned*>(_cusplit_stgWt) + so * kStgTopk +
                       (size_t)lo * topk;
                   c = nI;
                   off = (g - gI) * kCh;
@@ -2847,9 +2849,9 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
               const size_t so = (size_t)p * _stgCap;
               const int nI = (int)n * topk;
               const unsigned* const sI = reinterpret_cast<const unsigned*>(_cusplit_stgIdx) +
-                                         so * CUSPLIT_MAX_TOPK + (size_t)b0 * topk;
+                                         so * kStgTopk + (size_t)b0 * topk;
               const unsigned* const sW = reinterpret_cast<const unsigned*>(_cusplit_stgWt) +
-                                         so * CUSPLIT_MAX_TOPK + (size_t)b0 * topk;
+                                         so * kStgTopk + (size_t)b0 * topk;
               const unsigned* const sR =
                   reinterpret_cast<const unsigned*>(_cusplit_stgSrc) + so + b0;
               unsigned rI[kRc], rW[kRc], rR[kRc];
@@ -3451,6 +3453,17 @@ struct EpFp4Wire {
   static_assert(kWireB % kTdmRowBytes == 0 && kTokB % kTdmRowBytes == 0,
                 "every row a TDM transfer touches must start on a 128 B row");
 };
+
+// A pass folds 32 elements a lane. A row that is not whole passes ends in a part of one: the lanes
+// past its last group of 32 sit that pass out.
+template <EpCfg kCfg>
+__device__ __forceinline__ constexpr int EpFp4Passes() {
+  return (kCfg.hiddenDim + 32 * kCfg.waveSize - 1) / (32 * kCfg.waveSize);
+}
+template <EpCfg kCfg>
+__device__ __forceinline__ constexpr bool EpFp4InRow(const int g) {
+  return kCfg.hiddenDim % (32 * kCfg.waveSize) == 0 || g < kCfg.hiddenDim / 32;
+}
 
 // The payload of one lane's 32 elements of a landed row.
 template <EpCfg kCfg>
@@ -4443,7 +4456,7 @@ __device__ __forceinline__ bool EpFp4WholeTok(const EpArgs& args) {
 }
 template <EpCfg kCfg>
 __device__ __forceinline__ int EpFp4SplitIpt(const EpArgs& args) {
-  constexpr int kP = kCfg.hiddenDim / (32 * kCfg.waveSize);
+  constexpr int kP = EpFp4Passes<kCfg>();
   const int gn = (int)gridDim.x * kCfg.warpPerBlock;
   if (args.numTokens * kP <= gn) return kP;
   if (args.numTokens * 4 <= gn) return 4;
@@ -4525,9 +4538,8 @@ __device__ __forceinline__ void EpFp4ReduceItem(const EpArgs& args, const EpFp4I
   constexpr int kCap = W::kCap;
   constexpr int kRows = EpFp4Rows<kCfg>();
   constexpr int kItemPass = kIpt;
-  constexpr int kPass = kCfg.hiddenDim / (32 * WS);
-  static_assert(kCfg.hiddenDim % (32 * WS) == 0,
-                "a pass is 32 elements a lane, inside one scale group");
+  constexpr int kPass = EpFp4Passes<kCfg>();
+  static_assert(kCfg.hiddenDim % 256 == 0, "a pass is 32 elements a lane, inside one scale group");
   static_assert(kCap >= kRows, "a token's landed rows are staged in the warp's tile");
   const int laneId = threadIdx.x & (WS - 1);
   const int warpId = threadIdx.x / WS;
@@ -4544,7 +4556,7 @@ __device__ __forceinline__ void EpFp4ReduceItem(const EpArgs& args, const EpFp4I
     hook();
     const int gBeg = pBeg * WS;
     const int gEnd = pEnd * WS;
-    for (int g = gBeg + laneId; g < gEnd; g += WS)
+    for (int g = gBeg + laneId; g < gEnd && EpFp4InRow<kCfg>(g); g += WS)
       for (int i = 0; i < 4; ++i)
         reinterpret_cast<uint4*>(orow + (size_t)g * 64)[i] = make_uint4(0u, 0u, 0u, 0u);
     return;
@@ -4590,6 +4602,7 @@ __device__ __forceinline__ void EpFp4ReduceItem(const EpArgs& args, const EpFp4I
       const int p = pBeg + q;
       if (p >= pEnd) break;
       const int g = p * WS + laneId;
+      if (!EpFp4InRow<kCfg>(g)) continue;
       EpFp4Lane<kCfg> pk[kRows];
       unsigned sb[kRows];
 #pragma unroll
@@ -4633,6 +4646,7 @@ __device__ __forceinline__ void EpFp4ReduceItem(const EpArgs& args, const EpFp4I
       const int p = pBeg + q;
       if (p >= pEnd) break;
       const int g = p * WS + laneId;
+      if (!EpFp4InRow<kCfg>(g)) continue;
       EpFp4Lane<kCfg> pk[kRows];
       unsigned sb[kRows];
 #pragma unroll
@@ -4697,7 +4711,7 @@ __device__ __forceinline__ void EpFp4ReduceWs(const EpArgs& args) {
   constexpr int kPayB = W::kPayB;
   constexpr int kWireB = W::kWireB;
   constexpr int kWireDw = W::kWireDw;
-  constexpr int kPass = kCfg.hiddenDim / (32 * WS);
+  constexpr int kPass = EpFp4Passes<kCfg>();
   constexpr int kQ = 32;
   constexpr int kCtrlB = 1024;
   constexpr int kNl = 4;
@@ -4712,8 +4726,7 @@ __device__ __forceinline__ void EpFp4ReduceWs(const EpArgs& args) {
   static_assert((size_t)kNl * kRingL * kWireB + kCtrlB <= (size_t)EpCombine1250xLdsBudget,
                 "the ring and the control area fit the LDS budget");
   static_assert((kQ * 4 + 2 * kQ + 1) * 4 <= kCtrlB, "the token entries fit the control area");
-  static_assert(kCfg.hiddenDim % (32 * WS) == 0,
-                "a pass is 32 elements a lane, inside one scale group");
+  static_assert(kCfg.hiddenDim % 256 == 0, "a pass is 32 elements a lane, inside one scale group");
   const int laneId = threadIdx.x & (WS - 1);
   const int warpId = threadIdx.x / WS;
   extern __shared__ char sharedMem[];
@@ -4839,6 +4852,7 @@ __device__ __forceinline__ void EpFp4ReduceWs(const EpArgs& args) {
 #pragma unroll
       for (int p = 0; p < kPass; ++p) {
         const int g = p * WS + laneId;
+        if (!EpFp4InRow<kCfg>(g)) continue;
         EpFp4Lane<kCfg> pk[kRows];
         unsigned sb[kRows];
 #pragma unroll
@@ -4904,12 +4918,13 @@ __device__ __forceinline__ void EpFp4CombineReduce(const EpArgs& args,
         EpFp4ReduceLoop<kCfg, T, 1>(args, rFirst, globalWarpId, globalWarpNum);
         return;
       }
-      constexpr int kP = kCfg.hiddenDim / (32 * kCfg.waveSize);
-      static_assert(kP > 4, "the split takes all passes, 4 or 2 items a token");
+      constexpr int kP = EpFp4Passes<kCfg>();
       const int ipt = EpFp4SplitIpt<kCfg>(args);
       const int w = EpFp4SpreadWarp<kCfg>();
       const int nItemsS = args.numTokens * ipt;
-      if (ipt == kP) {
+      // At two passes a token (hidden 2048) all passes and two items are the same split, and
+      // only the last branch goes round again for the items past the grid's warps.
+      if (ipt == kP && kP != 2) {
         if (w < nItemsS) EpFp4ReduceItem<kCfg, T, kP>(args, rFirst);
       } else if (ipt == 4) {
         if (w < nItemsS) EpFp4ReduceItem<kCfg, T, 4>(args, rFirst);
@@ -4933,7 +4948,7 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
   using W = EpFp4Wire<kCfg>;
   constexpr int WS = kCfg.waveSize;
   constexpr int kRows = EpFp4Rows<kCfg>();
-  constexpr int kPass = kCfg.hiddenDim / (32 * WS);
+  constexpr int kPass = EpFp4Passes<kCfg>();
   static_assert(!W::kF32Scale && W::kQGroup == 32 && W::kPayB % 4 == 0,
                 "one e8m0 scale byte a 32-element group, after the payload");
   const int laneId = threadIdx.x & (WS - 1);
@@ -4941,10 +4956,11 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
   unsigned char* const orow =
       reinterpret_cast<unsigned char*>(args.outTokenBuf) + (size_t)t * W::kTokB;
   if constexpr (W::kBf16 && kCfg.warpPerBlock == 24 && kRows > 4) {
-    constexpr int kHalfPass = kCfg.hiddenDim / (16 * WS);
+    constexpr int kHalfPass = (kCfg.hiddenDim + 16 * WS - 1) / (16 * WS);
 #pragma unroll 1
     for (int p = 0; p < kHalfPass; ++p) {
       const int g = p * WS + laneId;
+      if (kCfg.hiddenDim % (16 * WS) != 0 && g >= kCfg.hiddenDim / 16) continue;
       uint4 pk[kRows][2];
 #pragma unroll
       for (int j = 0; j < kRows; ++j) {
@@ -4995,9 +5011,14 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
   }
   constexpr bool kAcross = W::kBf16 && kRows <= 4;
   static_assert(!kAcross || W::kLaneB == 64, "a bf16 lane holds 32 elements, eight 8-byte pieces");
+  // Across, a lane's piece m of pass p is in the row's 256-byte line 8 p + m.
+  auto lineIn = [](const int p, const int m) {
+    return kCfg.hiddenDim % (32 * WS) == 0 || (8 * p + m) * (4 * WS) < kCfg.hiddenDim;
+  };
 #pragma unroll 1
   for (int p = p0; p < (pn > 0 ? p0 + pn : kPass); ++p) {
     const int g = p * WS + laneId;
+    if (!kAcross && !EpFp4InRow<kCfg>(g)) continue;
     EpFp4Lane<kCfg> pk[kRows];
     unsigned sb[kRows];
 #pragma unroll
@@ -5010,6 +5031,10 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
         EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)p * WS * W::kLaneB) + laneId;
 #pragma unroll
         for (int k = 0; k < W::kLaneB / 16; ++k) {
+          if (!lineIn(p, 2 * k)) {
+            pk[j].v[k] = make_uint4(0u, 0u, 0u, 0u);
+            continue;
+          }
           const unsigned long long a =
               __hip_atomic_load(q + (2 * k) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           const unsigned long long b =
@@ -5053,9 +5078,10 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
       unsigned char* const ob = orow + (size_t)p * WS * W::kLaneB + (size_t)laneId * 8;
 #pragma unroll
       for (int m = 0; m < 8; ++m)
-        *reinterpret_cast<uint2*>(ob + (size_t)m * WS * 8) =
-            make_uint2(MoriPackTo2<T>(acc[4 * m], acc[4 * m + 1]),
-                       MoriPackTo2<T>(acc[4 * m + 2], acc[4 * m + 3]));
+        if (lineIn(p, m))
+          *reinterpret_cast<uint2*>(ob + (size_t)m * WS * 8) =
+              make_uint2(MoriPackTo2<T>(acc[4 * m], acc[4 * m + 1]),
+                         MoriPackTo2<T>(acc[4 * m + 2], acc[4 * m + 3]));
     } else {
       uint4* const o = reinterpret_cast<uint4*>(orow + (size_t)g * 64);
 #pragma unroll
@@ -5088,7 +5114,7 @@ __device__ __forceinline__ unsigned EpFp4OvlRound(const EpArgs& args, const unsi
   while (rest) {
     const int i = top ? 31 - __clz((int)rest) : __ffs((int)rest) - 1;
     rest &= ~(1u << i);
-    constexpr int kPassN = kCfg.hiddenDim / (32 * kCfg.waveSize);
+    constexpr int kPassN = EpFp4Passes<kCfg>();
     const int u = base + i * nw;
     const int t = split ? u / kPassN : u;
     const EpFp4Item<kCfg> r = EpFp4ReducePrep<kCfg, 1>(args, t);
@@ -5123,7 +5149,7 @@ __device__ __forceinline__ void EpFp4OvlTokenTile(const EpArgs& args, const EpFp
   using W = EpFp4Wire<kCfg>;
   constexpr int WS = kCfg.waveSize;
   constexpr int kRows = EpFp4Rows<kCfg>();
-  constexpr int kPass = kCfg.hiddenDim / (32 * WS);
+  constexpr int kPass = EpFp4Passes<kCfg>();
   const int laneId = threadIdx.x & (WS - 1);
   const int nr = __builtin_amdgcn_readfirstlane(__popcll(r.mask));
   unsigned char* const orow =
@@ -5142,6 +5168,7 @@ __device__ __forceinline__ void EpFp4OvlTokenTile(const EpArgs& args, const EpFp
 #pragma unroll 1
   for (int p = 0; p < kPass; ++p) {
     const int g = p * WS + laneId;
+    if (!EpFp4InRow<kCfg>(g)) continue;
     EpFp4Lane<kCfg> pk[kRows];
     unsigned sb[kRows];
 #pragma unroll
@@ -5251,8 +5278,7 @@ template <EpCfg kCfg, typename T>
 __device__ __forceinline__ void EpFp4ReduceOvl(const EpArgs& args, const unsigned long long ep,
                                                const int w0, const int nw, unsigned* const pend0,
                                                const bool split = false) {
-  [[maybe_unused]] const int nU =
-      split ? args.numTokens * (kCfg.hiddenDim / (32 * kCfg.waveSize)) : args.numTokens;
+  [[maybe_unused]] const int nU = split ? args.numTokens * EpFp4Passes<kCfg>() : args.numTokens;
   for (int base = w0; base < (kCfg.cardCombine ? nU : args.numTokens); base += nw * 32) {
     unsigned* const take = base == w0 ? pend0 : nullptr;
     unsigned pend = 0;
@@ -5291,6 +5317,19 @@ __device__ __forceinline__ void EpFp4OvlHelp(const EpArgs& args, const unsigned 
   }
 }
 
+// Cfg.combineExitBarrier: every rank leaves the combine together, so none starts its next dispatch
+// while a peer is still inside. For the pull combine and the bf16 push that stands in for it; the
+// quantized push and the card fold do without.
+template <EpCfg kCfg>
+__device__ __forceinline__ constexpr bool EpCombineExits() {
+  return kCfg.combineExitBarrier && !EpCombinePush(kCfg) &&
+         !(kCfg.combineBf16Push && kCfg.cardCombine);
+}
+template <EpCfg kCfg>
+__device__ __forceinline__ void EpCombineExit1250x(const EpArgs& args) {
+  if constexpr (EpCombineExits<kCfg>()) EpCrossDeviceBarrier1250x<kCfg>(args, true);
+}
+
 template <EpCfg kCfg>
 __device__ __forceinline__ void EpFp4OvlArrive(const EpArgs& args, const unsigned long long phase,
                                                const int nSendW) {
@@ -5309,6 +5348,9 @@ __device__ __forceinline__ void EpFp4OvlArrive(const EpArgs& args, const unsigne
   if (arrived == static_cast<unsigned>(gridDim.x) - 1) {
     if (laneId == 0)
       __hip_atomic_store(args.gridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    // The exit barrier counts on gridBarrier again as soon as the signals below are in.
+    if constexpr (EpCombineExits<kCfg>())
+      __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     if (laneId < npes)
       __hip_atomic_store(EpPeer<unsigned long long>(args.window, laneId, args.offXdb) + args.rank,
                          phase, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -5374,14 +5416,14 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
   constexpr int kUnits = ((kDataB + kLinePay - 1) / kLinePay + kLinesU - 1) / kLinesU;
   constexpr int kLlRowB = kUnits * kUnitB;
   constexpr int kLd = kCfg.hiddenDim / (8 * WS);
-  constexpr int kPass = kCfg.hiddenDim / (32 * WS);
+  constexpr int kPass = EpFp4Passes<kCfg>();
   constexpr int kTileB = kRows * kWireB;
   constexpr int kLlWarps = EpCombine1250xLdsBudget / kTileB < kCfg.warpPerBlock
                                ? EpCombine1250xLdsBudget / kTileB
                                : kCfg.warpPerBlock;
   static_assert(kDataB % 8 == 0 && kDataB <= kWireB, "the wire row is whole 8-byte halves");
-  static_assert(kUnits <= 16, "a landed row is read in one round");
-  static_assert(kCfg.hiddenDim % (32 * WS) == 0, "a pass is 32 elements a lane, inside one group");
+  static_assert(kUnits <= 64, "a landed row is read in one round");
+  static_assert(kCfg.hiddenDim % (8 * WS) == 0, "a lane quantizes whole vectors of 8 elements");
   static_assert(kLlWarps >= 1 && (size_t)kLlWarps * kTileB <= (size_t)EpCombine1250xLdsBudget,
                 "a token's landed rows fit the warp's tile");
   static_assert(kLlRowB <= EpLl128LandRowBytes(kCfg), "EpLl128LandRowBytes sizes the landing rows");
@@ -5536,6 +5578,7 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
 #pragma unroll
         for (int q = 0; q < kMP; ++q) {
           if (p0 + q >= p1) break;
+          if (!EpFp4InRow<kCfg>((p0 + q) * WS + laneId)) continue;
           uint4* const o = reinterpret_cast<uint4*>(orow + (size_t)((p0 + q) * WS + laneId) * 64);
 #pragma unroll
           for (int i = 0; i < 4; ++i) o[i] = make_uint4(0u, 0u, 0u, 0u);
@@ -5591,6 +5634,7 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
       for (int q = 0; q < kMP; ++q) {
         if (p0 + q >= p1) break;
         const int g = (p0 + q) * WS + laneId;
+        if (!EpFp4InRow<kCfg>(g)) continue;
         EpFp4Lane<kCfg> pk[kRows];
         unsigned sb[kRows];
 #pragma unroll
@@ -5687,6 +5731,7 @@ __device__ __forceinline__ void EpCombineLl1250x(const EpArgs& args) {
 #pragma unroll
     for (int p = 0; p < kPass; ++p) {
       const int g = p * WS + laneId;
+      if (!EpFp4InRow<kCfg>(g)) continue;
       EpFp4Lane<kCfg> pk[kRows];
       unsigned sb[kRows];
 #pragma unroll
@@ -5811,6 +5856,7 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
     bool used = false;
     for (int it = wv; tdmSend && it < nRecv * kEpLlTdmParts; it += nWaves) {
       const int j = it / kEpLlTdmParts, c0 = (it - j * kEpLlTdmParts) * kTU;
+      if (c0 >= kUnits) continue;  // a short row fills fewer parts
       const int from = EpUniG(rSrc)[j];
       int e = -1;
       if (laneId < topk) e = EpUniG(rIdx)[(size_t)j * topk + laneId];
@@ -6231,6 +6277,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
   }
   if constexpr (kCfg.combineBf16Push && !EpFp4Ovl<kCfg>()) {
     EpCombineBf16Push1250x<kCfg, T>(args);
+    EpCombineExit1250x<kCfg>(args);
     return;
   }
   using TokT = T;
@@ -6271,8 +6318,8 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     [[maybe_unused]] bool split = false;
     [[maybe_unused]] int nU = 0;
     if constexpr (kCfg.cardCombine) {
-      split = args.numTokens * (kCfg.hiddenDim / (32 * WS)) <= nw * kEpCardSplitUnits;
-      nU = split ? args.numTokens * (kCfg.hiddenDim / (32 * WS)) : args.numTokens;
+      split = args.numTokens * EpFp4Passes<kCfg>() <= nw * kEpCardSplitUnits;
+      nU = split ? args.numTokens * EpFp4Passes<kCfg>() : args.numTokens;
     }
     [[maybe_unused]] const bool pool = EpFp4Ovl4<kCfg>() && args.numTokens <= 32 * nw;
     if constexpr (EpFp4Ovl4<kCfg>()) {
@@ -6305,6 +6352,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     }
     EpFp4OvlWait<kCfg>(args, phase);
     __builtin_amdgcn_s_wait_tensorcnt(0);
+    EpCombineExit1250x<kCfg>(args);
     return;
   }
   if constexpr (!UseP2PRead) {
@@ -6313,7 +6361,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
       if (EpFp4WholeTok<kCfg>(args)) {
         if (globalWarpId < args.numTokens) rFirst = EpFp4ReducePrep<kCfg, 1>(args, globalWarpId);
       } else if constexpr (kCfg.worldSize >= 8) {
-        constexpr int kP = kCfg.hiddenDim / (32 * kCfg.waveSize);
+        constexpr int kP = EpFp4Passes<kCfg>();
         const int ipt = EpFp4SplitIpt<kCfg>(args);
         const int w = EpFp4SpreadWarp<kCfg>();
         if (w < args.numTokens * ipt) {
@@ -6355,7 +6403,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     return;
   }
   if (args.numTokens == 0) {
-    if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
+    EpCombineExit1250x<kCfg>(args);
     return;
   }
 
@@ -6419,6 +6467,16 @@ __device__ void EpCombine1250xBody(EpArgs args) {
   if (_cPullOk && mwIter.warpsPerItem > (int)hiddenDim / _cPullRowElems) {
     mwIter.warpsPerItem = (int)hiddenDim / _cPullRowElems;
     mwIter.dimPerWarp = (hiddenDim + mwIter.warpsPerItem - 1) / mwIter.warpsPerItem;
+  }
+  // A token count that does not divide the grid: rounding the split up sends some warps round a
+  // second time and starts chunks off the fold's vector, which folds them 2 bytes at a time. Split
+  // on whole fold strides instead, into no more pieces than the grid takes in one round.
+  if (_cPullOk && (int)args.numTokens < globalWarpNum && globalWarpNum % (int)args.numTokens != 0) {
+    const int _strides = ((int)hiddenDim + _cPullFoldElems - 1) / _cPullFoldElems;
+    const int _warps = min(globalWarpNum / (int)args.numTokens, _strides);
+    const int _perWarp = (_strides + _warps - 1) / _warps;
+    mwIter.warpsPerItem = (_strides + _perWarp - 1) / _perWarp;
+    mwIter.dimPerWarp = (size_t)_perWarp * _cPullFoldElems;
   }
   TokT* _cPullTiles = nullptr;
   if constexpr (_cPullType) {
@@ -6966,7 +7024,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
         }
       }
     }
-  if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
+  EpCombineExit1250x<kCfg>(args);
 }
 
 }  // namespace v2

@@ -260,6 +260,7 @@ class PageBackend : public MediumBackend {
   // TrackEvictionOrder().  Candidates skip what Evict() would refuse.
   void TrackEvictionOrder() override;
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override;
+  std::optional<std::chrono::milliseconds> ColdestIdle() const override;
   // The most entries of the order one EvictionCandidates() call has walked, in
   // its one hold of lru_mutex_: the offers it returned and the leased keys it
   // stepped over on the way.

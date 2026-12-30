@@ -20,6 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include <pybind11/functional.h>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -49,6 +50,74 @@ KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
                      const std::vector<uint64_t>& labels) {
   if (!pool.empty() && tags.empty()) return KeyClasses{pool, {0}, labels};
   return KeyClasses{pool, tags, labels};
+}
+
+using RangeTable = std::vector<std::vector<uint64_t>>;
+
+bool IsRangeArray(py::handle value) {
+  // Ordinary sequences must work without importing NumPy.
+  return PyObject_CheckBuffer(value.ptr()) && py::isinstance<py::array>(value);
+}
+
+py::buffer_info RangeBuffer(py::handle value) {
+  auto array = py::reinterpret_borrow<py::array>(value);
+  if (!array.dtype().equal(py::dtype::of<uint64_t>())) {
+    throw py::type_error("range arrays must be uint64");
+  }
+  if (!(array.flags() & py::array::c_style)) {
+    throw py::value_error("range arrays must be C-contiguous");
+  }
+  if (!(array.flags() & py::detail::npy_api::NPY_ARRAY_ALIGNED_)) {
+    throw py::value_error("range arrays must be aligned");
+  }
+  return array.request();
+}
+
+RangeTable RangeRows(const py::buffer_info& buffer, size_t rows, size_t columns) {
+  if (columns == 0) return RangeTable(rows);
+  const auto* data = static_cast<const uint64_t*>(buffer.ptr);
+  const size_t stride = buffer.ndim == 2 ? columns : 0;
+  RangeTable out;
+  out.reserve(rows);
+  for (size_t i = 0; i < rows; ++i) {
+    out.emplace_back(data + i * stride, data + i * stride + columns);
+  }
+  return out;
+}
+
+std::vector<bool> BatchGetRangesIntoPtr(IUMBPClient& client, const std::vector<std::string>& keys,
+                                        py::handle ptrs, py::handle sizes, py::handle src_offsets) {
+  if (!IsRangeArray(ptrs) || !IsRangeArray(sizes) || !IsRangeArray(src_offsets)) {
+    try {
+      auto destinations = ptrs.cast<RangeTable>();
+      auto lengths = sizes.cast<RangeTable>();
+      auto offsets = src_offsets.cast<RangeTable>();
+      py::gil_scoped_release release;
+      return client.BatchGetRanges(keys, destinations, lengths, offsets);
+    } catch (const py::cast_error&) {
+      throw py::type_error(
+          "ptrs, sizes and src_offsets must be nested sequences of unsigned integers");
+    }
+  }
+
+  // Each buffer export holds a reference and snapshots the shape and address under the GIL.
+  const auto destinations = RangeBuffer(ptrs);
+  const auto lengths = RangeBuffer(sizes);
+  const auto offsets = RangeBuffer(src_offsets);
+  if (destinations.ndim != 2 || static_cast<size_t>(destinations.shape[0]) != keys.size()) {
+    throw py::value_error("ptrs must have shape (len(keys), ranges per key)");
+  }
+  const auto columns = destinations.shape[1];
+  for (const auto* table : {&lengths, &offsets}) {
+    if (table->shape != destinations.shape && !(table->ndim == 1 && table->shape[0] == columns)) {
+      throw py::value_error(
+          "sizes and src_offsets must have the shape of ptrs or of one of its rows");
+    }
+  }
+  py::gil_scoped_release release;
+  return client.BatchGetRanges(keys, RangeRows(destinations, keys.size(), columns),
+                               RangeRows(lengths, keys.size(), columns),
+                               RangeRows(offsets, keys.size(), columns));
 }
 
 }  // namespace
@@ -417,9 +486,13 @@ void RegisterMoriUmbp(py::module_& m) {
           py::arg("labels") = std::vector<uint64_t>(), py::call_guard<py::gil_scoped_release>())
       .def("batch_get_into_ptr", &IUMBPClient::BatchGet, py::arg("keys"), py::arg("ptrs"),
            py::arg("sizes"), py::call_guard<py::gil_scoped_release>())
-      .def("batch_get_ranges_into_ptr", &IUMBPClient::BatchGetRanges, py::arg("keys"),
-           py::arg("ptrs"), py::arg("sizes"), py::arg("src_offsets"),
-           py::call_guard<py::gil_scoped_release>())
+      .def("batch_get_ranges_into_ptr", &BatchGetRangesIntoPtr, py::arg("keys"), py::arg("ptrs"),
+           py::arg("sizes"), py::arg("src_offsets"),
+           "Read ranges using nested sequences or three aligned, C-contiguous uint64 NumPy arrays. "
+           "Array ptrs has shape (len(keys), ranges). sizes and src_offsets can each have "
+           "that shape or be a shared (ranges,) row. The array path releases the GIL before "
+           "copying metadata. Keep inputs unchanged and destinations alive and writable until "
+           "the call returns.")
       .def(
           "batch_put_ranges_from_ptr",
           [](IUMBPClient& client, const std::vector<std::string>& keys,

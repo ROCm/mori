@@ -354,7 +354,11 @@ def scale_stride_bytes(scale_bytes: int) -> int:
 
 
 def ep_staging_bytes(
-    world_size: int, max_recv: int, scale_bytes: int, max_tok_per_rank: int = 0
+    world_size: int,
+    max_recv: int,
+    scale_bytes: int,
+    max_tok_per_rank: int = 0,
+    topk: int = 8,
 ) -> int:
     """Bytes of the dispatch staging buffer (EpStagingTotalBytes in ep_cfg.hpp): the
     plan's info["stagingBytes"], asked of describe(). 0 where the dispatch does not
@@ -365,7 +369,8 @@ def ep_staging_bytes(
     Plan default, so a caller sizing the buffer straight from a Cfg hits it.
     Pass ``max_tok_per_rank`` with it; the kernel indexes staging at the cap it
     resolved, so a buffer sized at 0 is not a short allocation that faults but a
-    write past the end of whatever the caller handed us.
+    write past the end of whatever the caller handed us. Past topk 16 a staged row
+    is wider, so pass ``topk`` too.
     """
     recv = max_recv if max_recv > 0 else world_size * max_tok_per_rank
     if recv <= 0:
@@ -379,6 +384,7 @@ def ep_staging_bytes(
         max_recv=int(recv),
         max_tok_per_rank=int(max_tok_per_rank or recv // world_size),
         scale_bytes=int(scale_bytes),
+        num_expert_per_token=int(topk),
     )["stagingBytes"]
 
 
@@ -549,7 +555,7 @@ def ll128_layout(cfg):
         dt = "fp4"
     elif cfg.dispatch_dtype in _FP8_TUNING_DTYPES:
         dt = "fp8"
-    elif cfg.dispatch_dtype is torch.bfloat16 and cfg.quant_type == "none":
+    elif cfg.dispatch_dtype is torch.bfloat16:
         dt = "bf16"
     else:
         return None
@@ -617,6 +623,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     _v2sdma = False
 
     def __init__(self, cfg, comm):
+        from mori.ops.dispatch_combine import ep_sim_active
+
+        if ep_sim_active():
+            raise NotImplementedError(
+                "MORI_EP_SIM_ENABLE simulates the flydsl backend of dispatch_combine_v2 only"
+            )
         self.cfg = cfg
         self.comm = comm
         self._device_index = torch.cuda.current_device()
@@ -1609,10 +1621,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     f"quant_type={q!r} with combine dtype {cfg.combine_dtype} "
                     "(bf16 only)"
                 )
-            elif cfg.hidden_dim % (1024 if self._is1250 else 128):
+            elif cfg.hidden_dim % (256 if self._is1250 else 128):
                 bad.append(
                     f"quant_type={q!r} with hidden_dim={cfg.hidden_dim} "
-                    f"(needs a multiple of {1024 if self._is1250 else 128})"
+                    f"(needs a multiple of {256 if self._is1250 else 128})"
                 )
         if cfg.enable_std_moe:
             if self._is1250:

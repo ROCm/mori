@@ -628,6 +628,7 @@ def _reroute_rounds(d, comm, op, inp, wts, sc_in, ct, ct_point, num_experts, cap
         idx = torch.randint(0, num_experts, (inp.shape[0], K), generator=g)
         idx = idx.to(torch.int32)
         out = op.dispatch(inp[:ct], wts[:ct], sc_in, idx[:ct].to(dev))
+        early = out[0].clone() if FRESH else None
         lec_now = op.local_expert_count().clone()
         pc_now = op.convert_dispatch_output()[1].clone() if STDMOE else None
         # Every rank's reads are done before any rank's next dispatch writes.
@@ -639,6 +640,10 @@ def _reroute_rounds(d, comm, op, inp, wts, sc_in, ct, ct_point, num_experts, cap
         ok = torch.equal(lec_now.cpu(), ref)
         if STDMOE:
             ok = ok and torch.equal(pc_now.cpu(), ref)
+        if FRESH:
+            n = int(out[4].cpu().item())
+            ok = ok and torch.equal(early[:n], out[0][:n])
+            comm.barrier()  # every rank has compared before any dispatches again
         bad += 0 if ok else 1
     errs = d.allreduce_sum(bad)
     if d.rank == 0:

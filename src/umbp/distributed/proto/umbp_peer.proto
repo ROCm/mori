@@ -53,6 +53,9 @@ message GetPeerInfoResponse {
   // Uniform across backends — BackendRegistry refuses to register a backend
   // that disagrees, because every wire carrying pages carries ONE page_size.
   uint64 page_size                       = 11;
+  // This peer takes a FabricDirectRange without a descriptor. One that does
+  // not say so needs the descriptor with every range.
+  bool ranges_share_desc                 = 12;
 }
 
 // Reserve a peer-local pending slot for `size` bytes on `tier`.  Failure
@@ -179,6 +182,10 @@ message BatchAllocateSlotsResponse {
 
 // One byte range of an object and where it lives in the requester's
 // fabric-exportable HBM: `desc` is that memory's packed mori-io descriptor.
+// A range without one lies in the same memory as the range before it in the
+// request (GetPeerInfoResponse.ranges_share_desc): the hundreds of ranges of an
+// L1 block share a few registrations, and the descriptor is far larger than the
+// range.
 message FabricDirectRange {
   uint64 object_offset = 1;
   uint64 length        = 2;

@@ -174,6 +174,38 @@ class ClientL1BackingStore final : public l1::BackingStore {
 
 }  // namespace
 
+// A slot's store key: "l1/" <space> "/s/" <key>, or "/x/" and the key in hex.
+namespace {
+
+const std::string kStoreKeyHead = "l1/";
+
+// The key behind `store_key`, whose space ends at `at`, or false.
+bool KeyBehind(const std::string& store_key, size_t at, std::string* key) {
+  if (store_key.size() < at + 3 || store_key[at] != '/' || store_key[at + 2] != '/') return false;
+  if (store_key[at + 1] == 's') {
+    key->assign(store_key, at + 3, std::string::npos);
+    return true;
+  }
+  if (store_key[at + 1] != 'x' || (store_key.size() - at - 3) % 2 != 0) return false;
+  const auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  std::string bytes;
+  bytes.reserve((store_key.size() - at - 3) / 2);
+  for (size_t c = at + 3; c + 1 < store_key.size(); c += 2) {
+    const int high = nibble(store_key[c]);
+    const int low = nibble(store_key[c + 1]);
+    if (high < 0 || low < 0) return false;
+    bytes.push_back(static_cast<char>((high << 4) | low));
+  }
+  *key = std::move(bytes);
+  return true;
+}
+
+}  // namespace
+
 std::string L1StoreKey(const std::string& space, const std::string& key) {
   bool printable = true;
   for (const char c : key) {
@@ -184,7 +216,7 @@ std::string L1StoreKey(const std::string& space, const std::string& key) {
   }
   std::string out;
   out.reserve(space.size() + 2 * key.size() + 8);
-  out += "l1/";
+  out += kStoreKeyHead;
   out += space;
   // The two spellings cannot name the same key: they differ in this letter.
   out += printable ? "/s/" : "/x/";
@@ -207,45 +239,39 @@ std::shared_ptr<l1::BackingStore> MakeL1BackingStore(IUMBPClient* client,
   return std::make_shared<ClientL1BackingStore>(client, location, registration);
 }
 
+bool IsL1StoreKey(const std::string& store_key) {
+  return store_key.compare(0, kStoreKeyHead.size(), kStoreKeyHead) == 0;
+}
+
 bool SplitL1StoreKey(const std::string& store_key, const std::vector<std::string>& spaces,
                      size_t* space, std::string* key) {
-  static const std::string kHead = "l1/";
-  if (store_key.compare(0, kHead.size(), kHead) != 0) return false;
+  if (!IsL1StoreKey(store_key)) return false;
   for (size_t i = 0; i < spaces.size(); ++i) {
-    const std::string& name = spaces[i];
-    // "l1/" <space> "/s/" <key>, or "/x/" and the key in hex.
-    const size_t at = kHead.size() + name.size();
-    if (store_key.size() < at + 3 || store_key.compare(kHead.size(), name.size(), name) != 0 ||
-        store_key[at] != '/' || store_key[at + 2] != '/') {
-      continue;
-    }
-    const char spelling = store_key[at + 1];
-    if (spelling == 's') {
+    if (store_key.compare(kStoreKeyHead.size(), spaces[i].size(), spaces[i]) == 0 &&
+        KeyBehind(store_key, kStoreKeyHead.size() + spaces[i].size(), key)) {
       *space = i;
-      key->assign(store_key, at + 3, std::string::npos);
       return true;
     }
-    if (spelling != 'x' || (store_key.size() - at - 3) % 2 != 0) continue;
-    const auto nibble = [](char c) -> int {
-      if (c >= '0' && c <= '9') return c - '0';
-      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-      return -1;
-    };
-    std::string bytes;
-    bytes.reserve((store_key.size() - at - 3) / 2);
-    bool valid = true;
-    for (size_t c = at + 3; c + 1 < store_key.size() && valid; c += 2) {
-      const int high = nibble(store_key[c]);
-      const int low = nibble(store_key[c + 1]);
-      valid = high >= 0 && low >= 0;
-      if (valid) bytes.push_back(static_cast<char>((high << 4) | low));
-    }
-    if (!valid) continue;
-    *space = i;
-    *key = std::move(bytes);
-    return true;
   }
   return false;
+}
+
+bool SplitL1StoreKey(const std::string& store_key,
+                     const std::function<bool(const std::string& space)>& is_space,
+                     std::string* space, std::string* key) {
+  if (!IsL1StoreKey(store_key)) return false;
+  bool split = false;
+  for (size_t at = store_key.find('/', kStoreKeyHead.size()); at != std::string::npos;
+       at = store_key.find('/', at + 1)) {
+    std::string behind;
+    if (!KeyBehind(store_key, at, &behind)) continue;
+    std::string name = store_key.substr(kStoreKeyHead.size(), at - kStoreKeyHead.size());
+    if (!is_space(name)) continue;
+    *space = std::move(name);
+    *key = std::move(behind);
+    split = true;
+  }
+  return split;
 }
 
 namespace {
@@ -279,11 +305,13 @@ bool ConnectL1StoreEviction(IUMBPClient* client, const std::shared_ptr<l1::PoolM
   if (client == nullptr || pools == nullptr) return false;
   const std::weak_ptr<l1::PoolManager> weak = pools;
   LocalEvictionHooks hooks;
-  hooks.candidates = [weak](uint64_t bytes) {
+  hooks.candidates = [weak](TierType tier, uint64_t bytes) {
     std::vector<EvictionOffer> offers;
     const auto manager = weak.lock();
     if (manager == nullptr) return offers;
-    for (const l1::PoolManager::StoreKeys& released : manager->ReleaseToStore(bytes)) {
+    const auto medium = tier == TierType::SSD ? l1::StoreMedium::kSsd : l1::StoreMedium::kMemory;
+    for (const l1::PoolManager::StoreKeys& released :
+         manager->ReleaseToStore(bytes, l1::PoolManager::kReleaseKeys, medium)) {
       offers.reserve(offers.size() + released.keys.size());
       for (const std::string& key : released.keys) {
         offers.push_back(EvictionOffer{L1StoreKey(released.space, key), released.key_bytes});
@@ -291,6 +319,8 @@ bool ConnectL1StoreEviction(IUMBPClient* client, const std::shared_ptr<l1::PoolM
     }
     return offers;
   };
+  // One that is named nothing moves down to its SSD as a store without pools.
+  if (!pools->NamesHeldKeys()) hooks.candidates = nullptr;
   hooks.will_drop = [weak](const std::vector<std::string>& store_keys) {
     const auto manager = weak.lock();
     if (manager == nullptr) return;

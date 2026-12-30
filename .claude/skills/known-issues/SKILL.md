@@ -15,7 +15,8 @@ description: >-
   queues per peer slow or stalling (MORI_SDMA_ALIGN_DEVICE_DOORBELL); (8) ROCm 7.14 shmem VMM
   heap losing memory, or hipMemSetAccess invalid argument on an import; (9) ROCm 10 shmem VMM
   heap import failing with hipError 1 at the open-file limit; (10) free memory low right after
-  a VMM release (ROCm 7.2.x, kernel 5.15).
+  a VMM release (ROCm 7.2.x, kernel 5.15); (11) one AINIC fails every ibv_reg_mr with ENODEV
+  though its port is ACTIVE, and its DCQCN reads Disabled.
 ---
 
 # MORI Known Issues
@@ -382,8 +383,9 @@ replacing the file (or `LD_PRELOAD`) and restarting the process; it only works o
 ## Issue 3 — ROCm 7.2.x: uncached VMM allocations land in the coarse-grained pool (cco combine slow)
 
 **Affects:** `mori-cco` (EPv2) **combine latency** on ROCm **7.2.x** (fixed on clr
-`develop`, not in 7.2.x release; 7.14+ is fine). Correctness is unaffected — this is a
-pure perf issue, and it usually rides along with Issue 2 on the same 7.2.x box.
+`develop`, not in 7.2.x release; 7.14+ is fine). It usually rides along with Issue 2 on
+the same 7.2.x box. Before ROCm/mori#1315 the FlyDSL intranode dispatch could also return
+stale rows or expert ids, because cco's window stays cached.
 
 **Symptom:** cco combine is ~10–15 µs slower than on ROCm 7.14 for the same shape, and
 requesting uncached memory (the default) is **no faster than forcing cached**
@@ -442,7 +444,7 @@ number of peer-memory MRs on it:
 | amdgpu-dkms 30.10 – 30.30.4 (6.14.14, 6.16.6, 6.16.13) | dma-buf −S; peer memory +(N−1)·S | Same as `hipMemGetInfo` | dma-buf: OOM. Peer memory: fine; N > 1 over-reports, harmless unless something sizes allocations from it |
 | amdgpu-dkms 31.10 – 31.60 (6.18.4 – 7.1.9, incl. 6.19.14.31400000 / .31400100) | dma-buf −S; peer memory +(N−1)·S | −S for either path | OOM for either path; with peer memory `hipMemGetInfo` looks normal |
 | In-tree amdgpu without the fix: mainline 6.9 – 7.3, and stable / longterm kernels without the backport | −S (dma-buf only; in-tree amdgpu has no peer-memory client) | −S | OOM |
-| amdgpu-dkms 31.40.1.1 (6.19.14.31400101, AMD internal) or rebuilt with 2/2; Linux 7.4-rc1+, 7.3.4+, 6.18.63+, 6.12.118+ | Exact | Exact | Fine |
+| amdgpu-dkms rebuilt with 2/2; Linux 7.4-rc1+, 7.3.4+, 6.18.63+, 6.12.118+ | Exact | Exact | Fine |
 
 **30.x vs 31.10 – 31.60:** `hipMemGetInfo` is computed the same way on both; the
 allocation limit is what changed.
@@ -488,9 +490,8 @@ be registered through peer memory (`ibv_reg_mr` fails with ENOMEM), so it always
 on dma-buf. With `MORI_APP_LOG_LEVEL=warn` a fallback shows as
 `RegisterRdmaMemoryRegionAuto ibv_reg_mr registration failed`.
 
-**Detection:** `cat /sys/module/amdgpu/version`, compared in full: 31.40.1 and the internal
-31.40.1.1 are both 6.19.14, and only `.31400101` is fixed. A DKMS rebuilt with 2/2 keeps
-its original version string. Without that file the driver is in-tree; check `uname -r`.
+**Detection:** `cat /sys/module/amdgpu/version`. A DKMS rebuilt with 2/2 keeps its original
+version string. Without that file the driver is in-tree; check `uname -r`.
 Then compare `hipMemGetInfo` with `/sys/class/drm/card*/device/mem_info_vram_used` before
 and after registration.
 
@@ -508,17 +509,13 @@ They were posted to amd-gfx as v6
 [2/2](https://lists.freedesktop.org/archives/amd-gfx/2026-September/153710.html); the
 archived mails are whitespace-damaged, so take the commits.
 
-- **amdgpu-dkms:** no public release has 2/2 (checked through 31.60). It is in the internal
-  31.40.1.1 build (6.19.14.31400101), which is public 31.40.1 plus 2/2:
-  https://osibuilds.amd.com/dashboard/#/job/2410696 (AMD network only). Only the kernel
-  driver changes; ROCm user space can stay, since 31.40.x supports ROCm 7.0 – 7.2, 7.14,
-  10.0 and 10.1.
-- **Without access to that build:** rebuild amdgpu-dkms with 2/2 as a
+- **amdgpu-dkms:** no release has 2/2 (checked through 31.60). Rebuild it with 2/2 as a
   [patch from kernel.org](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/patch/?id=9131cc85d0dedd8ba4cae60dbe5985d081551f30).
   In the 31.40.1 and 31.60 DKMS sources it applies with `patch -p4 -l`: DKMS keeps `amd/`
-  at the top and indents part of 1/2 with spaces. On 31.40.1 the result matches 31.40.1.1.
-  On 30.x the `amdgpu_amdkfd_reserve_mem_limit()` hunk fails and has to be ported by hand,
-  since 30.x already credits pins there. A self-built module is not supported by AMD.
+  at the top and indents part of 1/2 with spaces. On 30.x the
+  `amdgpu_amdkfd_reserve_mem_limit()` hunk fails and has to be ported by hand, since 30.x
+  already credits pins there. Only the kernel driver changes; ROCm user space can stay.
+  A self-built module is not supported by AMD.
 - **In-tree:** mainline 7.4-rc1, stable 7.3.4, longterm 6.18.63 and 6.12.118 onwards. Not
   yet in 7.2.y or 6.6.y, which are still affected (as of 2026-11-18).
 
@@ -609,7 +606,7 @@ logs `Known issue: RDMA READ over AINIC firmware ...` once per process at the fi
 over such firmware.
 
 **Workaround:** `MORI_IO_QP_MAX_RD_ATOMIC=1` (one READ in flight per QP). Effect and cost:
-[Known Issues in the MORI-IO guide](../../../docs/MORI-IO-GUIDE.md#known-issues).
+[Known Issues in the MORI-IO guide](https://github.com/ROCm/mori/blob/main/docs/MORI-IO-GUIDE.md#known-issues).
 
 ---
 
@@ -831,6 +828,50 @@ init/finalize loop.
 **What MORI does:** nothing at run time. Tests that compare free memory before and after
 (`_settled_free_memory` in `tests/python/shmem/test_api.py`) poll until it stops rising, for
 at most 2 s.
+
+---
+
+## Issue 11 — AINIC: the driver gave up on a NIC whose port is still up
+
+**Affects:** everything that uses RDMA on that NIC, for all users, until its RDMA device is
+recreated. AMD Pollara (AINIC); the code is the same in the ionic drivers 25.11.1 and 26.03.3.
+
+**Root cause:** the `ionic_rdma` driver sends commands such as "create a memory region" to the
+NIC through admin queues. If one command takes longer than `admincmd_timeout` (2 s), the driver
+shuts down all admin queues of that NIC. It opens them only when it creates the RDMA device, so
+the NIC does not recover by itself. By itself this is no sign of broken hardware.
+
+**Symptoms:**
+
+- `ibv_reg_mr` fails at once with `ENODEV` (19, "No such device"), for any size, on this NIC only.
+- The port is ACTIVE, the GID is there and `ibv_devices` lists the NIC.
+- `nicctl show dcqcn` says `Disabled` for it, and its `hw_counters` cannot be read. `mori setup`
+  does not help.
+
+**Detection:**
+
+```bash
+mori check --json --only rdma.register    # registers 4 KB on each NIC; no root
+sudo grep -H admin_state /sys/kernel/debug/ionic/*/lif0/rdma/info    # 0 active, 2 shut down
+sudo dmesg -T | grep -E 'ionic.*(admin command timed out|admin timeout was set)'    # when
+```
+
+The kernel log also dumps the commands that were waiting. Match the time with the jobs then on
+the host.
+
+**Known trigger:** seen once, not reproduced. A job registered several regions of 1.81 GiB on
+4 KiB pages at the same time: 475136 page entries each, while firmware before 1.117.5-a-190
+translates only 2^18 (262144) per region. Those registrations were the commands that timed out.
+
+**Fix:** by an admin, with no job on the host, as either affects it: unbind and bind the NIC's PCI
+device from the `ionic` driver, or reboot. The rebind follows from the driver's source and was not
+tried. Then repeat the detection and `mori check --json --only qos,dcqcn`.
+
+**Workaround:**
+
+- Until then, leave the NIC out: `MORI_RDMA_DEVICES=^ionic_7` on every host of the job.
+- To avoid it, back large host buffers with hugepages, or register at most 1 GiB per region on
+  4 KiB pages. For UMBP: `UMBP_DRAM_USE_HUGEPAGES`, or `UMBP_DRAM_MAX_MR_BYTES=1073741824`.
 
 ---
 

@@ -258,6 +258,16 @@ if(BUILD_IO)
   endif()
 endif()
 
+# The host side of the GPU-free EP ops, on a runtime made of the test itself.
+if(BUILD_OPS)
+  add_executable(test_ep_sim ops/test_ep_sim.cpp)
+  target_include_directories(test_ep_sim PRIVATE ${CMAKE_SOURCE_DIR}/include
+                                                 ${CMAKE_SOURCE_DIR})
+  target_link_libraries(test_ep_sim PRIVATE mori_ops gtest_main)
+  set_target_properties(test_ep_sim PROPERTIES ENABLE_EXPORTS ON)
+  add_test(NAME ep_sim COMMAND test_ep_sim)
+endif()
+
 if(BUILD_OPS_DEVICE AND WITH_MPI)
   find_package(MPI REQUIRED)
   add_executable(test_aot_launch ops/test_aot_launch.cpp)

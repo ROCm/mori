@@ -553,7 +553,9 @@ constexpr int EpXdbFlagSlots = 256;
 // instance and shared by all dispatch schedule variants (they are mutually
 // exclusive).  Combine does not use it.
 // ---------------------------------------------------------------------------
-constexpr int EpStagingMaxTopk = 16;
+// Experts a staged row has room for: a power of two, so a rank's rows start on a 64 B line.
+// topk is below the 32-wide wavefront (EpCfgIsValid).
+constexpr int EpStagingRowTopk(const EpCfg& c) { return c.numExpertPerToken <= 16 ? 16 : 32; }
 constexpr int EpStagingMaxBlocks = 512;
 
 constexpr size_t EpAlignUp128(size_t x) { return (x + 127) & ~(size_t)127; }
@@ -562,14 +564,14 @@ constexpr size_t EpStagingPoolSlots(const EpCfg& c) { return (size_t)c.worldSize
 
 constexpr size_t EpStagingIdxOffset(const EpCfg&) { return 0; }
 constexpr size_t EpStagingIdxBytes(const EpCfg& c) {
-  return EpStagingPoolSlots(c) * EpStagingMaxTopk * sizeof(int32_t);
+  return EpStagingPoolSlots(c) * EpStagingRowTopk(c) * sizeof(int32_t);
 }
 
 constexpr size_t EpStagingWtOffset(const EpCfg& c) {
   return EpAlignUp128(EpStagingIdxOffset(c) + EpStagingIdxBytes(c));
 }
 constexpr size_t EpStagingWtBytes(const EpCfg& c) {
-  return EpStagingPoolSlots(c) * EpStagingMaxTopk * sizeof(float);
+  return EpStagingPoolSlots(c) * EpStagingRowTopk(c) * sizeof(float);
 }
 
 constexpr size_t EpStagingSrcOffset(const EpCfg& c) {

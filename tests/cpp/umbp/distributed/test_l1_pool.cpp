@@ -1870,6 +1870,18 @@ TEST_F(L1StoreTest, AdaptiveStoreDropTriggersEvenWithReleaseAndLoadRemoveDisable
   EXPECT_FALSE(store->Object("cold").empty());
 }
 
+// A store that reads a block from its SSD through its memory drops the copy there, not the block.
+TEST_F(L1StoreTest, AdaptiveGoesOnPublishingWhileTheStoreKeepsWhatItEvicts) {
+  adaptive = true;
+  Bring();
+  PublishHeld(0, "initial", 1);
+  ASSERT_TRUE(Eventually([&] { return !store->Object("initial").empty(); }));
+  manager->StoreWillDrop(Space(), {"initial"});
+  manager->StoreDropped(Space(), {"initial"}, {false});
+  PublishHeld(0, "held", 2);
+  EXPECT_TRUE(Eventually([&] { return !store->Object("held").empty(); }));
+}
+
 // What the startup warning is about: adaptive with no write path for after the
 // switch. A block published before the store asks for space is written; one
 // published after it is written by nobody, and is lost when L1 evicts it.
@@ -1945,6 +1957,32 @@ TEST_F(L1StoreTest, LoadAndRemoveGivesUpTheCopyOfABlockLoadedIntoHeldSlots) {
   ASSERT_EQ(back.slots.size(), 2u);
   EXPECT_TRUE(Holds(0, back.slots[0], 1));
   EXPECT_TRUE(Holds(0, back.slots[1], 2));
+}
+
+// Loaded, given up before the removal is due, and computed again: until that
+// has landed the store's copy is the only one there is.
+TEST_F(L1StoreTest, LoadAndRemoveWaitsForABlockThatIsStillBeingWritten) {
+  remove_on_load = true;
+  remove_delay_ms = 300;
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  EvictAll(1);
+  AllocateResult held = manager->Allocate("p1", 1);
+  ASSERT_EQ(held.slots.size(), 1u);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kPublish, held.slots[0], "a"}}, /*stamp=*/5).ok);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  EXPECT_EQ(store->removed, 0);
+  EXPECT_EQ(store->Objects(), 1u);
+  // It has: the next try gives the store's copy up.
+  ASSERT_TRUE(manager->Commit("p1", 5).ok);
+  bool gone = false;
+  for (int i = 0; i < 12000 && !gone; ++i) {
+    gone = store->removed == 1;
+    if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(gone);
 }
 
 // Without the switch the same load leaves the store's copy where it is, and
@@ -2169,6 +2207,46 @@ TEST_F(L1StoreTest, AnEvictedSlotItsOwnerIsStillWritingIsLostNotWritten) {
   EvictAll(0);  // before the owner's Commit reaches the stamp
   EXPECT_EQ(store->write_calls, 0);
   EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+}
+
+// p1 computes a block that p0 has. Until p1's has landed nobody can read it,
+// and it may never land: p0's is the last copy, and is written when it goes.
+TEST_F(L1StoreTest, ACopyThatHasNotLandedDoesNotStandInForOneThatGoes) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  const uint32_t slot = PublishHeld(1, "a", 1, /*stamp=*/900);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kRelease, slot, ""}}).ok);
+  EvictAll(1);  // before the owner's Commit reaches the stamp
+  FetchResult back = manager->Fetch("p0", {"a"});
+  ASSERT_EQ(back.slots.size(), 1u);
+  EXPECT_TRUE(Holds(0, back.slots[0], 1));
+}
+
+// The other way round: what has not landed is not missed while another copy
+// can be read, and of two that have not landed neither is counted lost before
+// the other.
+TEST_F(L1StoreTest, OfACopyThatHasNotLandedNothingIsLostWhileThereIsAnother) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  uint32_t slot = PublishHeld(1, "a", 1, /*stamp=*/900);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kRelease, slot, ""}}).ok);
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(store->write_calls, 0);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u);
+  slot = PublishHeld(0, "b", 2, /*stamp=*/900);
+  const uint32_t other = PublishHeld(1, "b", 2, /*stamp=*/900);
+  ASSERT_TRUE(manager->Apply("p0", {Op{OpKind::kRelease, slot, ""}}).ok);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  ASSERT_TRUE(manager->Commit("p1", 900).ok);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kRelease, other, ""}}).ok);
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p0", {"b"}).slots.size(), 1u);
 }
 
 TEST_F(L1StoreTest, AnEvictionThatMayNotWaitForTheStoreLosesWhatWasNotWrittenAhead) {
@@ -3073,6 +3151,21 @@ TEST_F(L1StoreTest, ANamedKeyTheStoreDoesNotDropStaysStored) {
   FetchResult fetched = manager->Fetch("p1", {"a"});
   ASSERT_EQ(fetched.slots.size(), 1u);
   EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
+}
+
+// Until its copy here has landed nobody could read it, and it may never land:
+// the store's is the one a fetch finds.
+TEST_F(L1StoreTest, ABlockIsNotNamedBeforeItsCopyHereHasLanded) {
+  BringWriteThrough();
+  manager->SetReleaseRest(std::chrono::milliseconds(0));
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  // Computed again: this copy takes the place of the one that has landed.
+  const uint32_t slot = PublishHeld(0, "a", 1, /*stamp=*/900);
+  ASSERT_TRUE(manager->Apply("p0", {Op{OpKind::kRelease, slot, ""}}).ok);
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"b"}));
+  ASSERT_TRUE(manager->Commit("p0", 900).ok);
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"a", "b"}));
 }
 
 TEST_F(L1StoreTest, ANamedKeyEvictedFromL1BeforeTheStoreDropsItIsCountedAsDroppedUnheld) {

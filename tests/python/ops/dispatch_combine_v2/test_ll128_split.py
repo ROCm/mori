@@ -33,8 +33,8 @@ from mori.ops.dispatch_combine_v2 import (
 )
 from mori.ops.dispatch_combine_v2.hip_backend import _LL_SPEC, ll128_layout
 
-HIDDEN = 7168
-TOPK = 6
+HIDDEN = int(os.environ.get("HIDDEN", 7168))
+TOPK = int(os.environ.get("TOPK", 6))
 EPR = int(os.environ.get("EPR", 8))
 M = int(os.environ.get("M", 512))
 _CASES = {

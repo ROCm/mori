@@ -251,6 +251,9 @@ message PeerProbeResponse {
   // renewed on the same operation. Expiration never releases an active grant.
   uint64 read_epoch = 5;
   string layout = 6;
+  // Keys one PeerProbe or AcquireRead may name here. 0: an owner from before
+  // this field, which takes 128 keys and 8,192 regions (keys * unit_bytes).
+  uint32 max_keys = 7;
 }
 
 message PeerHoldsRequest {
@@ -281,6 +284,9 @@ message AcquireReadRequest {
   reserved 6;
   reserved "compact_handles";
   string layout = 7;
+  // The reader takes the answer as `sources`, `key_sources` and `key_slots`.
+  // Unset, by a reader from before them: as `regions`.
+  bool by_slot = 8;
 }
 
 message PeerReadRegion {
@@ -292,16 +298,29 @@ message PeerReadRegion {
   uint32 handle_index = 4;
 }
 
+// One pool of the owner: where slot 0 of each region lies, in region order.
+// Slot i of a region is i * bytes further on.
+message PeerReadSource {
+  repeated PeerReadRegion regions = 1;
+}
+
 message AcquireReadResponse {
   bool ok = 1;
   string error = 2;
   string incarnation = 3;
   uint32 available = 4;
   // Key-major, then region-major; exactly available * unit_bytes.size().
+  // Empty with `by_slot`.
   repeated PeerReadRegion regions = 5;
   // Full opaque FABRIC descriptors, deduplicated within this response only.
   repeated bytes handles = 6;
   string layout = 7;
+  // With `by_slot`: the pools the keys are read from, once each, and per key
+  // which of them (an index into `sources`) holds it and in which slot. The
+  // regions of every key would be some 14 bytes for each 14 KB copied.
+  repeated PeerReadSource sources = 8;
+  repeated uint32 key_sources = 9 [packed = true];
+  repeated uint32 key_slots = 10 [packed = true];
 }
 
 message ReleaseReadRequest {
@@ -364,6 +383,15 @@ message PoolStats {
   uint64 peer_held_evictions = 51;
   uint64 peer_holds_calls = 52;
   uint64 peer_holds_keys = 53;
+  // The L1 master (UMBP_L1_MASTER; 0 without it): last copies the master was
+  // asked about, those it left to another server that holds the key (not
+  // written ahead), evictions of a last copy that went without a write on
+  // such a grant (not in lost_slots), and keys the master gave back to this
+  // server because the other server's copy went.
+  uint64 master_asked_keys = 54;
+  uint64 left_to_peer_slots = 55;
+  uint64 left_to_peer_evictions = 56;
+  uint64 taken_back_slots = 57;
 }
 
 message StatsResponse {
