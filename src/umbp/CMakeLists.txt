@@ -1,3 +1,7 @@
+# Keep frame pointers in UMBP. The abseil that Ubuntu's gRPC links walks them
+# when a mutex is taken, and reads past the stack through frames without them.
+add_compile_options(-fno-omit-frame-pointer)
+
 # ---------------------------------------------------------------------------
 # SPDK auto-detection: try pkg-config, enable if found. Search order: 1.
 # SPDK_PKG_CONFIG_PATH (user override) 2. System pkg-config paths (e.g.
@@ -8,15 +12,6 @@ set(SPDK_PKG_CONFIG_PATH
     ""
     CACHE STRING "Custom pkg-config path for SPDK")
 option(USE_SPDK "Enable SPDK support (auto-detected by default)" ON)
-
-# Test/bench-only build switch.  Covers (1) observability counter increments
-# inside distributed PoolClient and (2) virtual test seams (e.g.
-# IssueBatchWrite) used by failure-injection unit tests.  OFF in release —
-# counters compile away to (void)0; seams stay non-virtual for inlining.
-# Toggling this option changes class layout (vtable presence): test/release
-# object files MUST NOT be mixed-linked.
-option(MORI_UMBP_TESTING
-       "Enable PoolClient counters + virtual test seams for tests/bench" OFF)
 
 set(HAVE_SPDK FALSE)
 if(USE_SPDK)
@@ -95,6 +90,7 @@ set(UMBP_CORE_SRCS
     storage/io/storage_io_driver.cpp
     storage/io/posix_storage_io_driver.cpp
     storage/io/io_uring_storage_io_driver.cpp
+    storage/io/vectored_io.cpp
     local/tiers/segment/segment_format.cpp
     local/tiers/segment/segment_index.cpp
     local/tiers/segment/segment_scanner.cpp
@@ -106,8 +102,8 @@ set(UMBP_CORE_SRCS
     local/tiers/ssd_tier.cpp
     local/tiers/sharded_ssd_tier.cpp
     local/tiers/ssd_backend_factory.cpp
-    local/tiers/dummy_ssd_tier.cpp
-    storage/spdk/offset_allocator.cpp)
+    local/tiers/offset/offset_allocator.cpp
+    local/tiers/offset/offset_record_allocator.cpp)
 
 # SPDK Proxy client (shared memory IPC, no SPDK dependency — Linux only)
 if(UNIX)
@@ -127,6 +123,26 @@ target_link_libraries(umbp_core PRIVATE pthread)
 # in a kernel, so the core library needs the HIP runtime. PUBLIC because no
 # tier header exposes HIP types but device_gather.hip is linked in.
 target_link_libraries(umbp_core PUBLIC hip::host)
+# hsa_batch_copy.cpp drives ROCr's batch copy directly, with the agent table,
+# the signal pool and the switch parsing it shares with the SDMA fabric copy.
+find_package(hsa-runtime64 REQUIRED)
+add_library(umbp_hsa_batch STATIC local/tiers/hsa_batch_copy.cpp)
+set_target_properties(umbp_hsa_batch PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(umbp_hsa_batch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(umbp_hsa_batch PUBLIC cxx_std_17)
+target_link_libraries(umbp_hsa_batch PUBLIC hip::host hsa-runtime64::hsa-runtime64 mori_logging)
+if(TARGET mori_fabric_helpers)
+  target_link_libraries(umbp_hsa_batch PUBLIC mori_fabric_helpers)
+else()
+  # BUILD_IO=OFF: src/io, which defines that library, is not part of the build.
+  # umbp_core built without it before, so the batch copy takes the two sources
+  # it shares with that library directly.
+  target_sources(
+    umbp_hsa_batch PRIVATE ${CMAKE_SOURCE_DIR}/src/io/fabric/copy_plan.cpp
+                           ${CMAKE_SOURCE_DIR}/src/io/fabric/hsa_agents.cpp)
+  target_include_directories(umbp_hsa_batch PRIVATE ${CMAKE_SOURCE_DIR})
+endif()
+target_link_libraries(umbp_core PUBLIC umbp_hsa_batch)
 if(UNIX)
   target_link_libraries(umbp_core PRIVATE rt)
 endif()
@@ -412,11 +428,11 @@ add_library(
   distributed/benchmark/workload_trace.cpp
   distributed/benchmark/workload_trace_recorder.cpp
   distributed/master/in_memory_master_metadata_store.cpp
-  distributed/master/master_metadata_store_factory.cpp
   distributed/master/master_server.cpp
   distributed/master/master_client.cpp
   distributed/master/rpc_latency_timer.cpp
   distributed/master/eviction_manager.cpp
+  distributed/master/l1_directory.cpp
   distributed/master/evict_strategy.cpp
   distributed/routing/router.cpp
   distributed/routing/route_get_strategy.cpp
@@ -443,6 +459,7 @@ add_library(
   distributed/peer/ssd/peer_ssd_manager.cpp
   distributed/pool/policy_config.cpp
   distributed/pool/tier_graph.cpp
+  distributed/pool/pool_rules.cpp
   distributed/pool/tier_transition.cpp
   distributed/pool/peer_pool.cpp
   distributed/peer/peer_service.cpp
@@ -451,6 +468,8 @@ add_library(
   distributed/distributed_client.cpp
   standalone/external_kv_identity_client.cpp
   standalone/ipc.cpp
+  standalone/l1_backing_store.cpp
+  standalone/l1_master_client.cpp
   standalone/standalone_process_client.cpp
   standalone/standalone_server.cpp)
 add_dependencies(umbp_common umbp_workload_proto)
@@ -469,9 +488,6 @@ if(NOT EXISTS "${_PROTOBUF_COMPAT_DIR}/google")
 endif()
 target_include_directories(umbp_common BEFORE PUBLIC "${_PROTOBUF_COMPAT_DIR}")
 
-# umbp_core provides the SSD tier backend (SSDTier/TierBackend) that
-# PeerSsdManager builds on.  This is the one new link dependency the SSD-tier
-# redesign introduces (umbp_core does not depend on umbp_common, so no cycle).
 target_link_libraries(
   umbp_common PUBLIC mori_logging mori_io mori_metrics umbp_core
                      ${_PROTOBUF_LIBS} ${_GRPCPP_LIB})
@@ -483,14 +499,16 @@ target_compile_features(umbp_common PUBLIC cxx_std_17)
 # of its own so an engine process can load the client without the rest of the
 # distributed stack (mori_io, the master/peer protos).
 add_library(umbp_l1 STATIC ${UMBP_L1_PROTO_SRCS} ${UMBP_L1_GRPC_SRCS} l1/l1_pool.cpp
-                           l1/l1_service.cpp)
+                           l1/l1_service.cpp l1/l1_fabric.cpp)
 set_target_properties(umbp_l1 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(
   umbp_l1 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${UMBP_PROTO_GEN_DIR}
                  ${_PROTOBUF_INCLUDE_DIR})
 target_include_directories(umbp_l1 BEFORE PUBLIC "${_PROTOBUF_COMPAT_DIR}")
-target_link_libraries(umbp_l1 PUBLIC mori_logging hip::host ${_PROTOBUF_LIBS}
+target_link_libraries(umbp_l1 PUBLIC mori_logging hip::host umbp_hsa_batch mori_fabric_helpers ${_PROTOBUF_LIBS}
                                      ${_GRPCPP_LIB})
+target_include_directories(umbp_l1 PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/msgpack-c/include)
+target_compile_definitions(umbp_l1 PRIVATE MSGPACK_NO_BOOST)
 target_compile_features(umbp_l1 PUBLIC cxx_std_17)
 target_link_libraries(umbp_common PUBLIC umbp_l1)
 
@@ -521,6 +539,13 @@ if(BUILD_UMBP_L1_PYTHON)
   target_include_directories(mori_umbp_l1 PRIVATE ${Python_INCLUDE_DIRS}
                                                   ${_UMBP_L1_PYBIND11_INCLUDE})
   target_link_libraries(mori_umbp_l1 PRIVATE umbp_l1)
+  # Hide definitions from the static L1/fabric libraries as well as the pybind
+  # object. An application's older libmori_io may export identically named
+  # helpers with incompatible C++ layouts (for example ReadVpodKey).
+  # PyInit_mori_umbp_l1 lives in the module object and remains exported.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(mori_umbp_l1 PRIVATE LINKER:--exclude-libs,ALL)
+  endif()
 endif()
 
 # ---------- Optional hipfile GDS transfer engine -----------------------------
@@ -557,67 +582,13 @@ else()
   message(STATUS "[UMBP] hipfile not found — GDS transfer engine disabled")
 endif()
 
-# ---------- Optional Redis / RESP master metadata backend --------------------
-# Makes the master stateless by storing all metadata in an external RESP store
-# (Redis / Dragonfly / Valkey). OFF by default so existing builds are
-# unaffected; enable with -DUSE_REDIS_BACKEND=ON. The RESP client seam is built
-# on hiredis (RespClient isolates the client library from the store).
-option(USE_REDIS_BACKEND
-       "Build the RESP-compatible Redis master metadata backend" OFF)
-if(USE_REDIS_BACKEND)
-  find_path(HIREDIS_INCLUDE_DIR hiredis/hiredis.h REQUIRED)
-  find_library(HIREDIS_LIB NAMES hiredis REQUIRED)
-  message(
-    STATUS
-      "UMBP Redis backend ENABLED (hiredis lib: ${HIREDIS_LIB}, include: ${HIREDIS_INCLUDE_DIR})"
-  )
-
-  # redis-plus-plus (3rdparty submodule) — the cluster/sentinel/pooling-capable
-  # client the Redis backend standardizes on. Built from source so any build
-  # image works without an extra system package; only the client library needs
-  # a submodule (hiredis stays the system lib). Static + PIC (umbp_common is
-  # linked into the shared pybind module), C++17, tests off. The store code does
-  # not depend on it yet (that migration is a later step); building it here
-  # de-risks the dependency (toolchain, -Werror, link) before the seam rebase.
-  set(_REDISPP_DIR "${CMAKE_SOURCE_DIR}/3rdparty/redis-plus-plus")
-  if(NOT EXISTS "${_REDISPP_DIR}/CMakeLists.txt")
-    message(
-      FATAL_ERROR
-        "USE_REDIS_BACKEND=ON but 3rdparty/redis-plus-plus is empty; run "
-        "'git submodule update --init --recursive 3rdparty/redis-plus-plus'")
-  endif()
-  set(REDIS_PLUS_PLUS_BUILD_TEST OFF CACHE BOOL "" FORCE)
-  set(REDIS_PLUS_PLUS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-  set(REDIS_PLUS_PLUS_BUILD_STATIC ON CACHE BOOL "" FORCE)
-  set(REDIS_PLUS_PLUS_CXX_STANDARD 17 CACHE STRING "" FORCE)
-  add_subdirectory("${_REDISPP_DIR}"
-                   "${CMAKE_BINARY_DIR}/3rdparty/redis-plus-plus")
-
-  target_sources(
-    umbp_common PRIVATE distributed/master/redis/resp_client.cpp
-                        distributed/master/redis/resp_cluster_client.cpp
-                        distributed/master/redis_master_metadata_store.cpp)
-  target_include_directories(umbp_common PRIVATE ${HIREDIS_INCLUDE_DIR})
-  # redis++_static carries its own (and hiredis') include dirs; link it before
-  # hiredis so the static archive's hiredis symbols resolve.
-  target_link_libraries(umbp_common PUBLIC redis++_static ${HIREDIS_LIB})
-  target_compile_definitions(umbp_common PUBLIC USE_REDIS_BACKEND)
-endif()
-
-if(MORI_UMBP_TESTING)
-  target_compile_definitions(umbp_common PUBLIC MORI_UMBP_TESTING)
-endif()
-
 # NOTE: umbp_core no longer depends on umbp_common.  It holds the storage tiers
 # (SSD/SPDK/segment) and the host allocator, none of which need gRPC/Protobuf;
 # umbp_common's PeerSsdManager builds on them.  Targets that need the clients
 # should link umbp_common directly.
 target_link_libraries(umbp_core PUBLIC mori_logging)
 
-# Factory: every client it can return (DistributedClient, StandaloneProcessClient)
-# lives in umbp_common, so it belongs there too.  Which one a config selects --
-# including the embedded deployment it synthesizes when a config names none --
-# is decided at runtime in WithEmbeddedDefaults/CreateUMBPClient.
+# Both client implementations live in umbp_common.
 target_sources(umbp_common
                PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/umbp_client_factory.cpp)
 
@@ -701,7 +672,3 @@ target_link_libraries(umbp_standalone_server PRIVATE umbp_common ${_PROTOBUF_LIB
 set_target_properties(umbp_standalone_server PROPERTIES BUILD_RPATH "$ORIGIN;${ROCM_PATH}/lib"
                                                         INSTALL_RPATH "$ORIGIN;${ROCM_PATH}/lib"
                                                         BUILD_WITH_INSTALL_RPATH TRUE)
-
-# UMBP unit tests live under tests/cpp/umbp (built when BUILD_TESTS=ON); they
-# were previously duplicated here under src/umbp/tests with a second GoogleTest
-# fetch.

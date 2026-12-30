@@ -20,17 +20,19 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Phase 6 transfer layer, without gRPC or RDMA: every engine's planner,
-// LocalCopyEngine's executor, and CompositeTransferEngine's routing.
-// MoriIoEngine's transfers need a fabric: see test_cross_node_smoke.
+// For fabric-backed MoriIoEngine transfers, see test_cross_node_smoke.
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime_api.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -41,6 +43,7 @@
 #include "umbp/common/aligned_buffer.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
@@ -95,10 +98,6 @@ void ExpectPlanContract(const std::vector<TransferItem>& items, const TransferPl
   }
   EXPECT_EQ(accepted_bytes, planned_bytes);
 }
-
-// ---------------------------------------------------------------------------
-//  LocalCopyEngine
-// ---------------------------------------------------------------------------
 
 TEST(LocalCopyEngine, CopiesEveryScatteredPage) {
   LocalCopyEngine engine;
@@ -222,10 +221,6 @@ TEST(LocalCopyEngine, MergesWithinEachPairWhenPairsInterleave) {
   EXPECT_EQ(std::vector<size_t>({0, 64}), built.plans[1].dst_offsets);
 }
 
-// ---------------------------------------------------------------------------
-//  HbmCopyEngine
-// ---------------------------------------------------------------------------
-
 TEST(HbmCopyEngine, BuilderMergesAdjacentRanges) {
   HbmCopyEngine engine;
   std::vector<char> src(64, 'x'), dst(64, 0);
@@ -277,7 +272,6 @@ TEST(HbmCopyEngine, BuilderRejectsOutOfBoundsRanges) {
   EXPECT_TRUE(planned.plans.empty());
 }
 
-// A segment never crosses a host registration piece.
 TEST(HbmCopyEngine, BuilderSplitsAtHostRegistrationPieces) {
   HbmCopyEngine engine;
   const uintptr_t piece = HostRegistrationChunkBytes();
@@ -295,6 +289,44 @@ TEST(HbmCopyEngine, BuilderSplitsAtHostRegistrationPieces) {
   EXPECT_EQ(std::vector<size_t>({4096, 8192}), planned.plans[0].sizes);
   EXPECT_EQ(std::vector<size_t>({1, 2}), planned.plans[0].tags);
   ExpectPlanContract(items, planned);
+}
+
+// With the loopback opt-in, a LARGE item between a host and a GPU buffer that
+// are both registered with mori-io belongs to MoriIoEngine; anything else stays
+// with the copy engine.  CanHandle keeps saying yes: the pair is servable.
+TEST(HbmCopyEngine, YieldsLargeRegisteredHostGpuItemsOnlyWhenAsked) {
+  HbmCopyEngine engine;
+  std::vector<char> a(64), b(64);
+  auto registered = [](TransferRef ref, mori::io::MemoryUniqueId id) {
+    ref.mem.engineKey = "local";
+    ref.mem.id = id;
+    ref.mem.size = ref.size;
+    ref.mem.loc = ref.loc;
+    return ref;
+  };
+  const auto host = registered(TransferRef::HostBytes(a.data(), a.size()), 1);
+  const auto gpu = registered(
+      TransferRef::HostBytes(b.data(), b.size(), mori::io::MemoryLocationType::GPU, 0), 2);
+  const auto gpu2 = registered(
+      TransferRef::HostBytes(a.data(), a.size(), mori::io::MemoryLocationType::GPU, 1), 3);
+  const auto unregistered_host = TransferRef::HostBytes(a.data(), a.size());
+
+  EXPECT_TRUE(engine.CanHandleSized(host, gpu, 1 << 20));
+  EXPECT_TRUE(engine.CanHandleSized(gpu, host, 1 << 20));
+
+  engine.YieldRegisteredHostGpuPairs(true, /*min_item_bytes=*/32 << 10);
+  EXPECT_TRUE(engine.CanHandle(host, gpu));                             // servable, size unknown
+  EXPECT_TRUE(engine.CanHandleSized(host, gpu, (32 << 10) - 1));        // below the floor
+  EXPECT_FALSE(engine.CanHandleSized(host, gpu, 32 << 10));             // at the floor
+  EXPECT_FALSE(engine.CanHandleSized(gpu, host, 1 << 20));              // either direction
+  EXPECT_TRUE(engine.CanHandleSized(unregistered_host, gpu, 1 << 20));  // one side unregistered
+  EXPECT_TRUE(engine.CanHandleSized(gpu, gpu2, 1 << 20));               // GPU <-> GPU
+
+  engine.YieldRegisteredHostGpuPairs(true, /*min_item_bytes=*/0);  // 0: every size
+  EXPECT_FALSE(engine.CanHandleSized(host, gpu, 1));
+  // Except an empty one: the RDMA planner drops a zero-size item, so yielding
+  // it would lose the tag.  It stays a no-op copy here.
+  EXPECT_TRUE(engine.CanHandleSized(host, gpu, 0));
 }
 
 // The blocking copy loop merges adjacent segments into one hipMemcpy, but not
@@ -339,6 +371,170 @@ TEST(HbmCopyEngine, CopyRunsStopAtHostRegistrationPieces) {
 // Gathers submitted from a succession of short-lived threads, the way the
 // standalone server's gRPC pool retires and spawns threads under load, share a
 // pooled stream.  A stream per thread grew until HIP could not create another.
+// UMBP_DRAM_HOST_REGISTER_MAX_MB: unset, empty or 0 is no limit at all.
+TEST(HostRegistrationLimit, UnsetOrZeroIsNoLimit) {
+  EXPECT_EQ(ParseHostRegistrationMaxMb(nullptr), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb(""), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb("0"), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb("lots"), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb("12x"), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb("1048576"), size_t{1} << 40);
+
+  HostRegistrationBudget unlimited(SIZE_MAX);
+  EXPECT_FALSE(unlimited.limited());
+  size_t bytes = 0;
+  EXPECT_EQ(unlimited.Reserve({size_t{512} << 30, size_t{512} << 30, size_t{276} << 30}, &bytes),
+            3u);
+  EXPECT_EQ(bytes, size_t{1300} << 30);
+}
+
+// The limit is the process's, spent over the regions in the order they are
+// declared: whole pieces from each region's start, none after the first that
+// does not fit, and a region that goes gives its share back.
+TEST(HostRegistrationLimit, IsSpentOverTheRegionsInTheOrderTheyAreDeclared) {
+  constexpr size_t kPiece = size_t{1} << 30;
+  HostRegistrationBudget budget(5 * kPiece);
+  EXPECT_TRUE(budget.limited());
+  size_t first = 0;
+  EXPECT_EQ(budget.Reserve({kPiece, kPiece, kPiece}, &first), 3u);
+  EXPECT_EQ(first, 3 * kPiece);
+  // A region that starts inside a piece: its first piece is short. Two GiB
+  // are left: the short piece and one whole one fit, the next does not, and
+  // the smaller one behind it is not taken out of turn.
+  size_t second = 0;
+  EXPECT_EQ(budget.Reserve({kPiece / 2, kPiece, kPiece, kPiece / 4}, &second), 2u);
+  EXPECT_EQ(second, kPiece + kPiece / 2);
+  size_t third = 0;
+  EXPECT_EQ(budget.Reserve({kPiece, kPiece}, &third), 0u);
+  EXPECT_EQ(third, 0u);
+  EXPECT_EQ(budget.reserved(), 4 * kPiece + kPiece / 2);
+  budget.Release(first);
+  size_t fourth = 0;
+  EXPECT_EQ(budget.Reserve({kPiece, kPiece, kPiece, kPiece}, &fourth), 3u);
+  EXPECT_EQ(fourth, 3 * kPiece);
+
+  // A 1,300 GiB store in three buffers under a 1,024 GiB limit, in 1 GiB
+  // pieces: the first two buffers whole, the third not at all.
+  HostRegistrationBudget store(size_t{1024} << 30);
+  size_t bytes = 0;
+  EXPECT_EQ(store.Reserve(std::vector<size_t>(512, kPiece), &bytes), 512u);
+  EXPECT_EQ(store.Reserve(std::vector<size_t>(512, kPiece), &bytes), 512u);
+  EXPECT_EQ(store.Reserve(std::vector<size_t>(276, kPiece), &bytes), 0u);
+  EXPECT_EQ(bytes, 0u);
+}
+
+// A region past the limit is not registered at all, and says so: no device
+// address, so no gather kernel is ever pointed at it.
+TEST(HostRegistrationLimit, ARegionPastTheLimitIsNotRegistered) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  constexpr size_t kBytes = 1 << 20;
+  AlignedBuffer first(kBytes);
+  AlignedBuffer second(kBytes);
+  HostRegistrationBudget budget(kBytes);
+  HostTierRegistration within(first.data(), kBytes, &budget);
+  HostTierRegistration past(second.data(), kBytes, &budget);
+  if (within.RegisteredBytes() == 0) GTEST_SKIP() << "host memory cannot be registered here";
+  EXPECT_EQ(within.RegisteredBytes(), kBytes);
+  EXPECT_EQ(within.BytesOverLimit(), 0u);
+  EXPECT_EQ(past.RegisteredBytes(), 0u);
+  EXPECT_EQ(past.BytesOverLimit(), kBytes);
+  EXPECT_FALSE(past.GatherableOn(0));
+  EXPECT_EQ(past.DeviceAddress(second.data(), 4096, 0), nullptr);
+  if (within.GatherableOn(0)) {
+    EXPECT_NE(within.DeviceAddress(first.data(), 4096, 0), nullptr);
+  }
+}
+
+// A region registered in part: bytes copied to a GPU and back are right
+// whether they sit in the registered piece, in the unregistered one, or in
+// both, and only a plan that lies wholly in the registered piece is gathered.
+TEST(HostRegistrationLimit, ARegionRegisteredInPartIsCopiedRightOnBothSidesOfTheLimit) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  // Two pieces need a region that crosses a multiple of the piece size: map
+  // twice a piece of address space, untouched, and use the 4 MiB around the
+  // multiple inside it.
+  const size_t piece = HostRegistrationChunkBytes();
+  if (piece > (size_t{1} << 32)) GTEST_SKIP() << "pieces too large to straddle one";
+  constexpr size_t kHalf = size_t{2} << 20;
+  constexpr size_t kFragment = 4096;
+  void* const mapping = mmap(nullptr, 2 * piece, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  const uintptr_t boundary = (reinterpret_cast<uintptr_t>(mapping) / piece + 1) * piece;
+  char* const host = reinterpret_cast<char*>(boundary - kHalf);
+  for (size_t i = 0; i < 2 * kHalf; ++i) host[i] = static_cast<char>(i * 131 + 7);
+
+  HostRegistrationBudget budget(kHalf);  // the first piece, and not the second
+  {
+    HbmCopyEngine engine;
+    engine.AddHostGatherRegion(host, 2 * kHalf, &budget);
+    EXPECT_EQ(budget.reserved(), kHalf);
+    void* device = nullptr;
+    ASSERT_EQ(hipMalloc(&device, 2 * kHalf), hipSuccess);
+    ASSERT_EQ(hipMemset(device, 0, 2 * kHalf), hipSuccess);
+    const auto host_ref = TransferRef::HostBytes(host, 2 * kHalf);
+    const auto device_ref =
+        TransferRef::HostBytes(device, 2 * kHalf, mori::io::MemoryLocationType::GPU, 0);
+    const auto copy = [&](const TransferRef& src, const TransferRef& dst,
+                          const std::vector<uint64_t>& offsets) {
+      std::vector<TransferItem> items;
+      for (size_t i = 0; i < offsets.size(); ++i) {
+        items.push_back(MakeItem(src, offsets[i], dst, offsets[i], kFragment, i + 1));
+      }
+      auto planned = engine.Plan(items);
+      EXPECT_TRUE(planned.rejected_tags.empty());
+      std::vector<TransferFailure> failures;
+      if (auto handle = engine.Submit(std::move(planned.plans))) handle->Wait(&failures);
+      EXPECT_TRUE(failures.empty());
+    };
+    // Fragments far apart, so they stay fragments; the last one of the mixed
+    // set lies across the limit itself.
+    const std::vector<uint64_t> registered = {0, 64 * kFragment, 128 * kFragment};
+    const std::vector<uint64_t> unregistered = {kHalf + 8 * kFragment, kHalf + 72 * kFragment};
+    const std::vector<uint64_t> mixed = {16 * kFragment, kHalf + 200 * kFragment,
+                                         kHalf - kFragment / 2};
+    const bool gather = DeviceGatherEnabled();
+    uint64_t launches = DeviceGatherLaunchCount();
+    copy(host_ref, device_ref, registered);
+    const bool gathered = DeviceGatherLaunchCount() != launches;
+    launches = DeviceGatherLaunchCount();
+    copy(host_ref, device_ref, unregistered);
+    copy(host_ref, device_ref, mixed);
+    EXPECT_EQ(DeviceGatherLaunchCount(), launches)
+        << "a gather kernel was pointed at memory that is not registered";
+    if (gather && !gathered) {
+      std::printf(
+          "the registered piece was not gathered here either: only the bytes are checked\n");
+    }
+
+    std::vector<char> on_device(2 * kHalf);
+    ASSERT_EQ(hipMemcpy(on_device.data(), device, 2 * kHalf, hipMemcpyDeviceToHost), hipSuccess);
+    std::vector<uint64_t> all = registered;
+    all.insert(all.end(), unregistered.begin(), unregistered.end());
+    all.insert(all.end(), mixed.begin(), mixed.end());
+    for (const uint64_t offset : all) {
+      EXPECT_EQ(std::memcmp(on_device.data() + offset, host + offset, kFragment), 0)
+          << "to the device, offset " << offset;
+    }
+    // And back: the device's bytes into the host region, both sides of the limit.
+    std::vector<char> expected(host, host + 2 * kHalf);
+    std::memset(host, 0, 2 * kHalf);
+    launches = DeviceGatherLaunchCount();
+    copy(device_ref, host_ref, registered);
+    copy(device_ref, host_ref, unregistered);
+    copy(device_ref, host_ref, mixed);
+    for (const uint64_t offset : all) {
+      EXPECT_EQ(std::memcmp(host + offset, expected.data() + offset, kFragment), 0)
+          << "from the device, offset " << offset;
+    }
+    (void)hipFree(device);
+  }
+  EXPECT_EQ(budget.reserved(), 0u) << "the region gave its share of the limit back";
+  ASSERT_EQ(munmap(mapping, 2 * piece), 0);
+}
+
 TEST(HbmCopyEngine, GatherStreamsOutliveTheirThreads) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
@@ -462,6 +658,8 @@ class DevicePair {
     EXPECT_EQ(hipSetDevice(dst_device), hipSuccess);
     EXPECT_EQ(hipMalloc(&dst_, kBytes), hipSuccess);
     EXPECT_EQ(hipMemset(dst_, 0, kBytes), hipSuccess);
+    // The copies do not wait for work in any stream, so the zeroing must be done.
+    EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
     EXPECT_EQ(hipSetDevice(0), hipSuccess);
   }
   ~DevicePair() {
@@ -514,8 +712,6 @@ std::vector<TransferFailure> SubmitAndWait(HbmCopyEngine& engine,
   return failures;
 }
 
-// A copy between two buffers on one GPU needs no host registration: the whole
-// batch is one kernel launch, where it used to be one hipMemcpy per fragment.
 TEST(HbmCopyEngine, SameGpuFragmentsTakeOneGatherLaunch) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
@@ -660,6 +856,40 @@ TEST(HbmCopyEngine, FragmentsBetweenTwoGpusTakeOneGatherLaunch) {
   }
 }
 
+// With UMBP_HBM_COPY_HSA on, fragments of 8 KiB or more between two GPUs go to the
+// SDMA batch copy and not to the kernel: the source's copy engine writes into the
+// destination.  Nothing here enables peer access by hand, so a run with the batch
+// copy on is the one that catches the engine enabling too few directions: the
+// copy faults the GPU and ends the process.
+TEST(HbmCopyEngine, LargeFragmentsBetweenTwoGpusTakeTheBatchCopy) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) GTEST_SKIP() << "needs two GPUs";
+  if (!HsaBatchCopyEnabled()) GTEST_SKIP() << "the SDMA batch copy is off";
+
+  constexpr size_t kFragment = 16384;
+  constexpr size_t kCount = 24;
+  for (const auto& [src_device, dst_device] : {std::pair{0, 1}, std::pair{1, 0}}) {
+    DevicePair pair(src_device, dst_device);
+    HbmCopyEngine engine;
+    std::vector<TransferItem> items;
+    for (size_t i = 0; i < kCount; ++i) {
+      items.push_back(
+          MakeItem(pair.Src(), i * 2 * kFragment + 512, pair.Dst(), i * kFragment, kFragment, i));
+    }
+    const uint64_t launches_before = DeviceGatherLaunchCount();
+    const uint64_t batches_before = HsaBatchCopyCount();
+    EXPECT_TRUE(SubmitAndWait(engine, items).empty());
+    pair.ExpectCopied(items);
+    const uint64_t batched = HsaBatchCopyCount() - batches_before;
+    if (batched == 0 && DeviceGatherLaunchCount() == launches_before) {
+      GTEST_SKIP() << "no peer access between GPU " << src_device << " and " << dst_device;
+    }
+    EXPECT_EQ(batched, 1u);
+    EXPECT_EQ(DeviceGatherLaunchCount(), launches_before)
+        << "the kernel should not take fragments this large when the batch copy is on";
+  }
+}
+
 // The kernel copies all fragments at once, so a copy inside one buffer keeps
 // hipMemcpy's one-after-another order.
 TEST(HbmCopyEngine, FragmentsInsideOneBufferKeepHipMemcpy) {
@@ -711,6 +941,234 @@ TransferRef LocalRegistered(void* base, uint64_t size, mori::io::MemoryUniqueId 
   return ref;
 }
 
+// Exportable HBM on another tray, in UALink vPOD `vpod`.
+TransferRef ExportableRef(const std::string& engine_key, mori::io::MemoryUniqueId id, uint64_t size,
+                          int vpod) {
+  TransferRef ref = RemoteRef(engine_key, id, size);
+  ref.loc = ref.mem.loc = mori::io::MemoryLocationType::GPU;
+  ref.mem.fabricHandle[0] = 1;
+  ref.mem.vpodId = vpod;
+  return ref;
+}
+
+// Host memory in 4 KiB "registered pieces", each seen by a GPU in vPOD 1 at its
+// own address, so a test can tell which piece and which offset a segment names.
+struct FakeHostViews {
+  static constexpr size_t kPiece = 4096;
+  FakeHostViews(char* base, size_t pieces, bool required) {
+    for (size_t i = 0; i < pieces; ++i) {
+      auto view = std::make_shared<HostFabricView>();
+      view->host_base = reinterpret_cast<uintptr_t>(base) + i * kPiece;
+      view->bytes = kPiece;
+      view->ref =
+          TransferRef::HostBytes(reinterpret_cast<void*>(0x7000000000ull + i * (1ull << 30)),
+                                 kPiece, mori::io::MemoryLocationType::GPU, 0);
+      view->ref.mem.engineKey = "local";
+      view->ref.mem.id = 100 + i;
+      view->ref.mem.size = kPiece;
+      view->ref.mem.loc = mori::io::MemoryLocationType::GPU;
+      view->ref.mem.vpodId = 1;
+      views.push_back(std::move(view));
+    }
+    api.find = [this](uintptr_t address) -> std::shared_ptr<const HostFabricView> {
+      ++lookups;
+      for (const auto& view : views)
+        if (address >= view->host_base && address - view->host_base < view->bytes) return view;
+      return nullptr;
+    };
+    api.required = required;
+  }
+  std::vector<std::shared_ptr<const HostFabricView>> views;
+  size_t lookups = 0;
+  HostFabricViews api;
+};
+
+TEST(MoriIoEngine, FabricReachesExportableHbmInTheSameVpodOnly) {
+  mori::io::MemoryDesc local;
+  local.loc = mori::io::MemoryLocationType::GPU;
+  local.vpodId = 1;
+  const auto remote = ExportableRef("peer", 2, 4096, 1).mem;
+  EXPECT_TRUE(FabricReaches(local, remote));
+  // Another vPOD, memory that was not allocated exportable, host memory on
+  // either side, and a GPU that sits in no vPOD: none is a fabric pair.
+  EXPECT_FALSE(FabricReaches(local, ExportableRef("peer", 2, 4096, 2).mem));
+  auto plain = remote;
+  plain.fabricHandle = {};
+  EXPECT_FALSE(FabricReaches(local, plain));
+  auto host = remote;
+  host.loc = mori::io::MemoryLocationType::CPU;
+  EXPECT_FALSE(FabricReaches(local, host));
+  EXPECT_FALSE(FabricReaches(host, remote));
+  auto nowhere = local;
+  nowhere.vpodId = -1;
+  EXPECT_FALSE(FabricReaches(nowhere, remote));
+  // A vPOD named by UUID rather than id still has to match.
+  local.vpodPpodId = "pod-a";
+  auto named = remote;
+  named.vpodPpodId = "pod-a";
+  EXPECT_TRUE(FabricReaches(local, named));
+  named.vpodPpodId = "pod-b";
+  EXPECT_FALSE(FabricReaches(local, named));
+}
+
+// With several GPUs serving host endpoints, the planner asks for the view of
+// the GPU that goes with the other end's device, so the copies for another
+// tray's GPUs do not all run on one of this tray's.
+TEST(MoriIoEngine, FabricPlannerAsksForTheHostViewOfThePeersDevice) {
+  std::vector<char> host(FakeHostViews::kPiece);
+  FakeHostViews views(host.data(), 1, /*required=*/true);
+  // The same piece as GPU 1 and GPU 3 of this node see it.
+  std::map<int, std::shared_ptr<HostFabricView>> per_device;
+  std::vector<int> asked;
+  views.api.find_for = [&](uintptr_t address,
+                           int peer_device) -> std::shared_ptr<const HostFabricView> {
+    asked.push_back(peer_device);
+    auto& view = per_device[peer_device];
+    if (view == nullptr) {
+      view = std::make_shared<HostFabricView>(*views.views[0]);
+      view->ref.device = peer_device;
+      view->ref.mem.id = 500 + peer_device;
+    }
+    return address >= view->host_base && address - view->host_base < view->bytes ? view : nullptr;
+  };
+  const std::string key = "local";
+  const TransferRef none;
+  const auto local = TransferRef::HostBytes(host.data(), host.size());
+  auto on_one = ExportableRef("peer", 2, 1 << 20, 1);
+  on_one.device = 1;
+  auto on_three = ExportableRef("peer", 3, 1 << 20, 1);
+  on_three.device = 3;
+
+  auto push = MakeFabricPlanBuilder(key, 0, none, /*fabric_strict=*/true, &views.api);
+  push->Add(MakeItem(local, 0, on_one, 0, 100, 1));
+  push->Add(MakeItem(local, 100, on_one, 100, 100, 2));  // same peer device: no new lookup
+  push->Add(MakeItem(local, 200, on_three, 0, 100, 3));
+  const auto planned = push->Finish();
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  EXPECT_EQ(asked, (std::vector<int>{1, 3}));
+  EXPECT_EQ(views.lookups, 0u) << "find is not used once find_for is set";
+  ASSERT_EQ(planned.plans.size(), 2u);
+  EXPECT_EQ(planned.plans[0].src.mem.id, 501u);
+  EXPECT_EQ(planned.plans[0].sizes.size(), 1u) << "adjacent segments of one pair merge";
+  EXPECT_EQ(planned.plans[1].src.mem.id, 503u);
+}
+
+TEST(MoriIoEngine, FabricPlannerCarriesHostEndpointsThroughDeviceViews) {
+  std::vector<char> host(3 * FakeHostViews::kPiece);
+  FakeHostViews views(host.data(), 3, /*required=*/true);
+  const std::string key = "local";  // borrowed by every builder below
+  const TransferRef none;
+  const auto local = TransferRef::HostBytes(host.data(), host.size());
+  const auto peer = ExportableRef("peer", 2, 1 << 20, 1);
+
+  // A pull that starts inside piece 0 and ends inside piece 2: one segment per
+  // piece, each at its offset inside that piece's device view.
+  auto pull = MakeFabricPlanBuilder(key, 0, none, /*fabric_strict=*/true, &views.api);
+  pull->Add(MakeItem(peer, 500, local, 4000, 5000, 7));
+  const auto pulled = pull->Finish();
+  EXPECT_TRUE(pulled.rejected_tags.empty());
+  ASSERT_EQ(pulled.plans.size(), 3u);
+  const uint64_t want_dst[] = {4000, 0, 0}, want_src[] = {500, 596, 4692},
+                 want_size[] = {96, 4096, 808};
+  for (size_t i = 0; i < 3; ++i) {
+    const auto& plan = pulled.plans[i];
+    EXPECT_EQ(plan.dir, TransferDirection::kPull);
+    EXPECT_EQ(plan.dst.mem.id, views.views[i]->ref.mem.id);
+    EXPECT_EQ(plan.dst.loc, mori::io::MemoryLocationType::GPU);
+    EXPECT_FALSE(plan.uses_bounce);
+    ASSERT_EQ(plan.sizes.size(), 1u);
+    EXPECT_EQ(plan.dst_offsets[0], want_dst[i]);
+    EXPECT_EQ(plan.src_offsets[0], want_src[i]);
+    EXPECT_EQ(plan.sizes[0], want_size[i]);
+    EXPECT_EQ(plan.tags, (std::vector<size_t>{7}));
+  }
+
+  // A push from host memory names the view as the source; adjacent ranges in
+  // one piece still merge into one segment.
+  auto push = MakeFabricPlanBuilder(key, 0, none, true, &views.api);
+  push->Add(MakeItem(local, 4096, peer, 0, 1000, 1));
+  push->Add(MakeItem(local, 5096, peer, 1000, 1000, 1));
+  const auto pushed = push->Finish();
+  ASSERT_EQ(pushed.plans.size(), 1u);
+  EXPECT_EQ(pushed.plans[0].dir, TransferDirection::kPush);
+  EXPECT_EQ(pushed.plans[0].src.mem.id, views.views[1]->ref.mem.id);
+  EXPECT_EQ(pushed.plans[0].src_offsets, (std::vector<size_t>{0}));
+  EXPECT_EQ(pushed.plans[0].sizes, (std::vector<size_t>{2000}));
+
+  // Consecutive items in one piece ask the engine once.
+  views.lookups = 0;
+  auto many = MakeFabricPlanBuilder(key, 0, none, true, &views.api);
+  for (size_t i = 0; i < 8; ++i) many->Add(MakeItem(peer, i * 64, local, i * 100, 64, i));
+  EXPECT_EQ(many->Finish().rejected_tags.size(), 0u);
+  EXPECT_EQ(views.lookups, 1u);
+}
+
+TEST(MoriIoEngine, FabricPlannerRejectsOrFallsBackWhenTheFabricCannotCarryAPair) {
+  std::vector<char> host(3 * FakeHostViews::kPiece);
+  const std::string key = "local";  // borrowed by every builder below
+  const TransferRef none;
+  const auto peer = ExportableRef("peer", 2, 1 << 20, 1);
+  const auto elsewhere = ExportableRef("peer", 3, 1 << 20, 2);  // another vPOD
+  const auto local = TransferRef::HostBytes(host.data(), host.size());
+
+  // Strict: the last piece is not registered, so an item reaching into it is
+  // rejected whole and leaves nothing behind for the pieces it did resolve.
+  FakeHostViews strict(host.data(), 2, /*required=*/true);
+  auto builder = MakeFabricPlanBuilder(key, 0, none, true, &strict.api);
+  builder->Add(MakeItem(peer, 0, local, 4096, 8192, 3));
+  builder->Add(MakeItem(peer, 0, local, 0, 4096, 4));
+  auto out = builder->Finish();
+  EXPECT_EQ(out.rejected_tags, (std::vector<size_t>{3}));
+  ASSERT_EQ(out.plans.size(), 1u);
+  EXPECT_EQ(out.plans[0].tags, (std::vector<size_t>{4}));
+
+  // Strict: memory the fabric cannot reach has no other way across, whether
+  // the local end is host memory or a registered GPU buffer.
+  builder = MakeFabricPlanBuilder(key, 0, none, true, &strict.api);
+  builder->Add(MakeItem(local, 0, elsewhere, 0, 4096, 5));
+  TransferRef gpu = LocalRegistered(host.data(), host.size(), 9);
+  gpu.loc = gpu.mem.loc = mori::io::MemoryLocationType::GPU;
+  gpu.mem.vpodId = 1;
+  builder->Add(MakeItem(gpu, 0, elsewhere, 0, 4096, 6));
+  builder->Add(MakeItem(gpu, 0, RemoteRef("peer", 4, 1 << 20), 0, 4096, 7));  // a peer's DRAM
+  builder->Add(MakeItem(gpu, 0, peer, 0, 4096, 8));
+  out = builder->Finish();
+  EXPECT_EQ(out.rejected_tags, (std::vector<size_t>{5, 6, 7}));
+  ASSERT_EQ(out.plans.size(), 1u);
+  EXPECT_EQ(out.plans[0].tags, (std::vector<size_t>{8}));
+
+  // The answer for one peer's memory does not carry over to the next one read
+  // through the same view, whichever comes first.
+  for (const bool reachable_first : {true, false}) {
+    builder = MakeFabricPlanBuilder(key, 0, none, true, &strict.api);
+    for (const bool reachable : {reachable_first, !reachable_first})
+      builder->Add(MakeItem(local, 0, reachable ? peer : elsewhere, 0, 4096, reachable ? 1 : 2));
+    out = builder->Finish();
+    EXPECT_EQ(out.rejected_tags, (std::vector<size_t>{2}));
+    ASSERT_EQ(out.plans.size(), 1u);
+    EXPECT_EQ(out.plans[0].tags, (std::vector<size_t>{1}));
+  }
+
+  // With RDMA beside the fabric the same host endpoint keeps its registered
+  // path to a peer the fabric cannot reach...
+  FakeHostViews mixed(host.data(), 3, /*required=*/false);
+  const auto registered = LocalRegistered(host.data(), host.size(), 1);
+  builder = MakeFabricPlanBuilder(key, 0, none, /*fabric_strict=*/false, &mixed.api);
+  builder->Add(MakeItem(registered, 0, elsewhere, 0, 4096, 6));
+  out = builder->Finish();
+  EXPECT_TRUE(out.rejected_tags.empty());
+  ASSERT_EQ(out.plans.size(), 1u);
+  EXPECT_EQ(out.plans[0].src.mem.id, 1u);
+  EXPECT_EQ(out.plans[0].src.loc, mori::io::MemoryLocationType::CPU);
+
+  // ...and takes the fabric to one it can.
+  builder = MakeFabricPlanBuilder(key, 0, none, false, &mixed.api);
+  builder->Add(MakeItem(registered, 0, peer, 0, 4096, 6));
+  out = builder->Finish();
+  ASSERT_EQ(out.plans.size(), 1u);
+  EXPECT_EQ(out.plans[0].src.mem.id, mixed.views[0]->ref.mem.id);
+}
+
 TEST(MoriIoEngine, GroupsZeroCopyByEndpointsAndCapsSegments) {
   MoriIoEngine engine("local", mori::io::IOEngineConfig{}, /*bounce_bytes=*/0);
   std::vector<char> buf(1 << 16);
@@ -743,8 +1201,48 @@ TEST(MoriIoEngine, GroupsZeroCopyByEndpointsAndCapsSegments) {
   ExpectPlanContract(items, planned);
 }
 
-// Unregistered memory is staged through the bounce pool; a full pool starts a
-// new plan.
+// Local loopback: a registered host buffer and a registered GPU buffer of this
+// same engine.  Off, the pair is "both local" and rejected.  On, the GPU is the
+// initiator: host -> GPU pulls into it, GPU -> host pushes out of it.
+TEST(MoriIoEngine, LocalLoopbackMakesTheGpuTheInitiator) {
+  MoriIoEngine engine("local", mori::io::IOEngineConfig{}, /*bounce_bytes=*/0);
+  std::vector<char> host_buf(1 << 16), gpu_buf(1 << 16);
+  TransferRef host = LocalRegistered(host_buf.data(), host_buf.size(), 1);
+  TransferRef gpu = LocalRegistered(gpu_buf.data(), gpu_buf.size(), 2);
+  gpu.loc = mori::io::MemoryLocationType::GPU;  // planning only; never dereferenced
+  gpu.mem.loc = mori::io::MemoryLocationType::GPU;
+  TransferRef gpu_other = gpu;
+  gpu_other.mem.id = 3;
+  // Two PEER buffers, one host and one GPU: both remote, so loopback must not flip them.
+  TransferRef peer_host = RemoteRef("peer-a", 7, 1 << 16);
+  TransferRef peer_gpu = RemoteRef("peer-a", 8, 1 << 16);
+  peer_gpu.loc = mori::io::MemoryLocationType::GPU;
+  const std::vector<TransferItem> items{
+      MakeItem(host, 0, gpu, 0, 4096, 0),            // H2D: a pull
+      MakeItem(host, 4096, gpu, 8192, 4096, 1),      // H2D, same pair: joins that plan
+      MakeItem(gpu, 0, host, 16384, 4096, 2),        // D2H: a push
+      MakeItem(gpu, 0, gpu_other, 0, 4096, 3),       // GPU <-> GPU: never ours
+      MakeItem(host, 0, host, 4096, 4096, 4),        // host <-> host: never ours
+      MakeItem(peer_host, 0, peer_gpu, 0, 4096, 5),  // both remote: never ours
+  };
+
+  const TransferPlanSet off = engine.Plan(items);
+  EXPECT_EQ(6u, off.rejected_tags.size());
+  EXPECT_TRUE(off.plans.empty());
+
+  engine.SetLocalLoopback(true, /*min_item_bytes=*/0);
+  const TransferPlanSet on = engine.Plan(items);
+  EXPECT_EQ(std::vector<size_t>({3, 4, 5}), on.rejected_tags);
+  ASSERT_EQ(2u, on.plans.size());
+  EXPECT_TRUE(on.plans[0].dir == TransferDirection::kPull);
+  EXPECT_EQ(std::vector<size_t>({0, 1}), on.plans[0].tags);
+  EXPECT_EQ(std::vector<size_t>({0, 4096}), on.plans[0].src_offsets);  // host side
+  EXPECT_EQ(std::vector<size_t>({0, 8192}), on.plans[0].dst_offsets);  // GPU side
+  EXPECT_TRUE(on.plans[1].dir == TransferDirection::kPush);
+  EXPECT_EQ(std::vector<size_t>({2}), on.plans[1].tags);
+  ExpectPlanContract(items, on);
+}
+
 TEST(MoriIoEngine, StagesUnregisteredMemoryThroughTheBouncePool) {
   constexpr uint64_t kPool = 1 << 20;
   constexpr uint64_t kItem = 384 << 10;
@@ -803,6 +1301,7 @@ class SpyEngine final : public TransferEngine {
   void Deregister(const TransferRef&) override { ++deregistrations; }
 
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    ++asked;
     const bool any_remote = (src.host_ptr == nullptr) || (dst.host_ptr == nullptr);
     return claims_remote_ == any_remote;
   }
@@ -842,6 +1341,7 @@ class SpyEngine final : public TransferEngine {
   int registrations = 0;
   int deregistrations = 0;
   size_t submitted = 0;
+  mutable size_t asked = 0;
   mutable std::vector<size_t> planned_batches;
 
  private:
@@ -899,6 +1399,221 @@ TEST(CompositeTransferEngine, SelectsPerPairAndPlansOncePerEngine) {
   ASSERT_FALSE(planned.plans.empty());
   for (const auto& plan : planned.plans) EXPECT_NE(nullptr, plan.engine);
 }
+
+// A block goes to a peer as hundreds of pieces between the same two
+// registrations. The engines are asked about the pair, not about every piece:
+// their answer can cost a lock that all threads planning a copy share.
+TEST(CompositeTransferEngine, AsksTheEnginesOncePerPairOfEndpoints) {
+  CompositeTransferEngine composite;
+  auto local_owned = std::make_unique<SpyEngine>(/*claims_remote=*/false);
+  auto remote_owned = std::make_unique<SpyEngine>(/*claims_remote=*/true);
+  SpyEngine* local = local_owned.get();
+  SpyEngine* remote = remote_owned.get();
+  composite.AddEngine(std::move(local_owned));
+  composite.AddEngine(std::move(remote_owned));
+
+  std::vector<char> a(1 << 20), b(1 << 20);
+  const auto host = TransferRef::HostBytes(a.data(), a.size());
+  const auto other_host = TransferRef::HostBytes(b.data(), b.size());
+  auto peer = [](const char* key, mori::io::MemoryUniqueId id) {
+    mori::io::MemoryDesc desc;
+    desc.engineKey = key;
+    desc.id = id;
+    desc.size = 1 << 20;
+    desc.loc = mori::io::MemoryLocationType::GPU;
+    desc.deviceId = 0;
+    return TransferRef::Remote(desc);
+  };
+  const auto pool = peer("reader", 1);
+  const auto other_pool = peer("reader", 2);
+  const auto other_reader = peer("another", 1);  // ids are per engine, so this one repeats
+
+  std::vector<TransferItem> items;
+  size_t tag = 0;
+  const auto pieces = [&](const TransferRef& src, const TransferRef& dst, size_t size, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+      items.push_back(MakeItem(src, i * size, dst, i * size, size, tag));
+    ++tag;
+  };
+  pieces(host, pool, 1024, 360);                // tag 0
+  pieces(host, pool, 1024, 360);                // tag 1: the next block of the same pair
+  pieces(host, other_host, 1024, 100);          // tag 2: a local copy in between
+  pieces(host, other_pool, 1024, 100);          // tag 3
+  pieces(host, other_reader, 1024, 100);        // tag 4
+  pieces(host, other_reader, 2048, 100);        // tag 5: a size is asked about too
+  pieces(other_host, other_reader, 2048, 100);  // tag 6
+  const TransferPlanSet planned = composite.Plan(items);
+
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  ExpectPlanContract(items, planned);
+  std::map<size_t, std::set<const TransferEngine*>> by_tag;
+  for (const auto& plan : planned.plans) {
+    for (size_t t : plan.tags) by_tag[t].insert(plan.engine);
+  }
+  ASSERT_EQ(7u, by_tag.size());
+  for (const auto& [t, engines] : by_tag) {
+    ASSERT_EQ(1u, engines.size()) << "tag " << t;
+    EXPECT_EQ(t == 2 ? local : remote, *engines.begin()) << "tag " << t;
+  }
+  EXPECT_EQ(6u, local->asked);  // one question for each change of the pair or the size
+  EXPECT_EQ(5u, remote->asked);
+}
+
+// The answer is kept for the pair it was given for: a pair nobody carries does
+// not take the next one down with it, nor the other way round.
+TEST(CompositeTransferEngine, ARejectedPairLeavesTheOthersAlone) {
+  CompositeTransferEngine composite;
+  composite.AddEngine(std::make_unique<SpyEngine>(/*claims_remote=*/true));
+  std::vector<char> a(4096), b(4096);
+  const auto host = TransferRef::HostBytes(a.data(), a.size());
+  const auto other_host = TransferRef::HostBytes(b.data(), b.size());
+  mori::io::MemoryDesc desc;
+  desc.engineKey = "reader";
+  desc.id = 1;
+  desc.size = 4096;
+  const auto pool = TransferRef::Remote(desc);
+  const TransferPlanSet planned = composite.Plan({
+      MakeItem(host, 0, other_host, 0, 64, 0),
+      MakeItem(host, 64, other_host, 64, 64, 0),
+      MakeItem(host, 0, pool, 0, 64, 1),
+      MakeItem(host, 64, pool, 64, 64, 1),
+      MakeItem(host, 0, other_host, 0, 64, 2),
+  });
+  EXPECT_EQ(std::vector<size_t>({0, 0, 2}), planned.rejected_tags);
+  ASSERT_EQ(1u, planned.plans.size());
+  EXPECT_EQ(std::vector<size_t>({1, 1}), planned.plans[0].tags);
+}
+
+// An engine behind the copy engine that only takes large local items, the way
+// MoriIoEngine's loopback does.
+class FloorEngine final : public TransferEngine {
+ public:
+  explicit FloorEngine(uint64_t floor) : floor_(floor) {}
+  const char* Name() const override { return "FloorEngine"; }
+  TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return TransferRef::HostBytes(base, size, loc, device);
+  }
+  void Deregister(const TransferRef&) override {}
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return src.HasMemoryDesc() && dst.HasMemoryDesc();
+  }
+  bool CanHandleSized(const TransferRef& src, const TransferRef& dst,
+                      uint64_t item_bytes) const override {
+    return CanHandle(src, dst) && item_bytes >= floor_;
+  }
+  class Builder final : public TransferPlanBuilder {
+   public:
+    void Add(const TransferItem& item) override {
+      if (plan_.sizes.empty()) {
+        plan_.src = item.src;
+        plan_.dst = item.dst;
+      }
+      plan_.sizes.push_back(item.size);
+      plan_.src_offsets.push_back(item.src_offset);
+      plan_.dst_offsets.push_back(item.dst_offset);
+      plan_.tags.push_back(item.tag);
+    }
+    TransferPlanSet Finish() override {
+      TransferPlanSet out;
+      if (!plan_.sizes.empty()) out.plans.push_back(std::move(plan_));
+      return out;
+    }
+
+   private:
+    TransferPlan plan_;
+  };
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t) const override {
+    return std::make_unique<Builder>();
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan>) override { return nullptr; }
+
+ private:
+  uint64_t floor_;
+};
+
+// The composite asks every engine about the item's size, so one batch can split
+// across two engines by fragment size: small items to the copy engine, large to
+// the NIC.  Without the size (CanHandle) the first engine still wins.
+TEST(CompositeTransferEngine, RoutesALocalPairBySizeWhenAnEngineSetsAFloor) {
+  constexpr uint64_t kFloor = 32 << 10;
+  CompositeTransferEngine composite;
+  auto hbm_owned = std::make_unique<HbmCopyEngine>();
+  hbm_owned->YieldRegisteredHostGpuPairs(true, kFloor);
+  HbmCopyEngine* hbm = hbm_owned.get();
+  composite.AddEngine(std::move(hbm_owned));
+  auto nic_owned = std::make_unique<FloorEngine>(kFloor);
+  FloorEngine* nic = nic_owned.get();
+  composite.AddEngine(std::move(nic_owned));
+
+  std::vector<char> a(1 << 20), b(1 << 20);
+  auto registered = [](TransferRef ref, mori::io::MemoryUniqueId id) {
+    ref.mem.engineKey = "local";
+    ref.mem.id = id;
+    ref.mem.size = ref.size;
+    ref.mem.loc = ref.loc;
+    return ref;
+  };
+  const auto host = registered(TransferRef::HostBytes(a.data(), a.size()), 1);
+  const auto gpu = registered(
+      TransferRef::HostBytes(b.data(), b.size(), mori::io::MemoryLocationType::GPU, 0), 2);
+
+  EXPECT_EQ(hbm, composite.SelectEngine(host, gpu));  // size unknown: first match
+  EXPECT_EQ(hbm, composite.SelectEngine(host, gpu, kFloor - 1));
+  EXPECT_EQ(nic, composite.SelectEngine(host, gpu, kFloor));
+  EXPECT_EQ(nic, composite.SelectEngine(gpu, host, 1 << 20));
+
+  std::vector<TransferItem> items{
+      MakeItem(host, 0, gpu, 0, 4096, 0),
+      MakeItem(host, 65536, gpu, 65536, kFloor, 1),
+      MakeItem(host, 8192, gpu, 8192, kFloor - 1, 2),
+  };
+  const TransferPlanSet planned = composite.Plan(items);
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  ExpectPlanContract(items, planned);
+  size_t on_hbm = 0, on_nic = 0;
+  for (const auto& plan : planned.plans) {
+    ASSERT_TRUE(plan.engine == hbm || plan.engine == nic);
+    (plan.engine == hbm ? on_hbm : on_nic) += plan.tags.size();
+    if (plan.engine == nic) EXPECT_EQ(std::vector<size_t>({1}), plan.tags);
+  }
+  EXPECT_EQ(2u, on_hbm);
+  EXPECT_EQ(1u, on_nic);
+}
+
+// Two floors that do not meet: the copy engine yields from 4 KiB up, the NIC
+// takes from 64 KiB up, so nothing claims an 8 KiB item.  A yield says "someone
+// behind me takes this", and when no one does the item must still be carried by
+// an engine that can, not failed.
+TEST(CompositeTransferEngine, FallsBackToAnEngineThatCanCarryTheSizeNobodyClaimed) {
+  CompositeTransferEngine composite;
+  auto hbm_owned = std::make_unique<HbmCopyEngine>();
+  hbm_owned->YieldRegisteredHostGpuPairs(true, /*min_item_bytes=*/4 << 10);
+  HbmCopyEngine* hbm = hbm_owned.get();
+  composite.AddEngine(std::move(hbm_owned));
+  composite.AddEngine(std::make_unique<FloorEngine>(/*floor=*/64 << 10));
+
+  std::vector<char> a(1 << 20), b(1 << 20);
+  auto registered = [](TransferRef ref, mori::io::MemoryUniqueId id) {
+    ref.mem.engineKey = "local";
+    ref.mem.id = id;
+    ref.mem.size = ref.size;
+    ref.mem.loc = ref.loc;
+    return ref;
+  };
+  const auto host = registered(TransferRef::HostBytes(a.data(), a.size()), 1);
+  const auto gpu = registered(
+      TransferRef::HostBytes(b.data(), b.size(), mori::io::MemoryLocationType::GPU, 0), 2);
+
+  EXPECT_EQ(nullptr, composite.SelectEngine(host, gpu, 8 << 10));  // the gap itself
+
+  const TransferPlanSet planned = composite.Plan({MakeItem(host, 0, gpu, 0, 8 << 10, 7)});
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  ASSERT_EQ(1u, planned.plans.size());
+  EXPECT_EQ(hbm, planned.plans[0].engine);
+  EXPECT_EQ(std::vector<size_t>({7}), planned.plans[0].tags);
+}
+
 TEST(CompositeTransferEngine, BuilderGroupsHbmAndBatchesOtherEngines) {
   CompositeTransferEngine composite;
   auto hbm = std::make_unique<HbmCopyEngine>();
@@ -1094,6 +1809,31 @@ TEST(PosixEngine, RoundTripsScatteredPagesThroughAFile) {
     EXPECT_EQ(std::string(kPage - 100, '\0'), std::string(tail.data() + 100, kPage - 100));
     ::close(fd);
   }
+  ::unlink(path.c_str());
+}
+
+// A read that runs past the end of the file fails with EIO, not with whatever
+// errno was left from before.
+TEST(PosixEngine, AReadPastTheEndOfTheFileFailsWithEio) {
+  constexpr size_t kPage = 4096;
+  const std::string path = ::testing::TempDir() + "/umbp_posix_engine_eof.bin";
+  const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  ASSERT_GE(fd, 0);
+  const std::vector<char> page(kPage, 'x');
+  ASSERT_EQ(static_cast<ssize_t>(kPage), ::pwrite(fd, page.data(), kPage, 0));
+
+  std::vector<char> dst(2 * kPage);
+  const TransferRef file = TransferRef::File(fd, 0, 2 * kPage);
+  const TransferRef mem = TransferRef::HostBytes(dst.data(), dst.size());
+  PosixEngine engine;
+  auto planned = engine.Plan({MakeItem(file, 0, mem, 0, 2 * kPage, 7)});
+  ASSERT_TRUE(planned.rejected_tags.empty());
+  errno = 0;
+  std::vector<TransferFailure> failures;
+  if (auto handle = engine.Submit(std::move(planned.plans))) handle->Wait(&failures);
+  ASSERT_EQ(1u, failures.size());
+  EXPECT_EQ(static_cast<uint32_t>(EIO), failures[0].code);
+  ::close(fd);
   ::unlink(path.c_str());
 }
 

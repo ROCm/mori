@@ -23,13 +23,14 @@
 
 One primitive per timed window and nothing else in it: every argument list is
 built during an untimed prepare, so a measurement is the client call and not
-the Python that assembles its arguments.  Five primitives:
+the Python that assembles its arguments.  Six primitives:
 
     put         batch_put_from_ptr              whole object write
     get         batch_get_into_ptr              whole object read
     exists      batch_exists                    presence probe, moves no bytes
     put_ranges  batch_put_ranges_from_ptr       write R ranges of one object
     get_ranges  batch_get_ranges_into_ptr       read R ranges of one object
+    get_arrays  batch_get_ranges_into_ptr       NumPy inputs (opt in with --ops)
 
 Each runs at every rank count in --ranks, which is the axis that matters most
 here: a shared-lock control plane and an exclusive-lock one look identical at
@@ -58,7 +59,7 @@ from typing import Callable
 #  Configuration
 # ---------------------------------------------------------------------------
 
-OPS = ("put", "get", "exists", "put_ranges", "get_ranges")
+DEFAULT_OPS = ("put", "get", "exists", "put_ranges", "get_ranges")
 
 
 @dataclass(frozen=True)
@@ -303,10 +304,7 @@ class Batch:
     #: The keys this call names, in slot order.  Verification needs them to
     #: know which payload belongs in which buffer slot.
     key_names: tuple[str, ...] = ()
-    #: Per-key expected truth, when it is not "all of them".  A probe that
-    #: deliberately names absent keys expects False for those, and a False
-    #: there is the CORRECT answer -- scoring it as a failure would make the
-    #: absent-key sweep unusable.  None means "expect every key to succeed".
+    #: Expected result per key for batches that include misses.
     expect: tuple[bool, ...] | None = None
 
 
@@ -429,7 +427,7 @@ class ExistsOp(Op):
 
 
 class RangedOp(Op):
-    """Shared geometry for the two ranged primitives.
+    """Shared geometry for ranged primitives.
 
     The ranges tile the object exactly, which the write side requires -- a put
     that left a hole would be read back as garbage rather than as a miss.
@@ -493,8 +491,24 @@ class GetRangesOp(RangedOp):
         return out
 
 
+class GetArraysOp(GetRangesOp):
+    name = "get_arrays"
+
+    def tables(self, count: int):
+        import numpy as np
+
+        ptrs, sizes, offsets = super().tables(count)
+        # Every object shares the same range layout. Only the pointers vary by key.
+        return (
+            np.asarray(ptrs, dtype=np.uint64),
+            np.asarray(sizes[0], dtype=np.uint64),
+            np.asarray(offsets[0], dtype=np.uint64),
+        )
+
+
 OP_TYPES: dict[str, type[Op]] = {
-    cls.name: cls for cls in (PutOp, GetOp, ExistsOp, PutRangesOp, GetRangesOp)
+    cls.name: cls
+    for cls in (PutOp, GetOp, ExistsOp, PutRangesOp, GetRangesOp, GetArraysOp)
 }
 
 
@@ -596,7 +610,7 @@ def _run_op(
         result.wall += time.perf_counter() - start
         barrier.wait()
 
-    if cfg.verify and name in ("get", "get_ranges"):
+    if cfg.verify and name in ("get", "get_ranges", "get_arrays"):
         result.mismatches += _verify(cfg, op, buf)
     return result
 
@@ -799,7 +813,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
         help="standalone server address, e.g. unix:///run/umbp/standalone/a.sock "
         "(umbp-server only)",
     )
-    p.add_argument("--ops", nargs="+", choices=OPS, default=list(OPS))
+    p.add_argument("--ops", nargs="+", choices=tuple(OP_TYPES), default=DEFAULT_OPS)
     p.add_argument(
         "--ranks",
         nargs="+",

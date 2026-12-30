@@ -337,6 +337,7 @@ class EpDispatchCombineHandle {
 
   mori::application::SymmMemObjPtr MallocSymm(size_t size, unsigned int flags);
   void FreeSymmByLocalPtr(void* localPtr);
+  uint64_t shmemSession{0};  // the shmem session the buffers belong to
 
  public:
   // Updated at each round of inference

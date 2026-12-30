@@ -172,23 +172,28 @@ struct EpInterNodeDeviceCfg {
   // Byte accounting for one transported token. size_t on purpose: these are
   // multiplied by token counts and the int forms overflow at shapes this kernel
   // is expected to run.
-  __host__ __device__ size_t HiddenDimSz() const { return static_cast<size_t>(hiddenDim); }
-  __host__ __device__ size_t HiddenBytes(size_t tokenTypeSize) const {
+  __host__ __device__ constexpr size_t HiddenDimSz() const {
+    return static_cast<size_t>(hiddenDim);
+  }
+  __host__ __device__ constexpr size_t HiddenBytes(size_t tokenTypeSize) const {
     return tokenTypeSize * static_cast<size_t>(hiddenDim);
   }
-  __host__ __device__ size_t IndexBytes() const {
+  __host__ __device__ constexpr size_t IndexBytes() const {
     return static_cast<size_t>(numExpertPerToken) * sizeof(ep_index_t);
   }
-  __host__ __device__ size_t WeightBytes() const {
+  __host__ __device__ constexpr size_t WeightBytes() const {
     return static_cast<size_t>(numExpertPerToken) * sizeof(float);
   }
-  __host__ __device__ size_t SrcTokenIdBytes() const { return sizeof(ep_index_t); }
-  __host__ __device__ size_t ScaleBytes() const {
+  __host__ __device__ constexpr size_t SrcTokenIdBytes() const { return sizeof(ep_index_t); }
+  __host__ __device__ constexpr size_t ScaleBytes() const {
     return static_cast<size_t>(scaleDim) * static_cast<size_t>(scaleTypeSize);
   }
-  __host__ __device__ size_t XferBytesPerToken(size_t tokenTypeSize) const {
-    return HiddenBytes(tokenTypeSize) + IndexBytes() + WeightBytes() + SrcTokenIdBytes() +
-           ScaleBytes();
+  // Padded to 16 B so every slot, and every 16 B vector copy of one, stays aligned
+  // (internode_regions pads its xfer_bytes the same way).
+  __host__ __device__ constexpr size_t XferBytesPerToken(size_t tokenTypeSize) const {
+    return (HiddenBytes(tokenTypeSize) + IndexBytes() + WeightBytes() + SrcTokenIdBytes() +
+            ScaleBytes() + 15) /
+           16 * 16;
   }
 };
 
@@ -226,6 +231,18 @@ __device__ inline int SlotIdFromSendBufSlotOffset(const EpInterNodeDeviceCfg& co
 // reader tests for, so it must use the SAME stride as the encoder above.
 __device__ inline int NullSendBufSlotOffset(const EpInterNodeDeviceCfg& config) {
   return config.worldSize * config.MaxNumTokensToSendPerRank();
+}
+
+// An expert id outside [0, worldSize * numExpertPerRank) drops its slot.
+__device__ inline bool DroppedExpert(const EpInterNodeDeviceCfg& config, int expert) {
+  return static_cast<unsigned>(expert) >=
+         static_cast<unsigned>(config.worldSize) * static_cast<unsigned>(config.numExpertPerRank);
+}
+
+// The PE of a lane's expert, in [0, worldSize). A dropped lane gets a negative PE of
+// its own, so dedup never matches it and `pe < 0` rejects it.
+__device__ inline int LanePe(const EpInterNodeDeviceCfg& config, int expert, int laneId) {
+  return DroppedExpert(config, expert) ? (-1 - laneId) : (expert / config.numExpertPerRank);
 }
 
 // ---------------------------------------------------------------------------
@@ -311,12 +328,13 @@ struct EpInterNodeArgs {
   // Only read when config.scaleDim > 0; the arena does not carry the region
   // otherwise, so this stays 0 and nothing dereferences it.
   uint64_t offOutScales{0};
-  // AsyncLL only. One u64 per destination PE, holding `tokenNum + 1` for the
+  // AsyncLL: one u64 per destination PE, holding `tokenNum + 1` for the
   // transfer that is about to go out. It exists because ccoSdma moves window to
   // window and has no immediate form: v1 published the same number with
   // ShmemPutUint64ImmNbiThread, which carries its payload in the WQE, while an
-  // SDMA copy needs a real source address. Left 0 by the other kernel families,
-  // whose arenas do not carry the region.
+  // SDMA copy needs a real source address. v2_sdma: its sync words
+  // (v2sdma_words). Left 0 by the other kernel families, whose arenas do not
+  // carry the region.
   uint64_t offSendCount{0};
   // AsyncLL only: combine's send staging, separate from offStaging so that
   // writing it cannot race dispatch's in-flight transfer reading the other one.
@@ -334,8 +352,9 @@ struct EpInterNodeArgs {
   // the binding computes.
   int32_t replayMode{0};
   int32_t curRankNumToken{0};
-  // AsyncLL/SDMA: per-op offset added to the destination PE when picking its SDMA
-  // queue (asyncll::QueueForPe). Fills the alignment gap, so no field moves.
+  // AsyncLL and v2_sdma: per-op offset added to the destination PE when picking
+  // its SDMA queue (asyncll::QueueForPe, v2sdma::QueueForPe). Fills the alignment
+  // gap, so no field moves.
   int32_t sdmaQueueOffset{0};
 
   ep_index_t* tokenIndices{nullptr};
@@ -356,21 +375,22 @@ struct EpInterNodeArgs {
   ep_index_t* interNodeDispDestTokIdMap{nullptr};
   ep_index_t* interNodeDispSendMap{nullptr};
   ep_index_t* interNodeChunkFlagCombine{nullptr};
-  ep_index_t* destPeTokenCounter{nullptr};
+  ep_index_t* destPeTokenCounter{nullptr};  // AsyncLL; v2_sdma: per-peer sums of the coop count
   ep_index_t* blockFlagCounter{nullptr};
   ep_index_t* totalRecvTokenNum{nullptr};
   uint32_t* dispatchGridBarrier{nullptr};
-  uint32_t* interNodeBlocksBarrier{nullptr};
+  uint32_t* interNodeBlocksBarrier{nullptr};  // v2 / v2_ll: [0] arrivals, [1] combine release
   uint64_t* crossDeviceBarrierFlag{nullptr};
   // AsyncLL only: recv slot -> the send-buffer slot offset it arrived in, so
   // combine's send leg can put each result back where dispatch took it from.
   // v1 calls this dispReceiverIdxMap and keeps it in plain device memory too.
   ep_index_t* dispReceiverIdxMap{nullptr};
 
-  // AsyncLL segmented layout only (EpDispatchCombineConfig.async_ll_recv_layout).
+  // AsyncLL segmented layout (EpDispatchCombineConfig.async_ll_recv_layout).
   // 0 on an op without it. On an op with it, bit 63 is set on every call and the
   // low 32 bits are the round's stride: 0 runs the compact layout, S > 0 lands
-  // source s's rows at [s * S, s * S + n_s). Appended so no earlier field moves; 8 bytes so the
+  // source s's rows at [s * S, s * S + n_s). v2_sdma: the round hint
+  // (v2sdma::HintOf). Appended so no earlier field moves; 8 bytes so the
   // struct still ends on an 8-byte boundary (see the tail-padding assert).
   uint64_t segStride{0};
 

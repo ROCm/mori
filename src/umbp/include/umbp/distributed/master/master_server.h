@@ -36,6 +36,7 @@
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
+#include "umbp/distributed/master/l1_directory.h"
 #include "umbp/distributed/master/master_metadata_store.h"
 #include "umbp/distributed/routing/route_get_strategy.h"
 #include "umbp/distributed/routing/route_put_strategy.h"
@@ -72,6 +73,9 @@ class MasterServer {
   // service_ so it outlives the references they hold.
   std::unique_ptr<IMasterMetadataStore> store_;
   Router router_;
+  // What the L1 pools of every standalone server hold (doc/design-l1-master.md).
+  // Before service_, which serves it.
+  L1Directory l1_directory_;
 
   std::unique_ptr<mori::metrics::MetricsServer> metrics_server_;
   std::unique_ptr<grpc::Server> server_;
@@ -98,10 +102,7 @@ class MasterServer {
   std::mutex hit_index_gc_cv_mutex_;
   std::condition_variable hit_index_gc_cv_;
 
-  // Client-expiry reaper.  Formerly owned by ClientRegistry; the schedule
-  // (timer + cv) lives here now and the per-tick action is a single
-  // store_->ExpireStaleClients(cutoff) call, where cutoff is on the
-  // system_clock basis so it's comparable to the records' last_heartbeat.
+  // Use system_clock for the reaper cutoff to match client heartbeat timestamps.
   void StartReaper();
   void StopReaper();
   void ReaperLoop();

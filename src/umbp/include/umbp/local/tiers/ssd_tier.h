@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -35,6 +36,7 @@
 #include <vector>
 
 #include "umbp/common/config.h"
+#include "umbp/local/tiers/offset/offset_record_allocator.h"
 #include "umbp/local/tiers/segment/segment_index.h"
 #include "umbp/local/tiers/segment/segment_scanner.h"
 #include "umbp/local/tiers/segment/segment_writer.h"
@@ -43,11 +45,6 @@
 #include "umbp/storage/io/storage_io_driver.h"
 
 namespace mori::umbp {
-
-enum class SSDAccessMode : int {
-  ReadWrite = 0,
-  ReadOnlyShared = 1,
-};
 
 // An append-only log of segment files.  A record is never rewritten in place;
 // evicting a key only drops it from the index, so its bytes stay on disk until
@@ -58,10 +55,18 @@ enum class SSDAccessMode : int {
 //     first (see segment::Index::EvictionOrder);
 //   * a segment is deleted as soon as it is sealed, empty and has no read or
 //     write in flight on its fd.
+//
+// ssd.layout_mode=OffsetAllocator swaps the log for one preallocated file per tier that
+// is never sealed.  Each record sits at an OffsetAllocator allocation (the
+// SpdkSsdTier scheme, #755).  The record format is the same.  What changes:
+//   * evicting, overwriting or aborting a key frees its allocation once no read or
+//     write holds it, so Capacity() counts allocated bytes.
+//   * orders_eviction is false: any key frees its own bytes, so per-key LRU
+//     (PeerSsdManager's) is the right order.
+//   * the tier recovers nothing: every open starts empty.
 class SSDTier : public TierBackend {
  public:
-  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
-          SSDAccessMode access_mode = SSDAccessMode::ReadWrite);
+  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config);
   ~SSDTier() override;
 
   SSDTier(const SSDTier&) = delete;
@@ -70,6 +75,13 @@ class SSDTier : public TierBackend {
   bool Write(const std::string& key, const void* data, size_t size) override;
   bool WriteBatch(const std::vector<std::string>& keys, const std::vector<const void*>& data_ptrs,
                   const std::vector<size_t>& sizes) override;
+  // Whole-value reads (BatchReadIntoPtr below calls ReadBatchIntoPtr).  A
+  // destination must be host memory in any mode.  With direct I/O, an aligned
+  // destination also receives every whole 4 KiB block of the value straight
+  // from the disk, whatever the value's length (see DirectIoAlignedPrefix), so
+  // it must be memory O_DIRECT can read into.  In any mode, a key that reads
+  // false may have left part of its value, or bytes that failed the CRC check,
+  // in its destination.
   bool ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size) override;
   std::vector<bool> ReadBatchIntoPtr(const std::vector<std::string>& keys,
                                      const std::vector<uintptr_t>& dst_ptrs,
@@ -97,7 +109,18 @@ class SSDTier : public TierBackend {
   bool Exists(const std::string& key) const override;
   bool Evict(const std::string& key) override;
   // {bytes on disk, capacity}: the segments' total size, not just live records.
+  // offset_allocator layout: {bytes allocated, capacity}.
   std::pair<size_t, size_t> Capacity() const override;
+  // offset_allocator layout: the size of the last refused record while no free
+  // range can hold it (see offset::RecordAllocator::ContiguousNeedBytes()).  0 for the segment
+  // layout.
+  uint64_t ContiguousNeedBytes() const override;
+  // offset_allocator layout: a record must fit in one free range, so this is
+  // the largest free range.  A freed allocation that waits for the end of a
+  // read lease is not free yet.  Segment layout: the free bytes.
+  uint64_t LargestPlaceableBytes() const override;
+  // A record: the prefix (header and key) and the padded value.
+  uint64_t ChargedBytes(const std::string& key, size_t size) const override;
   void Clear() override;
   std::vector<char> Read(const std::string& key) override;
   TierCapabilities Capabilities() const override;
@@ -132,7 +155,9 @@ class SSDTier : public TierBackend {
   void AbortRecord(const std::string& key, const RecordReservation& r) override;
 
  private:
-  bool IsReadOnlyShared() const { return access_mode_ == SSDAccessMode::ReadOnlyShared; }
+  bool offset_allocator_layout() const {
+    return ssd_config_.layout_mode == UMBPSsdLayoutMode::OffsetAllocator;
+  }
   bool ShouldSyncOnWrite() const {
     return ssd_config_.durability.mode == UMBPDurabilityMode::Strict;
   }
@@ -154,7 +179,7 @@ class SSDTier : public TierBackend {
   bool HasRoomForNewSegment() const;
 
   // If `segment_id` can be deleted, moves it from the index into `doomed`.  An
-  // emptied active segment is rolled past first.  Owner only.
+  // emptied active segment is rolled past first.
   void CollectReclaimableLocked(uint64_t segment_id, std::vector<segment::Meta>* doomed);
   // Drops the pins a read or write took, collecting segments that were waiting
   // only on them.
@@ -168,15 +193,36 @@ class SSDTier : public TierBackend {
   // Closes parked fds whose grace has run out (all of them when `all`).
   void SweepGraveyard(bool all, bool run_hook = true) const;
 
-  bool RefreshFromDiskLocked(bool force_full_rescan);
+  // Reserves a record's space: the append cursor, or in the offset_allocator
+  // layout an allocation from records_.
+  bool ReserveLocked(const std::string& key, size_t size, segment::Meta* seg,
+                     segment::PreparedRecord* pr);
+  // Pins what a read or write of the record at `value_offset` in `segment_id`
+  // uses outside mu_: its segment, or its allocation.  Notes it in `pinned`
+  // for UnpinLocked.
+  void PinLocked(uint64_t segment_id, uint64_t value_offset, std::vector<uint64_t>* pinned);
+  // offset_allocator layout: opens (creating and fallocating) the tier's one file, as
+  // segment 0, with an empty allocator.  Throws if the file cannot be opened or
+  // preallocated: a tier without it could hold nothing.
+  void OpenOffsetAllocatorFileLocked();
+  // Makes `fd` (at `path`) segment 0 and gives it an empty records_.
+  void InstallOffsetAllocatorFileLocked(int fd, const std::string& path);
+  // Frees the allocation at `value_offset` if no key maps to it and no I/O holds
+  // it.  Under a retired-file grace, it parks the allocation for the grace first,
+  // since a zero-copy reader may still be reading it (see LocateRecord).
+  void FreeAllocationIfDeadLocked(uint64_t value_offset);
+  // Tells records_ if a key still maps to a record.  Caller holds mu_.
+  offset::RecordAllocator::IsLive IsLiveLocked() const;
+
+  // Startup: index every committed record already in the directory.
+  bool ScanDiskLocked();
   // Startup repair: truncate each segment to the last record the scanner could
   // parse.  Removes records from an older kRecordVersion and torn tails, both of
   // which would otherwise make every subsequently appended record unreadable
-  // after a restart.  Owner-only; no-op for a fully-parsed segment.
+  // after a restart.  No-op for a fully-parsed segment.
   void DropUnparsedTailsLocked();
   bool OpenOrCreateSegmentLocked(uint64_t segment_id);
 
-  bool RefreshFollowerLocked() const;
   segment::Meta* GetSegmentLocked(uint64_t segment_id);
   const segment::Meta* GetSegmentLocked(uint64_t segment_id) const;
   bool ReadRecordLocked(const std::string& key, void* dst, size_t size, uint32_t expected_crc,
@@ -194,7 +240,6 @@ class SSDTier : public TierBackend {
   std::string dir_;
   size_t capacity_;
   UMBPSsdConfig ssd_config_;
-  SSDAccessMode access_mode_;
   bool direct_io_ = false;
   uint64_t segment_size_ = 0;
   std::function<void(uint64_t)> payload_timing_observer_;
@@ -234,6 +279,24 @@ class SSDTier : public TierBackend {
     std::vector<uint64_t> pinned;
   };
   std::unordered_map<uint64_t, PendingRecord> pending_records_;
+
+  // offset_allocator layout only: the allocations of the data file (segment
+  // 0).  Guarded by mu_.
+  std::unique_ptr<offset::RecordAllocator> records_;
+
+  // offset_allocator layout only.  LocateRecord pins the allocation for the
+  // zero-copy reader, and the release of its RecordLocation::hold puts the
+  // value_offset here.  The release does not take mu_, because the reader can
+  // release the hold while it holds its own locks.  The tier unpins these
+  // offsets under mu_ (DrainHoldReleasesLocked).
+  struct HoldReleases {
+    std::mutex mu;
+    std::vector<uint64_t> offsets;
+    std::atomic<size_t> count{0};
+  };
+  std::shared_ptr<HoldReleases> hold_releases_ = std::make_shared<HoldReleases>();
+  // Caller holds mu_.  Unpins the offsets of the released holds.
+  void DrainHoldReleasesLocked() const;
 };
 
 }  // namespace mori::umbp

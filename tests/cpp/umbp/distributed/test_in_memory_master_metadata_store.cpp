@@ -20,10 +20,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Phase 2 behavioral suite for InMemoryMasterMetadataStore (§6a). Written
-// against IMasterMetadataStore& so the same cases validate the Redis backend
-// later. Tests use injected system_clock times (no real-time sleeps) so they
-// are deterministic in CI.
+// Behavioral suite for InMemoryMasterMetadataStore, written against
+// IMasterMetadataStore&. Tests use injected system_clock times (no real-time
+// sleeps) so they are deterministic in CI.
 //
 // State that the interface does not expose directly — lease_expiry and
 // last_accessed_at on block entries — is observed through
@@ -213,6 +212,76 @@ TEST(InMemoryStore, HeartbeatDeltaAddRemove) {
   EXPECT_TRUE(store.LookupBlock("k1").empty());
 }
 
+TEST(InMemoryStore, TheObserverHearsOfKeysThatLostTheirLastLocationWhileSomebodyListens) {
+  InMemoryMasterMetadataStore store;
+  std::vector<std::string> gone;
+  bool listening = false;
+  store.SetBlocksGoneObserver(
+      [&](std::vector<std::string>&& keys) { gone.insert(gone.end(), keys.begin(), keys.end()); },
+      [&] { return listening; });
+  RegisterAlive(store, "n1");
+  RegisterAlive(store, "n2");
+  // Nobody listens: nothing is gathered, whatever goes.
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::DRAM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n1", 2, {Remove("k1", TierType::DRAM)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  EXPECT_TRUE(gone.empty());
+  listening = true;
+  ASSERT_EQ(Beat(store, "n1", 3,
+                 {Add("k2", TierType::DRAM, 10), Add("k3", TierType::DRAM, 10),
+                  Add("k4", TierType::DRAM, 10)},
+                 kT0)
+                .status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n2", 1, {Add("k3", TierType::DRAM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  // k2 had one location; k3 still has the one on n2.
+  ASSERT_EQ(Beat(store, "n1", 4, {Remove("k2", TierType::DRAM), Remove("k3", TierType::DRAM)}, kT0)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(gone, (std::vector<std::string>{"k2"}));
+  // A node that leaves takes the last location of what only it had.
+  gone.clear();
+  store.UnregisterClient("n1");
+  EXPECT_EQ(gone, (std::vector<std::string>{"k4"}));
+}
+
+TEST(InMemoryStore, WhatANodeGainsIsSaidWhileSomebodyListens) {
+  InMemoryMasterMetadataStore store;
+  bool listening = false;
+  std::vector<std::string> stored;
+  store.SetBlocksStoredObserver(
+      [&](const std::string& node, TierType tier, std::vector<std::string>&& keys) {
+        // After the index has them: the observer may look them up.
+        for (const std::string& key : keys) {
+          EXPECT_FALSE(store.LookupBlock(key).empty());
+          stored.push_back(node + ":" + key + (tier == TierType::SSD ? " on SSD" : ""));
+        }
+      },
+      [&] { return listening; });
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::DRAM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  EXPECT_TRUE(stored.empty());
+  listening = true;
+  ASSERT_EQ(Beat(store, "n1", 2,
+                 {Remove("k1", TierType::DRAM), Add("k1", TierType::SSD, 10),
+                  Add("k2", TierType::DRAM, 10), Add("k3", TierType::DRAM, 10)},
+                 kT0)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(stored, (std::vector<std::string>{"n1:k2", "n1:k3", "n1:k1 on SSD"}));
+  // A node that says everything it has.
+  stored.clear();
+  ASSERT_EQ(store
+                .ApplyHeartbeat("n1", 3, kT0, {}, {Add("k3", TierType::DRAM, 10)},
+                                /*is_full_sync=*/true)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(stored, (std::vector<std::string>{"n1:k3"}));
+}
+
 TEST(InMemoryStore, NamedLogicalTiersAreDistinctLocations) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");
@@ -293,6 +362,31 @@ TEST(InMemoryStore, ExpireStaleIsIdempotent) {
   ASSERT_EQ(store.ExpireStaleClients(kT0 + 10s).size(), 1u);
   // Re-tick: already EXPIRED, nothing new to report.
   EXPECT_TRUE(store.ExpireStaleClients(kT0 + 10s).empty());
+}
+
+// The reaper dropped the node's block locations. A keepalive or delta on its
+// EXPIRED row gets UNKNOWN, so the client re-registers and full-syncs; a full
+// sync carries every location and revives the row.
+TEST(InMemoryStore, ExpiredRowRevivesOnlyOnFullSync) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1", kT0);
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::HBM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(store.ExpireStaleClients(kT0 + 10s).size(), 1u);
+
+  EXPECT_EQ(Beat(store, "n1", 0, {}, kT0 + 40s).status, HeartbeatResult::UNKNOWN);  // keepalive
+  EXPECT_EQ(Beat(store, "n1", 2, {Add("k2", TierType::HBM, 10)}, kT0 + 40s).status,
+            HeartbeatResult::UNKNOWN);
+  EXPECT_FALSE(store.IsClientAlive("n1"));
+  EXPECT_TRUE(store.LookupBlock("k2").empty());
+
+  EXPECT_EQ(store
+                .ApplyHeartbeat("n1", 2, kT0 + 40s, Caps(), {Add("k1", TierType::HBM, 10)},
+                                /*is_full_sync=*/true)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_TRUE(store.IsClientAlive("n1"));
+  EXPECT_EQ(store.LookupBlock("k1").size(), 1u);
 }
 
 TEST(InMemoryStore, ExpiredRowExcludedFromAliveAccounting) {
@@ -445,6 +539,31 @@ TEST(InMemoryStore, EvictionSkipsLeased) {
                   .EnumerateEvictionCandidates(Buckets("n1", TierType::HBM),
                                                EvictionOrder::kLeastRecentlyAccessed, 0, kT0 + 1s)
                   .empty());
+}
+
+TEST(InMemoryStore, FullSyncPreservesLeaseAndRecencyForRetainedKey) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::HBM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(store.LookupBlockForRouteGet("k1", {}, kT0 + 1s, 10s).size(), 1u);
+
+  ASSERT_EQ(store
+                .ApplyHeartbeat("n1", 5, kT0 + 2s, Caps(), {Add("k1", TierType::HBM, 20)},
+                                /*is_full_sync=*/true)
+                .status,
+            HeartbeatResult::APPLIED);
+  auto candidates = [&](Clock::time_point now) {
+    return store.EnumerateEvictionCandidates(Buckets("n1", TierType::HBM),
+                                             EvictionOrder::kLeastRecentlyAccessed, 0, now);
+  };
+  EXPECT_TRUE(candidates(kT0 + 10s).empty());
+  auto expired = candidates(kT0 + 11s);
+  ASSERT_EQ(expired.size(), 1u);
+  const auto& bucket = expired.begin()->second;
+  ASSERT_EQ(bucket.size(), 1u);
+  EXPECT_EQ(bucket.front().last_accessed_at, kT0 + 1s);
+  EXPECT_EQ(bucket.front().size, 20u);
 }
 
 TEST(InMemoryStore, EvictionTieTimestampsAllSurvive) {
@@ -653,8 +772,6 @@ TEST(InMemoryStore, ListAliveClientsReturnsAliveRecordsExcludingExpired) {
   EXPECT_EQ(alive[0].peer_address, "peer:n2");
 }
 
-// The lightweight peer view maps node->peer (no capacity) and reflects
-// membership changes. Ported from the old ClientRegistry peer-view tests.
 TEST(InMemoryStore, GetAlivePeerViewTracksMembership) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");
@@ -731,8 +848,7 @@ TEST(InMemoryStore, ConcurrentHeartbeatCasExactlyOneApplied) {
   EXPECT_EQ(store.GetClient("n1")->last_applied_seq, 1u);
 }
 
-// ThreadSanitizer safety net for collapsing four lock domains into one: a mixed
-// read/write workload across the shared/unique split must be race-free.
+// Run mixed reads and writes under ThreadSanitizer to exercise the metadata and shard locks.
 TEST(InMemoryStore, MixedWorkloadIsRaceFree) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");
@@ -783,16 +899,6 @@ TEST(InMemoryStore, MixedWorkloadIsRaceFree) {
   ASSERT_EQ(counts.size(), 1u);
   EXPECT_EQ(counts[0].hit_count_total, 500u);
 }
-
-// ---------------------------------------------------------------------------
-// Cross-domain atomicity conformance (approach A). These make the intermediate-
-// state declarations in master_metadata_store.h executable: with the block
-// index split into key-hashed shards and cross-domain writes running
-// meta→block WITHOUT nesting the locks, a concurrent RouteGet reader must still
-// (a) never observe a torn per-key location, and (b) never resolve a peer for a
-// node that isn't in the alive-peer view (residual block locations for an
-// erased node are simply skipped by the router-style join — router.cpp).
-// ---------------------------------------------------------------------------
 
 // A writer repeatedly full-syncs a node's whole key set between two well-formed
 // shapes (size 100 vs size 200). full_sync clears+replays per shard; within a

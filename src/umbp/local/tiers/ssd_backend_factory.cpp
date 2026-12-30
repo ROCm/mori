@@ -67,8 +67,7 @@ void CheckSegmentFdBudget(uint64_t segments) {
 
 }  // namespace
 
-std::unique_ptr<TierBackend> MakeFileSsdBackend(const UMBPSsdConfig& ssd_config,
-                                                SSDAccessMode access_mode) {
+std::unique_ptr<TierBackend> MakeFileSsdBackend(const UMBPSsdConfig& ssd_config) {
   const std::vector<std::string> dirs = ssd_config.StorageDirs();
   if (ssd_config.segment_size_bytes > 0) {
     // Plus each shard's partially filled active segment.
@@ -84,7 +83,7 @@ std::unique_ptr<TierBackend> MakeFileSsdBackend(const UMBPSsdConfig& ssd_config,
                  ssd_config.io.backend == UMBPIoBackend::IoUring ? "io_uring" : "posix",
                  ssd_config.io.queue_depth);
   if (dirs.size() == 1) {
-    return std::make_unique<SSDTier>(dirs[0], ssd_config.capacity_bytes, ssd_config, access_mode);
+    return std::make_unique<SSDTier>(dirs[0], ssd_config.capacity_bytes, ssd_config);
   }
 
   // Split the budget evenly; the remainder goes to the first shard so the sum
@@ -101,7 +100,7 @@ std::unique_ptr<TierBackend> MakeFileSsdBackend(const UMBPSsdConfig& ssd_config,
   for (size_t i = 0; i < dirs.size(); ++i) {
     const size_t cap = per_shard + (i == 0 ? remainder : 0);
     MORI_UMBP_INFO("[MakeFileSsdBackend] shard {} dir={} capacity={}B", i, dirs[i], cap);
-    shards.push_back(std::make_unique<SSDTier>(dirs[i], cap, ssd_config, access_mode));
+    shards.push_back(std::make_unique<SSDTier>(dirs[i], cap, ssd_config));
   }
   return std::make_unique<ShardedSsdTier>(std::move(shards), ssd_config.shard_io_threads);
 }

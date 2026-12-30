@@ -20,31 +20,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// RANGED I/O ON AN SSD-MEDIUM NODE  (doc/design-ssd-ranged-io.md, D0)
-//
-// DistributedClient::SupportsRangedIO() used to answer false whenever the
-// node's medium was SSD, on the reasoning that ranged access maps object
-// ranges onto pages a backend publishes as in-process endpoints and SSD
-// publishes storage refs instead.  SsdBackend does not do that: it weighs a
-// file endpoint against staging and picks staging (ssd_backend.h), so it
-// publishes ordinary registered host pages and a resolved SSD key reaches
-// BuildLocalRangeTransfers looking exactly like a DRAM one.
-//
-// The gate was therefore refusing paths that already worked.  This suite pins
-// all four of them so they cannot regress:
-//
-//   1. The capability itself   — the arena is the only condition, on SSD as on
-//      DRAM.
-//   2. Local ranged put+get    — scattered sources tile an object onto an SSD
-//      node's own medium; a subset reads back.
-//   3. Remote ranged put+get   — the same across the wire to an SSD-only peer,
-//      through the scratch arena.
-//   4. Subset semantics        — a ranged get writes the requested bytes and
-//      nothing else, which is what distinguishes it from a whole-object read.
-//
-// WHAT THIS SUITE DELIBERATELY DOES NOT ASSERT: that any of it is faster.  The
-// bytes D1 reads off the drive are counted in test_ssd_backend.cpp; section 4b
-// checks the reader's half, ranges rebased onto a window mid-object.
+// Check advertised ranged I/O and returned bytes together. Device read sizes are covered in
+// test_ssd_backend.cpp.
 
 #include <gtest/gtest.h>
 #include <netinet/in.h>
@@ -74,8 +51,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr size_t kPageSize = 4096;
-// One key is one page on an SSD node (ssd_backend.h: a key larger than
-// page_size is refused at BatchAllocate), so the object is a page.
 constexpr size_t kObjectSize = kPageSize;
 constexpr size_t kScratchSize = 8 * kObjectSize;
 // A single page of DRAM ~= no capacity, so a put from this node must route out.
@@ -136,10 +111,6 @@ class SsdRangedIoTest : public ::testing::Test {
     fs::remove_all(ssd_dir_, ec);
   }
 
-  // Deliberately the full IUMBPClient, not the bare PoolClient the sibling
-  // ranges suite drives.  SupportsRangedIO() lives on DistributedClient, and
-  // the point of every test here is to tie the data path to what the client
-  // ADVERTISES -- see the note above TEST 2.
   UMBPConfig BaseConfig(const std::string& node_id, size_t ranged_scratch_size) {
     UMBPConfig config;
     config.dram.use_hugepages = false;
@@ -156,11 +127,8 @@ class SsdRangedIoTest : public ::testing::Test {
     distributed.master_config.master_address = master_addr_;
     distributed.io_engine.host = "0.0.0.0";
     distributed.io_engine.port = 0;
-    // A peer service is required for the node to register a peer_address and
-    // serve remote AllocateSlot/CommitSlot RPCs; without one, remote access
-    // fails with "peer service connection unavailable".  Let gRPC choose the
-    // port: probing for a free one and closing the socket before PoolClient
-    // binds it races with everything else on a shared CI host.
+    // Let gRPC bind the peer port directly to avoid a race between probing and binding on shared
+    // CI hosts.
     distributed.auto_peer_service_port = true;
     distributed.dram_page_size = kPageSize;
     // Smaller than one object, so a remote ranged transfer can only pass
@@ -209,12 +177,6 @@ class SsdRangedIoTest : public ::testing::Test {
   std::vector<std::unique_ptr<IUMBPClient>> clients_;
 };
 
-// ---------------------------------------------------------------------------
-//  1. The capability
-// ---------------------------------------------------------------------------
-
-// The whole of D0.  Before it, the second EXPECT_TRUE was false: an SSD node
-// could configure an arena and still be told it had no ranged I/O.
 TEST_F(SsdRangedIoTest, SsdMediumSupportsRangedIoOnceTheArenaExists) {
   auto* without = Start(SsdConfig("ssd-no-scratch", /*ranged_scratch_size=*/0));
   ASSERT_NE(without, nullptr);
@@ -226,22 +188,10 @@ TEST_F(SsdRangedIoTest, SsdMediumSupportsRangedIoOnceTheArenaExists) {
   EXPECT_TRUE(with->SupportsRangedIO()) << "medium must no longer be a condition";
 }
 
-// ---------------------------------------------------------------------------
-//  2-4. Local: the node's own SSD medium
-// ---------------------------------------------------------------------------
-//
-// Each of these opens by asserting SupportsRangedIO(), and that is not
-// ceremony.  The ranged entry points forward to PoolClient unconditionally
-// (distributed_client.cpp) -- the flag is a DECLARATION callers consult, not a
-// guard the data path enforces, which is why the sglang tree connector simply
-// declined to ask.  So the contract worth pinning is the conjunction: the
-// client says yes, AND the bytes are right.  A test that skipped the assertion
-// would pass against the pre-D0 gate and pin nothing.
+// Check SupportsRangedIO separately because the entry points can forward calls even when the
+// client advertises no support.
 
-// A ranged put tiles its object out of scattered sources; the whole-object Get
-// then proves the bytes were assembled in the right order on the device, which
-// a ranged read-back alone would not (a consistently wrong mapping would agree
-// with itself).
+// Use a whole-object read so equal mapping errors on both ranged paths cannot cancel out.
 TEST_F(SsdRangedIoTest, LocalRangedPutAssemblesTheObjectOnSsd) {
   auto* node = Start(SsdConfig("ssd-local-put"));
   ASSERT_NE(node, nullptr);
@@ -295,8 +245,6 @@ TEST_F(SsdRangedIoTest, LocalRangedGetReadsASubsetFromSsd) {
   EXPECT_EQ(std::memcmp(middle.data(), object.data() + kObjectSize / 2, middle.size()), 0);
 }
 
-// A batch of SSD objects larger than the staging arena (8 slots) is served in
-// full, in rounds, by both readers.
 TEST_F(SsdRangedIoTest, LocalBatchLargerThanTheStagingArenaIsServedInFull) {
   auto* node = Start(SsdConfig("ssd-local-oversized"));
   ASSERT_NE(node, nullptr);
@@ -367,10 +315,6 @@ TEST_F(SsdRangedIoTest, LocalRangedGetWritesOnlyTheRequestedBytes) {
   }
 }
 
-// ---------------------------------------------------------------------------
-//  4b. Local: extent-scoped staging, through the client (D1b)
-// ---------------------------------------------------------------------------
-
 // Unlike Pattern (period 256), a window rebased by a wrong 4 KiB multiple cannot match.
 std::vector<char> Aperiodic(size_t size, unsigned seed) {
   std::vector<char> out(size);
@@ -380,9 +324,7 @@ std::vector<char> Aperiodic(size_t size, unsigned seed) {
   return out;
 }
 
-// Layer-wise restore in miniature: two "layer groups" of several multi-page
-// objects, each two ranges mid-object.  More keys than half the arena forces a
-// second resolve round, which must carry the extents too.
+// Each pass reads two unaligned ranges per object, exercising rebasing across multi-page objects.
 TEST_F(SsdRangedIoTest, LocalRangedGetOfLargeObjectsFollowsTheirExtents) {
   auto config = SsdConfig("ssd-local-extent");
   config.distributed->ssd_staging_buffer_slots = 32;  // 32 x 4 KiB pages
@@ -439,10 +381,6 @@ TEST_F(SsdRangedIoTest, LocalRangedGetOfLargeObjectsFollowsTheirExtents) {
   EXPECT_EQ(whole, objects[0]);
 }
 
-// ---------------------------------------------------------------------------
-//  5. Remote: across the wire to an SSD-only peer
-// ---------------------------------------------------------------------------
-
 // The caller has a page of DRAM and therefore no capacity, so master routes
 // both operations to the SSD peer and they travel through the scratch arena.
 // This is the pair the medium gate cost most: a caller honouring the flag
@@ -486,35 +424,18 @@ TEST_F(SsdRangedIoTest, RemoteRangedRoundTripThroughAnSsdPeer) {
   EXPECT_EQ(std::memcmp(tail.data(), object.data() + kObjectSize - tail.size(), tail.size()), 0);
 }
 
-// ---------------------------------------------------------------------------
-//  6. Through the standalone UMBP server
-// ---------------------------------------------------------------------------
-
-// The topology the feature is actually deployed in: an engine talks gRPC to a
-// standalone server on its node, and the SERVER is the one holding the
-// DistributedClient against master.  Everything above drives DistributedClient
-// in-process, so none of it exercises the hop that matters here --
-// supports_ranged_io is answered by the server's client and carried on the
-// Ping response (umbp_standalone.proto), then CACHED in the worker for its
-// lifetime.  A capability that propagated wrongly, or not at all, would leave
-// the deployment exactly where the medium gate left it: correct code that
-// every caller declines to use.
+// The worker caches the server's ranged I/O capability from Ping, so verify it before transferring
+// bytes.
 TEST_F(SsdRangedIoTest, StandaloneServerOverAnSsdBackendAdvertisesAndServesRangedIo) {
   const std::string address =
       "unix:///tmp/umbp_ssd_ranged_srv_" + std::to_string(::getpid()) + ".sock";
 
-  // The server's own config: distributed + SSD.  standalone_process is left
-  // unset, so CreateUMBPClient inside the server builds a DistributedClient
-  // rather than a client pointed at itself.
   auto server_cfg = SsdConfig("ssd-standalone-backend");
   standalone::StandaloneServer server(server_cfg, address);
   ASSERT_TRUE(server.Start());
   std::thread server_thread([&server]() { server.Run(); });
 
   {
-    // The worker's config: standalone_process ONLY.  The factory tests
-    // `distributed` first, so a config carrying both would silently produce a
-    // second DistributedClient instead of a forwarding one.
     UMBPConfig worker_cfg;
     UMBPStandaloneProcessConfig sp_cfg;
     sp_cfg.address = address;
@@ -529,12 +450,8 @@ TEST_F(SsdRangedIoTest, StandaloneServerOverAnSsdBackendAdvertisesAndServesRange
     ASSERT_TRUE(worker->SupportsRangedIO())
         << "the SSD backend's capability did not survive the Ping hop";
 
-    // Standalone-process mode moves bytes over SHARED MEMORY, not over the
-    // gRPC message: the worker registers an shm-backed region, the server maps
-    // it, and the wire carries (region_base, offset, size) triples that the
-    // server resolves back to its own mapping.  Ordinary heap pointers fail
-    // ResolveRanges and come back as a per-key false -- which is what an
-    // unregistered buffer SHOULD do, and is worth knowing is the failure shape.
+    // Use shared memory because the server resolves registered region offsets instead of receiving
+    // the payload over gRPC.
     HostMemAllocator allocator;
     HostBufferOptions opts;
     opts.backing = HostBufferBacking::kAnonymousShm;

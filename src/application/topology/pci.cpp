@@ -520,16 +520,15 @@ TopoPathPci* TopoSystemPci::Path(PciBusId head, PciBusId tail) {
   if (pcis.find(tail.packed) == pcis.end()) return nullptr;
 
   PathKey key{head.packed, tail.packed};
-  if (pathCache.find(key) == pathCache.end()) {
-    TopoPathPci* p = new TopoPathPci(pcis[head.packed].get(), pcis[tail.packed].get());
-    pathCache.emplace(key, p);
-  }
-  return pathCache[key].get();
+  std::lock_guard<std::mutex> lock(pathMu);
+  auto& path = pathCache[key];
+  if (!path) path.reset(new TopoPathPci(pcis.at(head.packed).get(), pcis.at(tail.packed).get()));
+  return path.get();
 }
 
 TopoNodePci* TopoSystemPci::Node(PciBusId busId) {
   if (pcis.find(busId.packed) == pcis.end()) return nullptr;
-  return pcis[busId.packed].get();
+  return pcis.at(busId.packed).get();
 }
 
 }  // namespace application

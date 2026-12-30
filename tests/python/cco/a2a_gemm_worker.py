@@ -133,7 +133,7 @@ def run_case(a, case, wait, rank, world):
             for c, cfg in cfgs.items()
         }
         closers = {c: build_phases(cfg, rank)["barrier1"] for c, cfg in cfgs.items()}
-        # The window layout does not depend on the chunk count.
+        # Even bands at both counts: the window layout is the same for each.
         cfg0 = next(iter(cfgs.values()))
         send = from_gpu_ptr(
             mem.ptr + cfg0.send_off, (world * m, cfg0.k_shard), torch.uint8

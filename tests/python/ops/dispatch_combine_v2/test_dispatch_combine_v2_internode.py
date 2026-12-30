@@ -212,11 +212,12 @@ def _parse_args(argv):
     # known until the workers start, so the default has to be resolved there.
     parser.add_argument("--experts-per-rank", type=int, default=None)
     # Where tokens go. "uniform" keeps every chunk full and so never exercises
-    # the empty-chunk path; "skewed" and "local" do. See _generate_round.
+    # the empty-chunk path; "skewed" and "local" do; "dropped" mixes in dropped
+    # slots. See _generate_round.
     parser.add_argument(
         "--routing",
         default="uniform",
-        choices=["uniform", "skewed", "local", "replica"],
+        choices=["uniform", "skewed", "local", "replica", "dropped"],
     )
     parser.add_argument("--dtype", default="bf16", choices=list(_DTYPES))
     # Unset: the dispatch dtype, or bf16 under an fp4 dispatch.
@@ -310,6 +311,9 @@ def _parse_args(argv):
     # --bench-weights measures the fold when that is what you want. The
     # correctness path always folds -- it is checking the weights.
     parser.add_argument("--bench-weights", action="store_true")
+    # Hand combine the op's combine_in_view(), filled with the expert output (in
+    # bench, inside the untimed conversion window), as a zero-copy caller does.
+    parser.add_argument("--combine-zero-copy", action="store_true")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--drop-rounds", type=int, default=1)
     parser.add_argument("--no-bench-tables", action="store_true")
@@ -351,6 +355,10 @@ def _generate_round(rng, cfg, num_tokens, device, dtype, routing="uniform"):
                  column is its own rank's replica; the other topk - 1 columns are
                  distinct routed experts drawn uniformly over every rank's other
                  slots. DeepSeek-V3/R1 at EP16 is 17 experts a rank, topk 9.
+    ``dropped``  ``uniform`` with padding rows of -1, rows with some -1 and ids
+                 past the last expert mixed in; each of those slots is dropped. The
+                 pattern is redrawn every round, so a slot sent last round can be
+                 dropped in this one and must not combine its old route.
     """
     inp = torch.randn(num_tokens, cfg.hidden_dim, generator=rng, device=device)
     # fp4 takes the bf16 draw rounded to e2m1, so its routing is the bf16 run's.
@@ -376,7 +384,7 @@ def _generate_round(rng, cfg, num_tokens, device, dtype, routing="uniform"):
             device=device,
         )
         idx = torch.cat((routed, shared), dim=1).to(torch.int32)
-    elif routing == "uniform":
+    elif routing in ("uniform", "dropped"):
         idx = torch.stack(
             [
                 torch.randperm(num_experts, generator=rng, device=device)[
@@ -406,6 +414,13 @@ def _generate_round(rng, cfg, num_tokens, device, dtype, routing="uniform"):
             pool = torch.randperm(experts_per_node, generator=rng, device=device)
             rows.append(pool[: cfg.num_experts_per_token] + node * experts_per_node)
         idx = torch.stack(rows).to(torch.int32)
+    if routing == "dropped":
+        off = int(torch.randint(0, 8, (1,), generator=rng, device=device).item())
+        row = (torch.arange(num_tokens, device=device) - off) % 8
+        idx[row == 0] = -1
+        idx[row == 1, off % 2 :: 2] = -1
+        idx[row == 2, off % cfg.num_experts_per_token] = num_experts + 3
+        idx[row == 3, -1] = 2**31 - 1
     wts = torch.rand(
         num_tokens, cfg.num_experts_per_token, generator=rng, device=device
     )
@@ -454,10 +469,15 @@ def _golden(cfg, args, inp, idx, wts=None):
     can make arbitrarily small. v1's harness bounds the same way. Weights are
     summed in f32, so theirs is much tighter; both are None without ``wts``.
     """
-    pes = idx.long() // cfg.num_experts_per_rank
+    num_experts = cfg.world_size * cfg.num_experts_per_rank
+    valid = (idx >= 0) & (idx < num_experts)
+    pes = torch.where(valid, idx.long() // cfg.num_experts_per_rank, -1)
     unique = (
         torch.stack(
-            [(pes[:, j : j + 1] != pes[:, :j]).all(dim=1) for j in range(pes.shape[1])],
+            [
+                valid[:, j] & (pes[:, j : j + 1] != pes[:, :j]).all(dim=1)
+                for j in range(pes.shape[1])
+            ],
             dim=1,
         )
         .sum(dim=1, keepdim=True)
@@ -627,9 +647,11 @@ def _rdma_algo_token_count(idx, cfg, ll):
     if ll:
         return idx.shape[0] * nodes
     experts_per_node = cfg.num_experts_per_rank * cfg.gpu_per_node
-    seen = torch.zeros(idx.shape[0], nodes, dtype=torch.bool, device=idx.device)
-    seen.scatter_(1, (idx // experts_per_node).long(), True)
-    return int(seen.sum().item())
+    node = (idx // experts_per_node).long()
+    valid = (idx >= 0) & (node < nodes)
+    seen = torch.zeros(idx.shape[0], nodes + 1, dtype=torch.bool, device=idx.device)
+    seen.scatter_(1, torch.where(valid, node, nodes), True)
+    return int(seen[:, :nodes].sum().item())
 
 
 def _phase_stats(column):
@@ -868,6 +890,10 @@ def _bench(op, cfg, dist_handle, device, args, comm):
     comm.barrier()
 
     def convert(tensor):
+        if args.combine_zero_copy:
+            zero_copy = op.combine_in_view()
+            zero_copy[: tensor.shape[0]].copy_(_combine_input(cfg, tensor))
+            return zero_copy
         return _combine_input(cfg, tensor)
 
     combine_weights = wts if args.bench_weights else None
@@ -1751,10 +1777,12 @@ def _tune(cfg, dist_handle, device, args, comm):
     # Otherwise the count is this run's resolved default, and recording it would
     # pin production to it. A pair sweep always measures the counts: it requires
     # --tuning-qps or --tuning-candidate, and either names them.
+    # A bucket can hold one phase's rule before the other is tuned.
     table_names_count = bool(
         table_row
-        and (
-            table_row["dispatch"][3] is not None or table_row["combine"][3] is not None
+        and any(
+            table_row[name] is not None and table_row[name][3] is not None
+            for name in ("dispatch", "combine")
         )
     )
     report_active_qps = (
@@ -2321,6 +2349,13 @@ def main(argv):
             # and it reads inpTokenBuf as T*, so handing it the fp8 dispatch
             # output unconverted reinterprets fp8 bytes as bf16.
             combine_input = _combine_input(cfg, recv_x)
+            if args.combine_zero_copy:
+                # The expert wrote its received rows into combine_in_view(); combine
+                # has nothing to copy.
+                zero_copy = op.combine_in_view()
+                rows = int(total_recv.item())
+                zero_copy[:rows].copy_(combine_input[:rows])
+                combine_input = zero_copy
             if qp_schedule:
                 op.set_active_qps(_active_qp_for(qp_schedule, round_index, cfg, 1))
             # `wts` is a REQUEST for the weight fold, and AsyncLL cannot serve
@@ -2328,7 +2363,11 @@ def main(argv):
             # metadata to accumulate (v1's AsyncLL is the same). Asking anyway
             # raises; the weight half of the check is skipped for that family
             # rather than compared against a tensor it never writes.
-            wants_weights = not getattr(cfg, "async_ll", False)
+            # Zero-copy rounds alternate with no weight fold, the combine that
+            # skips CombineSync, so both launch paths are checked.
+            wants_weights = not getattr(cfg, "async_ll", False) and not (
+                args.combine_zero_copy and round_index % 2 == 1
+            )
             out, out_w = op.combine(
                 combine_input, wts if wants_weights else None, routing=routing
             )

@@ -63,6 +63,7 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.tensor_utils import from_gpu_ptr
 
 from ..gemm_ar.op import (
@@ -70,7 +71,6 @@ from ..gemm_ar.op import (
     MIN_K,
     _flatten_a_scale,
     _flatten_mxfp8_a_scale,
-    _PinnedLaunch,
 )
 from ._gemm_a16w16_8wave import BLOCK_K as BF16_BLOCK_K
 from ._gemm_a16w16_8wave import (
@@ -231,8 +231,8 @@ class GemmAgOp:
                     f"GemmAgOp needs {self.sdma_queues} SDMA queue(s) per peer but "
                     f"the communicator has {self.dev_comm.sdma_num_queue}: build "
                     f"mori with BUILD_CCO_SDMA=ON, set MORI_ENABLE_SDMA=1, make sure "
-                    f"the first dev-comm created on this communicator asked for at "
-                    f"least that many, or lower max_chunks"
+                    f"the first dev-comm on this communicator that asked for SDMA "
+                    f"queues asked for at least that many, or lower max_chunks"
                 )
             if self.dev_comm.lsa_size != self.world_size:
                 raise RuntimeError(
@@ -397,8 +397,8 @@ class GemmAgOp:
             self.mem.ptr + cfg.recv_off, (self.world_size * m, self.n), self.out_torch
         )
         hit = _Plan(
-            gemm=_PinnedLaunch(gemm),
-            tail=_PinnedLaunch(phases["drain" if fused else "gather"]),
+            gemm=PinnedLaunch(gemm),
+            tail=PinnedLaunch(phases["drain" if fused else "gather"]),
             recv=recv,
             slot=recv[self.rank * m : (self.rank + 1) * m],
         )

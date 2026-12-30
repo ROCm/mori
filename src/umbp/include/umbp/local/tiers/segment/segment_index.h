@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -49,11 +50,6 @@ class Index {
     return (it == key_meta_.end()) ? nullptr : &it->second;
   }
 
-  KeyMeta* FindMutableKey(const std::string& key) {
-    auto it = key_meta_.find(key);
-    return (it == key_meta_.end()) ? nullptr : &it->second;
-  }
-
   Meta* FindSegment(uint64_t segment_id) {
     auto it = segments_.find(segment_id);
     return (it == segments_.end()) ? nullptr : &it->second;
@@ -68,11 +64,6 @@ class Index {
   // write_offset through here must call RecomputeDiskBytes() afterwards.
   std::unordered_map<uint64_t, Meta>& MutableSegments() { return segments_; }
   const std::unordered_map<uint64_t, Meta>& Segments() const { return segments_; }
-
-  bool HasKnownSegment(uint64_t segment_id) const {
-    return known_segment_ids_.count(segment_id) > 0;
-  }
-  void MarkKnownSegment(uint64_t segment_id) { known_segment_ids_.insert(segment_id); }
 
   uint64_t next_segment_id() const { return next_segment_id_; }
   void AdvanceNextSegmentId(uint64_t next_segment_id) {
@@ -89,8 +80,11 @@ class Index {
 
   // Reserves aligned space for one record.  `crc_valid` false records that the
   // writer skipped checksumming, so readers know not to verify `crc32`.
+  // `at` places the record at an offset the caller already allocated (the
+  // offset_allocator layout): no append, and admission is the caller's allocator's.
   bool PrepareWrite(const std::string& key, size_t size, size_t key_len, uint32_t crc32, Meta* seg,
-                    WriteReservation* out, bool crc_valid = true);
+                    WriteReservation* out, bool crc_valid = true,
+                    std::optional<uint64_t> at = std::nullopt);
   void RollbackWrite(const WriteReservation& reservation);
   void RecordRecoveredEntry(const std::string& key, const KeyMeta& meta);
   bool EraseKey(const std::string& key);
@@ -179,7 +173,6 @@ class Index {
   // The keys whose current record is in each segment.  Eviction ranks
   // segments and then needs their keys; finding them in key_meta_ is O(keys).
   std::unordered_map<uint64_t, std::unordered_set<const KeyEntry*>> segment_keys_;
-  std::unordered_set<uint64_t> known_segment_ids_;
   std::list<std::string> lru_list_;
   std::unordered_map<std::string, std::list<std::string>::iterator> lru_map_;
 };

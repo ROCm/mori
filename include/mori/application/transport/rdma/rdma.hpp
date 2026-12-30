@@ -224,7 +224,8 @@ int TryExportDmabufFd(void* ptr, size_t size, uint64_t* offset);
 /* -------------------------------------------------------------------------- */
 class RdmaDeviceContext {
  public:
-  RdmaDeviceContext(RdmaDevice* rdma_device, ibv_pd* in_pd);
+  // ownsPd=false: the PD belongs to another context; the destructor leaves it alone.
+  RdmaDeviceContext(RdmaDevice* rdma_device, ibv_pd* in_pd, bool ownsPd = true);
   virtual ~RdmaDeviceContext();
 
   // ibv_reg_mr only; aborts on failure.
@@ -261,6 +262,8 @@ class RdmaDeviceContext {
     assert(false && "not implemented");
   }
   virtual bool DestroyRdmaEndpointNoThrow(const RdmaEndpoint&) noexcept;
+  // Whether DestroyRdmaEndpointNoThrow releases an endpoint before context teardown.
+  virtual bool SupportsEndpointDestroy() const { return false; }
   // Moves the QP to the Error state. A QP in Error accepts no further inbound
   // requests, so a peer's writes through it stop landing in local memory. Returns
   // true only once the transition has completed; the default does nothing and
@@ -290,6 +293,7 @@ class RdmaDeviceContext {
   RdmaDevice* device;
   std::unordered_map<void*, ibv_mr*> mrPool;
   bool preferDmabufReg{false};
+  bool ownsPd{true};
 };
 
 /* -------------------------------------------------------------------------- */

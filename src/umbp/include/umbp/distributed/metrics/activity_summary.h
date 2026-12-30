@@ -28,24 +28,8 @@
 
 #include "umbp/distributed/types.h"
 
-// ---------------------------------------------------------------------------
-//  The periodic INFO line a UMBP process writes about itself.
-//
-//  Why this exists at all: everything below is already measured and already
-//  published to Prometheus.  But the deployments that are hardest to debug are
-//  exactly the ones with no Prometheus attached — a unit test, a one-off
-//  benchmark, a customer's node, an sglang rank someone is bisecting — and in
-//  those the numbers sat in atomics that nothing ever read.  The alternative
-//  was DEBUG, which is per-key: turning it on to answer "is anything being
-//  evicted?" produced megabytes of lines per second and changed the timing of
-//  the thing under test.  One aggregated line per window answers that question
-//  at the level it is actually asked, at a volume a long run can afford.
-//
-//  RENDERING ONLY.  This class owns no thread, reads no clock, opens no file
-//  and calls no logger: it is handed a cumulative snapshot and returns the
-//  text.  That is what lets the interesting part — the deltas, the units, what
-//  an idle window says — be unit-tested without standing up a pool.
-// ---------------------------------------------------------------------------
+// Render cumulative snapshots as window summaries for deployments without Prometheus or per-key
+// logging.
 
 namespace mori::umbp {
 
@@ -106,12 +90,35 @@ struct SingleFlightActivity {
   uint64_t timed_out = 0;      // waiting keys whose pull outlived the wait
 };
 
+// The shape of ranged reads, and what became of the remote ones.  "Whole" means
+// the ranges tile the object in order from byte 0: only such a fetch can leave a
+// local copy without a second trip to the peer, and only such a fetch is shared
+// by remote single-flight.  Anything else is "partial" and can only become local
+// through a background prefetch.  Remote counts are per fetch unit (a key wider
+// than a scratch shard is several).
+struct RangedReadActivity {
+  uint64_t local_whole = 0;     // keys served whole from this node's medium
+  uint64_t local_partial = 0;   // keys served in part from this node's medium
+  uint64_t remote_whole = 0;    // whole objects fetched from another node
+  uint64_t remote_partial = 0;  // partial fetches from another node
+  uint64_t remote_whole_bytes = 0;
+  uint64_t remote_partial_bytes = 0;
+  uint64_t copied_from_slot = 0;   // whole fetches committed in the slot they landed in
+  uint64_t copied_from_arena = 0;  // whole fetches installed from the scratch arena
+  uint64_t prefetch_queued = 0;    // partial fetches that queued a whole-object pull
+  // Whole objects the background pull brought over the wire: locality
+  // prefetch and BatchPrefetch.
+  uint64_t prefetch_pulled = 0;
+  uint64_t prefetch_pulled_bytes = 0;
+};
+
 // Everything one window needs, all cumulative since process start.
 struct ActivitySnapshot {
   std::map<std::string, TierActivity> tiers;  // keyed by TierTypeName
   TierTransitionMetrics transitions;          // intra-pool promote / demote
   ReCacheActivity recache;
   SingleFlightActivity single_flight;
+  RangedReadActivity ranged;
 };
 
 class ActivitySummary {
@@ -130,9 +137,7 @@ class ActivitySummary {
   // itself the finding.
   std::vector<std::string> Render(const ActivitySnapshot& now, double window_seconds);
 
-  // Byte counts as a human reads them ("1.19 GiB").  Exposed for the tests, and
-  // because every other UMBP log that prints bytes prints them raw, which is
-  // how "2147483648" ends up in a bug report nobody can size at a glance.
+  // Format byte counts for display, for example 1.19 GiB.
   static std::string FormatBytes(uint64_t bytes);
 
  private:

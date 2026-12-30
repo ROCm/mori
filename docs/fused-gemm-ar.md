@@ -69,8 +69,8 @@ the reduce adds the `P` partials in fp32 and rounds once to bf16.
 
 | | Shape | dtype |
 |---|---|---|
-| A (`a_fp8`) | `[M, K]`, `M = op.padded_m(rows)`, the same on every rank | `float8_e4m3fn`; bf16 with `quant="bf16"` |
-| B (`b_preshuffled`) | `[N, K]` | `float8_e4m3fn` through `preshuffle_b`; with `quant="bf16"` the row-major bf16 weight |
+| A (`a`) | `[M, K]`, `M = op.padded_m(rows)`, the same on every rank | `float8_e4m3fn`; bf16 with `quant="bf16"` |
+| B (`b`) | `[N, K]` | `float8_e4m3fn` through `preshuffle_b`; with `quant="bf16"` the row-major bf16 weight |
 | Scales | per `quant`, see [section 5](#5-calling-the-operator) | fp32, int32, uint8, or none |
 | Result | `[M, N]` row-major; padded rows are zero | bf16 |
 
@@ -140,7 +140,7 @@ GemmAllReduceOp(comm, *, n, k, m_max, block_m=None, block_n=256, sdma_queues=1,
 | `m_max` | `int` | *(required)* | Largest per-rank M the op will serve, at least 1. Rounded up to a multiple of `P * block_m` (`op.m_max` holds the rounded value). Sizes the window, which cannot grow. |
 | `block_m` | `int \| None` | `None` | Tile rows, which are also the padding granule. `None` picks the quant's tile: 128 for `"blockscale"`, 256 otherwise. `"mxfp8"` and `"mxfp8_raw"` accept only 256, `"bf16"` 128 or 256, and `"blockscale"` any positive multiple of 128, though 128 is its measured tile (256x256 spills registers). |
 | `block_n` | `int` | `256` | Tile columns. Only 256 is accepted: the epilogue's lane transpose pairs exactly two N-tiles. |
-| `sdma_queues` | `int` | `1` | SDMA queues per (source, destination) pair, at least 1. One is all the pipeline uses; more only adds idle queues, and in a process that already holds SDMA queues their creation fails. The first dev-comm on a communicator fixes the count. |
+| `sdma_queues` | `int` | `1` | SDMA queues per (source, destination) pair, at least 1. One is all the pipeline uses; more only adds idle queues, and in a process that already holds SDMA queues their creation fails. The first dev-comm on a communicator that asks for SDMA queues fixes the count. |
 | `gather_dtype` | `str` | `"bf16"` | Wire dtype of the all-gather leg: `"bf16"` (exact) or `"fp8"` (e4m3 with one fp32 scale per row, half the bytes; relL2 2.5e-2 against 2.4e-3 with a bf16 wire). |
 | `gather_transport` | `str` | `"lsa"` | Who moves an fp8 gather: `"lsa"` (the CUs pull each peer's band over xGMI and widen it, one kernel) or `"sdma"` (the copy engines push, then a dequantise kernel). No effect with a bf16 gather. |
 | `quant` | `str` | `"blockscale"` | Operand contract. `"blockscale"`: fp8, A 1x128 and B 128x128 fp32 scales (DeepSeek-V4-Pro). `"mxfp8"`: fp8, 32-wide ue8m0 scales, A's through `preshuffle_a_scale` (DeepSeek-V4.1-Flash). `"mxfp8_raw"`: the same numbers with the quantiser's row-major uint8 scales, staged through LDS. `"bf16"`: bf16 A and B, no scales, bf16 scatter wire. There is no `"ptpc"`. |
@@ -172,13 +172,13 @@ take; N and K against the GEMM are the constructor's checks.
 ## 5. Calling the operator
 
 ```python
-out = op(a_fp8, b_preshuffled, a_scale=None, b_scale=None, *, logical_m=None)
+out = op(a, b, a_scale=None, b_scale=None, *, logical_m=None)
 ```
 
 | Argument | Shape | dtype | Notes |
 |---|---|---|---|
-| `a_fp8` | `[M, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `M = op.padded_m(rows)`, the same on every rank, at most `op.m_max`. On the GPU; a non-contiguous tensor is copied. |
-| `b_preshuffled` | `[N, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `preshuffle_b(w)`, once per weight (the byte order of aiter's `shuffle_weight(x, layout=(16, 16))`); for `"bf16"` the checkpoint's row-major weight, not shuffled. |
+| `a` | `[M, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `M = op.padded_m(rows)`, the same on every rank, at most `op.m_max`. On the GPU; a non-contiguous tensor is copied. |
+| `b` | `[N, K]` | `float8_e4m3fn` (bf16 with `quant="bf16"`) | `preshuffle_b(w)`, once per weight (the byte order of aiter's `shuffle_weight(x, layout=(16, 16))`); for `"bf16"` the checkpoint's row-major weight, not shuffled. |
 | `a_scale`, `b_scale` | per `quant`, below | per `quant`, below | On the GPU; `None` for `"bf16"`. |
 | `logical_m` | | `int` | Keyword-only: the rows before padding. Selects the fitted plan with `schedule="wo_b"`; otherwise optional, and `op.padded_m(logical_m)` must equal M. |
 
@@ -269,7 +269,7 @@ shape is expressible, not whether fusing it is faster.
 | Ranks `P` | 2, 4 or 8 (in [2, 8] and dividing 512) | `ValueError`: `world_size must be in [2, 8]`, `threads (512) must be divisible by world_size ...` |
 | Call M | `op.padded_m(logical)`, at most `op.m_max` | `ValueError`: `M=... does not match planned padded M=...; use padded_m()/pad_rows() and pass the original logical_m`, `M=... exceeds the window's m_max=...` |
 | Distinct M plans | at most `max_shapes` | `ValueError`: `this op already serves ... distinct M values ...; raise max_shapes, or pad to fewer distinct M` |
-| A and B | exact shape; dtype per `quant` (`float8_e4m3fnuz` refused); on the GPU | `ValueError`: `a_fp8 must be (M, K), got ...`, `a_fp8 must be one of ['torch.float8_e4m3fn'], got ...`, `... must be on a GPU` |
+| A and B | exact shape; dtype per `quant` (`float8_e4m3fnuz` refused); on the GPU | `ValueError`: `a must be (M, K), got ...`, `a must be one of ['torch.float8_e4m3fn'], got ...`, `... must be on a GPU` |
 | Scales | dtype, element count and layout per `quant` | `ValueError`: `a_scale must be torch.float32, got ...`, `... must have ... elements`, `a_scale is (M, K/128) row-major, which is ambiguous ...`, `quant='bf16' takes no scales; pass None` |
 | Lifetime | not closed | `RuntimeError`: `this GemmAllReduceOp has been closed` |
 | Window | fits the free VMM reservation | `RuntimeError`: `ccoMemAlloc failed: ...` (logged: `slot exhausted ... Increase perRankVmmSize`) |

@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -55,6 +56,7 @@
 #include "umbp/distributed/master/master_metrics.h"
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/batch_resolve_codec.h"
+#include "umbp/distributed/peer/direct_ranges.h"
 #include "umbp/distributed/peer/peer_service.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/range_map.h"
@@ -121,7 +123,6 @@ BatchBandwidthSplit ComputeBatchBandwidthBytes(const std::vector<Result>& result
                                                const std::vector<size_t>& sizes,
                                                const std::vector<std::optional<Route>>& routes,
                                                std::string_view local_node_id) {
-  // guard against mismatched sizes
   const size_t limit = std::min({results.size(), sizes.size(), routes.size()});
   BatchBandwidthSplit acc;
   for (size_t i = 0; i < limit; ++i) {
@@ -161,13 +162,8 @@ void ObserveBatchBandwidth(MetricSink* sink, double bytes, double seconds, const
 //    resolve  per-key BatchResolve, scanning every backend in the registry
 //    route    BatchRouteGet / BatchRoutePut RPC to the master
 //    xfer     transfer_engine_->Transfer (the part HbmCopyEngine reports)
-//    lock     waiting on the get/put scratch mutex, which serializes arena users
+//    lock     wait for a scratch shard or exclusive use of the arena
 //    remote   the arena loop: fetch/assemble + install
-//
-//  Note the paths are NOT symmetric, and the timers are what proves it: a get
-//  resolves locally first and only routes on a miss, while a put issues
-//  BatchRoutePut on EVERY call including fully-local ones.
-//
 //  Off by default; knobs mirror UMBP_HBM_COPY_DEBUG:
 //    UMBP_RANGED_CALL_DEBUG=1             enable
 //    UMBP_RANGED_CALL_DEBUG_SAMPLE=N      per-call line every Nth call (1)
@@ -218,10 +214,7 @@ inline double RangedSeconds(std::chrono::steady_clock::time_point start,
 
 struct RangedPhases {
   double resolve = 0.0;
-  // Split out of `resolve`, which used to cover the whole per-key loop and so
-  // could not say whether the time went to the medium's index or to describing
-  // the caller's buffers.  `classify` is the latter: one pointer lookup per
-  // RANGE, and a ranged call carries thousands of them.
+  // Classification scales with caller ranges, resolution with keys.
   double classify = 0.0;
   double build = 0.0;
   double validate = 0.0;  // put only: checking the ranges tile their object
@@ -235,11 +228,8 @@ struct RangedPhases {
   double xfer_wait = 0.0;
   double lock = 0.0;
   double remote = 0.0;
-  // remote, split: the resolve RPC, the RDMA, and the arena->GPU scatter are
-  // three different fixes and were one undifferentiated ~88%.
   double rmt_resolve = 0.0;  // BatchResolveKeys round trip to the owning peer
   double rmt_build = 0.0;    // describing the transfer + planning it + posting it
-  // ...and rmt_build: describing spans, bucketing them, posting the RDMA.
   double rmt_bld_items = 0.0;
   double rmt_bld_plan = 0.0;
   double rmt_bld_post = 0.0;
@@ -248,7 +238,6 @@ struct RangedPhases {
   double rmt_peer = 0.0;
   // Resolve reply -> per-key page vectors.  Scales with total pages, not keys.
   double rmt_decode = 0.0;
-  // The rest of `remote`, ~20% of a cross-node call and previously untimed.
   double rmt_sub = 0.0;          // per-group sub_* vectors + PartitionBatchGetRangeTargets
   double rmt_items_build = 0.0;  // BuildContiguousToRangesItems for the scatter
   double rmt_final = 0.0;        // ApplyTransferFailures + FinalizeRemoteGetEntries
@@ -279,15 +268,8 @@ struct RangedPhases {
   size_t local_keys = 0;
   size_t remote_keys = 0;
   double bytes = 0.0;
-  // Component identity.  A ranged call is always single-pool -- the tree
-  // connector groups by PoolName and chunks inside a per-pool loop, so one
-  // sample key names the component for the whole batch.  Verified empirically
-  // too: 60/60 gather buckets carried a single object size.
-  //
-  // `object_size` is the grouping key rather than the string: the six DSv4-Pro
-  // components have six distinct object sizes, so it is an exact label that
-  // costs no parsing on the hot path.  `key0` is carried alongside so the
-  // size->component mapping is provable from the log rather than inferred.
+  // Rollups use a sample object's size and key as a cheap proxy for the connector's per-pool
+  // batches.
   const std::string* key0 = nullptr;
   size_t object_size = 0;
 };
@@ -552,10 +534,6 @@ class ScopedRangedReport {
   std::chrono::steady_clock::time_point start_;
 };
 
-// Runs a callable at scope exit.  Same reason the two Scoped* classes below are
-// destructor-based: a ranged call has several early returns that have still
-// moved bytes, and end-of-call work must not depend on each `return` having
-// remembered to do it.
 template <class Fn>
 class ScopeExit {
  public:
@@ -611,16 +589,6 @@ class ScopedBatchBandwidth {
 //  Page / size math
 // ---------------------------------------------------------------------------
 
-inline std::chrono::milliseconds ResolveBusyRetryTimeout() {
-  uint64_t ms = 30000;
-  if (const char* value = std::getenv("UMBP_RESOLVE_BUSY_TIMEOUT_MS")) {
-    char* end = nullptr;
-    const unsigned long long parsed = std::strtoull(value, &end, 10);
-    if (end != value && *end == '\0' && parsed > 0) ms = parsed;
-  }
-  return std::chrono::milliseconds(std::min<uint64_t>(ms, 300000));
-}
-
 // Check-after-read for remote readers (#749).  On by default;
 // UMBP_REMOTE_READ_VALIDATE=0 turns it off for an A/B of its cost, which also
 // reopens the window where a read returns another key's bytes as a hit.
@@ -634,14 +602,15 @@ inline bool RemoteReadValidateEnabled() {
 
 std::vector<PoolResolvedEntry> ResolveLocalBatchWithBusyRetry(
     PeerPool* pool, const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs,
-    const std::vector<ObjectExtent>* extents = nullptr) {
+    const std::vector<ObjectExtent>* extents = nullptr,
+    const std::function<bool(size_t)>* reads_file_ref = nullptr) {
   if (pool == nullptr) return std::vector<PoolResolvedEntry>(keys.size());
   const auto deadline = std::chrono::steady_clock::now() + ResolveBusyRetryTimeout();
   std::chrono::milliseconds backoff{1};
   size_t attempts = 0;
   while (true) {
-    auto resolved =
-        pool->BatchResolve(keys, include_descs, allow_file_refs, ResolveReader::kLocal, extents);
+    auto resolved = pool->BatchResolve(keys, include_descs, allow_file_refs, ResolveReader::kLocal,
+                                       extents, reads_file_ref);
     bool busy = false;
     bool served = false;
     for (const auto& entry : resolved) {
@@ -736,6 +705,7 @@ PoolClient::SlotPlan FromAllocateSlotResponse(const ::umbp::AllocateSlotResponse
   p.slot_id = resp.slot_id();
   p.page_size = resp.page_size();
   p.backend_id = resp.backend_id();
+  p.owner_pull = resp.owner_pull();
   p.pages.reserve(resp.pages_size());
   for (const auto& pp : resp.pages()) p.pages.push_back({pp.buffer_index(), pp.page_index()});
   p.descs.reserve(resp.descs_size());
@@ -757,9 +727,6 @@ PoolClient::SlotPlan FromAllocateSlotResponse(const ::umbp::AllocateSlotResponse
 //  fails EVERY key that contributed a segment to it (per-item AND) — the same
 //  granularity the pre-refactor per-(localMR, remoteMR) group had, for the same
 //  reason: the wire reports success per transfer, not per key.
-//
-//  Free templates rather than PoolClient members so both entry types share one
-//  definition; deduction means neither ever has to be named here.
 // ---------------------------------------------------------------------------
 
 template <typename Entry>
@@ -794,6 +761,21 @@ void ApplyRejectedTags(std::vector<Entry>& entries, const std::vector<size_t>& t
   }
 }
 
+// A pending host push can expire, but a remote FABRIC write to HBM holds
+// its slot until commit or abort. An owner pull takes its hold at commit.
+void AbortRemoteSlots(::umbp::UMBPPeer::Stub* stub, const std::vector<uint64_t>& slots) {
+  if (slots.empty()) return;
+  ::umbp::BatchAbortSlotsRequest request;
+  for (uint64_t slot : slots) request.add_slot_ids(slot);
+  ::umbp::BatchAbortSlotsResponse response;
+  grpc::ClientContext context;
+  const auto status = stub->BatchAbortSlots(&context, request, &response);
+  if (!status.ok()) {
+    MORI_UMBP_WARN("[PoolClient] BatchAbortSlots({} slots) failed: {}", slots.size(),
+                   status.error_message());
+  }
+}
+
 std::vector<BackendInstanceConfig> EffectiveBackendConfigs(const PoolClientConfig& config) {
   if (!config.backends.empty()) return config.backends;
 
@@ -808,24 +790,11 @@ std::vector<BackendInstanceConfig> EffectiveBackendConfigs(const PoolClientConfi
 }
 
 std::unique_ptr<PoolPolicy> MakeConfiguredPoolPolicy(
-    const PoolClientConfig& config, const std::vector<BackendInstanceConfig>& backends,
-    const BackendRegistry& registry, std::shared_ptr<const LogicalTierGraph>* tier_graph) {
+    const PoolClientConfig& config, const BackendRegistry& registry,
+    std::shared_ptr<const LogicalTierGraph>* tier_graph) {
   switch (config.placement_policy) {
     case PoolPlacementPolicy::SINGLE_BACKEND:
       return MakeSingleBackendPolicy();
-    case PoolPlacementPolicy::WEIGHTED: {
-      std::vector<BackendPlacementWeight> weights;
-      weights.reserve(backends.size());
-      for (const auto& backend : backends) {
-        if (backend.placement_weight == 0) {
-          MORI_UMBP_ERROR("[PoolClient] weighted backend '{}' has zero placement weight",
-                          backend.name);
-          return nullptr;
-        }
-        weights.push_back(BackendPlacementWeight{backend.name, backend.placement_weight});
-      }
-      return MakeWeightedPlacementPolicy(std::move(weights));
-    }
     case PoolPlacementPolicy::TIERED:
       if (config.logical_tiers.empty()) {
         MORI_UMBP_ERROR("[PoolClient] tiered placement has no logical tiers");
@@ -961,7 +930,7 @@ bool PoolClient::Init() {
     if (!master_client_) backend->SetEventPublishing(false);
 
     // Narrowed to MemoryRegistrar: a backend publishes endpoints, it does not
-    // move bytes, and that is a compile-time fact (design doc §5 Rule C).
+    // move bytes, and that is a compile-time fact (see MemoryRegistrar).
     if (!backend->Init(static_cast<MemoryRegistrar*>(transfer_engine_.get()))) {
       MORI_UMBP_ERROR("[PoolClient] backend '{}' ({}) Init failed", backend_config.name,
                       TierTypeName(backend_config.tier));
@@ -976,8 +945,7 @@ bool PoolClient::Init() {
   }
 
   std::shared_ptr<const LogicalTierGraph> tier_graph;
-  auto placement_policy =
-      MakeConfiguredPoolPolicy(config_, backend_configs, registry_, &tier_graph);
+  auto placement_policy = MakeConfiguredPoolPolicy(config_, registry_, &tier_graph);
   if (placement_policy == nullptr) {
     MORI_UMBP_ERROR("[PoolClient] invalid placement policy configuration");
     Shutdown();
@@ -985,11 +953,32 @@ bool PoolClient::Init() {
   }
   default_pool_ =
       std::make_unique<PeerPool>(&registry_, std::move(placement_policy), transfer_engine_.get());
+  // With the fabric enabled this node's GPU serves its host-resident tiers to
+  // other trays in one hop: owner pull for writes, owner push for reads.
+  if (config_.io_engine.mode != UMBPTransferMode::kRdma && peer_directory_ != nullptr &&
+      !config_.sim.enabled) {
+    default_pool_->EnableFabricDirect(peer_directory_);
+  }
+
+  // Pool rules given at start-up; they can be replaced later (SetPoolRules).
+  // A file that was asked for and cannot be used stops the start: running
+  // with other rules than the operator wrote would be silent misbehaviour.
+  if (const char* rules_path = std::getenv("UMBP_POOL_RULES");
+      rules_path != nullptr && rules_path[0] != '\0') {
+    std::string reason;
+    if (!default_pool_->Rules().LoadFile(rules_path, &reason)) {
+      MORI_UMBP_ERROR("[PoolClient] UMBP_POOL_RULES={} rejected: {}", rules_path, reason);
+      Shutdown();
+      return false;
+    }
+    MORI_UMBP_INFO("[PoolClient] pool rules loaded from {}", rules_path);
+  }
 
   // Local watermark eviction, for every medium unless a master's rounds own
   // DRAM/HBM (eviction_mode kMaster; SSD always evicts locally).  A node that
-  // evicts for itself uses a tiered policy's per-tier watermarks when there
-  // is one; otherwise SSD's own pair, or the node pair for paged media.
+  // evicts for itself uses its tier's band from a tiered policy.  An SSD whose
+  // tier sets no band uses its own pair, which follows its layout.  Paged
+  // media outside a policy use the node pair.
   {
     static constexpr const char* kModes[] = {"local", "master_ranked", "master"};
     const std::string mode =
@@ -1006,12 +995,17 @@ bool PoolClient::Init() {
     const bool ssd = backend_config.tier == TierType::SSD;
     if (!ssd && !self_evicting) continue;
     const uint32_t backend_id = registry_.BackendId(backend);
-    double high = ssd ? backend_config.ssd.ssd.high_watermark : config_.local_evict_high_watermark;
-    double low = ssd ? backend_config.ssd.ssd.low_watermark : config_.local_evict_low_watermark;
+    const auto [ssd_high, ssd_low] = backend_config.ssd.ssd.EffectiveWatermarks();
+    double high = ssd ? ssd_high : config_.local_evict_high_watermark;
+    double low = ssd ? ssd_low : config_.local_evict_low_watermark;
     if (self_evicting && tier_graph != nullptr) {
       if (const auto index = tier_graph->TierIndexForBackendId(backend_id)) {
-        high = tier_graph->NodeAt(*index).high_watermark;
-        low = tier_graph->NodeAt(*index).low_watermark;
+        // A tier without a band in the policy leaves an SSD on its own band.
+        const auto& node = tier_graph->NodeAt(*index);
+        if (!ssd || node.watermarks_set) {
+          high = node.high_watermark;
+          low = node.low_watermark;
+        }
       }
     }
     if (!default_pool_->EnableLocalEviction(backend_id, high, low) && ssd) {
@@ -1022,10 +1016,9 @@ bool PoolClient::Init() {
     }
   }
 
-  const bool weighted_placement = config_.placement_policy == PoolPlacementPolicy::WEIGHTED ||
-                                  config_.placement_policy == PoolPlacementPolicy::TIERED;
+  const bool tiered_placement = config_.placement_policy == PoolPlacementPolicy::TIERED;
   if (master_client_) {
-    master_client_->SetAggregateBackendCapacities(weighted_placement);
+    master_client_->SetAggregateBackendCapacities(tiered_placement);
     master_client_->SetBackendRegistry(&registry_);
     master_client_->SetPeerPool(default_pool_.get());
   }
@@ -1073,18 +1066,29 @@ bool PoolClient::Init() {
   };
   make_arenas(config_.ranged_get_scratch, "get", &ranged_get_scratch_);
   make_arenas(config_.ranged_put_scratch, "put", &ranged_put_scratch_);
-  // The switches that decide how much of a ranged call is even reachable, said
-  // once at startup so a run can assert which configuration it got.  An arm
-  // that silently ran a different one is the failure mode that still produces
-  // plausible numbers, and local_first in particular changes whether the master
-  // is consulted at all -- it is worth 30% of a fully-local call.
+  // Deployment scripts still check the legacy ranged_locality_prefetch and
+  // ranged_whole_object_cache log fields.
+  const CacheRemoteRangeFetches mode = CacheRemoteRangeFetchesMode();
+  // Only ranged reads use single-flight, and under none they leave nothing for
+  // a waiter to read, so there the switch does nothing.
+  const bool single_flight_unused =
+      config_.remote_single_flight && mode == CacheRemoteRangeFetches::kNone;
   MORI_UMBP_INFO(
       "[PoolClient] routing: local_first={} cache_remote_fetches={} ranged_locality_prefetch={} "
-      "remote_single_flight={} (wait {} ms)",
-      config_.local_first, config_.cache_remote_fetches, config_.ranged_locality_prefetch,
-      config_.remote_single_flight, config_.remote_single_flight_wait_ms);
-
-  if (master_client_) master_client_->SetBackendRegistry(&registry_);
+      "ranged_whole_object_cache={} cache_remote_range_fetches={} remote_single_flight={} {}",
+      config_.local_first, config_.cache_remote_fetches,
+      mode == CacheRemoteRangeFetches::kWholeAndPartial, mode != CacheRemoteRangeFetches::kNone,
+      CacheRemoteRangeFetchesName(mode), config_.remote_single_flight,
+      single_flight_unused
+          ? std::string("(no effect under cache_remote_range_fetches=none)")
+          : "(wait " + std::to_string(config_.remote_single_flight_wait_ms) + " ms)");
+  if (!config_.ranged_locality_prefetch &&
+      config_.cache_remote_range_fetches == CacheRemoteRangeFetches::kWholeAndPartial) {
+    MORI_UMBP_WARN(
+        "[PoolClient] ranged_locality_prefetch=false is deprecated; it lowers "
+        "cache_remote_range_fetches from whole_and_partial to whole_only. Set "
+        "cache_remote_range_fetches (UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES) instead.");
+  }
 
   // Pick this node's metrics destination once, here, so that no emission site
   // below ever has to ask whether there is a master.  With a master the
@@ -1099,16 +1103,6 @@ bool PoolClient::Init() {
   }
   SeedEventCounters();
 
-  // Every instrumented component on this node rides a metrics tick: the storage
-  // backend (generic slot-lifecycle series from the decorator, plus whatever the
-  // medium says about its own internals) and the transfer engine (per-engine
-  // bytes, plans and in-flight time).  Backend-agnostic by construction —
-  // PoolClient forwards what each component samples and never learns which
-  // medium or transport produced it.
-  //
-  // Which thread drives that tick is the only difference between the two
-  // deployments: MasterClient already runs one, and a masterless node starts
-  // its own only when it actually has somewhere to publish.
   if (master_client_) {
     master_client_->AddMetricsProvider([this] { PublishComponentMetrics(); });
   } else if (metric_sink_ != nullptr) {
@@ -1119,7 +1113,6 @@ bool PoolClient::Init() {
   // for the case where no metrics destination exists at all.
   StartActivitySummary();
 
-  // Pack engine_desc for master registration.
   std::vector<uint8_t> engine_desc_bytes;
   if (peer_directory_ != nullptr) engine_desc_bytes = peer_directory_->PackedLocalEngineDesc();
 
@@ -1184,9 +1177,9 @@ bool PoolClient::Init() {
     MORI_UMBP_INFO("[PoolClient] eviction mode: {}",
                    kModeNames[static_cast<int>(config_.eviction_mode)]);
     if (config_.master_config.auto_heartbeat) master_client_->StartHeartbeat();
-    if (weighted_placement && !master_client_->SupportsMaxAllocatableCapacity()) {
+    if (tiered_placement && !master_client_->SupportsMaxAllocatableCapacity()) {
       MORI_UMBP_WARN(
-          "[PoolClient] Master lacks max_allocatable_bytes support; weighted placement remains "
+          "[PoolClient] Master lacks max_allocatable_bytes support; tiered placement remains "
           "enabled but capacity advertisement is limited to the first instance per tier");
     }
   }
@@ -1194,8 +1187,10 @@ bool PoolClient::Init() {
   // Start the async re-cache worker only when something can feed it and this
   // node has an exportable local medium to install into.  Three independent
   // producers share it: cache_remote_fetches (whole-object BatchGet),
-  // ranged_locality_prefetch (remote ranged reads) and BatchPrefetch.
-  if ((config_.cache_remote_fetches || config_.ranged_locality_prefetch ||
+  // cache_remote_range_fetches = whole_and_partial (partial remote ranged reads) and
+  // BatchPrefetch.
+  if ((config_.cache_remote_fetches ||
+       CacheRemoteRangeFetchesMode() == CacheRemoteRangeFetches::kWholeAndPartial ||
        config_.prefetch_budget_bytes > 0) &&
       registry_.Get(medium_) != nullptr) {
     {
@@ -1304,9 +1299,7 @@ void PoolClient::Shutdown() {
   peer_directory_ = nullptr;
   transfer_engine_.reset();
 
-  // Drop the sink before the object it may point at. In the master-backed
-  // deployment metric_sink_ aliases master_client_, so leaving it set here
-  // would leave a dangling pointer that any late CountMetric would follow.
+  // Drop the borrowed sink before the MasterClient it may point at is destroyed.
   metric_sink_ = nullptr;
   master_client_.reset();
 }
@@ -1407,7 +1400,8 @@ LocalEvictionMetrics PoolClient::LocalEvictionStats() const {
 // ---------------------------------------------------------------------------
 
 bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocationType loc,
-                                int device, MemoryRegistration mode) {
+                                int device, MemoryRegistration mode,
+                                const mori::io::MemoryDesc* fabric) {
   if (!transfer_engine_ && mode == MemoryRegistration::kPinned) {
     MORI_UMBP_ERROR("[PoolClient] RegisterMemory: transfer engine not available");
     return false;
@@ -1425,11 +1419,19 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
     // Re-registering the same base with a larger size is not idempotent: the
     // existing registration covers fewer bytes, so FindRegisteredMemory would
     // start rejecting the tail and silently fall back to unregistered bytes.
-    if (size <= reg.size) return true;
-    MORI_UMBP_ERROR(
-        "[PoolClient] RegisterMemory: ptr={} already registered with smaller size {}<{}", ptr,
-        reg.size, size);
-    return false;
+    if (size > reg.size) {
+      MORI_UMBP_ERROR(
+          "[PoolClient] RegisterMemory: ptr={} already registered with smaller size {}<{}", ptr,
+          reg.size, size);
+      return false;
+    }
+    if (fabric && (reg.ref.mem.fabricHandle != fabric->fabricHandle ||
+                   reg.ref.mem.fabricOffset != fabric->fabricOffset)) {
+      MORI_UMBP_ERROR("[PoolClient] RegisterMemory: FABRIC token or offset mismatch for ptr={}",
+                      ptr);
+      return false;
+    }
+    return true;
   }
 
   if (mode == MemoryRegistration::kLocalCopyOnly) {
@@ -1445,7 +1447,8 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
   // map).  A throw here would propagate out through the pybind boundary; the
   // documented contract is a bool.
   try {
-    TransferRef ref = transfer_engine_->RegisterMemory(ptr, size, loc, device);
+    TransferRef ref = fabric ? transfer_engine_->RegisterFabricMemory(ptr, size, device, *fabric)
+                             : transfer_engine_->RegisterMemory(ptr, size, loc, device);
     // Validate what came back rather than trusting it. A ref whose location or
     // device disagrees with what the caller allocated would send every later
     // transfer to the wrong engine, and one that covers fewer bytes than asked
@@ -1459,8 +1462,21 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
       transfer_engine_->Deregister(ref);
       return false;
     }
+    // A host buffer is a fabric endpoint only through the address a GPU sees
+    // it at. The scratch arenas were declared at Init; declaring one twice
+    // would register the same pages twice.
+    bool host_gather = false;
+    if (loc == mori::io::MemoryLocationType::CPU && FabricHostEndpoints()) {
+      bool declared = false;
+      for (const auto* arenas : {&config_.ranged_get_scratch, &config_.ranged_put_scratch})
+        for (const auto& arena : *arenas) declared = declared || arena.buffer == ptr;
+      if (!declared) {
+        platform_->AddHostGatherRegion(ptr, size);
+        host_gather = true;
+      }
+    }
     // Inserted in place rather than appended: lookups binary-search this.
-    registered_regions_.insert(at, RegisteredRegion{ptr, size, std::move(ref)});
+    registered_regions_.insert(at, RegisteredRegion{ptr, size, std::move(ref), host_gather});
   } catch (const std::exception& error) {
     MORI_UMBP_ERROR("[PoolClient] RegisterMemory failed for ptr={}, size={}: {}", ptr, size,
                     error.what());
@@ -1480,9 +1496,108 @@ void PoolClient::DeregisterMemory(void* ptr) {
       registered_regions_.begin(), registered_regions_.end(), ptr,
       [](const RegisteredRegion& r, const void* p) { return std::less<const void*>{}(r.base, p); });
   if (it != registered_regions_.end() && it->base == ptr) {
+    if (it->host_gather) platform_->RemoveHostGatherRegion(it->base, it->size);
     if (transfer_engine_) transfer_engine_->Deregister(it->ref);
     registered_regions_.erase(it);
   }
+}
+
+bool PoolClient::FabricHostEndpoints() const {
+  // The simulator models host memory by cost, not by GPU address.
+  return config_.io_engine.mode != UMBPTransferMode::kRdma &&
+         config_.io_engine.fabric_host_endpoints && !config_.sim.enabled;
+}
+
+bool PoolClient::FabricStrict() const {
+  return config_.io_engine.mode == UMBPTransferMode::kFabricStrict && !config_.sim.enabled;
+}
+
+bool PoolClient::RangeGoesDirect(const void* ptr, size_t size) const {
+  if (ptr == nullptr || size == 0) return false;
+  std::shared_lock<std::shared_mutex> lock(registered_mem_mutex_);
+  const RegisteredRegion* region = FindRegisteredRegionLocked(ptr, size);
+  if (region == nullptr) return false;
+  // A GPU range needs its own descriptor. A host range rides the address a
+  // local GPU sees it at, which exists only once its pages are registered
+  // with that GPU -- a large buffer gets there piece by piece.
+  if (region->ref.loc == mori::io::MemoryLocationType::GPU) return region->ref.HasMemoryDesc();
+  return region->ref.loc == mori::io::MemoryLocationType::CPU && FabricHostEndpoints() &&
+         platform_->HostFabricAddressable(ptr, size);
+}
+
+bool PoolClient::RangeIsExportable(const void* ptr, size_t size) const {
+  if (ptr == nullptr || size == 0) return false;
+  std::shared_lock<std::shared_mutex> lock(registered_mem_mutex_);
+  const RegisteredRegion* region = FindRegisteredRegionLocked(ptr, size);
+  return region != nullptr && Exportable(*region);
+}
+
+bool PoolClient::Exportable(const RegisteredRegion& region) {
+  const auto& handle = region.ref.mem.fabricHandle;
+  return region.ref.loc == mori::io::MemoryLocationType::GPU && region.ref.HasMemoryDesc() &&
+         !std::all_of(handle.begin(), handle.end(), [](char byte) { return byte == 0; });
+}
+
+// The ranges of a block lie in a handful of registrations and mostly follow
+// each other in one. A range in the registration of the range before it takes
+// no lookup, and to a peer that shares descriptors between ranges it goes
+// without one: the descriptor is far larger than the range. Registrations are
+// held in place while this lives.
+class PoolClient::DirectRangeWriter {
+ public:
+  DirectRangeWriter(const PoolClient& client, bool share_desc)
+      : client_(client), share_desc_(share_desc), lock_(client.registered_mem_mutex_) {}
+
+  // Fills `out` with the range at `ptr`. False when the memory is not
+  // registered, or not HBM a peer can reach; `out` then names no memory.
+  bool Write(const void* ptr, size_t size, size_t object_offset, ::umbp::FabricDirectRange* out) {
+    out->set_object_offset(object_offset);
+    out->set_length(size);
+    const bool empty = ptr == nullptr || size == 0;
+    const bool same = !empty && region_ != nullptr && Holds(*region_, ptr, size);
+    if (!same) {
+      region_ = empty ? nullptr : client_.FindRegisteredRegionLocked(ptr, size);
+      if (region_ != nullptr && !Exportable(*region_)) region_ = nullptr;
+    }
+    if (!same || !share_desc_) {
+      const std::string& packed = Packed(region_);
+      out->set_desc(packed.data(), packed.size());
+    }
+    if (region_ == nullptr) return false;
+    out->set_offset(reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(region_->base));
+    return true;
+  }
+
+ private:
+  static bool Holds(const RegisteredRegion& region, const void* ptr, size_t size) {
+    const auto at = reinterpret_cast<uintptr_t>(ptr);
+    const auto base = reinterpret_cast<uintptr_t>(region.base);
+    return at >= base && size <= region.size && at - base <= region.size - size;
+  }
+  // The descriptor of a registration, or of no memory at all for null.
+  const std::string& Packed(const RegisteredRegion* region) {
+    auto& packed = packed_[region];
+    if (packed.empty()) {
+      msgpack::sbuffer buffer;
+      msgpack::pack(buffer, region == nullptr ? mori::io::MemoryDesc{} : region->ref.mem);
+      packed.assign(buffer.data(), buffer.size());
+    }
+    return packed;
+  }
+
+  const PoolClient& client_;
+  const bool share_desc_;
+  std::shared_lock<std::shared_mutex> lock_;
+  const RegisteredRegion* region_ = nullptr;  // the last range's
+  std::unordered_map<const RegisteredRegion*, std::string> packed_;
+};
+
+bool PoolClient::SourceIsExportable(const BatchPutItem& item) const {
+  if (item.ranges == nullptr) return RangeIsExportable(item.src, item.size);
+  return !item.ranges->empty() &&
+         std::all_of(item.ranges->begin(), item.ranges->end(), [this](const auto& range) {
+           return RangeIsExportable(range.user, range.size);
+         });
 }
 
 const PoolClient::RegisteredRegion* PoolClient::FindRegisteredRegionLocked(const void* ptr,
@@ -1560,19 +1675,8 @@ int PoolClient::PreferredNumaNodeFor(void* ptr, size_t size) const {
 
 // ---------------------------------------------------------------------------
 //  Self-target paths
-//
-//  Not a "fast path" any more, and that is the headline of Phase 6: a local
-//  access is just a transfer whose endpoints are both local, planned by the
-//  same engine as everything else.  What used to make it special — a raw base
-//  pointer per DRAM buffer, held by PoolClient, memcpy'd through directly — is
-//  what made the local path host-DRAM-only and what forced PoolClient to name a
-//  concrete backend type to obtain those pointers.
 // ---------------------------------------------------------------------------
 
-// Build one TransferItem per page between a caller buffer and a backend's own
-// buffers.  `to_backend` is Put (user -> pages); false is Get (pages -> user).
-// Returns false when the backend publishes no endpoint for a referenced buffer,
-// which means this medium cannot serve the access in-process.
 bool PoolClient::BuildLocalPageTransfers(MediumBackend* backend,
                                          const std::vector<PageLocation>& pages, uint64_t page_size,
                                          void* user, size_t size, bool to_backend,
@@ -1624,6 +1728,9 @@ PoolClient::PutAttemptOutcome PoolClient::ExecuteLocalPut(const std::string& key
   request.logical_tier = logical_tier;
   request.preferred_numa_node = PreferredNumaNodeFor(const_cast<void*>(src), size);
   request.preferred_device = SourceDeviceFor(src, size);
+  // No class: this stores a copy of a key that another node holds (a re-cache),
+  // and a read does not bring the key's class with it.  So no pool rule can
+  // decline it, and the copy is kept and counted as a key without a class.
   auto pool_alloc = default_pool_->BatchAllocate({request}).front();
   if (pool_alloc.in_flight) return PutAttemptOutcome::kSuccessAlreadyExists;
   auto* backend = registry_.Get(pool_alloc.backend_id);
@@ -1707,9 +1814,17 @@ void PoolClient::ResolveLocalBatch(const std::vector<std::string>& keys,
   // consume a file ref, and this resolve never leaves the process, so ask for
   // one whenever the caller can say where the bytes land.
   const bool want_file_refs = static_cast<bool>(dst_is_device);
+  // Cache the destination check for both class accounting and the restage pass.
+  std::vector<int8_t> to_device;
+  const std::function<bool(size_t)> reads_file_ref = [&](size_t j) {
+    if (to_device.empty()) to_device.assign(candidates.size(), -1);
+    if (to_device[j] < 0) to_device[j] = dst_is_device(candidates[j]) ? 1 : 0;
+    return to_device[j] == 1;
+  };
   auto found = ResolveLocalBatchWithBusyRetry(default_pool_.get(), *batch,
                                               /*include_descs=*/false,
-                                              /*allow_file_refs=*/want_file_refs, batch_extents);
+                                              /*allow_file_refs=*/want_file_refs, batch_extents,
+                                              want_file_refs ? &reads_file_ref : nullptr);
 
   // A file ref is unreadable into HOST memory, and the medium cannot know the
   // destination at resolve time.  Re-resolve those keys with file refs off so
@@ -1724,7 +1839,7 @@ void PoolClient::ResolveLocalBatch(const std::vector<std::string>& keys,
     std::vector<size_t> restage_at;
     for (size_t j = 0; j < candidates.size() && j < found.size(); ++j) {
       if (!found[j].resolved.file_ref.IsFile()) continue;
-      if (dst_is_device(candidates[j])) continue;
+      if (reads_file_ref(j)) continue;
       restage.push_back((*batch)[j]);
       if (batch_extents != nullptr) restage_extents.push_back((*batch_extents)[j]);
       restage_at.push_back(j);
@@ -1807,27 +1922,8 @@ bool PoolClient::BuildLocalRangeTransfers(MediumBackend* backend,
                                           double* classify_sink) {
   if (pages.empty() || page_size == 0) return false;
 
-  // Describe each range's caller buffer once, ahead of the page walk, because a
-  // range can produce several page fragments and the description belongs to the
-  // range.  Callers already truncate `items` when this returns false, so bailing
-  // before anything is emitted is equivalent to bailing partway through.
-  //
-  // Prefer the registration table.  A registered ref already carries loc and
-  // device, so it answers what ClassifiedUserBytes asks hipPointerGetAttributes
-  // for -- and it answers it for the whole region, not per range.  That matters
-  // twice over here:
-  //
-  //   * The HIP call is per RANGE, and a layer-wise reader carries thousands.
-  //   * A registered ref names the REGION base, so every range landing in one
-  //     caller buffer shares a (src, dst) pair and LocalCopyEngine::Plan folds
-  //     them into a single plan.  Describing them by their own addresses made
-  //     each range its own plan, with its own vectors, and defeated the
-  //     coalescing that Plan exists to do.
-  //
-  // In standalone-process mode the server registers every client region it
-  // imports, so this is the path a real deployment takes; ClassifiedUserBytes
-  // stays as the answer for genuinely unregistered memory, where the pointer
-  // really does have to be interrogated.
+  // Classify each range once before splitting it into pages, using registered bases to avoid HIP
+  // queries and coalesce transfer plans.
   std::vector<TransferRef> user_refs;
   std::vector<uint64_t> user_offsets;
   {
@@ -1952,7 +2048,6 @@ bool PoolClient::BuildRangesToContiguousItems(const std::vector<ObjectRange>& ra
                                               size_t object_size, size_t tag,
                                               std::vector<TransferItem>* items) {
   const size_t before = items->size();
-  // One shared lock for the whole list; see BuildContiguousToRangesItems.
   std::shared_lock<std::shared_mutex> reg_lock(registered_mem_mutex_);
   for (const auto& range : ranges) {
     if (range.size == 0 || range.user == nullptr ||
@@ -2011,6 +2106,11 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
       asks.push_back(PoolPlacementRequest{*request.key, request.object_size, request.tier,
                                           /*backend_name=*/{}, request.logical_tier, preferred_node,
                                           source_device});
+      if (request.rule_pool != nullptr) {
+        asks.back().rule_pool = *request.rule_pool;
+        asks.back().rule_tag = request.rule_tag;
+        asks.back().rule_label = request.rule_label;
+      }
     }
     allocations = default_pool_->BatchAllocate(asks);
     allocations.resize(requests.size());
@@ -2189,39 +2289,43 @@ void PoolClient::MaybeReCacheAfterRemote(const std::string& key, const void* src
 // bounded when objects are multi-MiB.
 constexpr size_t kPrefetchBatchMax = 256;
 
+CacheRemoteRangeFetches PoolClient::CacheRemoteRangeFetchesMode() const {
+  return EffectiveCacheRemoteRangeFetches(config_.cache_remote_range_fetches,
+                                          config_.ranged_locality_prefetch);
+}
+
 bool PoolClient::CanInstallLocally() const {
   auto* local = registry_.Get(medium_);
   return local != nullptr && local->BufferCount() != 0;
 }
 
 bool PoolClient::LocalityPrefetchAdmits(size_t object_size) const {
-  if (!config_.ranged_locality_prefetch) return false;
+  if (CacheRemoteRangeFetchesMode() != CacheRemoteRangeFetches::kWholeAndPartial) return false;
   if (!CanInstallLocally()) return false;
   // Same admission policy as the non-ranged re-cache, minus its enable flag:
-  // ranged_locality_prefetch is this path's switch and was checked above, so
-  // the predicate is asked only about the policy and the block size.
+  // cache_remote_range_fetches is this path's switch and was checked above, so the
+  // predicate is asked only about the policy and the block size.
   return ShouldAdmitReCache(/*cache_remote_fetches=*/true, config_.cache_remote_admission,
                             config_.admission_max_block_bytes, object_size);
 }
 
-void PoolClient::MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
+bool PoolClient::MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
                                                  size_t object_size) {
-  if (!CanInstallLocally()) return;
-  // Synchronous on purpose, and cheap relative to the alternative: the slice is
-  // live only until the next sub-batch reuses it, and a local copy of the
-  // object beats a second RDMA of the same bytes.  This is also exactly what
-  // the pre-ranged code did on every remote ranged read -- the difference is
-  // that it now only happens when the object really is complete here.
+  if (CacheRemoteRangeFetchesMode() == CacheRemoteRangeFetches::kNone || !CanInstallLocally())
+    return false;
+  // Install synchronously before the next sub-batch reuses the slice to avoid a second network
+  // read.
   const auto installed = ExecuteLocalPut(key, arena_slice, object_size, medium_);
   if (installed != PutAttemptOutcome::kSuccess &&
       installed != PutAttemptOutcome::kSuccessAlreadyExists) {
     NoteRangedInstallFailure();
   }
+  return installed == PutAttemptOutcome::kSuccess;
 }
 
-void PoolClient::MaybePrefetchWholeObject(const std::string& key, size_t object_size,
+bool PoolClient::MaybePrefetchWholeObject(const std::string& key, size_t object_size,
                                           const RouteGetResult& route) {
-  if (LocalityPrefetchAdmits(object_size)) QueueWholeObjectPull(key, object_size, route);
+  return LocalityPrefetchAdmits(object_size) && QueueWholeObjectPull(key, object_size, route);
 }
 
 bool PoolClient::QueueWholeObjectPull(const std::string& key, size_t object_size,
@@ -2329,6 +2433,15 @@ void PoolClient::FetchWholeObjectsIntoMedium(std::vector<ReCacheJob>& jobs) {
 
   std::vector<bool> fetched(planned.size(), false);
   ExecuteRemoteBatchGetPlan(plan, &fetched, /*recache_remote=*/false);
+  uint64_t pulled = 0;
+  uint64_t pulled_bytes = 0;
+  for (size_t i = 0; i < planned.size(); ++i) {
+    if (!fetched[i]) continue;
+    ++pulled;
+    pulled_bytes += jobs[wanted[planned[i]]].size;
+  }
+  ranged_read_stats_.prefetch_pulled.fetch_add(pulled, std::memory_order_relaxed);
+  ranged_read_stats_.prefetch_pulled_bytes.fetch_add(pulled_bytes, std::memory_order_relaxed);
 
   std::vector<CommitRequest> commits;
   std::vector<uint64_t> aborts;
@@ -2368,8 +2481,6 @@ void PoolClient::ReCacheWorkerLoop() {
   // by construction.
   MarkThreadBackgroundCopies();
 
-  // Reused across iterations so a steady stream of prefetches does not
-  // reallocate this vector on every batch.
   std::vector<ReCacheJob> prefetch_batch;
   for (;;) {
     ReCacheJob job;
@@ -2433,6 +2544,21 @@ void PoolClient::ReCacheWorkerLoop() {
 //  BatchPut
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// The pool and tag of key `i` of a put, as the internal requests carry them.
+const std::string* RulePoolOf(const KeyClasses* classes) {
+  return classes != nullptr && classes->Any() ? &classes->pool : nullptr;
+}
+uint32_t RuleTagOf(const KeyClasses* classes, size_t i) {
+  return classes != nullptr && classes->Any() ? classes->TagAt(i) : 0;
+}
+uint64_t RuleLabelOf(const KeyClasses* classes, size_t i, size_t keys) {
+  return classes != nullptr && classes->Any() ? classes->LabelAt(i, keys) : 0;
+}
+
+}  // namespace
+
 bool PoolClient::Put(const std::string& key, const void* src, size_t size) {
   std::vector<std::string> keys{key};
   std::vector<const void*> srcs{src};
@@ -2443,10 +2569,16 @@ bool PoolClient::Put(const std::string& key, const void* src, size_t size) {
 
 std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
                                        const std::vector<const void*>& srcs,
-                                       const std::vector<size_t>& sizes) {
+                                       const std::vector<size_t>& sizes,
+                                       const KeyClasses* classes) {
   const auto call_start = std::chrono::steady_clock::now();
   if (keys.size() != srcs.size() || keys.size() != sizes.size()) {
     MORI_UMBP_ERROR("[PoolClient] BatchPut: vector length mismatch");
+    return std::vector<bool>(keys.size(), false);
+  }
+  if (classes != nullptr && !classes->Fits(keys.size())) {
+    MORI_UMBP_ERROR("[PoolClient] BatchPut: {} tags for {} keys of pool '{}'", classes->tags.size(),
+                    keys.size(), classes->pool);
     return std::vector<bool>(keys.size(), false);
   }
   if (!initialized_) {
@@ -2472,7 +2604,8 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
     if (routes.size() < keys.size()) routes.resize(keys.size());
   }
 
-  BatchPutPlan plan = PartitionBatchPutTargets(keys, srcs, sizes, routes, &outcomes);
+  BatchPutPlan plan =
+      PartitionBatchPutTargets(keys, srcs, sizes, routes, &outcomes, nullptr, classes);
   ExecuteBatchPutPlan(plan, &outcomes);
 
   const auto call_end = std::chrono::steady_clock::now();
@@ -2507,9 +2640,11 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
 PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
     const std::vector<std::string>& keys, const std::vector<const void*>& srcs,
     const std::vector<size_t>& sizes, const std::vector<std::optional<RoutePutResult>>& routes,
-    std::vector<PutEntryOutcome>* results, const std::vector<int>* numa_hints) {
+    std::vector<PutEntryOutcome>* results, const std::vector<int>* numa_hints,
+    const KeyClasses* classes) {
   BatchPutPlan plan;
   const size_t count = keys.size();
+  const std::string* const rule_pool = RulePoolOf(classes);
   for (size_t i = 0; i < count; ++i) {
     // Zero-size puts are meaningless: leave the result kFailed, never execute.
     if (sizes[i] == 0) {
@@ -2526,21 +2661,28 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
     if (route.node_id == config_.master_config.node_id) {
       // Self-target: deferred (with its tier) so ExecuteBatchPutPlan can run the
       // local memcpy inside the remote-DRAM submit..wait window.
-      plan.local_items.push_back(BatchPutItem{
-          .index = i, .key = &keys[i], .src = srcs[i], .size = sizes[i], .route = route});
+      plan.local_items.push_back(BatchPutItem{.index = i,
+                                              .key = &keys[i],
+                                              .src = srcs[i],
+                                              .size = sizes[i],
+                                              .route = route,
+                                              .rule_pool = rule_pool,
+                                              .rule_tag = RuleTagOf(classes, i),
+                                              .rule_label = RuleLabelOf(classes, i, keys.size())});
       continue;
     }
-    // No tier filter: every medium a peer advertises publishes registered
-    // pages (SSD's are its staging arena — see ssd_backend.h), so the remote
-    // put path is the same for all of them.  The old DRAM/HBM allowlist here
-    // silently dropped puts master routed to a peer's SSD.
+    // SSD exposes registered staging pages, so the remote put path accepts every advertised
+    // medium.
     plan.remote_groups[route.node_id].push_back(BatchPutItem{
         .index = i,
         .key = &keys[i],
         .src = srcs[i],
         .size = sizes[i],
         .route = route,
-        .numa_hint = numa_hints != nullptr && i < numa_hints->size() ? (*numa_hints)[i] : -1});
+        .numa_hint = numa_hints != nullptr && i < numa_hints->size() ? (*numa_hints)[i] : -1,
+        .rule_pool = rule_pool,
+        .rule_tag = RuleTagOf(classes, i),
+        .rule_label = RuleLabelOf(classes, i, keys.size())});
   }
   return plan;
 }
@@ -2571,6 +2713,11 @@ void PoolClient::ExecuteBatchPutPlan(const BatchPutPlan& plan,
       asks.push_back(PoolPlacementRequest{
           *item.key, item.size, item.route.tier, /*backend_name=*/{}, item.route.logical_tier,
           PreferredNumaNodeFor(const_cast<void*>(item.src), item.size)});
+      if (item.rule_pool != nullptr) {
+        asks.back().rule_pool = *item.rule_pool;
+        asks.back().rule_tag = item.rule_tag;
+        asks.back().rule_label = item.rule_label;
+      }
     }
     auto allocations = default_pool_->BatchAllocate(asks);
     allocations.resize(local.size());
@@ -2665,27 +2812,25 @@ void PoolClient::ExecuteBatchPutPlan(const BatchPutPlan& plan,
     }
   };
 
-  // Submit every peer (not waited) to overlap the wire across peers, run the
-  // local puts in that window, then wait all + commit.  On early exit the
-  // engine handle's destructor drains; the wait does mapping + commit/abort.
-  //
-  // There is no longer an all-zero-copy / all-staging fork here.  Staging is
-  // the engine's bounce pool, and a plan that needs it settles inside Submit,
-  // so submit-all is unconditionally safe — a batch that mixes registered and
-  // unregistered buffers, which used to be a contract violation the client
-  // failed, now just works.
+  // Each peer allocates synchronously. Overlap the posted transfers with
+  // one another and with local writes, then settle every peer's slots.
   std::vector<std::unique_ptr<RemotePutInFlight>> inflights;
   inflights.reserve(plan.remote_groups.size());
-  {
-    // NOTE: SubmitRemoteBatchPut's BatchAllocateSlots is a SYNCHRONOUS RPC, so
-    // this loop serializes one allocate round trip per peer even though the
-    // comment above promises overlap -- only the RDMA that follows overlaps.
-    for (const auto& [node_id, items] : plan.remote_groups) {
-      if (auto f = SubmitRemoteBatchPut(items, results)) inflights.push_back(std::move(f));
-    }
+  for (const auto& [node_id, items] : plan.remote_groups) {
+    if (auto f = SubmitRemoteBatchPut(items, results)) inflights.push_back(std::move(f));
   }
   run_local_put();
-  for (auto& f : inflights) WaitRemoteBatchPut(*f, results);
+  // A lost commit reply leaves that peer's pull in doubt. Every other
+  // peer still needs its own commit or abort before we notify the caller.
+  std::exception_ptr unknown;
+  for (auto& f : inflights) {
+    try {
+      WaitRemoteBatchPut(*f, results);
+    } catch (const TransferCompletionUnknown&) {
+      if (!unknown) unknown = std::current_exception();
+    }
+  }
+  if (unknown) std::rethrow_exception(unknown);
 }
 
 std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
@@ -2720,24 +2865,6 @@ std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
   inflight->peer = &peer;
   inflight->stub = stub;
 
-  // Abort already-allocated slots on a synchronous failure that returns nullptr
-  // (no WaitRemoteBatchPut/finalize will run for them).
-  auto abort_now = [&](std::vector<uint64_t> slot_ids) {
-    if (slot_ids.empty()) return;
-    ::umbp::BatchAbortSlotsRequest abort_req;
-    for (uint64_t slot_id : slot_ids) abort_req.add_slot_ids(slot_id);
-    ::umbp::BatchAbortSlotsResponse abort_resp;
-    grpc::ClientContext abort_ctx;
-    // Best-effort: a failed abort just leaves the slots for the peer reaper to
-    // reclaim at pending_ttl. Warn to aid diagnosis but do not propagate.
-    auto s = stub->BatchAbortSlots(&abort_ctx, abort_req, &abort_resp);
-    if (!s.ok()) {
-      MORI_UMBP_WARN(
-          "[PoolClient] SubmitRemoteBatchPut: BatchAbortSlots({} slots) failed on {}: {}",
-          slot_ids.size(), first.route.node_id, s.error_message());
-    }
-  };
-
   // Allocate RPC + per-key dedup/failure mapping; malformed slots go to
   // inflight->abort_slots. On total failure results are written and the
   // malformed list already aborted inside the callee — nothing left in flight.
@@ -2753,7 +2880,7 @@ std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
       all.push_back(entry.slot_id);
       (*results)[entry.result_index] = PutEntryOutcome::kFailed;
     }
-    abort_now(std::move(all));
+    AbortRemoteSlots(stub, all);
   };
 
   std::vector<TransferItem> transfer_items;
@@ -2774,7 +2901,12 @@ std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
   for (auto& item : transfer_items) {
     if (!inflight->entries[item.tag].failed) active.push_back(std::move(item));
   }
+  // An owner-pull slot posts nothing here: its work is the commit, where the
+  // owner's GPU reads the source. Such a batch stays in flight with no handle.
+  const bool any_pull = std::any_of(inflight->entries.begin(), inflight->entries.end(),
+                                    [](const auto& entry) { return entry.plan.owner_pull; });
   if (active.empty()) {
+    if (any_pull) return inflight;
     abort_everything();
     return nullptr;
   }
@@ -2782,6 +2914,7 @@ std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
   TransferPlanSet planned = transfer_engine_->Plan(active);
   ApplyRejectedTags(inflight->entries, planned.rejected_tags, "RemotePut");
   if (planned.plans.empty()) {
+    if (any_pull) return inflight;  // the rejected entries are aborted at wait time
     abort_everything();
     return nullptr;
   }
@@ -2789,6 +2922,11 @@ std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
   // staged through the engine's bounce pool — is owned by the returned handle.
   inflight->handle = transfer_engine_->Submit(std::move(planned.plans));
   if (inflight->handle == nullptr) {
+    if (any_pull) {
+      // Nothing was posted for the pushed entries; the pulled ones still commit.
+      for (auto& entry : inflight->entries) entry.failed = entry.failed || !entry.plan.owner_pull;
+      return inflight;
+    }
     abort_everything();
     return nullptr;
   }
@@ -2801,7 +2939,7 @@ void PoolClient::WaitRemoteBatchPut(RemotePutInFlight& f, std::vector<PutEntryOu
   std::vector<TransferFailure> failures;
   if (f.handle != nullptr) f.handle->Wait(&failures);
   ApplyTransferFailures(f.entries, failures, "RemotePut");
-  FinalizeRemotePutEntries(f.entries, f.abort_slots, results, f.stub);
+  FinalizeRemotePutEntries(f.entries, f.abort_slots, results, *f.peer, f.stub);
 }
 
 bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items,
@@ -2817,8 +2955,21 @@ bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items
     entry->set_tier(static_cast<::umbp::TierType>(item.route.tier));
     entry->set_key(*item.key);
     entry->set_logical_tier(item.route.logical_tier);
-    const int numa = item.numa_hint >= 0 ? item.numa_hint : SourceNumaHint(item.src, item.size);
+    const int numa = item.numa_hint >= 0 || item.src == nullptr
+                         ? item.numa_hint
+                         : SourceNumaHint(item.src, item.size);
     if (numa >= 0) entry->set_preferred_numa_node(numa);
+    entry->set_require_fabric(FabricStrict());
+    // Exportable HBM is something the owner's GPU can read itself: a
+    // host-resident tier then takes it in one copy, with nothing staged.
+    entry->set_offer_owner_pull(config_.io_engine.mode != UMBPTransferMode::kRdma &&
+                                !config_.sim.enabled && SourceIsExportable(item));
+    // The class travels with the write: the node that stores the object is
+    // the one whose rules manage it.
+    if (item.rule_pool != nullptr) {
+      entry->set_rule_pool(*item.rule_pool);
+      entry->set_rule_tag(item.rule_tag);
+    }
   }
 
   ::umbp::BatchAllocateSlotsResponse alloc_resp;
@@ -2862,7 +3013,9 @@ bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items
     }
 
     PoolClient::SlotPlan plan = FromAllocateSlotResponse(resp_entry);
-    if (!SizeMatchesAllocation(item.size, plan.pages.size(), plan.page_size)) {
+    // An owner-pull slot publishes no pages, and is valid only when offered.
+    if (plan.owner_pull ? !alloc_req.entries(static_cast<int>(i)).offer_owner_pull()
+                        : !SizeMatchesAllocation(item.size, plan.pages.size(), plan.page_size)) {
       MORI_UMBP_ERROR("[PoolClient] BatchPut: malformed slot for key='{}'", *item.key);
       abort_slots->push_back(plan.slot_id);
       (*results)[item.index] = PutEntryOutcome::kFailed;
@@ -2878,21 +3031,7 @@ bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items
   }
 
   if (entries->empty()) {
-    if (!abort_slots->empty()) {
-      ::umbp::BatchAbortSlotsRequest abort_req;
-      for (uint64_t slot_id : *abort_slots) abort_req.add_slot_ids(slot_id);
-      ::umbp::BatchAbortSlotsResponse abort_resp;
-      grpc::ClientContext abort_ctx;
-      // Best-effort: a failed abort just leaves the slots for the peer reaper to
-      // reclaim at pending_ttl. Warn to aid diagnosis but do not propagate.
-      auto abort_status = stub->BatchAbortSlots(&abort_ctx, abort_req, &abort_resp);
-      if (!abort_status.ok()) {
-        MORI_UMBP_WARN(
-            "[PoolClient] AllocateRemotePutEntries: BatchAbortSlots({} slots) failed: {}",
-            abort_slots->size(), abort_status.error_message());
-      }
-      abort_slots->clear();
-    }
+    AbortRemoteSlots(stub, *abort_slots);
     return false;
   }
   return true;
@@ -2927,13 +3066,54 @@ bool PoolClient::BuildRemotePutTransfers(std::vector<RemotePutEntry>& entries,
 
   for (size_t idx = 0; idx < entries.size(); ++idx) {
     auto& entry = entries[idx];
+    // Nothing leaves this node for an owner-pull slot: the commit names the
+    // source and the owner's GPU reads it.
+    if (entry.plan.owner_pull) continue;
+    const std::vector<TransferRef>& remote = buffers_for(entry.plan.backend_id);
+    std::vector<TransferItem> entry_items;
+
+    if (entry.item->ranges != nullptr) {
+      // Each caller range goes straight to the pages it covers: one item per
+      // (range x page); the engine's planner merges what runs on.
+      for (const auto& range : *entry.item->ranges) {
+        const auto [range_src, range_base] = UserBufferRef(range.user, range.size);
+        const bool walked = ForEachRangePageFragment(
+            entry.plan.pages, entry.plan.page_size, entry.item->size, range.object_offset,
+            range.size,
+            [&](size_t page_index, uint64_t tier_offset, size_t fragment, size_t copied) {
+              const auto& page = entry.plan.pages[page_index];
+              if (page.buffer_index >= remote.size() || !remote[page.buffer_index].HasMemoryDesc())
+                return false;
+              TransferItem item;
+              item.tag = idx;
+              item.src = range_src;
+              item.src_offset = range_base + copied;
+              item.dst = remote[page.buffer_index];
+              item.dst_offset = tier_offset;
+              item.size = fragment;
+              entry_items.push_back(std::move(item));
+              return true;
+            });
+        if (!walked) {
+          MORI_UMBP_ERROR(
+              "[PoolClient] BuildRemotePutTransfers: range [{},{}) has no published page, "
+              "key='{}' backend={}",
+              range.object_offset, range.object_offset + range.size,
+              entry.item->key ? *entry.item->key : std::string{"<null>"}, entry.plan.backend_id);
+          entry.failed = true;
+          entry_items.clear();
+          break;
+        }
+      }
+      items->insert(items->end(), std::make_move_iterator(entry_items.begin()),
+                    std::make_move_iterator(entry_items.end()));
+      continue;
+    }
+
     // Whether this goes zero-copy or through the engine's bounce pool is the
     // engine's decision; this only names the endpoint.
     const auto [src, src_base] =
         UserBufferRef(const_cast<void*>(entry.item->src), entry.item->size);
-    const std::vector<TransferRef>& remote = buffers_for(entry.plan.backend_id);
-
-    std::vector<TransferItem> entry_items;
     entry_items.reserve(entry.plan.pages.size());
     for (size_t p = 0; p < entry.plan.pages.size(); ++p) {
       const auto& page = entry.plan.pages[p];
@@ -2969,10 +3149,13 @@ bool PoolClient::BuildRemotePutTransfers(std::vector<RemotePutEntry>& entries,
 void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
                                           std::vector<uint64_t>& abort_slots,
                                           std::vector<PutEntryOutcome>* results,
-                                          ::umbp::UMBPPeer::Stub* stub) {
+                                          PeerConnection& peer, ::umbp::UMBPPeer::Stub* stub) {
   ::umbp::BatchCommitSlotsRequest commit_req;
   std::vector<size_t> commit_indices;
   commit_indices.reserve(entries.size());
+  bool any_pull = false;
+  const bool share_desc = peer.ranges_share_desc;
+  std::optional<DirectRangeWriter> source_ranges;
 
   for (size_t idx = 0; idx < entries.size(); ++idx) {
     auto& entry = entries[idx];
@@ -2985,14 +3168,50 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
     commit->set_slot_id(entry.slot_id);
     commit->set_key(*entry.item->key);
     commit_indices.push_back(idx);
+    if (!entry.plan.owner_pull) continue;
+    // Name the source: the owner's GPU reads it inside this commit, so it
+    // stays untouched until the reply (the call below has no deadline).
+    any_pull = true;
+    if (!source_ranges) source_ranges.emplace(*this, share_desc);
+    // A source this node has not registered names no memory, and the owner
+    // refuses the commit.
+    auto add_range = [&](const void* ptr, size_t size, size_t object_offset) {
+      source_ranges->Write(ptr, size, object_offset, commit->add_pull());
+    };
+    if (entry.item->ranges != nullptr) {
+      for (const auto& range : *entry.item->ranges)
+        add_range(range.user, range.size, range.object_offset);
+    } else {
+      add_range(entry.item->src, entry.item->size, 0);
+    }
+  }
+  source_ranges.reset();
+  if (any_pull) {
+    commit_req.set_writer_id(config_.master_config.node_id);
+    const auto engine_desc = peer_directory_->PackedLocalEngineDesc();
+    commit_req.set_engine_desc(engine_desc.data(), engine_desc.size());
   }
 
   if (!commit_indices.empty()) {
     ::umbp::BatchCommitSlotsResponse commit_resp;
-    grpc::ClientContext commit_ctx;
-    auto commit_status = stub->BatchCommitSlots(&commit_ctx, commit_req, &commit_resp);
+    const auto commit_status = SendDirectRanges(
+        &peer.ranges_share_desc, share_desc && any_pull, &commit_req, [&](const auto& request) {
+          grpc::ClientContext context;
+          return stub->BatchCommitSlots(&context, request, &commit_resp);
+        });
     if (!commit_status.ok() ||
         commit_resp.success_size() != static_cast<int>(commit_indices.size())) {
+      if (any_pull && commit_status.error_code() != grpc::StatusCode::UNIMPLEMENTED &&
+          commit_status.error_code() != grpc::StatusCode::INVALID_ARGUMENT) {
+        // Pushes are drained and abort is idempotent after commit. Leave
+        // pulls alone: the owner may still be reading their sources.
+        for (size_t idx : commit_indices) {
+          if (!entries[idx].plan.owner_pull) abort_slots.push_back(entries[idx].slot_id);
+        }
+        AbortRemoteSlots(stub, abort_slots);
+        throw TransferCompletionUnknown("owner pull completion unknown: " +
+                                        commit_status.error_message());
+      }
       const std::string& node_id = entries[commit_indices.front()].item->route.node_id;
       MORI_UMBP_WARN("[PoolClient] BatchCommitSlots failed on {}: {}", node_id,
                      commit_status.error_message());
@@ -3010,6 +3229,8 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
                       MORI_UMBP_METRIC_CLIENT_OUTBOUND_PUT_BYTES_TOTAL_HELP,
                       {{"traffic", "remote"}}, static_cast<double>(entry.item->size));
           (*results)[entry.result_index] = PutEntryOutcome::kSucceeded;
+          if (entry.plan.owner_pull)
+            owner_pull_bytes_.fetch_add(entry.item->size, std::memory_order_relaxed);
         } else {
           // Peer allocator already logged the reason (SLOT_GONE / PRE_CLEAR).
           abort_slots.push_back(entry.slot_id);
@@ -3020,20 +3241,7 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
     }
   }
 
-  if (!abort_slots.empty()) {
-    ::umbp::BatchAbortSlotsRequest abort_req;
-    for (uint64_t slot_id : abort_slots) abort_req.add_slot_ids(slot_id);
-    ::umbp::BatchAbortSlotsResponse abort_resp;
-    grpc::ClientContext abort_ctx;
-    // Best-effort: a failed abort just leaves the slots for the peer reaper to
-    // reclaim at pending_ttl. Warn to aid diagnosis but do not propagate.
-    auto abort_status = stub->BatchAbortSlots(&abort_ctx, abort_req, &abort_resp);
-    if (!abort_status.ok()) {
-      MORI_UMBP_WARN("[PoolClient] FinalizeRemotePutEntries: BatchAbortSlots({} slots) failed: {}",
-                     abort_slots.size(), abort_status.error_message());
-    }
-    abort_slots.clear();
-  }
+  AbortRemoteSlots(stub, abort_slots);
 }
 
 // ---------------------------------------------------------------------------
@@ -3048,18 +3256,7 @@ bool PoolClient::Get(const std::string& key, void* dst, size_t size) {
   return !results.empty() && results[0];
 }
 
-// Serve `indices` from this node's own media in one resolve and one transfer.
-// Hits are written into *results; anything this node could not serve is
-// appended to *missed when the caller wants it back (null when there is no
-// fallback left to try).
-//
-// Batched on both axes deliberately.  One BatchResolve per BACKEND, not per
-// key: that mutex is shared with Allocate / Commit / Evict, and in
-// standalone-process mode every rank on the node shares this client.  Then ONE
-// Transfer for every key, tagged by key index so the engine attributes a
-// failure to its key instead of failing the batch.  The per-key alternative
-// measured 1.4-1.6x SLOWER than route-first at batch >= 32 despite issuing no
-// RPC at all; batching it made local-first win at every batch size.
+// Batch each part to reduce lock contention. Transfer tags identify which keys failed.
 void PoolClient::ServeLocalGets(const std::vector<std::string>& keys,
                                 const std::vector<void*>& dsts, const std::vector<size_t>& sizes,
                                 const std::vector<size_t>& indices, std::vector<bool>* results,
@@ -3173,8 +3370,6 @@ std::vector<size_t> PoolClient::ServeLocalGetPart(const std::vector<std::string>
   return later;
 }
 
-// Whole-batch entry point for the local-first arm: filter what cannot be served
-// at all, serve the rest, and hand back the keys the master still has to route.
 std::vector<size_t> PoolClient::ServeLocalBatchGet(const std::vector<std::string>& keys,
                                                    const std::vector<void*>& dsts,
                                                    const std::vector<size_t>& sizes,
@@ -3193,19 +3388,10 @@ std::vector<size_t> PoolClient::ServeLocalBatchGet(const std::vector<std::string
   return missed;
 }
 
-// Route the keys the local phase missed and group them by peer.  `routes` is
-// indexed by ORIGINAL key index and left nullopt for anything served locally,
-// which is how ComputeBatchBandwidthBytes already reads a missing route.
-//
-// Self is excluded: ServeLocalBatchGet already asked every medium here, so a
-// route back to this node could only repeat that miss.  The returned plan has
-// no local half for the same reason.  False means the routing RPC failed.
 bool PoolClient::RouteGetsInto(const std::vector<std::string>& keys,
                                const std::vector<size_t>& indices, bool exclude_self,
                                std::vector<std::optional<RouteGetResult>>* routes) {
   if (indices.empty()) return true;
-  // No master means no peers: this node already looked, so the miss is final
-  // and every slot stays nullopt.  Not a failure -- there was nothing to ask.
   if (!HasMaster()) return true;
 
   std::vector<std::string> route_keys;
@@ -3269,8 +3455,6 @@ std::vector<bool> PoolClient::BatchGet(const std::vector<std::string>& keys,
   std::vector<size_t> to_route;
   if (local_first) {
     to_route = ServeLocalBatchGet(keys, dsts, sizes, &results);
-    // The whole point of the flag: a batch this node could satisfy by itself
-    // never touches the master.
     if (to_route.empty()) {
       ObserveBatchGetBandwidth(results, sizes, routes, call_start);
       return results;
@@ -3305,6 +3489,18 @@ void FillReadRanges(const std::vector<void*>& dsts, const std::vector<size_t>& s
   out->clear();
   out->reserve(dsts.size());
   for (size_t r = 0; r < dsts.size(); ++r) out->push_back({dsts[r], sizes[r], offsets[r]});
+}
+
+// Whether a key's ranges tile [0, object_size) in order -- the shape a
+// whole-object reader asks for, and the one RangedReadActivity calls "whole".
+bool RangesTileObjectInOrder(size_t object_size, const std::vector<size_t>& sizes,
+                             const std::vector<size_t>& offsets) {
+  size_t cursor = 0;
+  for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
+    if (offsets[r] != cursor) return false;
+    cursor += sizes[r];
+  }
+  return cursor == object_size;
 }
 
 // Moves a key's ranges onto the window its resolve staged, if it staged only
@@ -3431,19 +3627,7 @@ void PoolClient::ScratchArena::Release(size_t index, size_t count) {
   cv_.notify_all();
 }
 
-// The route-first arm of BatchGetRanges: one BatchRouteGet over EVERY key,
-// issued before anything is served.
-//
-// Turning local_first off cannot mean "do not look locally" here -- the local
-// medium is the only thing that can serve a local key on this path.  What it
-// means is "ask the master the way the whole-object path used to", so the
-// difference between the arms is purely WHEN and over HOW MANY keys the routing
-// RPC is issued: all of them up front, versus just the misses (or none at all
-// when the batch is entirely local).
-//
-// Uses the same exclude set as the missed-key routing below, so both arms send
-// an identical request shape and a self-route cannot reach the remote planner
-// from either one.  False means the RPC failed.
+// Route-first excludes this node, so local keys must still be served by the local phase.
 bool PoolClient::RouteAllRangesUpFront(const std::vector<std::string>& keys, double* route_sink,
                                        std::vector<std::optional<RouteGetResult>>* preroutes) {
   if (!HasMaster()) {
@@ -3464,13 +3648,6 @@ bool PoolClient::RouteAllRangesUpFront(const std::vector<std::string>& keys, dou
   return true;
 }
 
-// Routes for the keys the local phase missed, parallel to `missed`.
-//
-// Under local_first this is the only routing RPC the call makes.  Under the
-// route-first arm phase 0 already routed every key, so this projects those
-// answers onto the misses instead of paying a second round trip -- that arm
-// must cost ONE routing RPC, not two, or a comparison against it measures the
-// harness rather than the flag.  False means the RPC failed.
 bool PoolClient::RouteMissedRanges(const std::vector<std::string>& route_keys,
                                    const std::vector<size_t>& missed,
                                    const std::vector<std::optional<RouteGetResult>>& preroutes,
@@ -3502,7 +3679,8 @@ std::optional<bool> PoolClient::TryPagedGather(std::vector<size_t>& candidates,
                                                const std::vector<ResolvedEntry>& resolved,
                                                const std::vector<std::vector<void*>>& dsts,
                                                const std::vector<std::vector<size_t>>& sizes,
-                                               const std::vector<std::vector<size_t>>& offsets) {
+                                               const std::vector<std::vector<size_t>>& offsets,
+                                               double* copy_seconds) {
   auto* backend = holders[candidates.front()];
   if (!backend || backend->Tier() != TierType::DRAM) return std::nullopt;
   // ResolvedEntry::hold pins source pages. As on the normal transfer path,
@@ -3524,7 +3702,8 @@ std::optional<bool> PoolClient::TryPagedGather(std::vector<size_t>& candidates,
       if (device != destination_device) return std::nullopt;
     }
   }
-  return platform_->CopyPagedRanges(*backend, candidates, resolved, dsts, sizes, offsets, device);
+  return platform_->CopyPagedRanges(*backend, candidates, resolved, dsts, sizes, offsets, device,
+                                    copy_seconds);
 }
 
 std::vector<bool> PoolClient::BatchGetRanges(const std::vector<std::string>& keys,
@@ -3567,12 +3746,7 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   RangedPhases* dbg = ranged_debug ? &phases : nullptr;
   ScopedRangedReport ranged_report("get", phases, ranged_debug, local_bytes, remote_bytes);
 
-  // Accumulated over the batch and reported once at the end rather than per
-  // key.  AddCounter takes a lock and builds a metric key out of the name and
-  // labels, and the help text is a hundred-odd bytes that has to be
-  // materialized on every call -- affordable once, not a thousand times.  The
-  // counter totals are identical either way; only the number of updates
-  // changes.
+  // Aggregate counters per batch to avoid taking AddCounter's lock for every key.
   double local_get_bytes = 0.0;
   auto record_local_get = [&](size_t index) {
     local_get_bytes +=
@@ -3600,16 +3774,11 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     return results;
   }
 
-  // ---- Phase 1: everything this node already holds, in one submit ----
-  //
-  // Every key's items carry tag = key index, so the engine reports failures per
-  // key and one bad key does not fail the batch.  This is why the local half
-  // needs no per-key threading the way whole-object BatchGet does: the copies
-  // are already batched into a single plan set.
-  // Buffer one object until its complete page walk succeeds. This preserves
-  // the existing rollback: a bad object cannot leak partial work into a plan.
+  // Build complete keys before submitting each local part and tag by key so failed walks cannot
+  // leak partial transfers.
   std::vector<TransferItem> key_items;
   std::vector<size_t> local_keys;
+  std::vector<uint8_t> local_key_whole;  // parallel to local_keys
   std::vector<size_t> missed;
   missed.reserve(n);
   std::vector<ObjectRange> key_ranges;
@@ -3651,22 +3820,36 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
 
     static const bool fused_paged_gather = RangedDebugEnvFlag("UMBP_FUSED_PAGED_GATHER", false);
     auto gathered = fused_paged_gather && later.empty() ? candidates : std::vector<size_t>{};
-    const auto copied =
-        fused_paged_gather && later.empty()
-            ? TryPagedGather(gathered, holders, resolutions, dsts, sizes, src_offsets)
-            : std::nullopt;
-    // No value means fallback; a failed copy leaves these candidates false.
-    if (copied.has_value()) {
-      if (!*copied) return results;
-      for (size_t i : gathered) {
-        results[i] = true;
-        record_local_get(i);
+    std::optional<bool> copied;
+    if (fused_paged_gather && later.empty()) {
+      PhaseTimer build_timer(dbg ? &dbg->build : nullptr);
+      double copy_seconds = 0.0;
+      copied = TryPagedGather(gathered, holders, resolutions, dsts, sizes, src_offsets,
+                              dbg ? &copy_seconds : nullptr);
+      if (dbg != nullptr) {
+        dbg->build -= copy_seconds;
+        dbg->xfer += copy_seconds;
       }
-      if (dbg != nullptr) dbg->local_keys += gathered.size();
-      if (gathered.size() == candidates.size()) return results;
     }
-    std::vector<char> is_later(later.empty() ? 0 : n, 0);
-    for (size_t i : later) is_later[i] = 1;
+    // No value means fallback; an attempted copy settles only its gathered keys.
+    if (copied.has_value()) {
+      // A fused attempt requires all candidates to be resolved local hits.
+      if (dbg != nullptr && dbg->object_size == 0)
+        dbg->object_size = resolutions[candidates.front()].size;
+      if (*copied) {
+        for (size_t i : gathered) {
+          results[i] = true;
+          record_local_get(i);
+        }
+        if (dbg != nullptr) dbg->local_keys += gathered.size();
+      }
+      if (gathered.size() == candidates.size()) break;
+    }
+    std::vector<char> skip(later.empty() && !copied.has_value() ? 0 : n, 0);
+    for (size_t i : later) skip[i] = 1;
+    if (copied.has_value()) {
+      for (size_t i : gathered) skip[i] = 1;
+    }
 
     // The range count is a reservation hint for buffered engines; HBM builds
     // plans directly and ignores it.
@@ -3675,9 +3858,10 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     auto plan_builder = transfer_engine_->CreatePlanBuilder(range_total);
     size_t local_item_count = 0;
     local_keys.clear();
+    local_key_whole.clear();
     for (size_t i : candidates) {
       if (results[i]) continue;
-      if (!later.empty() && is_later[i]) continue;
+      if (!skip.empty() && skip[i]) continue;
 
       MediumBackend* const holder = holders[i];
       const ResolvedEntry& resolved = resolutions[i];
@@ -3733,6 +3917,10 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
       }
       local_item_count += key_items.size();
       local_keys.push_back(i);
+      local_key_whole.push_back(
+          RangesTileObjectInOrder(static_cast<size_t>(resolved.size), sizes[i], src_offsets[i])
+              ? 1
+              : 0);
     }
     if (dbg != nullptr) dbg->items += local_item_count;
     if (local_item_count != 0) {
@@ -3750,11 +3938,23 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
                                    dbg != nullptr ? &steps : nullptr);
       }
       const std::unordered_set<size_t> failed(failed_tags.begin(), failed_tags.end());
-      for (size_t i : local_keys) {
+      uint64_t whole = 0;
+      uint64_t partial = 0;
+      for (size_t k = 0; k < local_keys.size(); ++k) {
+        const size_t i = local_keys[k];
         if (failed.count(i) != 0) continue;
         results[i] = true;
         record_local_get(i);
+        if (local_key_whole[k] != 0) {
+          ++whole;
+        } else {
+          ++partial;
+        }
         if (dbg != nullptr) dbg->local_keys += 1;
+      }
+      if (whole != 0) ranged_read_stats_.local_whole.fetch_add(whole, std::memory_order_relaxed);
+      if (partial != 0) {
+        ranged_read_stats_.local_partial.fetch_add(partial, std::memory_order_relaxed);
       }
     }
     candidates = std::move(later);
@@ -3773,6 +3973,18 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   // embedded deployment allocates no arena -- without this, every ordinary
   // cache miss would report itself as a scratch-arena error.
   if (!HasMaster()) return results;
+
+  // ---- Phase 2a: straight into the caller's ranges ----
+  //
+  // Over the fabric a registered range is itself an endpoint: remote HBM is
+  // read into it in one copy, and a host-resident tier is pushed into it by
+  // its owner. Strict mode only, where the arena's remote leg has no other
+  // transport to ride. What does not qualify keeps the arena path below.
+  if (FabricStrict()) {
+    missed =
+        GetRangesDirect(keys, dsts, sizes, src_offsets, missed, preroutes, &results, &remote_bytes);
+    if (missed.empty()) return results;
+  }
 
   // ---- Phase 2: the rest, through the GET scratch arena ----
   //
@@ -3841,16 +4053,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     return results;
   }
 
-  // No tier filter here.  Upstream restricts remote ranged reads to DRAM/HBM
-  // because its remote path is a hand-written DRAM RDMA read; ours goes through
-  // ExecuteRemoteBatchGetPlan, which reaches any medium the owning peer
-  // publishes — including SSD, whose staging page is ordinary registered host
-  // memory and so is readable at range granularity like any other.
-  //
-  // Each eligible key becomes one fetch unit: its spans, the bytes they total,
-  // and where in the arena they will land.  Splitting by span prefix rather
-  // than by key means an object larger than the arena is no longer unservable —
-  // only a single span larger than the arena is.
+  // Fetch registered pages including SSD staging pages, splitting keys between spans when a unit
+  // fills.
   std::vector<RangeFetchUnit> units;
   units.reserve(missed.size());
 
@@ -3943,7 +4147,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   // its slots are committed, and on every exit after this point.
   LedEpisodes led;
   ScopeExit finish_led{[this, &led] { FinishRemoteEpisodes(&led); }};
-  if (followers != nullptr && CanInstallLocally()) {
+  if (followers != nullptr && CacheRemoteRangeFetchesMode() != CacheRemoteRangeFetches::kNone &&
+      CanInstallLocally()) {
     ClaimRemoteFetches(keys, &units, &unit_ok, &led, followers);
   }
 
@@ -3998,6 +4203,12 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
            .wait = &dbg->rmt_wait};
   }
   ScopedRemoteLeg leg_scope(dbg ? &leg : nullptr);
+  uint64_t whole_fetches = 0;
+  uint64_t whole_bytes = 0;
+  uint64_t partial_fetches = 0;
+  uint64_t partial_bytes = 0;
+  uint64_t copied_from_arena = 0;
+  uint64_t prefetch_queued = 0;
   size_t pos = 0;
   while (pos < units.size()) {
     std::vector<size_t> scratch_offsets;
@@ -4043,9 +4254,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     BatchGetPlan plan = PartitionBatchGetRangeTargets(sub_keys, sub_dsts, sub_object_sizes,
                                                       sub_bytes, sub_spans, sub_routes);
     sub_timer.Stop();
-    // recache_remote=false: a ranged entry never holds the whole object, so
-    // there is nothing the generic re-cache could legally install.  Locality is
-    // restored by MaybePrefetchWholeObject below instead.
+    // Disable generic re-caching because the ranged path handles whole and partial units
+    // separately.
     ExecuteRemoteBatchGetPlan(plan, &fetched, /*recache_remote=*/false);
 
     // Scatter EVERY fetched unit out of the arena with ONE transfer, for the
@@ -4094,12 +4304,17 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
         unit_ok[unit.original] = false;
         continue;
       }
+      if (unit.holds_whole_object) {
+        ++whole_fetches;
+        whole_bytes += unit.bytes;
+      } else {
+        ++partial_fetches;
+        partial_bytes += unit.bytes;
+      }
       if (scattered.count(j) == 0 || scatter_failed.count(j) != 0) {
         unit_ok[unit.original] = false;
         continue;
       }
-      // unit.bytes is both what the caller asked for and what crossed the wire:
-      // the fetch is range-granular now, so the two no longer differ.
       remote_bytes += static_cast<double>(unit.bytes);
 
       // Make the NEXT read of this key local.  Two ways, and exactly one of
@@ -4112,13 +4327,23 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
       // reuses this slice.
       PhaseTimer install_timer(dbg ? &dbg->rmt_install : nullptr);
       if (unit.holds_whole_object) {
-        MaybeInstallCompleteArenaObject(sub_keys[j], sub_dsts[j], unit.object_size);
-      } else {
-        MaybePrefetchWholeObject(sub_keys[j], unit.object_size, *unit.route);
+        if (MaybeInstallCompleteArenaObject(sub_keys[j], sub_dsts[j], unit.object_size)) {
+          ++copied_from_arena;
+        }
+      } else if (MaybePrefetchWholeObject(sub_keys[j], unit.object_size, *unit.route)) {
+        ++prefetch_queued;
       }
     }
     pos = end;
   }
+
+  auto& stats = ranged_read_stats_;
+  stats.remote_whole.fetch_add(whole_fetches, std::memory_order_relaxed);
+  stats.remote_whole_bytes.fetch_add(whole_bytes, std::memory_order_relaxed);
+  stats.remote_partial.fetch_add(partial_fetches, std::memory_order_relaxed);
+  stats.remote_partial_bytes.fetch_add(partial_bytes, std::memory_order_relaxed);
+  stats.copied_from_arena.fetch_add(copied_from_arena, std::memory_order_relaxed);
+  stats.prefetch_queued.fetch_add(prefetch_queued, std::memory_order_relaxed);
 
   for (const auto& [original, ok] : unit_ok) results[original] = ok;
   return results;
@@ -4128,13 +4353,20 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                                              const std::vector<size_t>& object_sizes,
                                              const std::vector<std::vector<const void*>>& srcs,
                                              const std::vector<std::vector<size_t>>& sizes,
-                                             const std::vector<std::vector<size_t>>& dst_offsets) {
+                                             const std::vector<std::vector<size_t>>& dst_offsets,
+                                             const KeyClasses* classes) {
   const size_t n = keys.size();
   std::vector<bool> results(n, false);
   if (!initialized_ || n == 0 || object_sizes.size() != n ||
       !RangeBatchShapeValid(n, srcs, sizes, dst_offsets)) {
     return results;
   }
+  if (classes != nullptr && !classes->Fits(n)) {
+    MORI_UMBP_ERROR("[PoolClient] BatchPutRanges: {} tags for {} keys of pool '{}'",
+                    classes->tags.size(), n, classes->pool);
+    return results;
+  }
+  const std::string* const rule_pool = RulePoolOf(classes);
 
   // Observed at scope exit for whichever phases ran; see ScopedBatchBandwidth.
   double local_bytes = 0.0;
@@ -4147,8 +4379,6 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
   RangedPhases phases;
   phases.keys = n;
   if (ranged_debug && n > 0) {
-    // One call is always one pool (the tree connector groups by PoolName), so
-    // key/size from the first entry label the whole batch.
     phases.key0 = &keys[0];
     phases.object_size = object_sizes[0];
   }
@@ -4180,8 +4410,6 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
 
   std::vector<std::optional<RoutePutResult>> routes;
   std::unordered_set<std::string> excludes;
-  // Unconditional, unlike the get path, which routes only what it missed
-  // locally.  Every put pays this RPC even when every key lands on this node.
   grpc::Status route_status;
   {
     PhaseTimer route_timer(dbg ? &dbg->route : nullptr);
@@ -4219,7 +4447,8 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     // land where they belong.
     local_writes.push_back({original, &keys[original], object_sizes[original],
                             MakeWriteRanges(srcs[original], sizes[original], dst_offsets[original]),
-                            route.tier, route.logical_tier});
+                            route.tier, route.logical_tier, rule_pool, RuleTagOf(classes, original),
+                            RuleLabelOf(classes, original, n)});
   }
   // One transfer for every locally-routed key in the batch, not one per key.
   if (dbg != nullptr) {
@@ -4245,10 +4474,57 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
   }
   if (remote.empty()) return results;
 
-  // A key routed to another node has to be one contiguous object on the wire,
-  // so this is the one direction that needs the arena.  PUT has its own arena,
-  // so it overlaps a concurrent remote GET (which uses the separate GET arena).
-  // Sizing is against ONE SHARD; see the GET path for why.
+  // Over the fabric a range needs no assembly: registered memory, GPU or host,
+  // is an endpoint the fabric copy reads, so each range goes to the owner's
+  // pages in one copy -- or, for a host-resident tier, is named for the owner
+  // to read. Strict mode only, where no other transport could have carried the
+  // assembled object anyway. What does not qualify keeps the arena path below.
+  if (FabricStrict()) {
+    std::vector<std::vector<ObjectRange>> direct_ranges(remote.size());
+    std::vector<size_t> staged;
+    std::vector<PutEntryOutcome> outcomes(n, PutEntryOutcome::kFailed);
+    BatchPutPlan plan;
+    for (size_t k = 0; k < remote.size(); ++k) {
+      const size_t original = valid[remote[k]];
+      direct_ranges[k] = MakeWriteRanges(srcs[original], sizes[original], dst_offsets[original]);
+      const bool direct =
+          !direct_ranges[k].empty() &&
+          std::all_of(direct_ranges[k].begin(), direct_ranges[k].end(), [this](const auto& range) {
+            return RangeGoesDirect(range.user, range.size);
+          });
+      if (!direct) {
+        staged.push_back(remote[k]);
+        continue;
+      }
+      const auto& route = *routes[remote[k]];
+      plan.remote_groups[route.node_id].push_back(
+          BatchPutItem{.index = original,
+                       .key = &keys[original],
+                       .src = nullptr,
+                       .size = object_sizes[original],
+                       .route = route,
+                       .numa_hint = SourceNumaHint(srcs[original].front(), sizes[original].front()),
+                       .ranges = &direct_ranges[k],
+                       .rule_pool = rule_pool,
+                       .rule_tag = RuleTagOf(classes, original),
+                       .rule_label = RuleLabelOf(classes, original, n)});
+    }
+    if (!plan.remote_groups.empty()) {
+      PhaseTimer remote_timer(dbg ? &dbg->remote : nullptr);
+      ExecuteBatchPutPlan(plan, &outcomes);
+      for (const auto& [node, items] : plan.remote_groups) {
+        for (const auto& item : items) {
+          results[item.index] = outcomes[item.index] != PutEntryOutcome::kFailed;
+          if (outcomes[item.index] == PutEntryOutcome::kSucceeded)
+            remote_bytes += static_cast<double>(item.size);
+        }
+      }
+    }
+    remote = std::move(staged);
+    if (remote.empty()) return results;
+  }
+
+  // Assemble only remaining remote puts, sized against one PUT shard.
   const void* caller_buffer = nullptr;
   for (size_t r : remote) {
     if (!srcs[valid[r]].empty()) {
@@ -4323,24 +4599,17 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     // The writer's GPU node per object: its bytes leave from the shared arena, whose
     // node says nothing about where the reader of the object will be.
     std::vector<int> sub_numa;
+    // The staged objects' classes, parallel to sub_keys.
+    KeyClasses sub_classes;
+    if (rule_pool != nullptr) sub_classes.pool = *rule_pool;
     sub_keys.reserve(count);
     sub_srcs.reserve(count);
     sub_sizes.reserve(count);
     sub_routes.reserve(count);
     sub_originals.reserve(count);
     sub_numa.reserve(count);
-    // Assemble EVERY object in this arena round with ONE transfer.
-    //
-    // This used to copy per key, and each of those copies was a
-    // blocking Transfer -- its own kernel launch and hipStreamSynchronize.  On
-    // an 8-rank embedded deployment that showed up as 369 transfers carrying
-    // 369 segments, 14.5 us apiece for ~5 us of actual copy: ~65% of remote
-    // transfer time was per-call overhead.  The local path
-    // (ExecuteLocalPutRangesBatch) already accumulates across requests and
-    // transfers once; this makes the remote path match it.
-    //
-    // Tagged by j so a single unassemblable object fails alone, which is what
-    // the per-key call gave us for free.
+    // Batch assembly to amortize kernel launches and map compact failure tags back to the original
+    // object indices.
     std::vector<TransferItem> assembly_items;
     std::vector<size_t> assembly_tag_to_j;
     assembly_items.reserve(count);
@@ -4384,12 +4653,16 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                              : SourceNumaHint(srcs[original].front(), sizes[original].front()));
       sub_routes.push_back(routes[route_index]);
       sub_originals.push_back(original);
+      if (rule_pool != nullptr) {
+        sub_classes.tags.push_back(RuleTagOf(classes, original));
+        sub_classes.labels.push_back(RuleLabelOf(classes, original, n));
+      }
     }
 
     if (!sub_keys.empty()) {
       std::vector<PutEntryOutcome> outcomes(sub_keys.size(), PutEntryOutcome::kFailed);
-      BatchPutPlan plan =
-          PartitionBatchPutTargets(sub_keys, sub_srcs, sub_sizes, sub_routes, &outcomes, &sub_numa);
+      BatchPutPlan plan = PartitionBatchPutTargets(sub_keys, sub_srcs, sub_sizes, sub_routes,
+                                                   &outcomes, &sub_numa, &sub_classes);
       ExecuteBatchPutPlan(plan, &outcomes);
       for (size_t j = 0; j < outcomes.size(); ++j) {
         results[sub_originals[j]] = outcomes[j] != PutEntryOutcome::kFailed;
@@ -4516,6 +4789,23 @@ SingleFlightActivity PoolClient::RemoteSingleFlightStats() const {
   return out;
 }
 
+RangedReadActivity PoolClient::RangedReadStats() const {
+  const auto& s = ranged_read_stats_;
+  RangedReadActivity out;
+  out.local_whole = s.local_whole.load(std::memory_order_relaxed);
+  out.local_partial = s.local_partial.load(std::memory_order_relaxed);
+  out.remote_whole = s.remote_whole.load(std::memory_order_relaxed);
+  out.remote_partial = s.remote_partial.load(std::memory_order_relaxed);
+  out.remote_whole_bytes = s.remote_whole_bytes.load(std::memory_order_relaxed);
+  out.remote_partial_bytes = s.remote_partial_bytes.load(std::memory_order_relaxed);
+  out.copied_from_slot = s.copied_from_slot.load(std::memory_order_relaxed);
+  out.copied_from_arena = s.copied_from_arena.load(std::memory_order_relaxed);
+  out.prefetch_queued = s.prefetch_queued.load(std::memory_order_relaxed);
+  out.prefetch_pulled = s.prefetch_pulled.load(std::memory_order_relaxed);
+  out.prefetch_pulled_bytes = s.prefetch_pulled_bytes.load(std::memory_order_relaxed);
+  return out;
+}
+
 void PoolClient::FinishRemoteEpisodes(LedEpisodes* led) {
   if (led->empty()) return;
   {
@@ -4592,11 +4882,12 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
   std::vector<RangeFetchUnit> leftover;
   leftover.reserve(units.size());
 
-  // Only a unit that is the whole object can go straight into a slot.  No
-  // switch and no size cap: the bytes are crossing the wire either way, so
-  // landing them in a slot instead of the arena costs nothing extra and is what
-  // the pre-ranged code did on every remote ranged read.
-  const bool can_install = CanInstallLocally();
+  // Only a unit that is the whole object can go straight into a slot.  No size
+  // cap: the bytes are crossing the wire either way, so landing them in a slot
+  // instead of the arena costs nothing extra on the wire -- only the capacity
+  // that cache_remote_range_fetches = none declines to spend.
+  const bool can_install =
+      CacheRemoteRangeFetchesMode() != CacheRemoteRangeFetches::kNone && CanInstallLocally();
   std::vector<size_t> candidates;
   for (size_t i = 0; i < units.size(); ++i) {
     if (can_install && units[i].holds_whole_object) {
@@ -4623,8 +4914,15 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
       leftover.push_back(std::move(units[candidates[c]]));
       continue;
     }
+    // On the caller's NUMA node, as RangedArenaFor picks the arena: the caller's
+    // buffer is filled from the slot, and the slot's node is where the peer
+    // writes it.
+    const RangeFetchUnit& unit = units[candidates[c]];
+    const int node = unit.packed.empty()
+                         ? -1
+                         : SourceNumaHint(unit.packed.front().user, unit.packed.front().size);
     wanted.push_back(candidates[c]);
-    requests.push_back(AllocateRequest{candidate_keys[c], units[candidates[c]].object_size});
+    requests.push_back(AllocateRequest{candidate_keys[c], unit.object_size, node});
   }
   if (requests.empty()) return leftover;
 
@@ -4691,6 +4989,8 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
   std::vector<CommitRequest> commits;
   std::vector<uint64_t> aborts;
   commits.reserve(planned.size());
+  uint64_t whole_fetches = 0;
+  uint64_t whole_bytes = 0;
   for (size_t i = 0; i < planned.size(); ++i) {
     auto& alloc = allocs[planned[i]];
     RangeFetchUnit& unit = units[wanted[planned[i]]];
@@ -4701,6 +5001,9 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
       (*unit_ok)[unit.original] = false;
       continue;
     }
+    ++whole_fetches;
+    whole_bytes += unit.object_size;
+    *remote_bytes += static_cast<double>(unit.object_size);
     // Copy out BEFORE committing.  A pending slot cannot be reclaimed; a
     // committed one is an ordinary evictable object, and reading it after that
     // races the allocator.
@@ -4714,6 +5017,7 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
     // copy-out worked, and caching it still helps the next reader.
     commits.push_back(CommitRequest{alloc.slot_id, keys[unit.original]});
   }
+  uint64_t copied = 0;
   if (!commits.empty()) {
     const auto committed = backend->BatchCommit(commits);
     size_t refused = 0;
@@ -4721,11 +5025,16 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
       if (!committed[c].success) {
         aborts.push_back(commits[c].slot_id);
         ++refused;
+      } else {
+        ++copied;
       }
     }
     NoteRangedInstallFailure(refused);
   }
   if (!aborts.empty()) backend->BatchAbort(aborts);
+  ranged_read_stats_.remote_whole.fetch_add(whole_fetches, std::memory_order_relaxed);
+  ranged_read_stats_.remote_whole_bytes.fetch_add(whole_bytes, std::memory_order_relaxed);
+  ranged_read_stats_.copied_from_slot.fetch_add(copied, std::memory_order_relaxed);
   return leftover;
 }
 
@@ -4758,9 +5067,7 @@ void PoolClient::ExecuteBatchGetPlan(const BatchGetPlan& plan, const std::vector
                                      const std::vector<void*>& dsts,
                                      const std::vector<size_t>& sizes, std::vector<bool>* results,
                                      bool recache_remote) {
-  // The local half, run inside the remote submit..wait window so it overlaps
-  // the wire.  One batched resolve and one Transfer -- the same core the
-  // local-first arm uses; nothing left to route, so misses simply stay false.
+  // Overlap remaining local reads with remote transfers and leave misses false.
   auto run_local = [&]() {
     ServeLocalGets(keys, dsts, sizes, plan.local_indices, results, /*missed=*/nullptr);
   };
@@ -4781,8 +5088,15 @@ void PoolClient::ExecuteRemoteBatchGetPlan(const BatchGetPlan& plan, std::vector
   // Submit, so submit-all is unconditionally safe.
   std::vector<std::unique_ptr<RemoteGetInFlight>> inflights;
   inflights.reserve(plan.remote_groups.size());
-  for (const auto& [node_id, items] : plan.remote_groups) {
-    if (auto f = SubmitRemoteBatchGet(items, results)) inflights.push_back(std::move(f));
+  try {
+    for (const auto& [node_id, items] : plan.remote_groups) {
+      if (auto f = SubmitRemoteBatchGet(items, results)) inflights.push_back(std::move(f));
+    }
+  } catch (const TransferCompletionUnknown&) {
+    // A push may still be writing. Drain earlier reads and release their
+    // peer leases without doing more work on the caller's buffers.
+    for (auto& f : inflights) WaitRemoteBatchGet(*f, results, /*recache_remote=*/false);
+    throw;
   }
   if (in_flight_window) in_flight_window();
   for (auto& f : inflights) WaitRemoteBatchGet(*f, results, recache_remote);
@@ -4793,6 +5107,152 @@ void PoolClient::NoteRangedInstallFailure(size_t count) {
   CountMetric(MORI_UMBP_METRIC_RANGED_REMOTE_INSTALL_FAILURES_TOTAL,
               MORI_UMBP_METRIC_RANGED_REMOTE_INSTALL_FAILURES_TOTAL_HELP, {},
               static_cast<double>(count));
+}
+
+bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnection& peer,
+                              std::vector<bool>* results) {
+  if (config_.io_engine.mode == UMBPTransferMode::kRdma || config_.sim.enabled) return false;
+  // One destination list per key: its own ranges, or the whole object at dst.
+  // Owner push is for a batch made entirely of host-resident-tier keys bound
+  // for exportable HBM; anything else resolves and pulls as before.
+  ::umbp::BatchPushKeysRequest request;
+  const bool share_desc = peer.ranges_share_desc;
+  {
+    DirectRangeWriter writer(*this, share_desc);
+    for (const auto& item : items) {
+      if (item.route.tier == TierType::HBM || item.dst_ref != nullptr) return false;
+      auto* key = request.add_keys();
+      key->set_key(*item.key);
+      if (item.range_dsts != nullptr) {
+        if (!item.Ranged() || item.range_dsts->size() != item.spans->size()) return false;
+        key->mutable_ranges()->Reserve(static_cast<int>(item.spans->size()));
+        for (size_t r = 0; r < item.spans->size(); ++r)
+          if (!writer.Write((*item.range_dsts)[r], (*item.spans)[r].size,
+                            (*item.spans)[r].object_offset, key->add_ranges()))
+            return false;
+      } else if (item.Ranged() || !writer.Write(item.dst, item.size, 0, key->add_ranges())) {
+        // Spans packed into an arena slice are host memory: not a push target.
+        return false;
+      }
+    }
+  }
+  request.set_reader_id(config_.master_config.node_id);
+  const auto engine_desc = peer_directory_->PackedLocalEngineDesc();
+  request.set_engine_desc(engine_desc.data(), engine_desc.size());
+
+  // No deadline: the owner's GPU writes this node's memory until it replies.
+  ::umbp::BatchPushKeysResponse response;
+  auto* stub = static_cast<::umbp::UMBPPeer::Stub*>(peer.peer_stub.get());
+  const auto status =
+      SendDirectRanges(&peer.ranges_share_desc, share_desc, &request, [&](const auto& ranges) {
+        grpc::ClientContext context;
+        return stub->BatchPushKeys(&context, ranges, &response);
+      });
+  if (!status.ok() || response.success_size() != static_cast<int>(items.size())) {
+    // These rejections occur before submission. A broken connection, malformed
+    // reply or other RPC error cannot prove that the owner stopped writing.
+    if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED ||
+        status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
+      return false;
+    throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
+  }
+  std::vector<BatchGetItem> unpushed;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (!response.success(static_cast<int>(i))) {
+      unpushed.push_back(items[i]);
+      continue;
+    }
+    const double moved = static_cast<double>(items[i].DstBytes());
+    CountMetric(MORI_UMBP_METRIC_CLIENT_OUTBOUND_GET_BYTES_TOTAL,
+                MORI_UMBP_METRIC_CLIENT_OUTBOUND_GET_BYTES_TOTAL_HELP, {{"traffic", "remote"}},
+                moved);
+    CountMetric(MORI_UMBP_METRIC_CLIENT_INBOUND_GET_BYTES_TOTAL,
+                MORI_UMBP_METRIC_CLIENT_INBOUND_GET_BYTES_TOTAL_HELP, {{"traffic", "remote"}},
+                moved);
+    owner_push_bytes_.fetch_add(items[i].DstBytes(), std::memory_order_relaxed);
+    (*results)[items[i].index] = true;
+  }
+  if (unpushed.empty()) return true;
+  // A key the owner could not push is gone, busy, or not addressable by its
+  // GPU yet. With another transport the whole batch takes the ordinary path
+  // (re-reading what was pushed is harmless); with the fabric alone there is
+  // no other path and those keys are misses.
+  if (!FabricStrict()) return false;
+  for (const auto& item : unpushed) (*results)[item.index] = false;
+  return true;
+}
+
+std::vector<size_t> PoolClient::GetRangesDirect(
+    const std::vector<std::string>& keys, const std::vector<std::vector<void*>>& dsts,
+    const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& src_offsets, const std::vector<size_t>& missed,
+    const std::vector<std::optional<RouteGetResult>>& preroutes, std::vector<bool>* results,
+    double* remote_bytes) {
+  std::vector<size_t> direct, staged;
+  for (size_t index : missed) {
+    bool all = !dsts[index].empty();
+    for (size_t r = 0; all && r < dsts[index].size(); ++r)
+      all = RangeGoesDirect(dsts[index][r], sizes[index][r]);
+    (all ? direct : staged).push_back(index);
+  }
+  if (direct.empty()) return staged;
+
+  std::vector<std::string> route_keys;
+  route_keys.reserve(direct.size());
+  for (size_t index : direct) route_keys.push_back(keys[index]);
+  std::vector<std::optional<RouteGetResult>> routes;
+  if (!RouteMissedRanges(route_keys, direct, preroutes, nullptr, &routes)) return staged;
+
+  std::vector<std::vector<ByteSpan>> spans(direct.size());
+  BatchGetPlan plan;
+  for (size_t r = 0; r < direct.size(); ++r) {
+    const size_t original = direct[r];
+    if (!routes[r].has_value()) continue;  // genuinely nowhere in the cluster
+    const auto& route = *routes[r];
+    if (route.node_id == config_.master_config.node_id || route.size == 0 ||
+        route.size > std::numeric_limits<size_t>::max() ||
+        !RangesAreDisjointAndInBounds(static_cast<size_t>(route.size), sizes[original],
+                                      src_offsets[original])) {
+      MORI_UMBP_ERROR("[PoolClient] BatchGetRanges: invalid route/ranges for key='{}' size={}",
+                      keys[original], route.size);
+      continue;
+    }
+    size_t total = 0;
+    for (size_t j = 0; j < sizes[original].size(); ++j) {
+      spans[r].push_back({src_offsets[original][j], sizes[original][j]});
+      total += sizes[original][j];
+    }
+    plan.remote_groups[route.node_id].push_back(
+        BatchGetItem{.index = original,
+                     .key = &keys[original],
+                     .dst = nullptr,
+                     .size = static_cast<size_t>(route.size),
+                     .dst_bytes = total,
+                     .spans = &spans[r],
+                     .range_dsts = &dsts[original],
+                     .route = route});
+  }
+  // No re-cache: the caller's ranges hold only the spans it asked for.
+  ExecuteRemoteBatchGetPlan(plan, results, /*recache_remote=*/false, {});
+  uint64_t whole = 0, whole_bytes = 0, partial = 0, partial_bytes = 0;
+  for (const auto& [node, items] : plan.remote_groups) {
+    for (const auto& item : items) {
+      if (!(*results)[item.index]) continue;
+      *remote_bytes += static_cast<double>(item.dst_bytes);
+      if (RangesTileObjectInOrder(item.size, sizes[item.index], src_offsets[item.index])) {
+        ++whole;
+        whole_bytes += item.dst_bytes;
+      } else {
+        ++partial;
+        partial_bytes += item.dst_bytes;
+      }
+    }
+  }
+  ranged_read_stats_.remote_whole.fetch_add(whole, std::memory_order_relaxed);
+  ranged_read_stats_.remote_whole_bytes.fetch_add(whole_bytes, std::memory_order_relaxed);
+  ranged_read_stats_.remote_partial.fetch_add(partial, std::memory_order_relaxed);
+  ranged_read_stats_.remote_partial_bytes.fetch_add(partial_bytes, std::memory_order_relaxed);
+  return staged;
 }
 
 std::unique_ptr<PoolClient::RemoteGetInFlight> PoolClient::SubmitRemoteBatchGet(
@@ -4822,6 +5282,10 @@ std::unique_ptr<PoolClient::RemoteGetInFlight> PoolClient::SubmitRemoteBatchGet(
     return nullptr;
   }
   auto* stub = static_cast<::umbp::UMBPPeer::Stub*>(peer.peer_stub.get());
+
+  // A host-resident tier into exportable HBM: the owner's GPU writes it
+  // straight here, and nothing is left in flight.
+  if (TryOwnerPush(items, peer, results)) return nullptr;
 
   auto inflight = std::make_unique<RemoteGetInFlight>();
   inflight->peer = &peer;
@@ -4938,7 +5402,14 @@ bool PoolClient::PrepareRemoteGetEntries(const std::vector<BatchGetItem>& items,
       peer_directory_ != nullptr && peer_directory_->HasRemoteBuffers(peer.node_id);
 
   ::umbp::BatchResolveKeysRequest resolve_req;
-  for (const auto& item : items) resolve_req.add_keys(*item.key);
+  // A ranged read says what its ranges add up to: the owner counts that for
+  // the key's class, not the object.
+  const bool ranged =
+      std::any_of(items.begin(), items.end(), [](const auto& item) { return item.Ranged(); });
+  for (const auto& item : items) {
+    resolve_req.add_keys(*item.key);
+    if (ranged) resolve_req.add_ranged_bytes(item.Ranged() ? item.DstBytes() : 0);
+  }
   resolve_req.set_omit_descs(have_descs);
 
   DecodedBatchResolve decoded;
@@ -5079,7 +5550,9 @@ bool PoolClient::BuildRemoteGetTransfers(std::vector<RemoteGetEntry>& entries,
     // one instead of failing.
     TransferRef dst;
     uint64_t dst_base = 0;
-    if (entry.item->dst_ref != nullptr) {
+    if (entry.item->range_dsts != nullptr) {
+      // Each span below resolves its own registered destination.
+    } else if (entry.item->dst_ref != nullptr) {
       dst = *entry.item->dst_ref;
       dst_base = entry.item->dst_ref_offset;
     } else {
@@ -5114,7 +5587,19 @@ bool PoolClient::BuildRemoteGetTransfers(std::vector<RemoteGetEntry>& entries,
       // the bound.
       entry_items.reserve(entry.item->spans->size() + entry.plan.pages.size());
       size_t packed_cursor = 0;
-      for (const auto& span : *entry.item->spans) {
+      for (size_t r = 0; r < entry.item->spans->size(); ++r) {
+        const auto& span = (*entry.item->spans)[r];
+        TransferRef span_dst = dst;
+        uint64_t span_base = dst_base + packed_cursor;
+        if (entry.item->range_dsts != nullptr) {
+          // Straight into the caller's own range rather than packed at `dst`.
+          if (r >= entry.item->range_dsts->size()) {
+            entry.failed = true;
+            entry_items.clear();
+            break;
+          }
+          std::tie(span_dst, span_base) = UserBufferRef((*entry.item->range_dsts)[r], span.size);
+        }
         const bool walked = ForEachRangePageFragment(
             entry.plan.pages, entry.plan.page_size, entry.item->size, span.object_offset, span.size,
             [&](size_t page_index, uint64_t tier_offset, size_t fragment, size_t copied) {
@@ -5124,8 +5609,8 @@ bool PoolClient::BuildRemoteGetTransfers(std::vector<RemoteGetEntry>& entries,
               item.tag = idx;
               item.src = *buf;
               item.src_offset = tier_offset;
-              item.dst = dst;
-              item.dst_offset = dst_base + packed_cursor + copied;
+              item.dst = span_dst;
+              item.dst_offset = span_base + copied;
               item.size = fragment;
               entry_items.push_back(std::move(item));
               return true;
@@ -5192,14 +5677,8 @@ void PoolClient::FinalizeRemoteGetEntries(std::vector<RemoteGetEntry>& entries,
                 moved);
     (*results)[entry.result_index] = true;
 
-    // Re-cache the remotely-fetched block into local DRAM (best-effort): the
-    // user dst is already populated (staging copy-out and zero-copy both land
-    // before Finalize runs), so subsequent reads of this key route local.
-    //
-    // Never for a ranged entry: the destination holds only the requested spans,
-    // and a medium slot is whole-object, so installing it would publish a key
-    // whose remaining bytes are undefined.  The ranged path schedules its own
-    // whole-object prefetch instead (MaybePrefetchWholeObject).
+    // Only the ordinary whole-object path may re-cache the caller buffer here because ranges can
+    // leave gaps.
     if (recache_remote && entry.item && !entry.item->Ranged()) {
       MaybeReCacheAfterRemote(*entry.item->key, entry.item->dst, entry.item->size);
     }
@@ -5282,7 +5761,9 @@ bool PoolClient::Exists(const std::string& key) {
 
 size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
   if (!initialized_ || default_pool_ == nullptr || config_.prefetch_budget_bytes == 0) return 0;
-  const auto here = default_pool_->BatchContains(keys);
+  // Keys about to be read: leased as a lookup's are.
+  const auto here =
+      LookupsLease() ? default_pool_->Lookup(keys) : default_pool_->BatchContains(keys);
   std::vector<std::string> local;
   std::vector<size_t> elsewhere;
   for (size_t i = 0; i < keys.size(); ++i) {
@@ -5310,8 +5791,29 @@ size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
   return started;
 }
 
+bool PoolClient::LookupsLease() const {
+  // In the master mode the master picks DRAM's victims without knowing of
+  // leases: a key a lookup keeps leasing would be picked, refused and picked
+  // again, and eviction would stall.  There a lookup leases nothing, as
+  // before leases.
+  return !(master_client_ != nullptr && config_.eviction_mode == PeerEvictionMode::kMaster);
+}
+
 std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) {
+  return ExistsInPool(keys, /*lease=*/true);
+}
+
+std::vector<bool> PoolClient::BatchContains(const std::vector<std::string>& keys) {
+  return ExistsInPool(keys, /*lease=*/false);
+}
+
+std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys, bool lease) {
   if (!initialized_ || keys.empty()) return std::vector<bool>(keys.size(), false);
+
+  auto& counters = lookup_stats_[lease ? 0 : 1];
+  // One logical batch, including classification, optional RPC and result merging.
+  // Exists delegates here through BatchExists and must not add another timer.
+  detail::ScopedLookupTimer total_timer(metric_sink_ ? &counters[0] : nullptr);
 
   // Local-first: this node's own backends answer conclusively for the keys they
   // hold, so a batch that is entirely local needs no master round trip at all.
@@ -5322,11 +5824,16 @@ std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) 
   std::vector<size_t> unknown_indices;
   if (config_.local_first) {
     // Containment, not resolution: this only needs to know whether the key is
-    // here. A resolve would heap-copy the page vector of every key it finds and
-    // renew a read lease on it, and every byte of that is discarded one line
-    // below.
+    // here. A resolve would heap-copy the page vector of every key it finds,
+    // and every byte of that is discarded one line below.  A lookup leases
+    // what it finds (PeerPool::Lookup); BatchContains changes nothing.
     if (default_pool_ != nullptr) {
-      const auto local = default_pool_->BatchContains(keys);
+      const auto local = [&] {
+        // Only the pool call: do not charge result merging or RPC work to local.
+        detail::ScopedLookupTimer local_timer(metric_sink_ ? &counters[1] : nullptr);
+        return lease && LookupsLease() ? default_pool_->Lookup(keys)
+                                       : default_pool_->BatchContains(keys);
+      }();
       for (size_t i = 0; i < keys.size() && i < local.size(); ++i) out[i] = local[i];
     }
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -5366,6 +5873,160 @@ size_t PoolClient::BatchTouch(const std::vector<std::string>& keys) {
   return default_pool_->BatchTouch(keys);
 }
 
+size_t PoolClient::BatchRemove(const std::vector<std::string>& keys) {
+  if (!initialized_ || keys.empty() || default_pool_ == nullptr || master_client_) return 0;
+  size_t freed = 0;
+  for (const auto& result : default_pool_->Evict(keys, PoolEvictMode::kDiscard)) {
+    if (result.outcome == PoolEvictOutcome::kFreed) ++freed;
+  }
+  return freed;
+}
+
+std::vector<bool> PoolClient::BatchDiscard(const std::vector<std::string>& keys) {
+  std::vector<bool> gone(keys.size(), false);
+  if (!initialized_ || keys.empty() || default_pool_ == nullptr) return gone;
+  // This node's copies.  The backend queues a REMOVE event for each, so a
+  // master hears of it on the next heartbeat.
+  std::vector<size_t> missed;
+  const auto local = default_pool_->Evict(keys, PoolEvictMode::kDiscard);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i < local.size() && local[i].outcome == PoolEvictOutcome::kFreed) {
+      gone[i] = true;
+    } else {
+      missed.push_back(i);
+    }
+  }
+  if (master_client_ == nullptr || missed.empty()) return gone;
+
+  // The rest may sit on another node: ask the master where, then that node.
+  std::vector<std::string> route_keys;
+  route_keys.reserve(missed.size());
+  for (size_t index : missed) route_keys.push_back(keys[index]);
+  std::unordered_set<std::string> excludes{config_.master_config.node_id};
+  std::vector<std::optional<RouteGetResult>> routes;
+  auto status = master_client_->BatchRouteGet(route_keys, excludes, &routes);
+  if (!status.ok()) return gone;
+  routes.resize(route_keys.size());
+  struct Target {
+    std::string peer_address;
+    std::vector<size_t> indices;  // into `keys`
+  };
+  std::map<std::string, Target> by_node;
+  for (size_t j = 0; j < missed.size(); ++j) {
+    if (!routes[j].has_value() || routes[j]->node_id.empty()) continue;
+    Target& target = by_node[routes[j]->node_id];
+    target.peer_address = routes[j]->peer_address;
+    target.indices.push_back(missed[j]);
+  }
+  for (auto& [node_id, target] : by_node) {
+    PeerConnection& peer = GetOrConnectPeer(node_id, target.peer_address);
+    if (!EnsurePeerServiceConnection(peer)) continue;
+    auto* stub = static_cast<::umbp::UMBPPeer::Stub*>(peer.peer_stub.get());
+    if (stub == nullptr) continue;
+    ::umbp::EvictKeyRequest request;
+    for (size_t index : target.indices) request.add_keys(keys[index]);
+    ::umbp::EvictKeyResponse response;
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    if (!stub->EvictKey(&ctx, request, &response).ok()) continue;
+    for (int j = 0; j < response.evicted_size() && j < static_cast<int>(target.indices.size());
+         ++j) {
+      if (response.evicted(j).bytes_freed() > 0)
+        gone[target.indices[static_cast<size_t>(j)]] = true;
+    }
+  }
+  return gone;
+}
+
+bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
+  if (!initialized_ || default_pool_ == nullptr) return false;
+  PeerPool::DropObserver observer;
+  observer.will_drop = std::move(hooks.will_drop);
+  observer.dropped = std::move(hooks.dropped);
+  observer.cleared = std::move(hooks.cleared);
+  default_pool_->SetDropObserver(std::move(observer));
+  const bool own_victims = !master_client_ || config_.eviction_mode == PeerEvictionMode::kLocal;
+  if (own_victims) {
+    PeerPool::EvictionCandidateSource source;
+    const bool held = static_cast<bool>(hooks.candidates);
+    if (held) {
+      source = [candidates = std::move(hooks.candidates)](
+                   TierType tier, const std::string&,
+                   uint64_t bytes) -> std::optional<std::vector<EvictionOffer>> {
+        auto offers = candidates(tier, bytes);
+        // None: the pool goes by its own order at once, not after the wait
+        // an empty answer would cost it.
+        if (offers.empty()) return std::nullopt;
+        return offers;
+      };
+    }
+    default_pool_->SetEvictionCandidateSource(std::move(source), /*in_process=*/true, held);
+  } else if (hooks.candidates) {
+    MORI_UMBP_INFO(
+        "[PoolClient] local eviction candidates ignored: this node's victims are ranked by the "
+        "master");
+  }
+  return true;
+}
+
+size_t PoolClient::BatchSetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
+                                    const std::vector<uint32_t>& tags,
+                                    const std::vector<uint64_t>& labels) {
+  if (!initialized_ || default_pool_ == nullptr) return 0;
+  return default_pool_->Rules().Retag(pool, keys, tags, labels);
+}
+
+bool PoolClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects,
+                                 uint32_t slice_us, PoolObjectPage* page) {
+  if (!initialized_ || default_pool_ == nullptr || page == nullptr) return false;
+  default_pool_->Rules().ListObjects(cursor, epoch, max_objects, int64_t{slice_us} * 1000, page);
+  return true;
+}
+
+bool PoolClient::SetPoolRules(const std::string& pool, const std::string& table_json,
+                              std::string* error) {
+  if (!initialized_ || default_pool_ == nullptr) {
+    if (error != nullptr) *error = "the pool is not initialized";
+    return false;
+  }
+  std::string reason;
+  if (!default_pool_->Rules().SetTableJson(pool, table_json, &reason)) {
+    MORI_UMBP_WARN("[PoolClient] pool rules for '{}' rejected: {}", pool, reason);
+    if (error != nullptr) *error = reason;
+    return false;
+  }
+  MORI_UMBP_INFO("[PoolClient] pool rules for '{}' replaced", pool);
+  return true;
+}
+
+std::string PoolClient::GetPoolRulesState() {
+  if (!initialized_ || default_pool_ == nullptr) return {};
+  return default_pool_->Rules().StateJson(default_pool_->EvictionWatermarksInForce());
+}
+
+bool PoolClient::SetEvictionWatermarks(const std::string& tier, double high_watermark,
+                                       double low_watermark, std::string* error) {
+  if (!initialized_ || default_pool_ == nullptr) {
+    if (error != nullptr) *error = "the pool is not initialized";
+    return false;
+  }
+  for (TierType type : {TierType::HBM, TierType::DRAM, TierType::SSD}) {
+    if (tier == TierTypeName(type)) {
+      return default_pool_->SetEvictionWatermarks(type, high_watermark, low_watermark, error);
+    }
+  }
+  // One backend, under the name the state's eviction_watermarks lists it by.
+  static constexpr std::string_view kBackend = "backend:";
+  if (tier.size() > kBackend.size() && tier.compare(0, kBackend.size(), kBackend) == 0) {
+    return default_pool_->SetEvictionWatermarks(TierType::UNKNOWN, high_watermark, low_watermark,
+                                                error, tier.substr(kBackend.size()));
+  }
+  if (error != nullptr) {
+    *error = "unknown tier '" + tier + "' (HBM, DRAM, SSD or backend:<name>)";
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 //  External KV
 // ---------------------------------------------------------------------------
@@ -5382,16 +6043,12 @@ bool PoolClient::ReportExternalKvBlocks(const std::vector<std::string>& hashes, 
 bool PoolClient::RevokeExternalKvBlocks(const std::vector<std::string>& hashes, TierType tier) {
   if (!initialized_) return false;
   if (hashes.empty()) return true;
-  // External KV placement lives only in the master's index; with no master
-  // there is no such index and nothing to report to.
   if (!HasMaster()) return true;
   return master_client_->RevokeExternalKvBlocks(config_.master_config.node_id, hashes, tier).ok();
 }
 
 bool PoolClient::RevokeAllExternalKvBlocksAtTier(TierType tier) {
   if (!initialized_) return false;
-  // External KV placement lives only in the master's index; with no master
-  // there is no such index and nothing to report to.
   if (!HasMaster()) return true;
   return master_client_->RevokeAllExternalKvBlocksAtTier(config_.master_config.node_id, tier).ok();
 }
@@ -5400,8 +6057,6 @@ bool PoolClient::MatchExternalKv(const std::vector<std::string>& hashes,
                                  std::vector<MasterClient::ExternalKvNodeMatch>* out_matches,
                                  bool count_as_hit) {
   if (!initialized_) return false;
-  // External KV placement lives only in the master's index; with no master
-  // there is no such index and nothing to report to.
   if (!HasMaster()) return true;
   return master_client_->MatchExternalKv(hashes, out_matches, count_as_hit).ok();
 }
@@ -5410,8 +6065,6 @@ bool PoolClient::GetExternalKvHitCounts(
     const std::vector<std::string>& hashes,
     std::vector<MasterClient::ExternalKvHitCountEntry>* out_entries) {
   if (!initialized_) return false;
-  // External KV placement lives only in the master's index; with no master
-  // there is no such index and nothing to report to.
   if (!HasMaster()) return true;
   return master_client_->GetExternalKvHitCounts(hashes, out_entries).ok();
 }
@@ -5460,6 +6113,7 @@ bool PoolClient::EnsurePeerServiceConnection(PeerConnection& peer) {
                       status.error_message());
       return false;
     }
+    peer.ranges_share_desc = resp.ranges_share_desc();
 
     if (peer_directory_ != nullptr) {
       if (!peer_directory_->EnsureRemoteEngine(peer.node_id, resp.engine_desc())) return false;
@@ -5523,6 +6177,8 @@ void PoolClient::PublishComponentMetrics() {
         metric_sink_->SetGauge(name, help, labels, value);
       }};
 
+  metric_publisher_.Publish("lookup", {}, detail::SampleLookupMetrics(lookup_stats_), sink);
+
   // Storage backends.  tier= and backend= come from the component's own
   // identity, so this loop never names a medium and a fourth one needs no edit
   // here.  Both halves of a backend's metrics — the generic series
@@ -5543,12 +6199,7 @@ void PoolClient::PublishComponentMetrics() {
     metric_publisher_.Publish("transfer", {}, *transfer_engine_, sink);
   }
 
-  // Logical tier transitions.  PeerPool accumulates these and nothing outside
-  // the tier benchmark reads them, so without this a served workload cannot
-  // distinguish a tier graph that is migrating from one whose every migration
-  // fails.  Read hits carry the logical tier as a label because the per-backend
-  // labels above collapse every instance of a medium into one series, which
-  // hides which tier actually served a read.
+  // Logical-tier labels attribute reads independently of the physical backend.
   if (default_pool_ != nullptr) {
     std::vector<MetricSample> samples;
     const auto sample = [&samples](const char* name, const char* help, MetricLabels labels,
@@ -5660,6 +6311,12 @@ void PoolClient::PublishNodeStateGauges() {
                          static_cast<double>(total_keys));
 
   if (default_pool_ == nullptr) return;
+  metric_sink_->SetGauge(MORI_UMBP_METRIC_CLIENT_START_TIME,
+                         MORI_UMBP_METRIC_CLIENT_START_TIME_HELP, {},
+                         static_cast<double>(default_pool_->Rules().StartedUnixS()));
+  metric_sink_->SetGauge(
+      MORI_UMBP_METRIC_CLIENT_PUBLISH_TIME, MORI_UMBP_METRIC_CLIENT_PUBLISH_TIME_HELP, {},
+      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
   for (const auto& [name, logical] : default_pool_->LogicalTierCapacities()) {
     const auto& cap = logical.capacity;
     const MetricSink::Labels labels = {{"logical_tier", name},
@@ -5691,6 +6348,12 @@ void PoolClient::PublishNodeStateGauges() {
 
 void PoolClient::SeedEventCounters() {
   if (metric_sink_ == nullptr) return;
+  // Seed every destination, including a newly created MasterClient on re-Init.
+  // Keep cumulative lookup counters and their existing delta baselines together;
+  // publishing their old values here would count the previous lifecycle twice.
+  for (const auto& sample : detail::SampleLookupMetrics(lookup_stats_)) {
+    CountMetric(sample.name, sample.help, sample.labels, 0.0);
+  }
   for (const char* traffic : {"local", "remote"}) {
     const MetricSink::Labels labels = {{"traffic", traffic}};
     CountMetric(MORI_UMBP_METRIC_CLIENT_OUTBOUND_PUT_BYTES_TOTAL,
@@ -5708,13 +6371,6 @@ void PoolClient::SeedEventCounters() {
 
 // ---------------------------------------------------------------------------
 //  Masterless metrics tick
-//
-//  With a master, PublishComponentMetrics() rides MasterClient's existing
-//  metrics thread (AddMetricsProvider).  Without one there is no such thread,
-//  so a node that publishes to a local metrics server needs its own — otherwise
-//  every counter a component keeps would sit in that component's atomics
-//  forever and /metrics would serve nothing but the handful of series the
-//  data-plane path writes directly.
 // ---------------------------------------------------------------------------
 
 void PoolClient::StartLocalMetricsReporting() {
@@ -5745,12 +6401,6 @@ void PoolClient::StopLocalMetricsReporting() {
 
 // ---------------------------------------------------------------------------
 //  The periodic activity summary
-//
-//  Everything here is already in Prometheus.  This exists for the runs that
-//  have no Prometheus: a ctest, a one-shot benchmark, an sglang rank on a
-//  customer node, a bisect.  In those the counters lived in atomics nothing
-//  ever read, and the only way to see an eviction or a dropped re-cache was
-//  DEBUG, which prints per key.
 // ---------------------------------------------------------------------------
 
 ActivitySnapshot PoolClient::CollectActivitySnapshot() const {
@@ -5813,6 +6463,7 @@ ActivitySnapshot PoolClient::CollectActivitySnapshot() const {
   snap.recache.prefetched = recache_stats_.prefetched.load(std::memory_order_relaxed);
   snap.recache.fragmented = recache_stats_.fragmented.load(std::memory_order_relaxed);
   snap.single_flight = RemoteSingleFlightStats();
+  snap.ranged = RangedReadStats();
   return snap;
 }
 

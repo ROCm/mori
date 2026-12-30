@@ -29,7 +29,10 @@ buffers mirror hip_backend's intranode setup. Identity expert throughout.
   fp8   dispatch + scale rows exact; bf16 combine of the dequantized rows exact
   fp4   dispatch exact; fp4_blockwise push combine == the mx reference (gfx125x)
 
-    python3 test_ep_smoke_no_torch.py [--world N] [--cases bf16,fp8,fp4]
+    python3 test_ep_smoke_no_torch.py [--world N] [--cases bf16,fp8,fp4] [--dropped]
+
+--dropped mixes in padding rows of -1, rows with some -1 and ids past the last
+expert; each drops its slot, and a row of only those combines to zeros.
 """
 
 import argparse
@@ -203,10 +206,15 @@ def _push_fp4_ref(rows, u):
     return _bf16(u.reshape(n, 1, 1) * deq).reshape(n, H)
 
 
-def _inputs(case, src, world):
+def _inputs(case, src, world, dropped=False):
     """Rank src's routing and payload; any rank can rebuild any other's."""
     rng = np.random.default_rng(1234 + src)
     idx = np.argsort(rng.random((M, world * EPR)), axis=1)[:, :K].astype(np.int32)
+    if dropped:
+        idx[0::8] = -1
+        idx[1::8, ::2] = -1
+        idx[2::8, 0] = world * EPR + 3
+        idx[3::8, -1] = 2**31 - 1
     # k/1024: sums of up to K copies stay exact in f32.
     wts = (rng.integers(1, 1024, (M, K)) / 1024).astype(np.float32)
     scales = None
@@ -236,9 +244,9 @@ def _expert_rows(case, src, tok):
 # -- one rank -----------------------------------------------------------------
 
 
-def _run_case(case, rank, world, comm, hip, plans_api, log):
+def _run_case(case, rank, world, comm, hip, plans_api, log, dropped=False):
     plan_api, Disp, Comb = plans_api
-    data = [_inputs(case, s, world) for s in range(world)]
+    data = [_inputs(case, s, world, dropped) for s in range(world)]
     idx_all = np.stack([d[0] for d in data])
     wts_all = np.stack([d[1] for d in data])
     tok_all = np.stack([d[2] for d in data])
@@ -386,8 +394,10 @@ def _run_case(case, rank, world, comm, hip, plans_api, log):
         hip.sync()
         comm.barrier()
 
+        pes = idx[:ct] // EPR
         u = np.array(
-            [len(set((idx[t] // EPR).tolist())) for t in range(ct)], np.float32
+            [len({p for p in pes[t].tolist() if 0 <= p < world}) for t in range(ct)],
+            np.float32,
         )
         out = hip.d2h(comb_out, np.uint16, (ct, H))
         if push:
@@ -416,7 +426,7 @@ def _run_case(case, rank, world, comm, hip, plans_api, log):
     return results
 
 
-def _worker(rank, world, uid_bytes, cases, out_q):
+def _worker(rank, world, uid_bytes, cases, out_q, dropped=False):
     comm = None
     try:
         from mori.cco import Communicator, UniqueId
@@ -442,7 +452,7 @@ def _worker(rank, world, uid_bytes, cases, out_q):
             world, rank, UniqueId.from_bytes(uid_bytes), per_rank_vmm=1 << 30
         )
         for case in cases:
-            res = _run_case(case, rank, world, comm, hip, plans, log)
+            res = _run_case(case, rank, world, comm, hip, plans, log, dropped)
             out_q.put(("result", rank, case, res))
         out_q.put(("done", rank))
     except BaseException:
@@ -455,18 +465,18 @@ def _worker(rank, world, uid_bytes, cases, out_q):
             comm.destroy()
 
 
-def run(world=None, cases=CASES):
+def run(world=None, cases=CASES, dropped=False):
     """Spawn one rank per GPU; returns {case: {ct: [per-rank result]}}."""
     from mori.cco import Communicator
 
     os.environ.setdefault("MORI_SOCKET_IFNAME", "lo")
     world = world or _Hip().device_count()
-    print(f"# EPv2 smoke (no torch): world={world}", flush=True)
+    print(f"# EPv2 smoke (no torch): world={world} dropped={dropped}", flush=True)
     uid = bytes(Communicator.get_unique_id())
     ctx = mp.get_context("spawn")
     out_q = ctx.Queue()
     procs = [
-        ctx.Process(target=_worker, args=(r, world, uid, tuple(cases), out_q))
+        ctx.Process(target=_worker, args=(r, world, uid, tuple(cases), out_q, dropped))
         for r in range(world)
     ]
     for p in procs:
@@ -544,20 +554,29 @@ def run(world=None, cases=CASES):
     return failed
 
 
-def test_ep_smoke_no_torch():
+def _smoke(dropped):
     import pytest
 
     n = _Hip().device_count()
     if n < 2:
         pytest.skip(f"needs >= 2 GPUs, have {n}")
-    assert not run(n)
+    assert not run(n, dropped=dropped)
+
+
+def test_ep_smoke_no_torch():
+    _smoke(False)
+
+
+def test_ep_smoke_no_torch_dropped():
+    _smoke(True)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--world", type=int, default=None, help="ranks (default: all GPUs)")
     ap.add_argument("--cases", default=",".join(CASES))
+    ap.add_argument("--dropped", action="store_true")
     a = ap.parse_args()
-    failed = run(a.world, [c for c in a.cases.split(",") if c])
+    failed = run(a.world, [c for c in a.cases.split(",") if c], a.dropped)
     print(f"# {'FAIL: ' + ', '.join(failed) if failed else 'ALL PASS'}", flush=True)
     raise SystemExit(1 if failed else 0)

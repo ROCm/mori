@@ -415,6 +415,8 @@ std::optional<application::RdmaMemoryRegion> RdmaManager::GetLocalMemory(int dev
 application::RdmaMemoryRegion RdmaManager::RegisterLocalMemory(int devId, const MemoryDesc& desc) {
   std::unique_lock<std::shared_mutex> lock(mu);
   MemoryKey key{devId, desc.id};
+  // Once only: a second ibv_reg_mr would replace the first MR in mTable and leak it.
+  if (auto it = mTable.find(key); it != mTable.end()) return it->second;
   application::RdmaDeviceContext* devCtx = GetOrCreateDeviceContext(devId);
   mTable[key] = devCtx->RegisterRdmaMemoryRegionAuto(reinterpret_cast<void*>(desc.data), desc.size);
   return mTable[key];
@@ -433,6 +435,12 @@ void RdmaManager::RemoveEndpoints(const SnapshotVector& runtimes) {
   std::unique_lock<std::shared_mutex> lock(mu);
   for (const auto& rt : runtimes) endpointsById_.erase(rt->id);
   endpointsEpoch_.fetch_add(1, std::memory_order_release);
+}
+
+application::RdmaMemoryRegion RdmaManager::RegisterLocalBuffer(int devId, void* buf, size_t size) {
+  std::unique_lock<std::shared_mutex> lock(mu);
+  assert(devId >= 0 && devId < static_cast<int>(deviceCtxs.size()) && deviceCtxs[devId] != nullptr);
+  return deviceCtxs[devId]->RegisterRdmaMemoryRegionAuto(buf, size);
 }
 
 void RdmaManager::DeregisterLocalBuffer(int devId, void* buf) {
@@ -544,6 +552,8 @@ application::RdmaEndpointConfig RdmaManager::GetRdmaEndpointConfig(int devId) {
   }
 
   epConfig.enableSrq = false;
+  // The atomic buffer serves shmem's proxied atomics; MORI-IO never posts an atomic.
+  epConfig.atomicIbufSlots = 0;
   epConfig.alignment = PAGESIZE;
   epConfig.withCompChannel = (config.pollCqMode == PollCqMode::EVENT);
 
@@ -626,6 +636,7 @@ application::RdmaEndpoint RdmaManager::CreateEndpoint(int devId) {
   application::RdmaDeviceContext* devCtx = GetOrCreateDeviceContext(devId);
 
   application::RdmaEndpoint rdmaEp = devCtx->CreateRdmaEndpoint(GetRdmaEndpointConfig(devId));
+  numQps_.fetch_add(1, std::memory_order_relaxed);
   // A newly allocated CQ/QP may reuse an address from a retired endpoint.
   Verbs().ForgetAsyncEndpoint(devCtx->GetIbvContext(), rdmaEp.handle.qpn, rdmaEp.ibvHandle.cq);
   if (config.pollCqMode == PollCqMode::EVENT)
@@ -633,9 +644,15 @@ application::RdmaEndpoint RdmaManager::CreateEndpoint(int devId) {
   return rdmaEp;
 }
 
+std::unique_lock<std::mutex> RdmaManager::HoldAsyncEvents() {
+  if (!asyncEventMonitor_) return {};
+  return asyncEventMonitor_->HoldEvents();
+}
+
 bool RdmaManager::DestroyEndpointNoThrow(int devId, const application::RdmaEndpoint& ep,
                                          bool releaseFailures) noexcept {
   try {
+    std::unique_lock<std::mutex> events = HoldAsyncEvents();
     std::unique_lock<std::shared_mutex> lock(mu);
     if (devId < 0 || devId >= static_cast<int>(deviceCtxs.size()) || deviceCtxs[devId] == nullptr) {
       MORI_IO_WARN("DestroyEndpointNoThrow: invalid devId={} for qpn={}", devId, ep.handle.qpn);
@@ -644,6 +661,7 @@ bool RdmaManager::DestroyEndpointNoThrow(int devId, const application::RdmaEndpo
     const bool destroyed = deviceCtxs[devId]->DestroyRdmaEndpointNoThrow(ep);
     // Drop it only once gone, so the number cannot be reused under a stale owner.
     if (destroyed) {
+      numQps_.fetch_sub(1, std::memory_order_relaxed);
       Verbs().ForgetAsyncEndpoint(availDevices[devId].first->GetIbvContext(), ep.handle.qpn,
                                   ep.ibvHandle.cq);
       const PeerFailureTracker::QpKey key{DeviceName(devId), ep.handle.qpn};
@@ -712,6 +730,12 @@ EndpointId RdmaManager::ConnectEndpoint(EngineKey remoteKey, int devId,
 std::string RdmaManager::DeviceName(int devId) const {
   if (devId < 0 || devId >= static_cast<int>(availDevices.size())) return {};
   return availDevices[devId].first->Name();
+}
+
+size_t RdmaManager::DropPeerFailures(const EngineKey& remote) {
+  // An async event the monitor already took is reported before the purge, not behind it.
+  std::unique_lock<std::mutex> events = HoldAsyncEvents();
+  return peerFailures_.DropPending(remote);
 }
 
 bool RdmaManager::PopPeerFailure(PeerFailureEvent* out) { return peerFailures_.Pop(out); }
@@ -846,7 +870,8 @@ int RdmaManager::FailInFlightTransfers(const QpErrorEvent& event) {
   return failed;
 }
 
-FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotVector* released) {
+FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotVector* released,
+                                           CutCause cause) {
   // The caller runs one fence or unfence at a time (RdmaBackend::fenceMu_): a concurrent
   // fence would find the route table already emptied by this one and report the peer cut
   // off before these QPs are.
@@ -885,7 +910,10 @@ FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotV
   result.supported = true;
   result.peerKnown = known;
 
-  const std::string message = "peer " + remoteKey + " was fenced; its connection was shut down";
+  const bool deregistering = cause == CutCause::kDeregistration;
+  const std::string message = "peer " + remoteKey +
+                              (deregistering ? " was deregistered" : " was fenced") +
+                              "; its connection was shut down";
   EpPairVec stillUncut;
   CutConnections cut;
   // Cut every QP of the peer first. This is the step the caller relies on, so it must not
@@ -900,8 +928,8 @@ FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotV
     if (!isCut[i]) {
       ++result.endpointsFailed;
       stillUncut.push_back(ep);
-      MORI_IO_ERROR("fence: could not move qpn={} (peer {}) to Error; peer may still write",
-                    ep.local.handle.qpn, remoteKey);
+      MORI_IO_ERROR("{}: could not move qpn={} (peer {}) to Error; peer may still write",
+                    deregistering ? "deregister" : "fence", ep.local.handle.qpn, remoteKey);
       // Keep going: fencing the remaining QPs still narrows what the peer can do,
       // and the caller learns from endpointsFailed that the fence is incomplete.
     } else {
@@ -950,7 +978,7 @@ FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotV
   if (result.endpointsFailed > 0) {
     result.message = std::to_string(result.endpointsFailed) + " of " +
                      std::to_string(victims.size()) + " endpoint(s) of peer " + remoteKey +
-                     " could not be fenced";
+                     (deregistering ? " could not be cut" : " could not be fenced");
     EpPairVec& uncut = uncutEndpoints_[remoteKey];
     uncut.insert(uncut.end(), stillUncut.begin(), stillUncut.end());
   }
@@ -1061,15 +1089,12 @@ void NotifManager::RegisterEndpoint(const std::shared_ptr<EndpointRuntime>& rt) 
 
   registeredRuntimes_[rt->id] = rt;
 
-  application::RdmaDeviceContext* devCtx = rdma->GetRdmaDeviceContext(rt->ep.ldevId);
-  assert(devCtx);
-
   void* buf;
   SYSCALL_RETURN_ZERO(
       posix_memalign(reinterpret_cast<void**>(&buf), PAGESIZE,
                      static_cast<size_t>(config.notifPerQp) * sizeof(NotifMessage)));
   application::RdmaMemoryRegion mr =
-      devCtx->RegisterRdmaMemoryRegionAuto(buf, config.notifPerQp * sizeof(NotifMessage));
+      rdma->RegisterLocalBuffer(rt->ep.ldevId, buf, config.notifPerQp * sizeof(NotifMessage));
 
   auto notifIt = notifCtxById_.insert({rt->id, {mr, buf}}).first;
   // Publish the (rehash-stable, node-based map) context pointer so the poll loop
@@ -1467,9 +1492,13 @@ void ControlPlaneServer::RegisterRemoteEngine(const EngineDesc& rdesc) {
   engines[rdesc.key] = rdesc;
 }
 
-void ControlPlaneServer::DeregisterRemoteEngine(const EngineDesc& rdesc) {
+std::optional<EngineDesc> ControlPlaneServer::DeregisterRemoteEngine(const EngineDesc& rdesc) {
   std::lock_guard<std::mutex> lock(mu);
-  engines.erase(rdesc.key);
+  auto it = engines.find(rdesc.key);
+  if (it == engines.end()) return std::nullopt;
+  EngineDesc registered = std::move(it->second);
+  engines.erase(it);
+  return registered;
 }
 
 std::optional<int> ControlPlaneServer::TryGetRemoteEnginePort(const EngineKey& ekey) const {
@@ -1527,16 +1556,40 @@ void ControlPlaneServer::BuildRdmaConn(EngineKey ekey, TopoKeyPair topo, int nic
                topo.local.deviceId, topo.local.loc, topo.remote.deviceId, topo.remote.loc);
 }
 
+namespace {
+// How long a notice of cut connections may wait on its peer. The notice is best effort, and
+// only worth having while it beats the peer's own discovery of the cut, its transport retry
+// budget (about 2 s at the defaults). A live peer accepts the connection within a round
+// trip, so this only bounds the wait on an unreachable one, which holds up the notices
+// queued behind it and Shutdown.
+constexpr int kCutNoticeTimeoutMs = 500;
+}  // namespace
+
 void ControlPlaneServer::NotifyUnfenced(const EngineKey& ekey, const CutConnections& cut) noexcept {
+  QueueCutNotice(CutNotice{ekey, cut, {}, 0});
+}
+
+void ControlPlaneServer::NotifyDeregistered(const EngineDesc& rdesc,
+                                            const CutConnections& cut) noexcept {
+  if (cut.localQpns.empty()) return;
+  try {
+    QueueCutNotice(CutNotice{rdesc.key, cut, rdesc.host, rdesc.port});
+  } catch (...) {
+  }
+}
+
+void ControlPlaneServer::QueueCutNotice(CutNotice notice) noexcept {
   try {
     std::lock_guard<std::mutex> lock(unfencedMu_);
     if (unfencedStop_) return;
-    auto it = std::find_if(unfencedPending_.begin(), unfencedPending_.end(),
-                           [&](const auto& notice) { return notice.first == ekey; });
+    auto it = std::find_if(unfencedPending_.begin(), unfencedPending_.end(), [&](const auto& n) {
+      return n.ekey == notice.ekey && n.host == notice.host && n.port == notice.port;
+    });
     if (it == unfencedPending_.end()) {
-      unfencedPending_.emplace_back(ekey, cut);
+      unfencedPending_.push_back(std::move(notice));
     } else {
-      CutConnections& merged = it->second;
+      CutConnections& merged = it->cut;
+      const CutConnections& cut = notice.cut;
       merged.localQpns.insert(merged.localQpns.end(), cut.localQpns.begin(), cut.localQpns.end());
       merged.peerQpns.insert(merged.peerQpns.end(), cut.peerQpns.begin(), cut.peerQpns.end());
     }
@@ -1544,7 +1597,8 @@ void ControlPlaneServer::NotifyUnfenced(const EngineKey& ekey, const CutConnecti
     unfencedCv_.notify_one();
   } catch (const std::exception& e) {
     // The peer then reconnects once its QP replacement backoff expires, as for a lost notice.
-    MORI_IO_WARN("Could not queue the unfenced notice to engine {}: {}", ekey, e.what());
+    MORI_IO_WARN("Could not queue the notice of cut connections to engine {}: {}", notice.ekey,
+                 e.what());
   }
 }
 
@@ -1553,45 +1607,59 @@ void ControlPlaneServer::UnfencedSenderLoop() {
   while (true) {
     unfencedCv_.wait(lock, [this] { return unfencedStop_ || !unfencedPending_.empty(); });
     if (unfencedStop_) return;
-    auto notice = std::move(unfencedPending_.front());
+    CutNotice notice = std::move(unfencedPending_.front());
     unfencedPending_.erase(unfencedPending_.begin());
     lock.unlock();
-    SendUnfenced(notice.first, notice.second);
+    SendUnfenced(notice);
     lock.lock();
   }
 }
 
-void ControlPlaneServer::SendUnfenced(const EngineKey& ekey, const CutConnections& cut) noexcept {
+void ControlPlaneServer::SendUnfenced(const CutNotice& notice) noexcept {
+  const EngineKey& ekey = notice.ekey;
+  const CutConnections& cut = notice.cut;
   try {
-    std::string host;
-    int port = 0;
-    {
+    std::string host = notice.host;
+    int port = notice.port;
+    if (host.empty()) {
       std::lock_guard<std::mutex> lock(mu);
       auto it = engines.find(ekey);
       if (it == engines.end()) return;
       host = it->second.host;
       port = it->second.port;
     }
-    application::TCPEndpointHandle tcph = ctx->Connect(host, port);
+    application::TCPEndpointHandle tcph = ctx->Connect(host, port, kCutNoticeTimeoutMs);
     TcpEndpointGuard tcpGuard(ctx.get(), tcph);
     Protocol(tcph).WriteMessageUnfenced({myEngKey, cut.peerQpns, cut.localQpns});
   } catch (const std::exception& e) {
     MORI_IO_WARN(
-        "Could not tell engine {} it was unfenced ({}); it reconnects once its QP "
-        "replacement backoff expires",
+        "Could not tell engine {} which of its connections were cut ({}); it reconnects once "
+        "its QP replacement backoff expires",
         ekey, e.what());
   } catch (...) {
   }
 }
 
 void ControlPlaneServer::RegisterMemory(MemoryDesc& desc) {
-  std::lock_guard<std::mutex> lock(mu);
+  std::lock_guard<std::mutex> lock(memsMu);
   mems[desc.id] = desc;
 }
 
 void ControlPlaneServer::DeregisterMemory(const MemoryDesc& desc) {
-  std::lock_guard<std::mutex> lock(mu);
+  std::lock_guard<std::mutex> lock(memsMu);
   mems.erase(desc.id);
+}
+
+std::optional<application::RdmaMemoryRegion> ControlPlaneServer::LocalMemoryRegion(
+    int devId, MemoryUniqueId id) {
+  // Under memsMu: DeregisterMemory erases `mems` before it drops the MR, so an MR registered
+  // here is dropped with it.
+  std::lock_guard<std::mutex> lock(memsMu);
+  auto it = mems.find(id);
+  if (it == mems.end()) return std::nullopt;
+  auto mr = rdma->GetLocalMemory(devId, id);
+  if (!mr.has_value()) mr = rdma->RegisterLocalMemory(devId, it->second);
+  return mr;
 }
 
 application::RdmaMemoryRegion ControlPlaneServer::AskRemoteMemoryRegion(EngineKey ekey, int rdevId,
@@ -1702,25 +1770,17 @@ void ControlPlaneServer::HandleControlPlaneProtocol(int fd) {
     }
     case MessageType::Unfenced: {
       MessageUnfenced msg = p.ReadMessageUnfenced(hdr.len);
-      MORI_IO_INFO("Engine {} unfenced this engine", msg.ekey);
+      MORI_IO_INFO("Engine {} unfenced or deregistered this engine", msg.ekey);
       // In our terms: the sender's QPs are the peer's.
       if (onUnfenced) onUnfenced(msg.ekey, CutConnections{msg.yourQpns, msg.myQpns});
       break;
     }
     case MessageType::AskMemoryRegion: {
-      std::lock_guard<std::mutex> lock(mu);
       MessageAskMemoryRegion msg = p.ReadMessageAskMemoryRegion(hdr.len);
-      if (mems.find(msg.id) != mems.end()) {
-        MemoryDesc& desc = mems[msg.id];
-        auto localMr = rdma->GetLocalMemory(msg.devId, msg.id);
-        if (!localMr.has_value()) {
-          localMr = rdma->RegisterLocalMemory(msg.devId, desc);
-        }
-        p.WriteMessageAskMemoryRegion({msg.ekey, msg.devId, msg.id, *localMr});
-      } else {
-        // TODO: we should add status code for NOT_FOUND
-        p.WriteMessageAskMemoryRegion({msg.ekey, msg.devId, msg.id, {}});
-      }
+      // TODO: we should add status code for NOT_FOUND
+      auto localMr = LocalMemoryRegion(msg.devId, msg.id);
+      p.WriteMessageAskMemoryRegion(
+          {msg.ekey, msg.devId, msg.id, localMr.value_or(application::RdmaMemoryRegion{})});
       break;
     }
     default:
@@ -1800,7 +1860,7 @@ void ControlPlaneServer::Shutdown() {
     std::lock_guard<std::mutex> lock(unfencedMu_);
     unfencedStop_ = true;
     if (!unfencedPending_.empty()) {
-      MORI_IO_WARN("Dropping {} unfenced notice(s) at shutdown", unfencedPending_.size());
+      MORI_IO_WARN("Dropping {} notice(s) of cut connections at shutdown", unfencedPending_.size());
       unfencedPending_.clear();
     }
   }
@@ -2098,8 +2158,7 @@ RdmaBackend::RdmaBackend(EngineKey k, const IOEngineConfig& engConfig,
   server->SetUnfencedHandler([this](const EngineKey& remote, const CutConnections& cut) {
     const int retired = rdma->RetireEndpointsCutByPeer(remote, cut);
     if (retired > 0) {
-      MORI_IO_INFO("Engine {} cut {} of our connection(s) while it fenced us; rebuilding them",
-                   remote, retired);
+      MORI_IO_INFO("Engine {} cut {} of our connection(s) to it; rebuilding them", remote, retired);
     }
     ForgetQpReplacementBackoff(remote);
   });
@@ -2157,9 +2216,55 @@ void RdmaBackend::RegisterRemoteEngine(const EngineDesc& rdesc) {
 }
 
 void RdmaBackend::DeregisterRemoteEngine(const EngineDesc& rdesc) {
-  server->DeregisterRemoteEngine(rdesc);
-  std::lock_guard<std::mutex> lock(registeredKeysMu_);
-  registeredKeys_.erase(rdesc.key);
+  const EngineKey& ekey = rdesc.key;
+  // Unregistered first, so no new connection to it starts. The notice below goes to the
+  // address the engine was registered with: the caller's description may be one taken
+  // before the engine bound its port.
+  const std::optional<EngineDesc> registered = server->DeregisterRemoteEngine(rdesc);
+  const EngineDesc& notified =
+      registered.has_value() && registered->port != 0 ? *registered : rdesc;
+  {
+    std::lock_guard<std::mutex> lock(registeredKeysMu_);
+    registeredKeys_.erase(ekey);
+  }
+  if (!rdma) return;
+  // Builds of a connection to it already under way are waited out, so none lands behind the
+  // reset below. Taken before fenceMu_, under which nothing may wait on the network.
+  std::vector<std::shared_ptr<std::mutex>> buildLocks;
+  {
+    std::lock_guard<std::mutex> guard(connBuildMapMu_);
+    for (const auto& [key, buildLock] : connBuildMu_) {
+      if (key.remoteEngineKey == ekey) buildLocks.push_back(buildLock);
+    }
+  }
+  // In one order for every caller: two deregistrations of the engine may list them differently.
+  std::sort(buildLocks.begin(), buildLocks.end());
+  std::vector<std::unique_lock<std::mutex>> buildGuards;
+  for (const auto& buildLock : buildLocks) buildGuards.emplace_back(*buildLock);
+  {
+    // A fence of the engine and at once its unfence. The fence cuts every connection to it
+    // and forgets its routes, memory regions, cached sessions and notifications, so
+    // registering it again, e.g. after it restarted under the same key, builds new QPs and
+    // fetches its memory regions anew. The unfence releases the cut QPs after the delay
+    // (see FencedRelease) and tells the engine which were cut, so that, if it is still up,
+    // it rebuilds its ends on its next transfer. One hold of fenceMu_, so no fence or
+    // unfence of the application comes in between. An engine the application fenced stays
+    // fenced, holding what its fence cut, until the application unfences it.
+    std::lock_guard<std::mutex> fenceGuard(fenceMu_);
+    if (!rdma->IsPeerFenced(ekey)) {
+      const FenceResult cut = FenceLocked(ekey, CutCause::kDeregistration);
+      if (cut.endpointsFailed > 0) {
+        MORI_IO_WARN(
+            "Deregistering engine {}: {} connection(s) could not be cut and stay up; the engine "
+            "can still write through them",
+            ekey, cut.endpointsFailed);
+      }
+      UnfenceLocked(ekey, &notified);
+    }
+  }
+  // Its queued failures are about connections that are gone. A caller that reconnects on a
+  // failure would otherwise take the next one, of the same failure, for the new connection.
+  rdma->DropPeerFailures(ekey);
 }
 
 bool RdmaBackend::IsRegistered(const EngineKey& remote) const {
@@ -2207,9 +2312,9 @@ void RdmaBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
 }
 
 BackendSession* RdmaBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remote) {
-  RdmaBackendSession* sess = new RdmaBackendSession();
+  auto sess = std::make_unique<RdmaBackendSession>();
   CreateSession(local, remote, *sess);
-  return sess;
+  return sess.release();
 }
 
 namespace {
@@ -2352,9 +2457,10 @@ void RdmaBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remot
 
   for (const auto& ep : epSet) {
     if (localMrByDev.find(ep.ldevId) == localMrByDev.end()) {
-      auto localMr = rdma->GetLocalMemory(ep.ldevId, local.id);
+      auto localMr = server->LocalMemoryRegion(ep.ldevId, local.id);
       if (!localMr.has_value()) {
-        localMr = rdma->RegisterLocalMemory(ep.ldevId, local);
+        throw std::runtime_error("RdmaBackend::CreateSession: local memory " +
+                                 std::to_string(local.id) + " is not registered");
       }
       localMrByDev[ep.ldevId] = *localMr;
     }
@@ -2400,12 +2506,17 @@ bool RdmaBackend::PopPeerFailure(PeerFailureEvent* out) {
 FenceResult RdmaBackend::FenceRemoteEngine(const EngineKey& remote) {
   if (!rdma) return FenceResult{};
   std::lock_guard<std::mutex> fenceGuard(fenceMu_);
+  return FenceLocked(remote);
+}
+
+FenceResult RdmaBackend::FenceLocked(const EngineKey& remote, CutCause cause) {
   // Fence before dropping sessions. The other way round, a CreateSession racing
   // with us could still see the old endpoints, cache a session over them, and leave
   // it pointing at dead QPs once the fence lands.
   // Kept until the peer is unfenced: see FencedRelease.
   FencedRelease& held = heldUntilUnfence_[remote];
-  FenceResult result = rdma->FenceRemoteEngine(remote, &held.endpoints);
+  held.cause = cause;
+  FenceResult result = rdma->FenceRemoteEngine(remote, &held.endpoints, cause);
   result.peerKnown = result.peerKnown || IsRegistered(remote);
   notif->ForgetNotifications(remote);
 
@@ -2452,7 +2563,8 @@ void RdmaBackend::ReleaseLoop() {
         notif->ReleaseEndpoint(*rt);
       }
     }
-    MORI_IO_DEBUG("Released {} endpoint(s) cut by a fence", release.endpoints.size());
+    MORI_IO_DEBUG("Released {} endpoint(s) cut by a {}", release.endpoints.size(),
+                  release.cause == CutCause::kDeregistration ? "deregistration" : "fence");
     lock.lock();
   }
 }
@@ -2463,6 +2575,10 @@ bool RdmaBackend::UnfenceRemoteEngine(const EngineKey& remote) {
   // after this let it back in. Connections and notifications are let back in at once, by
   // the one record RdmaManager keeps.
   std::lock_guard<std::mutex> fenceGuard(fenceMu_);
+  return UnfenceLocked(remote, nullptr);
+}
+
+bool RdmaBackend::UnfenceLocked(const EngineKey& remote, const EngineDesc* deregistered) {
   CutConnections cut;
   if (!rdma->UnfenceRemoteEngine(remote, &cut)) return false;
   // What the fences cut goes now, after the delay: the peer may reach this engine again,
@@ -2479,7 +2595,11 @@ bool RdmaBackend::UnfenceRemoteEngine(const EngineKey& remote) {
   // The peer's QPs died because of the fence, and it paces their replacement as if its path
   // were failing, up to a minute after repeated fences. Telling it which ones lets it rebuild
   // now, even those it has not used since and still takes for live.
-  server->NotifyUnfenced(remote, cut);
+  if (deregistered != nullptr) {
+    server->NotifyDeregistered(*deregistered, cut);
+  } else {
+    server->NotifyUnfenced(remote, cut);
+  }
   return true;
 }
 

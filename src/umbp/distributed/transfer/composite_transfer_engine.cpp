@@ -30,13 +30,7 @@
 
 namespace mori::umbp {
 
-// Wraps the per-engine handles a single Submit fanned out into.
-//
-// Also the transfer layer's measurement point.  Each sub-handle is tagged with
-// the engine that produced it and the shape of what it carries, so Wait can
-// charge bytes, failures and in-flight time to that engine — the composite is
-// the only object that knows the mapping, and Wait is the only moment the
-// outcome is known.
+// Keep each engine with its handle so Wait can attribute failures and elapsed time.
 class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
  public:
   // One sub-handle plus what it costs.  `bytes` and `plans` are known at submit
@@ -87,9 +81,7 @@ class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
       // direction, so the fill order below is exact in practice; when one
       // engine posted both a push and a pull in the same submit, the failure
       // total is right and its split across the two directions can be off.
-      // Wait does not say which plan failed, and adding a plan id to
-      // TransferFailure to sharpen a metric would be paying in the interface
-      // for something no caller needs.
+      // Wait reports failures without identifying the failed plan.
       uint64_t failed = static_cast<uint64_t>(mine.size());
       for (auto& c : entry.charges) {
         const uint64_t attributed = failed >= c.plans ? c.plans : failed;
@@ -119,8 +111,6 @@ class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
 void CompositeTransferEngine::AddEngine(std::unique_ptr<TransferEngine> engine) {
   if (engine == nullptr) return;
   engines_.push_back(std::move(engine));
-  // Grown in lockstep so an engine's index is its counters' index.  This is the
-  // whole registration cost of instrumenting a new transport.
   counters_.push_back(std::make_unique<EngineCounters>());
 }
 
@@ -131,6 +121,15 @@ void CompositeTransferEngine::RecordSettled(size_t engine_index, TransferDirecti
   if (bytes > 0) c.bytes.fetch_add(bytes, std::memory_order_relaxed);
   if (nanos > 0) c.nanos.fetch_add(nanos, std::memory_order_relaxed);
   if (failed_plans > 0) c.failed_plans.fetch_add(failed_plans, std::memory_order_relaxed);
+}
+
+TransferRef CompositeTransferEngine::RegisterFabricMemory(void* base, size_t size, int device,
+                                                          const mori::io::MemoryDesc& exported) {
+  for (auto& engine : engines_) {
+    auto ref = engine->RegisterFabricMemory(base, size, device, exported);
+    if (ref.HasMemoryDesc()) return ref;
+  }
+  return {};
 }
 
 TransferRef CompositeTransferEngine::RegisterMemory(void* base, size_t size,
@@ -148,15 +147,11 @@ TransferRef CompositeTransferEngine::RegisterMemory(void* base, size_t size,
       if (!merged.HasMemoryDesc()) {
         merged.mem = part.mem;
       } else {
-        // TransferRef currently carries ONE mori::io::MemoryDesc, so a second
-        // engine's registration has nowhere to go — and Deregister would never
-        // release it.  Unreachable with today's engine set (only MoriIoEngine
-        // registers); it becomes real with a second registering transport, at
-        // which point TransferRef needs a handle per transport the way
-        // mori::io::MemoryDesc already keeps ipcHandle beside fabricHandle.
+        // TransferRef holds one descriptor. Release any extra registration now because the caller
+        // cannot release it later.
         MORI_UMBP_WARN(
             "[CompositeTransferEngine] '{}' also registered {} bytes but TransferRef holds only "
-            "one descriptor; that registration will leak",
+            "one descriptor. Releasing the extra registration",
             engine->Name(), size);
         engine->Deregister(part);
       }
@@ -166,10 +161,7 @@ TransferRef CompositeTransferEngine::RegisterMemory(void* base, size_t size,
 }
 
 TransferRef CompositeTransferEngine::RegisterFile(int fd, uint64_t offset, uint64_t size) {
-  // Unlike RegisterMemory, a file range fans out to exactly one taker: only a
-  // file-capable engine (GdsEngine) claims it, and it owns the fd registration
-  // outright.  First match wins; an invalid ref means no file engine is
-  // configured and the caller must fall back to a memory path.
+  // The first successful engine owns the registration.
   for (auto& engine : engines_) {
     TransferRef part = engine->RegisterFile(fd, offset, size);
     if (part.IsFile()) return part;
@@ -189,6 +181,15 @@ TransferEngine* CompositeTransferEngine::SelectEngine(const TransferRef& src,
   return nullptr;
 }
 
+TransferEngine* CompositeTransferEngine::SelectEngine(const TransferRef& src,
+                                                      const TransferRef& dst,
+                                                      uint64_t item_bytes) const {
+  for (const auto& engine : engines_) {
+    if (engine->CanHandleSized(src, dst, item_bytes)) return engine.get();
+  }
+  return nullptr;
+}
+
 bool CompositeTransferEngine::CanHandle(const TransferRef& src, const TransferRef& dst) const {
   return SelectEngine(src, dst) != nullptr;
 }
@@ -198,18 +199,24 @@ class CompositeTransferEngine::PlanBuilder final : public TransferPlanBuilder {
   PlanBuilder(const CompositeTransferEngine& owner, size_t expected_items)
       : owner_(owner), expected_items_(expected_items) {}
   void Add(const TransferItem& item) override {
-    TransferEngine* engine = owner_.SelectEngine(item.src, item.dst);
-    if (engine == nullptr) {
+    // An object is hundreds of small pieces between the same two registrations,
+    // one after the other, and the engine that took the last piece takes this
+    // one too. Asking the engines again for each of them would have every
+    // thread that plans a copy queue for their locks hundreds of times an
+    // object.
+    if (last_builder_ == nullptr || item.size != last_size_ || !SameBytes(item.src, last_src_) ||
+        !SameBytes(item.dst, last_dst_)) {
+      last_builder_ = BuilderFor(item);
+      last_src_ = item.src;
+      last_dst_ = item.dst;
+      last_size_ = item.size;
+    }
+    if (last_builder_ == nullptr) {
       rejected_.push_back(item.tag);
       owner_.rejected_items_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    auto it = builders_.find(engine);
-    if (it == builders_.end()) {
-      order_.push_back(engine);
-      it = builders_.emplace(engine, engine->CreatePlanBuilder(expected_items_)).first;
-    }
-    it->second->Add(item);
+    last_builder_->Add(item);
   }
   TransferPlanSet Finish() override {
     TransferPlanSet out;
@@ -227,11 +234,40 @@ class CompositeTransferEngine::PlanBuilder final : public TransferPlanBuilder {
   }
 
  private:
+  // The same registration, or the same unregistered range.
+  static bool SameBytes(const TransferRef& a, const TransferRef& b) {
+    return a.kind == b.kind && a.host_ptr == b.host_ptr && a.size == b.size && a.loc == b.loc &&
+           a.device == b.device && a.mem.id == b.mem.id && a.mem.size == b.mem.size &&
+           a.file_fd == b.file_fd && a.file_offset == b.file_offset &&
+           a.gds_handle == b.gds_handle && a.mem.engineKey == b.mem.engineKey;
+  }
+
+  // The builder of the engine that carries this item; null when none can.
+  TransferPlanBuilder* BuilderFor(const TransferItem& item) {
+    TransferEngine* engine = owner_.SelectEngine(item.src, item.dst, item.size);
+    // A size-based decline means "someone behind me should take this", not "no
+    // one can".  If no one did -- two engines configured with floors that do
+    // not meet, say -- fall back to whoever can carry the pair at all, rather
+    // than failing an item every engine is able to move.
+    if (engine == nullptr) engine = owner_.SelectEngine(item.src, item.dst);
+    if (engine == nullptr) return nullptr;
+    auto it = builders_.find(engine);
+    if (it == builders_.end()) {
+      order_.push_back(engine);
+      it = builders_.emplace(engine, engine->CreatePlanBuilder(expected_items_)).first;
+    }
+    return it->second.get();
+  }
+
   const CompositeTransferEngine& owner_;
   const size_t expected_items_;
   std::unordered_map<TransferEngine*, std::unique_ptr<TransferPlanBuilder>> builders_;
   std::vector<TransferEngine*> order_;
   std::vector<size_t> rejected_;
+  // Where the last item went, and between which endpoints it was.
+  TransferPlanBuilder* last_builder_ = nullptr;
+  TransferRef last_src_, last_dst_;
+  uint64_t last_size_ = 0;
 };
 
 std::unique_ptr<TransferPlanBuilder> CompositeTransferEngine::CreatePlanBuilder(

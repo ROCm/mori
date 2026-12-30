@@ -33,14 +33,7 @@ class MetricsServer;
 
 namespace mori::umbp {
 
-// ---------------------------------------------------------------------------
-//  PrometheusMetricSink — a node that serves its own numbers.
-//
-//  The masterless counterpart to MasterClient: instead of buffering samples
-//  and shipping them to a master that owns the only MetricsServer in the
-//  deployment, this sink writes them straight into a MetricsServer running in
-//  THIS process, which a Prometheus job scrapes at http://<node>:<port>/metrics.
-//
+// Serve this process's metrics at /metrics.
 //  It also stamps a `node` label onto every series it forwards, which is what
 //  master used to add on ingest.  Keeping it means a dashboard query written
 //  against a master-backed cluster (`sum by (node) (...)`) works unchanged

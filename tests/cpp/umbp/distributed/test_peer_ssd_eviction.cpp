@@ -23,10 +23,12 @@
 // The SSD medium's Evict() and candidate order, over an in-memory TierBackend.
 // Watermark eviction is PeerPool's, tested there.
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -36,6 +38,7 @@
 #include <vector>
 
 #include "umbp/distributed/peer/ssd/peer_ssd_manager.h"
+#include "umbp/local/tiers/ssd_tier.h"
 #include "umbp/local/tiers/tier_backend.h"
 
 namespace mori::umbp {
@@ -461,6 +464,41 @@ TEST(PeerSsdEviction, DisabledManagerIsInert) {
   EXPECT_EQ(mgr.PrepareRead("K", buf.data(), buf.size()).status, SsdReadStatus::kNotFound);
   mgr.ClearLocal();  // no backend -> no crash, no-op
   EXPECT_TRUE(mgr.SnapshotOwnedKeys().empty());
+}
+
+// ssd.layout_mode=OffsetAllocator frees per key, so the manager's own LRU is the order.
+TEST(PeerSsdEviction, OffsetAllocatorTierEvictsInManagerLruOrder) {
+  const std::string dir = (std::filesystem::temp_directory_path() /
+                           ("umbp_peer_offset_allocator_" + std::to_string(getpid())))
+                              .string();
+  std::filesystem::remove_all(dir);
+  UMBPSsdConfig cfg;
+  cfg.storage_dir = dir;
+  cfg.capacity_bytes = 3 * 8192;  // three 4 KiB values, each an 8 KiB record
+  cfg.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  cfg.io.backend = UMBPIoBackend::Posix;
+  cfg.direct_io = false;
+  PeerSsdManager mgr(std::make_unique<SSDTier>(dir, cfg.capacity_bytes, cfg));
+  ASSERT_FALSE(mgr.OrdersEviction());
+
+  const std::string a(4096, 'a'), b(4096, 'b'), c(4096, 'c'), d(4096, 'd');
+  ASSERT_TRUE(Put(mgr, "A", a));
+  ASSERT_TRUE(Put(mgr, "B", b));
+  ASSERT_TRUE(Put(mgr, "C", c));
+  EXPECT_FALSE(Put(mgr, "D", d));
+
+  // Reading A makes B the coldest, and evicting B makes room at once.
+  std::vector<char> buf(4096);
+  ASSERT_EQ(mgr.PrepareRead("A", buf.data(), buf.size()).status, SsdReadStatus::kOk);
+  const auto candidates = mgr.EvictionCandidates(1);
+  ASSERT_EQ(candidates.size(), 1u);
+  EXPECT_EQ(candidates.front().key, "B");
+  ASSERT_TRUE(mgr.Evict("B"));
+  EXPECT_EQ(mgr.Capacity().first, 2u * 8192);
+  ASSERT_TRUE(Put(mgr, "D", d));
+  ASSERT_EQ(mgr.PrepareRead("D", buf.data(), buf.size()).status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(buf.data(), buf.size()), d);
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

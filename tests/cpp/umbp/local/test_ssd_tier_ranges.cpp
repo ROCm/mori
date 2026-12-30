@@ -144,8 +144,6 @@ TEST_P(SsdTierRangesTest, ContiguousSlicesScatterToSeparateBuffers) {
   }
 }
 
-// A single group out of the middle of the object, which is what layer-wise
-// loading actually issues -- and the case that must NOT read the whole object.
 TEST_P(SsdTierRangesTest, MiddleGroupReadsOnlyItsOwnSlices) {
   const std::string dir = MakeDir(GetParam() ? "mid_direct" : "mid_buffered");
   auto cfg = BaseConfig(dir, GetParam());
@@ -329,7 +327,6 @@ TEST_P(SsdTierRangesTest, RangedReadIgnoresRecordChecksum) {
   ExpectSlice(slice, object, 2000);
 }
 
-// Concurrent batches on separate io_uring read rings each get their own bytes.
 TEST_P(SsdTierRangesTest, ConcurrentBatchesOnReadRings) {
   const std::string dir = MakeDir(GetParam() ? "rings_direct" : "rings_buffered");
   auto cfg = BaseConfig(dir, GetParam());

@@ -21,6 +21,7 @@
 # SOFTWARE.
 import ctypes
 import gc
+import json
 import weakref
 
 import pytest
@@ -74,14 +75,23 @@ class MockPageFirstKVCache:
         return bytes(ctypes.string_at(self._buffer_ptr + v_offset, self.element_size))
 
 
-def _make_client(dram_capacity_bytes=4 * 1024 * 1024, ssd_dir=None, kv_indexer=None):
+def _make_client(*, kv_indexer=None, ssd_dir=None, serve_ssd=False):
     config = UMBPConfig()
     config.kv_indexer = kv_indexer
-    config.dram.capacity_bytes = dram_capacity_bytes
+    config.dram.capacity_bytes = 4 * 1024 * 1024
     config.ssd.enabled = ssd_dir is not None
     if ssd_dir is not None:
+        # Keep clear() confined to the test directory even if the environment selects SPDK.
+        config.ssd.ssd_backend = "file"
         config.ssd.storage_dir = str(ssd_dir)
         config.ssd.capacity_bytes = 16 * 1024 * 1024
+        config.ssd.segment_size_bytes = 4 * 1024 * 1024
+        config.ssd.io.backend = umbp.UMBPIoBackend.Posix
+        config.ssd.direct_io = False
+    if serve_ssd:
+        dist = umbp.UMBPDistributedConfig()
+        dist.medium = umbp.UMBPMedium.SSD
+        config.distributed = dist
     return UMBPClient(config)
 
 
@@ -191,8 +201,86 @@ def test_batch_put_get_ranges_round_trip_and_shape_failure():
     assert client.clear()
 
 
-def test_batch_put_get_multiple_page_components():
+def test_batch_get_ranges_into_ptr_numpy():
+    np = pytest.importorskip("numpy")
     client = _make_client()
+    objects = [
+        ctypes.create_string_buffer(data, 8) for data in (b"01234567", b"ABCDEFGH")
+    ]
+    sources = [ctypes.addressof(obj) for obj in objects]
+    assert client.batch_put_from_ptr(["a", "b"], sources, [8, 8]) == [True, True]
+
+    keys = ["a", "missing", "b"]
+    out = np.empty((3, 10), dtype=np.uint8)
+    ptrs = np.array([[row.ctypes.data, row.ctypes.data + 5] for row in out], np.uint64)
+    sizes = np.array([[3, 2], [1, 1], [2, 4]], np.uint64)
+    offsets = np.array([[5, 0], [0, 1], [0, 4]], np.uint64)
+
+    # Broadcast each table independently. Guards expose excess writes and misses.
+    for dst, lengths, starts, expected_b in (
+        (ptrs, sizes[0], offsets[0], b"FGH..AB..."),
+        (ptrs, sizes[0], offsets, b"ABC..EF..."),
+        (ptrs, sizes, offsets[0], b"FG...ABCD."),
+        (ptrs, sizes, offsets, b"AB...EFGH."),
+        (ptrs.tolist(), sizes.tolist(), offsets.tolist(), b"AB...EFGH."),
+        (ptrs, sizes.tolist(), offsets.tolist(), b"AB...EFGH."),
+    ):
+        out.fill(ord("."))
+        assert client.batch_get_ranges_into_ptr(
+            keys=keys, ptrs=dst, sizes=lengths, src_offsets=starts
+        ) == [True, False, True]
+        assert [row.tobytes() for row in out] == [b"567..01...", b"." * 10, expected_b]
+
+    empty = np.empty((0, 2), dtype=np.uint64)
+    assert client.batch_get_ranges_into_ptr([], empty, sizes[0], offsets[0]) == []
+    no_ranges = np.empty((len(keys), 0), dtype=np.uint64)
+    assert client.batch_get_ranges_into_ptr(keys, no_ranges, no_ranges, no_ranges) == [
+        False
+    ] * len(keys)
+
+    out.fill(ord("."))
+    for i, array in enumerate((ptrs, sizes, offsets)):
+        args = [ptrs, sizes, offsets]
+        args[i] = array.astype(np.int64)
+        with pytest.raises(TypeError, match="uint64"):
+            client.batch_get_ranges_into_ptr(keys, *args)
+        args[i] = np.asfortranarray(array)
+        with pytest.raises(ValueError, match="C-contiguous"):
+            client.batch_get_ranges_into_ptr(keys, *args)
+        # Preserve all values while moving only the metadata one byte off alignment.
+        raw = bytearray(b"!" + array.tobytes())
+        args[i] = np.frombuffer(raw, np.uint64, offset=1).reshape(array.shape)
+        assert args[i].flags.c_contiguous and not args[i].flags.aligned
+        with pytest.raises(ValueError, match="align"):
+            client.batch_get_ranges_into_ptr(keys, *args)
+
+    for bad in (
+        (keys[:2], ptrs, sizes, offsets),
+        (keys, ptrs[0], sizes, offsets),
+        (keys, ptrs, sizes[0, :1], offsets),
+        (keys, ptrs, sizes, offsets[:2]),
+    ):
+        with pytest.raises(ValueError, match="shape"):
+            client.batch_get_ranges_into_ptr(*bad)
+    assert np.all(out == ord("."))
+    assert client.clear()
+
+
+@pytest.fixture(params=["dram", "ssd-enabled", "ssd"])
+def page_client(tmp_path, request):
+    # Enabling SSD alone keeps the implicit DRAM backend.
+    serve_ssd = request.param == "ssd"
+    client = _make_client(
+        ssd_dir=None if request.param == "dram" else tmp_path / "ssd",
+        serve_ssd=serve_ssd,
+    )
+    state = json.loads(client.get_pool_rules_state())
+    (backend,) = state["eviction_watermarks"].values()
+    assert backend["tier"] == ("SSD" if serve_ssd else "DRAM")
+    return client
+
+
+def test_batch_put_get_multiple_page_components(page_client):
     mem_pool = MockPageFirstKVCache(num_pages=4, page_size=1, element_size=256)
 
     for page_idx in range(4):
@@ -200,20 +288,20 @@ def test_batch_put_get_multiple_page_components():
 
     keys = _expanded_keys([f"hash_{i}" for i in range(4)])
     ptrs, sizes = mem_pool.get_page_buffer_meta([0, 1, 2, 3])
-    assert client.batch_put_from_ptr(keys, ptrs, sizes) == [True] * len(keys)
+    assert page_client.batch_put_from_ptr(keys, ptrs, sizes) == [True] * len(keys)
 
     for page_idx in range(4):
         mem_pool.fill_page(page_idx, 0, 0)
 
-    assert client.batch_get_into_ptr(keys, ptrs, sizes) == [True] * len(keys)
+    assert page_client.batch_get_into_ptr(keys, ptrs, sizes) == [True] * len(keys)
 
     for page_idx in range(4):
         assert mem_pool.read_page_k(page_idx)[0] == ord("A") + page_idx
         assert mem_pool.read_page_v(page_idx)[0] == ord("a") + page_idx
 
-    assert client.batch_exists_consecutive(keys + ["missing_k"]) == len(keys)
-    assert client.clear()
-    assert client.batch_exists_consecutive(keys) == 0
+    assert page_client.batch_exists_consecutive(keys + ["missing_k"]) == len(keys)
+    assert page_client.clear()
+    assert page_client.batch_exists_consecutive(keys) == 0
 
 
 def test_repeated_put_keeps_original_value():
@@ -237,36 +325,18 @@ def test_repeated_put_keeps_original_value():
     assert client.clear()
 
 
-def test_batch_get_with_ssd_enabled(tmp_path):
-    client = _make_client(ssd_dir=tmp_path / "umbp_segmented")
-    mem_pool = MockPageFirstKVCache(num_pages=2, page_size=1, element_size=256)
-
-    mem_pool.fill_page(0, ord("M"), ord("N"))
-    keys = _expanded_keys(["seg_hash_0"])
-    ptrs, sizes = mem_pool.get_page_buffer_meta([0])
-
-    assert client.batch_put_from_ptr(keys, ptrs, sizes) == [True, True]
-    mem_pool.fill_page(0, 0, 0)
-    assert client.batch_get_into_ptr(keys, ptrs, sizes) == [True, True]
-    assert mem_pool.read_page_k(0)[0] == ord("M")
-    assert mem_pool.read_page_v(0)[0] == ord("N")
-    assert client.clear()
-
-
-@pytest.mark.parametrize("ssd_enabled", [False, True])
-def test_no_master_clear_allows_new_ranged_put_and_restore(tmp_path, ssd_enabled):
+def test_no_master_clear_allows_new_ranged_put_and_restore(page_client):
     """A successful local clear must reopen every backend for fresh writes."""
-    client = _make_client(ssd_dir=tmp_path / "reset-ssd" if ssd_enabled else None)
     key = "reset-range"
     for cycle in range(3):
         data = (ctypes.c_ubyte * 256)(*([cycle + 1] * 256))
         out = (ctypes.c_ubyte * 256)()
-        assert client.batch_put_ranges_from_ptr(
+        assert page_client.batch_put_ranges_from_ptr(
             [key], [256], [[ctypes.addressof(data)]], [[256]], [[0]]
         ) == [True]
-        assert client.batch_get_ranges_into_ptr(
+        assert page_client.batch_get_ranges_into_ptr(
             [key], [[ctypes.addressof(out)]], [[256]], [[0]]
         ) == [True]
         assert bytes(out) == bytes(data)
-        assert client.clear()
-        assert not client.exists(key)
+        assert page_client.clear()
+        assert not page_client.exists(key)

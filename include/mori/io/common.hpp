@@ -123,15 +123,20 @@ struct EngineDesc {
   // is created. Opaque bytes (see DescBlob) — e.g. OFI stores its addr_name.
   BackendDescBlobMap backendDescs;
   RasDesc ras;
+  // Drawn at random when the engine is created, so that a process restarted under the
+  // same key, address and pid is still told from the old one. 0 from an engine older than
+  // the field.
+  uint64_t incarnation{0};
 
   bool operator==(const EngineDesc& rhs) const noexcept {
     return (key == rhs.key) && (nodeId == rhs.nodeId) && (hostname == rhs.hostname) &&
            (host == rhs.host) && (port == rhs.port) && (pid == rhs.pid) &&
-           (backendDescs == rhs.backendDescs) && (ras == rhs.ras);
+           (backendDescs == rhs.backendDescs) && (ras == rhs.ras) &&
+           (incarnation == rhs.incarnation);
   }
 
   // Append-only: new fields MUST go at the end to preserve wire compatibility.
-  MSGPACK_DEFINE(key, nodeId, hostname, host, port, pid, backendDescs, ras);
+  MSGPACK_DEFINE(key, nodeId, hostname, host, port, pid, backendDescs, ras, incarnation);
 };
 
 using MemoryUniqueId = uint32_t;

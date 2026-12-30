@@ -20,30 +20,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// PeerServiceServer tier dispatch (backend-agnostic refactor Phase 3).
-//
-// The peer service used to hold one typed PageBackend* and serve every RPC from
-// it.  It now holds a PeerPool*, which owns logical placement and dispatches to
-// the backend the policy picked.  These tests drive the real gRPC surface with
-// two MockBackends registered, so they assert the wire-visible contract rather
-// than the handlers' internals:
-//
-//   * a request routes to the backend registered for its tier, and a tier with
-//     no backend fails cleanly instead of hitting whichever one happens to be
-//     there
-//   * Commit / Abort carry NO backend selector on the wire, yet still reach the
-//     backend that handed the slot out — the peer tags backend_id into the opaque
-//     slot_id (this is what makes two backends numbering their slots from 1
-//     unambiguous)
-//   * a mixed-tier batch is grouped per backend but answered in request order
-//   * Resolve / Evict, which carry no tier either, walk the peer-local
-//     read-rank order and fan out respectively
+// Commit and abort carry only a slot ID. Its backend tag must distinguish overlapping slot numbers
+// across media.
 
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <cstring>
 #include <map>
 #include <memory>
+#include <msgpack.hpp>
 #include <mutex>
 #include <random>
 #include <set>
@@ -52,17 +39,17 @@
 
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/peer/backend/mock_backend.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
+#include "umbp/distributed/peer/direct_ranges.h"
 #include "umbp/distributed/peer/peer_service.h"
 #include "umbp/distributed/pool/peer_pool.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp_peer.grpc.pb.h"
 
 namespace mori::umbp {
 namespace {
 
-// Every medium is equivalent (Phase 4), so the registry walks them in dense
-// backend-id order, i.e. the order SetUp registers them — HBM before DRAM here.
-// The Resolve test depends only on that order being deterministic, not on it
-// meaning "faster".
+// Resolve follows backend registration order regardless of medium speed.
 constexpr TierType kFirstByTier = TierType::HBM;
 constexpr TierType kSecondByTier = TierType::DRAM;
 
@@ -221,6 +208,51 @@ TEST_F(PeerServiceDispatchTest, AllocatePassesTheWritersNumaHintToTheBackend) {
   EXPECT_EQ(Mock(kSecondByTier)->AllocateNumaHints(), (std::vector<int>{1, 0, -1}));
 }
 
+// A put the master routed here names its class in the allocate request: this
+// node's rule for the pool and tag applies, and the object joins that class.
+TEST_F(PeerServiceDispatchTest, AllocateCarriesTheWritersClassToThisNodesRules) {
+  ASSERT_TRUE(pool_->Rules().SetTableJson("state", R"({"rules": {"7": {"admit": false}}})"));
+
+  ::umbp::AllocateSlotRequest one;
+  one.set_key("declined");
+  one.set_size(16);
+  one.set_tier(Proto(kFirstByTier));
+  one.set_rule_pool("state");
+  one.set_rule_tag(7);
+  ::umbp::AllocateSlotResponse one_resp;
+  grpc::ClientContext one_ctx;
+  ASSERT_TRUE(stub_->AllocateSlot(&one_ctx, one, &one_resp).ok());
+  EXPECT_EQ(one_resp.outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_FAILED);
+
+  ::umbp::BatchAllocateSlotsRequest batch;
+  for (const char* key : {"kept", "also-declined", "plain"}) {
+    auto* entry = batch.add_entries();
+    entry->set_key(key);
+    entry->set_size(16);
+    entry->set_tier(Proto(kFirstByTier));
+  }
+  batch.mutable_entries(0)->set_rule_pool("state");
+  batch.mutable_entries(0)->set_rule_tag(1);
+  batch.mutable_entries(1)->set_rule_pool("state");
+  batch.mutable_entries(1)->set_rule_tag(7);
+  ::umbp::BatchAllocateSlotsResponse batch_resp;
+  grpc::ClientContext batch_ctx;
+  ASSERT_TRUE(stub_->BatchAllocateSlots(&batch_ctx, batch, &batch_resp).ok());
+  ASSERT_EQ(batch_resp.entries_size(), 3);
+  EXPECT_EQ(batch_resp.entries(0).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+  EXPECT_EQ(batch_resp.entries(1).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_FAILED);
+  EXPECT_EQ(batch_resp.entries(2).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+  ASSERT_TRUE(Commit(batch_resp.entries(0).slot_id(), "kept"));
+  ASSERT_TRUE(Commit(batch_resp.entries(2).slot_id(), "plain"));
+
+  EXPECT_FALSE(Backend(kFirstByTier)->Contains("declined"));
+  EXPECT_FALSE(Backend(kFirstByTier)->Contains("also-declined"));
+  const std::string state = pool_->Rules().StateJson();
+  EXPECT_NE(state.find("\"declined\":2"), std::string::npos) << state;
+  // "kept" is the one stored object with a class; "plain" has none.
+  EXPECT_EQ(pool_->Rules().Retag("state", {"kept", "plain"}, {2}), 1u) << state;
+}
+
 TEST_F(PeerServiceDispatchTest, AllocateForATierWithNoBackendFailsCleanly) {
   // SSD is a valid wire tier with no backend registered here — a normal
   // deployment shape, so it must be a FAILED outcome and not fall through to
@@ -254,12 +286,8 @@ TEST_F(PeerServiceDispatchTest, CommitOfAnUnknownSlotFails) {
   EXPECT_FALSE(Commit(0, "nope"));
 }
 
-// ---- Two live media share one buffer_index space ----------------------------
-//
-// buffer_index is BACKEND-local: every backend numbers its buffers from 0, and
-// every real backend publishes exactly one buffer, so on a peer with two live
-// media both claim index 0.  These tests pin the two wire surfaces where that
-// used to lose data.  Both fail without BufferMemoryDesc.backend_id.
+// Indices start at zero on each backend, so descriptors must distinguish buffers by both backend
+// ID and buffer index.
 
 TEST_F(PeerServiceDispatchTest, GetPeerInfoPublishesEveryBackendsBuffers) {
   // Distinct first descriptor byte per backend so we can tell whose is whose.
@@ -273,11 +301,8 @@ TEST_F(PeerServiceDispatchTest, GetPeerInfoPublishesEveryBackendsBuffers) {
   grpc::ClientContext ctx;
   ASSERT_TRUE(stub_->GetPeerInfo(&ctx, req, &resp).ok());
 
-  // Both media must be advertised.  The bootstrap wire used to carry one, and
-  // dropping the other was not merely incomplete: the reader caches by index
-  // and then asks the peer to omit descriptors it believes it holds, so the
-  // unadvertised medium's pages were read against the advertised medium's
-  // memory — a hit, with the wrong bytes.
+  // Readers can omit cached descriptors, so confusing the two buffers can silently return the
+  // wrong bytes.
   ASSERT_EQ(resp.buffer_descs_size(), 2);
 
   std::map<uint8_t, uint32_t> backend_id_by_tag;
@@ -323,6 +348,52 @@ TEST_F(PeerServiceDispatchTest, BatchResolveAnswersKeysHeldByDifferentMedia) {
   EXPECT_NE(resp.backend_id(0), resp.backend_id(1));
   EXPECT_EQ(resp.tier(0), Proto(kFirstByTier));
   EXPECT_EQ(resp.tier(1), Proto(kSecondByTier));
+}
+
+// A remote reader resolves keys and reads its ranges itself.  It says what the ranges of
+// each key add up to, and the key's class counts that; a reader that says nothing, or 0
+// for a key, is counted the object.
+TEST_F(PeerServiceDispatchTest, BatchResolveCountsTheRangesARemoteReaderNamesForTheKeysClass) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  for (const char* key : {"ranged", "whole"}) {
+    ::umbp::AllocateSlotRequest put;
+    put.set_key(key);
+    put.set_size(16);
+    put.set_tier(Proto(kFirstByTier));
+    put.set_rule_pool("state");
+    put.set_rule_tag(1);
+    ::umbp::AllocateSlotResponse slot;
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->AllocateSlot(&ctx, put, &slot).ok());
+    ASSERT_EQ(slot.outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+    ASSERT_TRUE(Commit(slot.slot_id(), key));
+  }
+  const auto read_bytes = [&] {
+    const std::string state = pool_->Rules().StateJson();
+    const std::string field = "\"read_bytes\":";
+    const size_t at = state.find(field);
+    return at == std::string::npos ? -1.0 : std::stod(state.substr(at + field.size()));
+  };
+  const auto resolve = [&](const ::umbp::BatchResolveKeysRequest& req) {
+    ::umbp::BatchResolveKeysResponse resp;
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resp).ok());
+    ASSERT_EQ(resp.found_size(), req.keys_size());
+    for (int i = 0; i < resp.found_size(); ++i) ASSERT_TRUE(resp.found(i)) << req.keys(i);
+  };
+
+  ::umbp::BatchResolveKeysRequest ranges;  // 6 of the 16 bytes of one key, all of the other
+  ranges.add_keys("ranged");
+  ranges.add_keys("whole");
+  ranges.add_ranged_bytes(6);
+  ranges.add_ranged_bytes(0);
+  ASSERT_NO_FATAL_FAILURE(resolve(ranges));
+  EXPECT_EQ(read_bytes(), 6 + 16);
+
+  ::umbp::BatchResolveKeysRequest silent;  // a reader that says nothing of its ranges
+  silent.add_keys("ranged");
+  ASSERT_NO_FATAL_FAILURE(resolve(silent));
+  EXPECT_EQ(read_bytes(), 6 + 16 + 16);
 }
 
 TEST_F(PeerServiceDispatchTest, AllocateNamesTheBackendItsPagesBelongTo) {
@@ -635,20 +706,358 @@ TEST(PeerServiceNoRegistry, AnswersWithoutCrashing) {
   server.Stop();
 }
 
-// ---- One peer service owns a port -------------------------------------------
-//
-// gRPC enables SO_REUSEPORT by default for TCP servers on Linux, so before
-// PeerServiceServer::Start passed GRPC_ARG_ALLOW_REUSEPORT=0 a SECOND server
-// bound the same port successfully and the kernel split incoming connections
-// between the two.  A client dialing that address was then answered, some
-// fraction of the time, by a peer service with entirely different backends
-// registered — a wrong answer, not a connection error.
-//
-// That is a production hazard (two UMBP processes sharing a peer port silently
-// mis-serve each other's traffic) and it was also the cause of the umbp suite's
-// random cross-test flakiness: PeerServiceDispatchTest::SetUp picks a random
-// port in [20000,60000) and relies on Start() failing to detect a collision, so
-// with reuseport on it never retried and instead talked to the wrong server.
+// ---- Direct ranges that share a descriptor -----------------------------------
+
+// Reaches a requester's memory through the address its descriptor names, as
+// this node's GPU would through the fabric.
+class AddressEngine final : public TransferEngine {
+ public:
+  const char* Name() const override { return "address"; }
+  TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return TransferRef::HostBytes(base, size, loc, device);
+  }
+  void Deregister(const TransferRef&) override {}
+  bool CanHandle(const TransferRef&, const TransferRef&) const override { return true; }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t) const override {
+    class Copies final : public TransferPlanBuilder {
+     public:
+      void Add(const TransferItem& item) override {
+        out_.plans.push_back(PlanBetween(item, TransferDirection::kLocal));
+        AppendSegment(&out_.plans.back(), item.src_offset, item.dst_offset, item.size, item.tag);
+      }
+      TransferPlanSet Finish() override { return std::move(out_); }
+
+     private:
+      TransferPlanSet out_;
+    };
+    return std::make_unique<Copies>();
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    struct Done final : TransferHandle {
+      void Wait(std::vector<TransferFailure>*) override {}
+    };
+    const auto at = [](const TransferRef& ref) {
+      return ref.HasHostPtr() ? static_cast<char*>(ref.host_ptr)
+                              : reinterpret_cast<char*>(ref.mem.data);
+    };
+    for (const auto& plan : plans)
+      std::memcpy(at(plan.dst) + plan.dst_offsets[0], at(plan.src) + plan.src_offsets[0],
+                  plan.sizes[0]);
+    return std::make_unique<Done>();
+  }
+};
+
+class ReachablePeers final : public PeerDirectory {
+ public:
+  std::vector<uint8_t> PackedLocalEngineDesc() const override { return {}; }
+  bool EnsureRemoteEngine(const std::string&, const std::string&) override { return true; }
+  bool HasRemoteEngine(const std::string&) const override { return true; }
+  void ForgetRemote(const std::string&) override {}
+  void CacheRemoteBuffers(const std::string&, const std::vector<BufferMemoryDescBytes>&) override {}
+  bool HasRemoteBuffers(const std::string&) const override { return true; }
+  std::vector<TransferRef> RemoteBufferSnapshot(const std::string&, uint32_t) const override {
+    return {};
+  }
+};
+
+class PeerServiceDirectRanges : public ::testing::Test {
+ protected:
+  // Offsets and sizes below are in units of 8 bytes.
+  static constexpr size_t kUnit = 8, kPage = 2048, kBlock = 400 * kUnit;
+
+  void SetUp() override {
+    PageBackend::OwnershipConfig ownership;
+    // Buffers of one block each, so that two blocks lie in different ones.
+    ownership.buffer_sizes.assign(4, 2 * kPage);
+    auto backend = MakePageBackend(TierType::DRAM, kPage, ownership, std::chrono::seconds(30),
+                                   std::chrono::seconds(30));
+    ASSERT_TRUE(backend->Init(&engine_));
+    ASSERT_TRUE(registry_.Register("dram", std::move(backend)));
+    pool_ = std::make_unique<PeerPool>(&registry_, MakeSingleBackendPolicy(), &engine_);
+    pool_->EnableFabricDirect(&peers_);
+    server_ = std::make_unique<PeerServiceServer>(*pool_);
+    std::mt19937 rng{std::random_device{}()};
+    std::uniform_int_distribution<int> pick(20000, 60000);
+    uint16_t port = 0;
+    for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
+      const uint16_t candidate = static_cast<uint16_t>(pick(rng));
+      if (server_->Start(candidate)) port = candidate;
+    }
+    ASSERT_NE(port, 0);
+    stub_ = ::umbp::UMBPPeer::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                                          grpc::InsecureChannelCredentials()));
+    for (size_t i = 0; i < first_.size(); ++i) first_[i] = static_cast<char>(i % 113);
+    for (size_t i = 0; i < second_.size(); ++i) second_[i] = static_cast<char>(100 + i % 97);
+  }
+  void TearDown() override { server_->Stop(); }
+
+  template <typename T>
+  static std::string Packed(const T& value) {
+    msgpack::sbuffer buffer;
+    msgpack::pack(buffer, value);
+    return {buffer.data(), buffer.size()};
+  }
+  static std::string Engine(const std::string& key = "requester") {
+    mori::io::EngineDesc engine;
+    engine.key = key;
+    return Packed(engine);
+  }
+  // `memory` as the requester's exportable HBM.
+  static std::string Hbm(std::vector<char>& memory, const std::string& engine = "requester") {
+    mori::io::MemoryDesc desc;
+    desc.engineKey = engine;
+    desc.id = reinterpret_cast<uintptr_t>(memory.data());
+    desc.deviceId = 0;
+    desc.data = reinterpret_cast<uintptr_t>(memory.data());
+    desc.size = memory.size();
+    desc.loc = mori::io::MemoryLocationType::GPU;
+    desc.fabricHandle[0] = 1;
+    return Packed(desc);
+  }
+  template <typename Ranges>
+  static void Add(Ranges* ranges, size_t object_offset, size_t size, size_t offset,
+                  const std::string& desc = {}) {
+    auto* range = ranges->Add();
+    range->set_object_offset(object_offset * kUnit);
+    range->set_length(size * kUnit);
+    range->set_offset(offset * kUnit);
+    if (!desc.empty()) range->set_desc(desc);
+  }
+  // Stores a block of 400 units: 100 from first_ at 0, 200 from second_ at 50,
+  // 100 from second_ at 300.
+  grpc::Status Store(const std::string& key, bool* stored, const std::string& head,
+                     const std::string& tail) {
+    ::umbp::BatchAllocateSlotsRequest allocate;
+    auto* entry = allocate.add_entries();
+    entry->set_key(key);
+    entry->set_size(kBlock);
+    entry->set_tier(::umbp::TIER_DRAM);
+    entry->set_require_fabric(true);
+    entry->set_offer_owner_pull(true);
+    ::umbp::BatchAllocateSlotsResponse allocated;
+    grpc::ClientContext allocate_context;
+    EXPECT_TRUE(stub_->BatchAllocateSlots(&allocate_context, allocate, &allocated).ok());
+    EXPECT_TRUE(allocated.entries(0).owner_pull());
+    ::umbp::BatchCommitSlotsRequest commit;
+    commit.set_writer_id("requester");
+    commit.set_engine_desc(Engine());
+    auto* slot = commit.add_entries();
+    slot->set_slot_id(allocated.entries(0).slot_id());
+    slot->set_key(key);
+    Add(slot->mutable_pull(), 0, 100, 0, head);
+    Add(slot->mutable_pull(), 100, 200, 50, tail);
+    Add(slot->mutable_pull(), 300, 100, 300);
+    ::umbp::BatchCommitSlotsResponse committed;
+    grpc::ClientContext context;
+    const auto status = stub_->BatchCommitSlots(&context, commit, &committed);
+    *stored = status.ok() && committed.success(0);
+    return status;
+  }
+  // Copies `size` units of a block stored from `head` and `tail`, from unit
+  // `from` on, to `to` in `out`.
+  static void Expect(std::vector<char>* out, size_t to, size_t from, size_t size,
+                     const std::vector<char>& head, const std::vector<char>& tail) {
+    for (size_t i = from * kUnit; i < (from + size) * kUnit; ++i) {
+      const bool in_head = i < 100 * kUnit, middle = i < 300 * kUnit;
+      (*out)[to * kUnit + i - from * kUnit] = in_head ? head[i] : tail[middle ? i - 50 * kUnit : i];
+    }
+  }
+
+  AddressEngine engine_;
+  ReachablePeers peers_;
+  BackendRegistry registry_;
+  std::unique_ptr<PeerPool> pool_;
+  std::unique_ptr<PeerServiceServer> server_;
+  std::unique_ptr<::umbp::UMBPPeer::Stub> stub_;
+  static constexpr size_t kMemory = 1024 * kUnit;
+  std::vector<char> first_ = std::vector<char>(kMemory), second_ = std::vector<char>(kMemory);
+};
+
+TEST_F(PeerServiceDirectRanges, ARangeWithoutADescriptorLiesInTheMemoryOfTheOneBefore) {
+  ::umbp::GetPeerInfoRequest ask;
+  ::umbp::GetPeerInfoResponse info;
+  grpc::ClientContext info_context;
+  ASSERT_TRUE(stub_->GetPeerInfo(&info_context, ask, &info).ok());
+  EXPECT_TRUE(info.ranges_share_desc());
+
+  // A write: the third range has no descriptor and follows one in second_.
+  bool stored = false;
+  ASSERT_TRUE(Store("a", &stored, Hbm(first_), Hbm(second_)).ok());
+  ASSERT_TRUE(stored);
+  ASSERT_TRUE(Store("b", &stored, Hbm(second_), Hbm(first_)).ok());
+  ASSERT_TRUE(stored);
+
+  std::set<uint32_t> buffers;
+  for (const auto& block :
+       registry_.Get("dram")->BatchResolve({"a", "b"}, false, false, ResolveReader::kLocal)) {
+    ASSERT_TRUE(block.found);
+    for (const auto& page : block.pages) buffers.insert(page.buffer_index);
+  }
+  ASSERT_EQ(buffers.size(), 2u) << "the blocks should lie in different buffers";
+
+  // A read of both blocks into two memories. The second key starts without a
+  // descriptor: it goes on in the memory the first one ended in.
+  std::vector<char> x(kMemory, 7), y(kMemory, 7);
+  ::umbp::BatchPushKeysRequest push;
+  push.set_reader_id("requester");
+  push.set_engine_desc(Engine());
+  auto* key = push.add_keys();
+  key->set_key("a");
+  Add(key->mutable_ranges(), 0, 40, 500, Hbm(x));
+  Add(key->mutable_ranges(), 40, 260, 0);
+  Add(key->mutable_ranges(), 300, 100, 600, Hbm(y));
+  key = push.add_keys();
+  key->set_key("b");
+  Add(key->mutable_ranges(), 0, 300, 0);
+  Add(key->mutable_ranges(), 300, 100, 800, Hbm(x));
+  ::umbp::BatchPushKeysResponse pushed;
+  grpc::ClientContext context;
+  ASSERT_TRUE(stub_->BatchPushKeys(&context, push, &pushed).ok());
+  ASSERT_EQ(pushed.success_size(), 2);
+  EXPECT_TRUE(pushed.success(0));
+  EXPECT_TRUE(pushed.success(1));
+  std::vector<char> want_x(kMemory, 7), want_y(kMemory, 7);
+  Expect(&want_x, 500, 0, 40, first_, second_);
+  Expect(&want_x, 0, 40, 260, first_, second_);
+  Expect(&want_y, 600, 300, 100, first_, second_);
+  Expect(&want_y, 0, 0, 300, second_, first_);
+  Expect(&want_x, 800, 300, 100, second_, first_);
+  EXPECT_EQ(x, want_x);
+  EXPECT_EQ(y, want_y);
+}
+
+TEST_F(PeerServiceDirectRanges, ARangeThatNamesNoMemoryIsRefused) {
+  bool stored = false;
+  // The first range of a request has none before it.
+  EXPECT_EQ(Store("a", &stored, "", Hbm(second_)).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  // Memory of another engine than the requester's is not taken, and the range
+  // after it does not fall back to memory named earlier.
+  EXPECT_EQ(Store("b", &stored, Hbm(first_), Hbm(second_, "someone-else")).error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
+  ASSERT_TRUE(Store("c", &stored, Hbm(first_), Hbm(second_)).ok());
+  ASSERT_TRUE(stored);
+
+  std::vector<char> x(kMemory, 7);
+  const auto push = [&](const std::string& desc, size_t offset) {
+    ::umbp::BatchPushKeysRequest request;
+    request.set_reader_id("requester");
+    request.set_engine_desc(Engine());
+    auto* key = request.add_keys();
+    key->set_key("c");
+    Add(key->mutable_ranges(), 0, 100, 0, desc);
+    Add(key->mutable_ranges(), 100, 300, offset);
+    ::umbp::BatchPushKeysResponse response;
+    grpc::ClientContext context;
+    return stub_->BatchPushKeys(&context, request, &response).error_code();
+  };
+  EXPECT_EQ(push("", 100), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(push("not a descriptor", 100), grpc::StatusCode::INVALID_ARGUMENT);
+  // A shared descriptor's bounds hold for every range that shares it.
+  EXPECT_EQ(push(Hbm(x), 1024 - 299), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(x, std::vector<char>(kMemory, 7)) << "a refused request writes nothing";
+  EXPECT_EQ(push(Hbm(x), 1024 - 300), grpc::StatusCode::OK);
+}
+
+// A peer that has been replaced by an older build since it said it takes ranges
+// without a descriptor: it refuses the request, and gets the ranges spelled out.
+TEST_F(PeerServiceDirectRanges, AnOlderPeerInTheSamePlaceGetsTheDescriptorsSpelledOut) {
+  bool stored = false;
+  ASSERT_TRUE(Store("a", &stored, Hbm(first_), Hbm(second_)).ok());
+  ASSERT_TRUE(Store("b", &stored, Hbm(second_), Hbm(first_)).ok());
+  ASSERT_TRUE(stored);
+  std::vector<char> x(kMemory, 7), y(kMemory, 7), again_x(kMemory, 7), again_y(kMemory, 7);
+  const auto request = [&](std::vector<char>& in_x, std::vector<char>& in_y) {
+    ::umbp::BatchPushKeysRequest push;
+    push.set_reader_id("requester");
+    push.set_engine_desc(Engine());
+    auto* key = push.add_keys();
+    key->set_key("a");
+    Add(key->mutable_ranges(), 0, 40, 500, Hbm(in_x));
+    Add(key->mutable_ranges(), 40, 260, 0);
+    Add(key->mutable_ranges(), 300, 100, 600, Hbm(in_y));
+    key = push.add_keys();
+    key->set_key("b");
+    Add(key->mutable_ranges(), 0, 300, 0);
+    return push;
+  };
+  ::umbp::BatchPushKeysResponse pushed;
+  size_t calls = 0;
+  const auto to_this_peer = [&](const ::umbp::BatchPushKeysRequest& push) {
+    ++calls;
+    grpc::ClientContext context;
+    return stub_->BatchPushKeys(&context, push, &pushed);
+  };
+  const auto to_an_older_one = [&](const ::umbp::BatchPushKeysRequest& push) {
+    for (const auto& key : push.keys())
+      for (const auto& range : key.ranges())
+        if (range.desc().empty()) {
+          ++calls;
+          return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
+        }
+    return to_this_peer(push);
+  };
+
+  std::atomic<bool> shares{true};
+  auto push = request(x, y);
+  ASSERT_TRUE(SendDirectRanges(&shares, true, &push, to_this_peer).ok());
+  EXPECT_EQ(calls, 1u);
+  EXPECT_TRUE(shares);
+
+  calls = 0;
+  push = request(again_x, again_y);
+  ASSERT_TRUE(SendDirectRanges(&shares, true, &push, to_an_older_one).ok());
+  EXPECT_EQ(calls, 2u);
+  EXPECT_FALSE(shares) << "the next requests are spelled out from the start";
+  ASSERT_EQ(pushed.success_size(), 2);
+  EXPECT_TRUE(pushed.success(0) && pushed.success(1));
+  EXPECT_EQ(again_x, x) << "spelled out, the ranges name the same memory";
+  EXPECT_EQ(again_y, y);
+
+  // The writes' request has the same rule.
+  ::umbp::BatchCommitSlotsRequest commit;
+  Add(commit.add_entries()->mutable_pull(), 0, 100, 0, "first");
+  auto* pull = commit.add_entries()->mutable_pull();
+  Add(pull, 0, 100, 0);
+  Add(pull, 100, 100, 0, "second");
+  Add(pull, 200, 100, 0);
+  SpellOutDescriptors(&commit);
+  EXPECT_EQ(commit.entries(1).pull(0).desc(), "first");
+  EXPECT_EQ(commit.entries(1).pull(1).desc(), "second");
+  EXPECT_EQ(commit.entries(1).pull(2).desc(), "second");
+}
+
+// A refusal that has another reason stays one, and says nothing about the peer.
+TEST_F(PeerServiceDirectRanges, ARefusalForAnotherReasonLeavesThePeerAsItWas) {
+  ::umbp::BatchPushKeysRequest push;
+  Add(push.add_keys()->mutable_ranges(), 0, 100, 0, "a descriptor");
+  size_t calls = 0;
+  std::atomic<bool> shares{true};
+  const auto refuse = [&](grpc::StatusCode code) {
+    return [&calls, code](const auto&) {
+      ++calls;
+      return grpc::Status(code, "no");
+    };
+  };
+  EXPECT_EQ(SendDirectRanges(&shares, true, &push, refuse(grpc::StatusCode::INVALID_ARGUMENT))
+                .error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(calls, 2u);
+  EXPECT_TRUE(shares);
+  // Nothing is sent twice when the peer may have started, or had every
+  // descriptor already.
+  calls = 0;
+  EXPECT_EQ(
+      SendDirectRanges(&shares, true, &push, refuse(grpc::StatusCode::UNAVAILABLE)).error_code(),
+      grpc::StatusCode::UNAVAILABLE);
+  EXPECT_EQ(calls, 1u);
+  EXPECT_EQ(SendDirectRanges(&shares, false, &push, refuse(grpc::StatusCode::INVALID_ARGUMENT))
+                .error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(calls, 2u);
+}
+
+// Disable SO_REUSEPORT so two peer services cannot silently split requests on a single address.
 TEST(PeerServicePortExclusivity, SecondServerCannotBindTheSamePort) {
   BackendRegistry registry_a;
   BackendRegistry registry_b;

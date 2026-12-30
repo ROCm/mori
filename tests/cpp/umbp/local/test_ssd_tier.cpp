@@ -19,16 +19,25 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "umbp/common/aligned_buffer.h"
 #include "umbp/local/tiers/ssd_tier.h"
+#include "umbp/storage/io/storage_io_driver.h"
 
 using namespace mori::umbp;
 
@@ -79,33 +88,6 @@ void test_segmented_overwrite_generation() {
   std::cout << "PASSED" << std::endl;
 }
 
-void test_segmented_shared_reader_refresh() {
-  std::cout << "test_segmented_shared_reader_refresh... ";
-  const std::string dir = "/tmp/umbp_test_segmented_shared_reader";
-
-  UMBPConfig cfg;
-  cfg.ssd.enabled = true;
-  cfg.ssd.storage_dir = dir;
-  cfg.ssd.capacity_bytes = 64 * 1024 * 1024;
-
-  // Two tiers over one directory: the writer owns the segment log, the reader
-  // opens it ReadOnlyShared and has to pick up records it did not write by
-  // re-scanning.  This is the sharing the deleted leader/follower roles were
-  // built on, and it lives in SSDTier -- not in any client.
-  SSDTier writer(dir, cfg.ssd.capacity_bytes, cfg.ssd);
-  SSDTier reader(dir, cfg.ssd.capacity_bytes, cfg.ssd, SSDAccessMode::ReadOnlyShared);
-
-  std::vector<char> payload(2048, 'F');
-  assert(writer.Write("shared_key", payload.data(), payload.size()));
-
-  std::vector<char> out(2048, 0);
-  assert(reader.ReadIntoPtr("shared_key", reinterpret_cast<uintptr_t>(out.data()), out.size()));
-  assert(out == payload);
-
-  writer.Clear();
-  std::cout << "PASSED" << std::endl;
-}
-
 void test_segmented_io_uring_backend() {
   std::cout << "test_segmented_io_uring_backend... ";
   const std::string dir = "/tmp/umbp_test_segmented_io_uring";
@@ -148,7 +130,6 @@ void test_ssd_batch_read() {
 
   SSDTier tier(dir, cfg.ssd.capacity_bytes, cfg.ssd);
 
-  // Write 10 keys to SSD.
   constexpr size_t kNumKeys = 10;
   constexpr size_t kValueSize = 4096;
   std::vector<std::vector<char>> payloads(kNumKeys);
@@ -159,7 +140,6 @@ void test_ssd_batch_read() {
     assert(tier.Write(keys[i], payloads[i].data(), payloads[i].size()));
   }
 
-  // Batch read all 10 via ReadBatchIntoPtr.
   auto* ssd = &tier;
 
   std::vector<std::vector<char>> buffers(kNumKeys, std::vector<char>(kValueSize, 0));
@@ -190,7 +170,6 @@ void test_ssd_batch_read_partial() {
 
   SSDTier tier(dir, cfg.ssd.capacity_bytes, cfg.ssd);
 
-  // Write only 5 keys to SSD.
   constexpr size_t kExist = 5;
   constexpr size_t kTotal = 7;
   constexpr size_t kValueSize = 2048;
@@ -204,7 +183,6 @@ void test_ssd_batch_read_partial() {
     assert(tier.Write(keys[i], payloads[i].data(), payloads[i].size()));
   }
 
-  // Batch read all 7 keys — first 5 should succeed, last 2 fail.
   auto* ssd = &tier;
 
   std::vector<std::vector<char>> buffers(kTotal, std::vector<char>(kValueSize, 0));
@@ -276,6 +254,99 @@ void test_ssd_batch_read_io_uring() {
   std::cout << "PASSED" << std::endl;
 }
 
+// A failed completion fails only the call it belongs to: the call reaps all of
+// its own requests before it returns, so the next call on the same io_uring
+// driver does not read them as its own.
+void test_io_uring_error_fails_only_its_call() {
+  std::cout << "test_io_uring_error_fails_only_its_call... ";
+  auto driver = CreateStorageIoDriver(UMBPIoBackend::IoUring, 8);
+  if (!driver->Capabilities().native_async) {
+    std::cout << "SKIPPED (io_uring unavailable)" << std::endl;
+    return;
+  }
+  const std::string path = "/tmp/umbp_test_io_uring_error";
+  int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  int read_only = ::open(path.c_str(), O_RDONLY);  // writes through it fail with EBADF
+  int pipe_fds[2];
+  assert(fd >= 0 && read_only >= 0 && ::pipe(pipe_fds) == 0);
+  std::vector<char> data(4096, 'D'), out(4096, 0), piped(4096, 0);
+
+  // Before Linux 5.18 the first write fails while it is prepared and the kernel
+  // stops submitting there, so the second write is still in the SQ ring.
+  std::vector<IoWriteOp> failing = {{read_only, data.data(), data.size(), 0},
+                                    {fd, data.data(), data.size(), 0}};
+  assert(!driver->WriteBatch(failing).ok());
+  assert(driver->WriteBatch({{fd, data.data(), data.size(), 0}}).ok());
+
+  // The pipe read is still in flight when the read past EOF fails the call, so
+  // the call returns only after the writer thread has fed the pipe.
+  std::atomic<bool> fed{false};
+  std::thread writer([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    fed = true;
+    if (::write(pipe_fds[1], "x", 1) != 1) std::abort();
+  });
+  std::vector<IoReadOp> short_read = {{pipe_fds[0], piped.data(), piped.size(), 0},
+                                      {fd, out.data(), out.size(), 8192}};
+  assert(!driver->ReadBatch(short_read).ok());
+  assert(fed);
+  writer.join();
+  assert(driver->ReadBatch({{fd, out.data(), out.size(), 0}}).ok());
+  assert(out == data);
+
+  assert(!driver->WriteAt(read_only, data.data(), data.size(), 0).ok());
+  assert(driver->WriteAt(fd, data.data(), data.size(), 0).ok());
+
+  for (int f : {read_only, fd, pipe_fds[0], pipe_fds[1]}) ::close(f);
+  ::unlink(path.c_str());
+  std::cout << "PASSED" << std::endl;
+}
+
+// A request the kernel answers with EAGAIN did not run, so the driver submits it
+// again and the call succeeds.  One that keeps answering EAGAIN past the retry
+// bound fails its call, and the next call on the driver still works.
+void test_io_uring_eagain_is_retried() {
+  std::cout << "test_io_uring_eagain_is_retried... ";
+  if (!CreateIoUringStorageIoDriverForTest(8, 0)->Capabilities().native_async) {
+    std::cout << "SKIPPED (io_uring unavailable)" << std::endl;
+    return;
+  }
+  const std::string path = "/tmp/umbp_test_io_uring_eagain";
+  int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  assert(fd >= 0);
+  // Three 1 MiB requests per call; two of them answer EAGAIN once.
+  std::vector<char> data(3 << 20), out(3 << 20, 0);
+  for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i * 131 + 7);
+  const size_t mib = 1 << 20;
+
+  std::vector<IoWriteOp> writes = {{fd, data.data(), mib, 0},
+                                   {fd, data.data() + mib, mib, mib},
+                                   {fd, data.data() + 2 * mib, mib, 2 * mib}};
+  assert(CreateIoUringStorageIoDriverForTest(8, 2)->WriteBatch(writes).ok());
+
+  std::vector<IoReadOp> reads = {{fd, out.data(), mib, 0},
+                                 {fd, out.data() + mib, mib, mib},
+                                 {fd, out.data() + 2 * mib, mib, 2 * mib}};
+  assert(CreateIoUringStorageIoDriverForTest(8, 2)->ReadBatch(reads).ok());
+  assert(out == data);
+
+  out.assign(out.size(), 0);
+  assert(CreateIoUringStorageIoDriverForTest(8, 2)->ReadAt(fd, out.data(), out.size(), 0).ok());
+  assert(out == data);
+
+  // One EAGAIN more than the driver retries: the read fails with EAGAIN.
+  auto driver = CreateIoUringStorageIoDriverForTest(8, 4);
+  std::vector<char> small(4096, 0);
+  IoStatus failed = driver->ReadAt(fd, small.data(), small.size(), 0);
+  assert(!failed.ok() && failed.os_errno() == EAGAIN);
+  assert(driver->ReadAt(fd, small.data(), small.size(), 0).ok());
+  assert(std::equal(small.begin(), small.end(), data.begin()));
+
+  ::close(fd);
+  ::unlink(path.c_str());
+  std::cout << "PASSED" << std::endl;
+}
+
 // A reserved record is invisible until committed; an aborted one mid-log is
 // skipped on reopen without hiding the records after it.
 void test_reserved_records() {
@@ -311,16 +382,90 @@ void test_reserved_records() {
   std::cout << "PASSED" << std::endl;
 }
 
+// A read op with a tail fills two buffers from consecutive file bytes, wherever
+// the 1 MiB request boundaries fall, writes nothing past either buffer, and
+// fails when the file ends inside the tail.
+void test_read_batch_tail(UMBPIoBackend backend) {
+  const bool uring = backend == UMBPIoBackend::IoUring;
+  std::cout << "test_read_batch_tail(" << (uring ? "io_uring" : "posix") << ")... ";
+  auto driver = CreateStorageIoDriver(backend, 8);
+  if (uring && !driver->Capabilities().native_async) {
+    std::cout << "SKIPPED (io_uring unavailable)" << std::endl;
+    return;
+  }
+  const std::string path = "/tmp/umbp_test_read_batch_tail";
+  int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  assert(fd >= 0);
+  const size_t kib = 1 << 10, mib = 1 << 20;
+  std::vector<char> file(4 * mib);
+  // The MiB index is mixed in, so a read a whole io_uring request off differs.
+  for (size_t i = 0; i < file.size(); ++i)
+    file[i] = static_cast<char>((i * 131) ^ (i >> 12) ^ ((i >> 20) * 37));
+  assert(driver->WriteAt(fd, file.data(), file.size(), 0).ok());
+
+  // {size, tail_size}: both in one request; the tail ends a request; the tail is
+  // a request of its own; the tail spans requests; only a tail; no tail.
+  const std::vector<std::pair<size_t, size_t>> shapes = {
+      {648 * kib, 4 * kib}, {mib - 4 * kib, 4 * kib},
+      {mib, 4 * kib},       {mib / 2, 2 * mib},
+      {0, 4 * kib},         {8 * kib, 0}};
+  const uint64_t offset = 4 * kib;
+  std::vector<std::vector<char>> heads, tails;
+  auto make_ops = [&] {
+    heads.clear();
+    tails.clear();
+    std::vector<IoReadOp> ops;
+    for (const auto& [size, tail_size] : shapes) {
+      heads.emplace_back(size + 1, 'G');
+      tails.emplace_back(tail_size + 1, 'G');
+    }
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      ops.push_back(
+          {fd, heads[i].data(), shapes[i].first, offset, tails[i].data(), shapes[i].second});
+    }
+    return ops;
+  };
+  auto check = [&] {
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      const auto [size, tail_size] = shapes[i];
+      assert(std::memcmp(heads[i].data(), file.data() + offset, size) == 0);
+      assert(std::memcmp(tails[i].data(), file.data() + offset + size, tail_size) == 0);
+      assert(heads[i][size] == 'G' && tails[i][tail_size] == 'G');
+    }
+  };
+  assert(driver->ReadBatch(make_ops()).ok());
+  check();
+  if (uring) {  // requests answered with EAGAIN are read again into both buffers
+    assert(CreateIoUringStorageIoDriverForTest(8, 3)->ReadBatch(make_ops()).ok());
+    check();
+  }
+
+  // 8 KiB before the end of the file: the head fits, the tail does not.
+  std::vector<char> head(4 * kib), tail(8 * kib);
+  assert(!driver
+              ->ReadBatch(
+                  {{fd, head.data(), head.size(), file.size() - 8 * kib, tail.data(), tail.size()}})
+              .ok());
+  assert(driver->ReadAt(fd, head.data(), head.size(), 0).ok());
+
+  ::close(fd);
+  ::unlink(path.c_str());
+  std::cout << "PASSED" << std::endl;
+}
+
 int main() {
   std::cout << "=== Segmented SSD Tier Tests ===" << std::endl;
   test_reserved_records();
   test_segmented_recovery();
   test_segmented_overwrite_generation();
-  test_segmented_shared_reader_refresh();
   test_segmented_io_uring_backend();
   test_ssd_batch_read();
   test_ssd_batch_read_partial();
   test_ssd_batch_read_io_uring();
+  test_io_uring_error_fails_only_its_call();
+  test_io_uring_eagain_is_retried();
+  test_read_batch_tail(UMBPIoBackend::Posix);
+  test_read_batch_tail(UMBPIoBackend::IoUring);
   std::cout << "All Segmented SSD Tier tests passed!" << std::endl;
   return 0;
 }

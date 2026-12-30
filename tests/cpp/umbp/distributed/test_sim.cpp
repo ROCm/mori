@@ -416,7 +416,7 @@ TEST_F(SimTest, SsdMissingModelRollsBackAndUnsupportedBackendsFailFast) {
   EXPECT_FALSE(backend->Contains("failed"));
   EXPECT_EQ(backend->Capacity().available_bytes, available);
   EXPECT_TRUE(backend->DrainPendingEvents().empty());
-  for (const char* kind : {"spdk", "spdk_proxy", "dummy_storage"}) {
+  for (const char* kind : {"spdk", "spdk_proxy"}) {
     config.ssd.ssd.ssd_backend = kind;
     EXPECT_THROW(MakeSimSsdBackend(config, engine), std::invalid_argument);
   }
@@ -935,6 +935,129 @@ TEST_F(SimTest, GatherModelRequiresRegisteredHostAndEligibleDeviceBatch) {
   run({item(0, kPage), item(kPage, kPage)}, false);
 }
 
+TEST_F(SimTest, EachGpuHasItsOwnHostLink) {
+  // 100 pages take 100 ms on the link.
+  constexpr size_t bytes = 100 * kPage;
+  const auto host = TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes);
+  const auto gpu = [&](int device) {
+    return TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes, MemLoc::GPU,
+                                  device);
+  };
+  const TransferItem load0{host, 0, gpu(0), 0, bytes, 0}, load1{host, 0, gpu(1), 0, bytes, 1};
+  const TransferItem store0{gpu(0), 0, host, 0, bytes, 2};
+  for (const bool interleave : {false, true}) {
+    for (const bool shared : {false, true}) {
+      SCOPED_TRACE(std::string(interleave ? "interleaved" : "batched") +
+                   (shared ? ", channel shared with files" : ""));
+      const std::string link = std::string(R"({"channel":"link","latency_ns":0,)") +
+                               R"("bandwidth_bytes_per_second":4096000,"interleave_copies":)" +
+                               (interleave ? "true}" : "false}");
+      Profile(R"({"cpu_gpu":)" + link + R"(,"gpu_cpu":)" + link + R"(,"file_cpu":{"channel":")" +
+              (shared ? "link" : "disk") +
+              R"(","latency_ns":0,"bandwidth_bytes_per_second":1e12}})");
+      SimTransferEngine engine(Config().sim.profile_path);
+      const auto expect = [&](std::vector<std::vector<TransferItem>> callers, int copies) {
+        const auto start = Clock::now();
+        std::vector<std::future<bool>> pending;
+        for (const auto& items : callers) {
+          pending.push_back(std::async(std::launch::async,
+                                       [&, items] { return engine.Transfer(items, nullptr); }));
+        }
+        for (auto& result : pending) EXPECT_TRUE(result.get());
+        const auto elapsed = Clock::now() - start;
+        EXPECT_GE(elapsed, copies * 100ms);
+        EXPECT_LT(elapsed, copies * 100ms + 60ms);
+      };
+      expect({{load0}, {load1}}, shared ? 2 : 1);
+      expect({{load0, load1}}, shared ? 2 : 1);
+      expect({{load0}, {load0}}, 2);
+      expect({{load0}, {store0}}, 2);  // The profile gives both directions one channel.
+    }
+  }
+}
+
+TEST_F(SimTest, StandaloneRanksCopyOverTheirOwnGpuLinks) {
+  Profile(R"({"cpu_gpu":{"channel":"load","latency_ns":0,"bandwidth_bytes_per_second":409600},
+    "gpu_cpu":{"channel":"store","latency_ns":0,"bandwidth_bytes_per_second":409600}})");
+  auto config = Config();
+  config.dram.capacity_bytes = 128 * kPage;
+  auto rank = RankConfig();
+  standalone::StandaloneServer server(config, rank.standalone_process->address);
+  ASSERT_TRUE(server.Start());
+  int run = 0;
+  // Each rank puts 10 pages, 100 ms on the link of its GPU: (HIP_VISIBLE_DEVICES, ordinal).
+  const auto put_ms = [&](std::vector<std::pair<const char*, int>> ranks) {
+    ++run;
+    std::vector<std::unique_ptr<IUMBPClient>> clients;
+    std::vector<uintptr_t> buffers;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+      rank.sim.trace_path = dir_ + "/rank" + std::to_string(i) + ".jsonl";
+      clients.push_back(CreateUMBPClient(rank));
+      buffers.push_back(Buffer(10 * kPage));
+      ScopedEnv visible("HIP_VISIBLE_DEVICES", ranks[i].first);
+      EXPECT_TRUE(
+          clients.back()->RegisterMemory(buffers[i], 10 * kPage, MemLoc::GPU, ranks[i].second));
+    }
+    const auto start = Clock::now();
+    std::vector<std::future<bool>> pending;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+      pending.push_back(std::async(std::launch::async, [&, i] {
+        const auto key = std::to_string(run) + "-" + std::to_string(i);
+        return clients[i]->Put(key, buffers[i], 10 * kPage);
+      }));
+    }
+    for (auto& result : pending) EXPECT_TRUE(result.get());
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  };
+  EXPECT_NEAR(put_ms({{"", 0}, {"", 1}}), 130, 40);
+  EXPECT_NEAR(put_ms({{"", 0}, {"", 0}}), 230, 40);
+  // An ordinal is the rank's own: both see one GPU as 0, or one GPU under two ordinals.
+  EXPECT_NEAR(put_ms({{"2", 0}, {"3", 0}}), 130, 40);
+  EXPECT_NEAR(put_ms({{"2", 0}, {"", 2}}), 230, 40);
+}
+
+TEST_F(SimTest, LinkModelLimitsTheHostLinkOfEachGpu) {
+  Profile(R"({"cpu_gpu":{"channel":"load","latency_ns":0,"bandwidth_bytes_per_second":8192000},
+    "gpu_cpu":{"channel":"store","latency_ns":0,"bandwidth_bytes_per_second":8192000}})");
+  ScopedEnv links("MORI_SIM_LINK_LIB", TEST_SIM_LINK_LIB);
+  SimTransferEngine engine(Config().sim.profile_path);
+  constexpr size_t bytes = 100 * kPage;
+  const auto host = TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes);
+  const auto run = [&](int device, bool load) {
+    const auto gpu =
+        TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes, MemLoc::GPU, device);
+    const auto start = Clock::now();
+    EXPECT_TRUE(engine.Transfer({{load ? host : gpu, 0, load ? gpu : host, 0, bytes, 0}}, nullptr));
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  };
+  EXPECT_NEAR(run(0, true), 110, 10);  // The link: 4.096 MB/s.
+  EXPECT_NEAR(run(0, false), 60, 10);
+  EXPECT_NEAR(run(3, true), 60, 10);  // The profile is the slower one.
+  EXPECT_NEAR(run(9, true), 60, 10);  // The model does not know GPU 9.
+
+  // The ranks of a standalone server place their GPUs themselves.
+  auto rank = RankConfig();
+  auto config = Config();
+  config.dram.capacity_bytes = 256 * kPage;
+  standalone::StandaloneServer server(config, rank.standalone_process->address);
+  ASSERT_TRUE(server.Start());
+  for (const int gpu : {0, 1}) {
+    rank.sim.trace_path = dir_ + "/placed" + std::to_string(gpu) + ".jsonl";
+    auto client = CreateUMBPClient(rank);
+    const auto ptr = Buffer(bytes);
+    ASSERT_TRUE(client->RegisterMemory(ptr, bytes, MemLoc::GPU, gpu));
+    const auto key = "placed" + std::to_string(gpu);
+    ASSERT_TRUE(client->Put(key, ptr, bytes));
+    const auto start = Clock::now();
+    ASSERT_TRUE(client->Get(key, ptr, bytes));
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    EXPECT_NEAR(ms, gpu == 0 ? 115 : 65, 15);
+  }
+
+  ScopedEnv missing("MORI_SIM_LINK_LIB", "/nonexistent.so");
+  EXPECT_THROW(SimTransferEngine(Config().sim.profile_path), std::runtime_error);
+}
+
 TEST_F(SimTest, CalibrationOptionsValidateTypesAndPathRestrictions) {
   Profile(R"({"cpu_gpu":{"channel":"link","latency_ns":0,
     "bandwidth_bytes_per_second":1e12,"interleave_copies":false}})");
@@ -1179,7 +1302,8 @@ class SimClusterTest : public SimTest {
     config.sim.trace_path = dir_ + "/" + id + ".jsonl";
     return config;
   }
-  std::unique_ptr<PoolClient> Pool(const std::string& id, bool recache) {
+  std::unique_ptr<PoolClient> Pool(const std::string& id, bool recache,
+                                   std::shared_ptr<PoolPlatform> platform = nullptr) {
     const auto config = Node(id);
     PoolClientConfig pc;
     pc.sim = config.sim;
@@ -1188,7 +1312,8 @@ class SimClusterTest : public SimTest {
     pc.dram.buffer_sizes = {32 * kPage};
     pc.dram_page_size = kPage;
     pc.cache_remote_fetches = recache;
-    auto client = std::make_unique<PoolClient>(pc);
+    pc.ranged_get_scratch = {{reinterpret_cast<void*>(ptr_), 32 * kPage}};
+    auto client = std::make_unique<PoolClient>(pc, std::move(platform));
     EXPECT_TRUE(client->Init());
     EXPECT_TRUE(client->RegisterMemory(reinterpret_cast<void*>(ptr_), 64 * kPage));
     return client;
@@ -1200,6 +1325,87 @@ class SimClusterTest : public SimTest {
 
 class SimClusterApiTest : public SimClusterTest, public ::testing::WithParamInterface<bool> {};
 INSTANTIATE_TEST_SUITE_P(EmbeddedAndStandalone, SimClusterApiTest, ::testing::Bool());
+
+class RetryPageBackend : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::vector<ResolvedEntry> BatchResolve(const std::vector<std::string>& keys, bool descriptors,
+                                          bool files, ResolveReader reader,
+                                          const std::vector<ObjectExtent>* extents) override {
+    auto results = PageBackend::BatchResolve(keys, descriptors, files, reader, extents);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] != "retry" || extents == nullptr || !retry_once_) continue;
+      retry_once_ = false;
+      results[i] = {};
+      results[i].outcome = ResolveOutcome::kBusy;
+    }
+    return results;
+  }
+
+ private:
+  bool retry_once_ = true;
+};
+
+// Keep the existing simulator; script only one BUSY resolve and the GPU result.
+class FusedRetryPlatform : public PoolPlatform {
+ public:
+  explicit FusedRetryPlatform(const UMBPSimConfig& sim) : inner_(MakePoolPlatform(sim)) {}
+  Engines CreateTransferEngine(const PoolClientConfig& config,
+                               const std::vector<BackendInstanceConfig>& backends) override {
+    return inner_->CreateTransferEngine(config, backends);
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig& config,
+                                               uint64_t page_size,
+                                               const PoolClientConfig&) override {
+    return std::make_unique<RetryPageBackend>(
+        TierType::DRAM, page_size, std::make_unique<SimPageMemorySource>(MemLoc::CPU, -1),
+        config.dram.buffer_sizes, 30s);
+  }
+  TransferRef LocalUserBytes(void* ptr, size_t size, const TransferRef& registered) const override {
+    return inner_->LocalUserBytes(ptr, size, registered);
+  }
+  HostBufferHandle AllocateHost(size_t size, const HostBufferOptions& options) override {
+    return inner_->AllocateHost(size, options);
+  }
+  void FreeHost(HostBufferHandle& buffer) override { inner_->FreeHost(buffer); }
+  std::optional<bool> CopyPagedRanges(const MediumBackend&, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>&,
+                                      const std::vector<std::vector<void*>>&,
+                                      const std::vector<std::vector<size_t>>&,
+                                      const std::vector<std::vector<size_t>>&, int,
+                                      double*) override {
+    EXPECT_EQ(candidates, std::vector<size_t>{2});  // Only the retried key remains.
+    ++gather_calls;
+    return true;
+  }
+  size_t gather_calls = 0;
+
+ private:
+  std::shared_ptr<PoolPlatform> inner_;
+};
+
+TEST_F(SimClusterTest, FusedRetryStillFetchesEarlierRemoteMiss) {
+  auto platform = std::make_shared<FusedRetryPlatform>(Node("reader").sim);
+  auto reader = Pool("reader", false, platform);
+  auto* source = reinterpret_cast<void*>(ptr_);
+  auto* destination = reinterpret_cast<void*>(Buffer(kPage));
+  ASSERT_TRUE(reader->RegisterMemory(destination, kPage, MemLoc::GPU, 0));
+  ASSERT_TRUE(reader->Put("local", source, kPage));
+  ASSERT_TRUE(reader->Put("retry", source, kPage));
+  auto owner = Client(Node("owner"), false);
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, 64 * kPage));
+  ASSERT_TRUE(owner->Put("remote", ptr_, kPage));
+  ASSERT_TRUE(owner->Flush());
+  ASSERT_TRUE(Await([&] { return reader->BatchExists({"remote"}) == std::vector<bool>{true}; }));
+  ASSERT_FALSE(reader->Backends().All().front()->Contains("remote"));
+  EXPECT_EQ(reader->BatchGetRanges({"remote", "local", "retry"},
+                                   {{destination}, {destination}, {destination}},
+                                   {{kPage}, {kPage}, {kPage}}, {{0}, {0}, {0}}),
+            (std::vector<bool>{true, true, true}));
+  const char* fused = std::getenv("UMBP_FUSED_PAGED_GATHER");
+  const bool fused_enabled = fused != nullptr && std::string(fused) == "1";
+  EXPECT_EQ(platform->gather_calls, fused_enabled ? 1u : 0u);
+}
 
 TEST_P(SimClusterApiTest, PublicShareAndRangedOffloadRunRealControlRpcs) {
   auto owner = Client(Node("owner", 64), GetParam());

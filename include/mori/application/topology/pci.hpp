@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -168,6 +169,8 @@ class TopoSystemPci {
   using PathKey = std::pair<uint64_t, uint64_t>;
   using PathCache = std::unordered_map<PathKey, std::unique_ptr<TopoPathPci>>;
 
+  // Path() fills the cache from concurrent session builds.
+  std::mutex pathMu;
   PathCache pathCache;
 };
 

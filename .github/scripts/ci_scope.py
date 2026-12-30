@@ -85,24 +85,28 @@ GROUPS = (
     "cco",
     "epv2",
     "fused",
+    "mega_moe",
     "build",
 )
 ALL = frozenset(GROUPS)
-# The groups each lane's jobs test. KIWI runs only on MI300X (build_ops_kiwi).
+# The groups each lane's jobs test. KIWI runs only on MI300X (build_ops_kiwi); cco
+# on MI300X is the internode job's ccoProxy step. mega_moe is the 2-node MegaMoE op;
+# the fused job has the one-node op.
+MI300X_INTRANODE = {"ep", "kiwi", "ccl", "io", "ras", "shmem"}
 LANE_GROUPS = {
     "mori": {"ep", "ccl", "io", "ras", "shmem"},
-    "mi300x": {"ep", "kiwi", "ccl", "io", "ras", "shmem"},
+    "mi300x": MI300X_INTRANODE | {"cco"},
     "umbp": {"umbp"},
-    "cco": {"cco", "epv2"},
+    "cco": {"cco", "epv2", "mega_moe"},
     "fused": {"fused"},
 }
 # Who uses each shared library, from a scan of the build graph, the Python imports
 # and the JIT sources behind every group's tests.
-CCO_USERS = {"cco", "epv2", "fused"}
+CCO_USERS = {"cco", "epv2", "fused", "mega_moe"}
 IO_USERS = {"io", "ccl", "ras", "umbp"}
 SHMEM_USERS = {"shmem", "ep", "kiwi", "ccl", "cco", "epv2", "io"}
-OPS_USERS = {"ep", "kiwi", "epv2", "fused"}
-FUSED_OPS = r"(gemm_ar|gemm_ag|gemm_a2a|ag_gemm|a2a_gemm)"
+OPS_USERS = {"ep", "kiwi", "epv2", "fused", "mega_moe"}
+FUSED_OPS = r"(gemm_ar|gemm_ag|gemm_a2a|ag_gemm|a2a_gemm|ulysses_a2a)"
 
 # (area, groups, pattern): first match wins; a path that matches nothing is core and
 # runs every group. Rules stay at directory level: mori.ops imports subpackages by
@@ -156,16 +160,24 @@ AREAS = [
     ("cco_tests", {"cco", "epv2"}, r"^examples/cco/python/cco_example_common\.py$"),
     # The fused GEMM tests and test_sdma_allgather_op import it.
     ("cco_tests", {"cco", "fused"}, r"^tests/python/cco/kfd_settle\.py$"),
+    # mega_moe builds its GEMMs from gemm_ar's modules.
+    (
+        "mega_moe",
+        {"fused", "mega_moe"},
+        r"^python/mori/ops/(mega_moe|gemm_ar)/|^tests/python/cco/(test_)?mega_moe"
+        r"|^tools/run_mega_moe_internode\.sh$",
+    ),
     (
         "fused",
         {"fused"},
-        rf"^python/mori/ops/{FUSED_OPS}/|^tests/python/cco/(test_)?({FUSED_OPS}|flydsl_ar)"
+        rf"^python/mori/ops/{FUSED_OPS}/|^tests/python/cco/(test_)?({FUSED_OPS}|flydsl_ar|triton_fused)"
         r"|^tests/python/cco/bench_runs\.py$|^benchmark/cco/flydsl/|^python/mori/ir/flydsl/",
     ),
     (
         "cco_tests",
         {"cco"},
-        r"^tests/(cpp|python)/cco/|^examples/cco|^benchmark/cco/|^tools/run_cco_tests\.sh$"
+        r"^tests/(cpp|python)/cco/|^examples/cco|^benchmark/cco/"
+        r"|^tools/run_cco_(tests|proxy_internode)\.sh$"
         r"|^(src|tests/python)/allocator/|^python/mori/ops/sdma_allgather/",
     ),
     (
@@ -210,7 +222,9 @@ AREAS = [
     (
         "shmem_tests",
         {"shmem"},
-        r"^tests/python/shmem/|^examples/shmem/|^benchmark/shmem/",
+        r"^tests/python/shmem/|^examples/shmem/|^benchmark/shmem/"
+        r"|^tests/cpp/ops/test_block_copy_alignment\.cpp$"
+        r"|^tests/cpp/ops/test_warp_accum\.cpp$",
     ),
     # The application layer includes it.
     ("core", ALL, r"^include/mori/shmem/internal\.hpp$"),
@@ -234,14 +248,16 @@ AREAS = [
 
 # On a PR the MI300X lanes run only when one of these changed (or with ci:mi300x):
 # EP v1, shmem, KIWI, mlx5, IO, the shared RDMA/SDMA/bootstrap/topology code, CCL,
-# NIC detection, and what builds or runs them there.
+# ccoProxy, NIC detection, and what builds or runs them there.
 MI300X_PATHS = re.compile(
-    r"^(src|include/mori|python/mori)/ops/(?!dispatch_combine_v2/|gemm_|ag_gemm/|a2a_gemm/|sdma_allgather/|__init__\.py$)"
+    r"^(src|include/mori|python/mori)/ops/(?!dispatch_combine_v2/|gemm_|ag_gemm/|a2a_gemm/|sdma_allgather/|ulysses_a2a/|__init__\.py$)"
     r"|^tests/python/ops/(?!dispatch_combine_v2/)|^examples/ops/"
     r"|(^|/)(shmem|kiwi)(/|_|\.|$)|mlx5|(^|/|_)io(/|_|\.|$)|(^|/)ras(/|_|\.|$)"
     r"|^(src|include/mori)/application/(transport/(rdma|sdma)|bootstrap|topology|context|memory)/"
     r"|^include/mori/core/|^(src|include/mori)/collective/|^python/mori/(jit/(?!v2/)|ccl/)"
     r"|^tests/python/ccl/|^tools/run_internode_ccl_ag\.sh$|^src/pybind/pybind_(ops|shmem|ccl)\.cpp$"
+    r"|^(src|include/mori)/cco/(proxy/|cco_proxy)|^include/mori/cco/cco_scale_out\.hpp$"
+    r"|^tests/cpp/cco/(test_proxy_put\.cpp|cco_test_harness\.hpp)$|^tools/run_cco_proxy_internode\.sh$"
     r"|^(setup\.py|pyproject\.toml|CMakeLists\.txt)$|^cmake/|^docker/|^3rdparty/"
     r"|^\.github/workflows/ci\.yml$|^\.github/workflows/ci-scope\.yml$"
     r"|^\.github/scripts/ci_scope\.py$|^tools/run_internode_test\.sh$"
@@ -397,7 +413,7 @@ def lanes_for_files(files, labels):
     found = [area_of(f) for f in files]
     groups = set().union(*(g for _, g in found)) if found else set()
     lanes = {lane: bool(groups & want) for lane, want in LANE_GROUPS.items()}
-    lanes["build"] = bool(groups - {"fused"})
+    lanes["build"] = bool(groups - {"fused", "mega_moe"})
     mi300x_hit = any(MI300X_PATHS.search(f) for f in files)
     lanes["mi300x"] = "ci:mi300x" in labels or (lanes["mi300x"] and mi300x_hit)
     if lanes["mi300x"] and not groups & LANE_GROUPS["mi300x"]:
@@ -576,14 +592,14 @@ JOBS = {
         ("MI355X internode", {"ep", "ccl", "io"}),
     ),
     "mi300x": (
-        ("MI300X intranode", LANE_GROUPS["mi300x"]),
-        ("MI300X internode", {"ep", "kiwi", "ccl", "io"}),
+        ("MI300X intranode", MI300X_INTRANODE),
+        ("MI300X internode", {"ep", "kiwi", "ccl", "io", "cco"}),
     ),
     "umbp": (("UMBP unit test", {"umbp"}),),
     "cco": (
         ("CCO unit test", {"cco", "epv2"}),
         ("CCO EPv2 single-node test", {"epv2"}),
-        ("CCO internode", {"epv2"}),
+        ("CCO internode", {"epv2", "mega_moe"}),
     ),
     "fused": (("CCO fused GEMM test", {"fused"}),),
     "build": (("MoRI build (compile check)", ALL),),
@@ -592,7 +608,7 @@ HINT = (
     "Lanes follow the changed files. Adding `ci:full` re-runs CI with every lane, "
     "the full internode sweeps and every fused GEMM case; adding `ci:mi300x` re-runs "
     "it with the MI300X lanes "
-    "added. `/ci-rerun` re-runs CI against the current main."
+    "added. `/ci-rerun` merges the current main into the branch and runs CI on it."
 )
 
 
