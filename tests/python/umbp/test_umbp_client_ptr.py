@@ -201,6 +201,71 @@ def test_batch_put_get_ranges_round_trip_and_shape_failure():
     assert client.clear()
 
 
+def test_batch_get_ranges_into_ptr_numpy():
+    np = pytest.importorskip("numpy")
+    client = _make_client()
+    objects = [
+        ctypes.create_string_buffer(data, 8) for data in (b"01234567", b"ABCDEFGH")
+    ]
+    sources = [ctypes.addressof(obj) for obj in objects]
+    assert client.batch_put_from_ptr(["a", "b"], sources, [8, 8]) == [True, True]
+
+    keys = ["a", "missing", "b"]
+    out = np.empty((3, 10), dtype=np.uint8)
+    ptrs = np.array([[row.ctypes.data, row.ctypes.data + 5] for row in out], np.uint64)
+    sizes = np.array([[3, 2], [1, 1], [2, 4]], np.uint64)
+    offsets = np.array([[5, 0], [0, 1], [0, 4]], np.uint64)
+
+    # Broadcast each table independently. Guards expose excess writes and misses.
+    for dst, lengths, starts, expected_b in (
+        (ptrs, sizes[0], offsets[0], b"FGH..AB..."),
+        (ptrs, sizes[0], offsets, b"ABC..EF..."),
+        (ptrs, sizes, offsets[0], b"FG...ABCD."),
+        (ptrs, sizes, offsets, b"AB...EFGH."),
+        (ptrs.tolist(), sizes.tolist(), offsets.tolist(), b"AB...EFGH."),
+        (ptrs, sizes.tolist(), offsets.tolist(), b"AB...EFGH."),
+    ):
+        out.fill(ord("."))
+        assert client.batch_get_ranges_into_ptr(
+            keys=keys, ptrs=dst, sizes=lengths, src_offsets=starts
+        ) == [True, False, True]
+        assert [row.tobytes() for row in out] == [b"567..01...", b"." * 10, expected_b]
+
+    empty = np.empty((0, 2), dtype=np.uint64)
+    assert client.batch_get_ranges_into_ptr([], empty, sizes[0], offsets[0]) == []
+    no_ranges = np.empty((len(keys), 0), dtype=np.uint64)
+    assert client.batch_get_ranges_into_ptr(keys, no_ranges, no_ranges, no_ranges) == [
+        False
+    ] * len(keys)
+
+    out.fill(ord("."))
+    for i, array in enumerate((ptrs, sizes, offsets)):
+        args = [ptrs, sizes, offsets]
+        args[i] = array.astype(np.int64)
+        with pytest.raises(TypeError, match="uint64"):
+            client.batch_get_ranges_into_ptr(keys, *args)
+        args[i] = np.asfortranarray(array)
+        with pytest.raises(ValueError, match="C-contiguous"):
+            client.batch_get_ranges_into_ptr(keys, *args)
+        # Preserve all values while moving only the metadata one byte off alignment.
+        raw = bytearray(b"!" + array.tobytes())
+        args[i] = np.frombuffer(raw, np.uint64, offset=1).reshape(array.shape)
+        assert args[i].flags.c_contiguous and not args[i].flags.aligned
+        with pytest.raises(ValueError, match="align"):
+            client.batch_get_ranges_into_ptr(keys, *args)
+
+    for bad in (
+        (keys[:2], ptrs, sizes, offsets),
+        (keys, ptrs[0], sizes, offsets),
+        (keys, ptrs, sizes[0, :1], offsets),
+        (keys, ptrs, sizes, offsets[:2]),
+    ):
+        with pytest.raises(ValueError, match="shape"):
+            client.batch_get_ranges_into_ptr(*bad)
+    assert np.all(out == ord("."))
+    assert client.clear()
+
+
 @pytest.fixture(params=["dram", "ssd-enabled", "ssd"])
 def page_client(tmp_path, request):
     # Enabling SSD alone keeps the implicit DRAM backend.

@@ -365,6 +365,18 @@ target_link_options(test_l1_hsa_copy PRIVATE -Wl,--wrap=hipMemcpyAsync)
 target_compile_features(test_l1_hsa_copy PRIVATE cxx_std_17)
 add_test(NAME test_l1_hsa_copy COMMAND test_l1_hsa_copy)
 
+# The FABRIC backend on CPU CI: HIP's virtual memory and kernel launches are
+# wrapped, and the SDMA copy and the vPOD lookup are the test's own.
+umbp_add_gtest_binary(test_l1_fabric_cpu umbp_l1 hip::host)
+target_include_directories(test_l1_fabric_cpu PRIVATE ${CMAKE_SOURCE_DIR})
+foreach(call hipGetDevice hipSetDevice hipMemImportFromShareableHandle hipMemAddressReserve
+             hipMemAddressFree hipMemMap hipMemUnmap hipMemSetAccess hipMemRelease hipModuleLoad
+             hipModuleUnload hipModuleGetFunction hipModuleLaunchKernel hipStreamCreateWithFlags
+             hipStreamDestroy hipStreamSynchronize _ZN4mori2io6fabric16RocrHasBatchCopyEv)
+  target_link_options(test_l1_fabric_cpu PRIVATE -Wl,--wrap=${call})
+endforeach()
+add_test(NAME test_l1_fabric_cpu COMMAND test_l1_fabric_cpu)
+
 umbp_add_gtest_binary(test_l1_peer umbp_l1)
 add_test(NAME test_l1_peer COMMAND test_l1_peer)
 

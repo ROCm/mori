@@ -2751,20 +2751,63 @@ TEST_F(L1MasterReadTest, TheMasterAnswersAFetchThatOnlyProbes) {
   EXPECT_EQ(Locates(), 2);
 }
 
-TEST_F(L1MasterReadTest, AReadOfManyBlocksAsksTheMasterOnce) {
-  BringThree();
-  const Layout wide{300, {{0, 16}, {4800, 4}}};
-  for (Server* server : {s1, s2, dst}) Attach(*server, server->name + "+", "g+", wide, 6000);
+// Pools of 300 slots, "s1+" and so on, and as many keys.
+class L1MasterLongReadTest : public L1MasterReadTest {
+ protected:
+  void SetUp() override {
+    L1MasterReadTest::SetUp();
+    BringThree();
+    for (Server* server : {s1, s2, dst}) AttachWide(*server, server->name + "+");
+    for (int i = 0; i < 300; ++i) keys.push_back("w" + std::to_string(i));
+  }
+  void AttachWide(Server& server, const std::string& pool) {
+    Attach(server, pool, "g+", Layout{300, {{0, 16}, {4800, 4}}}, 6000);
+  }
   std::vector<std::string> keys;
-  for (int i = 0; i < 300; ++i) keys.push_back("w" + std::to_string(i));
+};
+
+TEST_F(L1MasterLongReadTest, AReadOfManyBlocksAsksTheMasterOnce) {
   Hold(*s1, keys, "s1+");
   PumpAll();
   EXPECT_EQ(Read(keys, "dst+"), 300u);
-  EXPECT_EQ(Calls(0), C(1, 3));  // three windows of 128 keys at most
+  // 128 keys until s1 has said how many it takes, and the rest at once.
+  EXPECT_EQ(Calls(0), C(1, 2));
   EXPECT_EQ(Read(keys, "dst+"), 300u);
-  EXPECT_EQ(Calls(0), C(0, 3));
+  EXPECT_EQ(Calls(0), C(0, 1));
   EXPECT_EQ(Calls(1), C(0, 0));
   EXPECT_EQ(Locates(), 2);
+}
+
+TEST_F(L1MasterLongReadTest, ItGoesToThePeerThatHoldsMostOfIt) {
+  Hold(*s1, {keys.begin(), keys.begin() + 200}, "s1+");
+  Hold(*s2, keys, "s2+");
+  PumpAll();
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  Calls(0);
+  Calls(1);
+  // Not the first of two that hold the first 128.
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  EXPECT_EQ(Calls(0), C(0, 0));
+  EXPECT_EQ(Calls(1), C(0, 1));
+}
+
+// A server from before longer reads takes 128 keys at a time. When one has
+// taken the place of a newer server, the first read of it finds that out.
+TEST_F(L1MasterLongReadTest, AnOlderPeerIsAskedForLess) {
+  Hold(*s1, keys, "s1+");
+  PumpAll();
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  Calls(0);
+  Server& again = Bring("s1 again");
+  AttachWide(again, "again+");
+  Hold(again, keys, "again+");
+  dst->peers[0]->owner = again.pools.get();
+  dst->peers[0]->takes_less = true;
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  EXPECT_EQ(Calls(0), C(1, 4));  // one refused, then three of 128 keys at most
+  EXPECT_EQ(Read(keys, "dst+"), 300u);
+  EXPECT_EQ(Calls(0), C(0, 3));
+  dst->peers[0]->owner = s1->pools.get();
 }
 
 // One question is about 8,192 blocks at most: a longer prompt takes one more.
