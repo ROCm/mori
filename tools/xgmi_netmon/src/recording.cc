@@ -21,6 +21,7 @@
 // SOFTWARE.
 #include "recording.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -122,6 +123,42 @@ bool ReadRecording(const std::string& path, FileHeader* header, std::vector<Reco
   records->assign(n, Record{});
   for (size_t i = 0; i < n; ++i)
     std::memcpy(&(*records)[i], buf.data() + sizeof(FileHeader) + i * stride, stride);
+  return true;
+}
+
+bool LoadDir(const std::string& dir, HostRecording* out, std::string* err) {
+  DIR* d = opendir(dir.c_str());
+  if (!d) {
+    *err = "cannot open " + dir;
+    return false;
+  }
+  std::vector<std::string> files;
+  while (dirent* e = readdir(d)) {
+    const std::string n = e->d_name;
+    // xgmi_gpu<N>.bin; gpu<N>.bin is the name of the first version
+    const size_t skip = n.compare(0, 8, "xgmi_gpu") == 0 ? 8 : n.compare(0, 3, "gpu") == 0 ? 3 : 0;
+    if (skip && n.size() > skip + 4 && n.compare(n.size() - 4, 4, ".bin") == 0)
+      files.push_back(dir + "/" + n);
+  }
+  closedir(d);
+  if (files.empty()) {
+    *err = dir + ": no xgmi_gpu<N>.bin files";
+    return false;
+  }
+  std::sort(files.begin(), files.end());
+  out->dir = dir;
+  for (const std::string& f : files) {
+    GpuFile g;
+    g.path = f;
+    if (!ReadRecording(f, &g.header, &g.records, &g.partial_bytes, err)) return false;
+    const std::string host = g.header.host;
+    if (!out->host.empty() && host != out->host) {
+      *err = dir + ": files of different hosts (" + out->host + ", " + host + ")";
+      return false;
+    }
+    out->host = host;
+    out->gpus.push_back(std::move(g));
+  }
   return true;
 }
 

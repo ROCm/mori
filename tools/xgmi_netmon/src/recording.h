@@ -84,4 +84,19 @@ bool WriteAll(int fd, const void* data, size_t n, std::string* err);
 bool ReadRecording(const std::string& path, FileHeader* header, std::vector<Record>* records,
                    size_t* partial_bytes, std::string* err);
 
+struct GpuFile {
+  std::string path;
+  FileHeader header;
+  std::vector<Record> records;
+  size_t partial_bytes = 0;
+};
+
+struct HostRecording {
+  std::string dir, host;
+  std::vector<GpuFile> gpus;
+};
+
+// Reads every xgmi_gpu<N>.bin of one host's recording, in GPU order.
+bool LoadDir(const std::string& dir, HostRecording* out, std::string* err);
+
 }  // namespace xgmi

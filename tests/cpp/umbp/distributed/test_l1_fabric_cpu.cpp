@@ -44,6 +44,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "mori/utils/hip_compat.hpp"
@@ -65,8 +66,9 @@ std::map<unsigned char, Allocation> allocations;
 std::atomic<int> mapped{0}, launches{0}, submits{0};
 thread_local int current_device = 0;
 SdmaCopy::State sdma_result = SdmaCopy::State::kDone;
-std::function<void()> on_wait;  // while an SDMA copy is under way
-int kernels[3];                 // what the three module functions are told by
+std::function<void()> on_wait;    // while an SDMA copy is under way
+std::function<void()> on_usable;  // once, between the planning of a copy and its start
+int kernels[3];                   // what the three module functions are told by
 
 hipError_t Remap(void* at, size_t bytes, int protection, int flags, int file) {
   return mmap(at, bytes, protection, flags | MAP_FIXED, file, 0) == MAP_FAILED ? hipErrorUnknown
@@ -188,7 +190,10 @@ SdmaCopy::State SdmaCopy::Wait() {
   return State::kDone;
 }
 const std::string& SdmaCopy::error() const { return impl_->error; }
-bool SdmaCopyUsable() { return true; }
+bool SdmaCopyUsable() {
+  if (auto hook = std::exchange(on_usable, nullptr)) hook();
+  return true;
+}
 std::string SdmaModeAdviceFor(int) { return {}; }
 }  // namespace mori::io::fabric
 
@@ -210,9 +215,10 @@ class L1FabricCpuTest : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
+    unsetenv("HSA_ENABLE_SDMA");
     setenv("UMBP_L1_FABRIC_COPY_SDMA", GetParam() ? "1" : "0", 1);
     sdma_result = fabric::SdmaCopy::State::kDone;
-    on_wait = nullptr;
+    on_wait = on_usable = nullptr;
     launches = submits = 0;
     for (unsigned char name : {1, 2, 3}) {
       Allocation& allocation = allocations[name];
@@ -274,6 +280,24 @@ TEST_P(L1FabricCpuTest, CopiesScatteredFragmentsInAnyOrder) {
   }
   EXPECT_EQ(submits, GetParam() ? 2 : 0);
   EXPECT_EQ(launches != 0, !GetParam());
+  api->Unimport(0, dst.token);
+  api->Unimport(1, src.token);
+}
+
+// ROCr would take the batch and run every fragment as a kernel of its own.
+TEST_P(L1FabricCpuTest, KeepsTheKernelWhenRocrDoesWithoutTheEngines) {
+  setenv("HSA_ENABLE_SDMA", "0", 1);
+  api = MakeFabricMemoryApi("kernel");
+  unsetenv("HSA_ENABLE_SDMA");
+  const Mapped dst = Import(0, Handle(1)), src = Import(1, Handle(2));
+  std::memset(src.base, 5, 128);
+  const auto outcome =
+      api->CopyBatchTracked(0, {{dst.base, src.base, 64, 1}, {dst.base + 256, src.base, 64, 1}});
+  ASSERT_TRUE(outcome.ok) << outcome.error;
+  EXPECT_EQ(std::memcmp(dst.base, src.base, 64), 0);
+  EXPECT_EQ(std::memcmp(dst.base + 256, src.base, 64), 0);
+  EXPECT_EQ(submits, 0);
+  EXPECT_NE(launches, 0);
   api->Unimport(0, dst.token);
   api->Unimport(1, src.token);
 }
@@ -403,6 +427,24 @@ TEST_P(L1FabricCpuTest, AfterAnUnknownCompletionNothingIsCopiedOrUnmapped) {
                               views == 3 && mapped == views && launches == 0
                           ? 0
                           : 1);
+              }()),
+              ::testing::ExitedWithCode(0), "");
+}
+
+TEST_P(L1FabricCpuTest, ACopyThatAnUnknownCompletionOvertakesDoesNotStart) {
+  if (!GetParam()) GTEST_SKIP();
+  EXPECT_EXIT(([&] {
+                const Mapped dst = Import(0, Handle(1)), src = Import(1, Handle(2));
+                const auto copy = [&](uint64_t at) {
+                  return api->CopyBatchTracked(0, {{dst.base + at, src.base, 64, 1}});
+                };
+                on_usable = [&] {
+                  sdma_result = fabric::SdmaCopy::State::kUnknown;
+                  copy(64);
+                  sdma_result = fabric::SdmaCopy::State::kDone;
+                };
+                const auto late = copy(0);
+                _exit(!late.ok && !late.drained && submits == 1 ? 0 : 1);
               }()),
               ::testing::ExitedWithCode(0), "");
 }

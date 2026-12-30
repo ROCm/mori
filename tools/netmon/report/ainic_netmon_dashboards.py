@@ -841,8 +841,8 @@ def diagnostics(pid, y):
             _by_name(SUMMARY_NAMES["lowres_s"], ("unit", "s"), ("decimals", 2)),
         ],
         desc="The offline report's numbers for the experiment's common recording window "
-        "(ainic-netmon-report shows the window). p99 and the time above 80 % use fine-grained "
-        "observations only; the average includes long observations.",
+        "(ainic-netmon-report shows the window). Peak and p99 are over 10 ms; they and the time "
+        "above 80 % use fine-grained observations only; the average includes long observations.",
         repeat=PER_NIC,
     )
     return [gaps, quality], summary

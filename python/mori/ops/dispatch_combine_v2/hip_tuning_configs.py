@@ -92,10 +92,34 @@ def split_card():
 
 
 def _first_bucket(table, devs, *shape):
+    """The shape's own row on the first device that has one, else _any_shape's."""
     for dev in devs:
         found = _bucket_key(table.get(dev, {}), *shape)
         if found is not None:
             return found
+    return _any_shape(table, devs, *shape[:2])
+
+
+# The hidden sizes _any_shape's rows serve. A shorter row does not hold the LL128 combine's
+# weights; a longer one does not fit the push combine's share of LDS.
+_ANY_SHAPE_HIDDEN = (1024, 8192)
+
+
+def _any_shape(table, devs, world_size, hidden_dim):
+    """What a gfx1250 shape with no row of its own runs: the row
+    ``(world_size, hidden_dim, None, None)``, else the one whose ``range`` of hidden sizes
+    holds it, else ``(world_size, None, None, None)``. gfx1250-strict parts have none and do
+    not borrow gfx1250's."""
+    lo, hi = _ANY_SHAPE_HIDDEN
+    if devs[0] == "gfx1250-strict" or not lo <= hidden_dim <= hi:
+        return None
+    for dev in devs:
+        rows = table.get(dev, {})
+        spans = [h for w, h, *_ in rows if w == world_size and isinstance(h, range)]
+        for hidden in (hidden_dim, *(h for h in spans if hidden_dim in h), None):
+            found = rows.get((world_size, hidden, None, None))
+            if found is not None:
+                return found
     return None
 
 
@@ -124,6 +148,9 @@ def _hip_default() -> dict:
 # Entries are the smallest geometry within ~3% of the best: fewer blocks holds fewer
 # CUs, which matters when this overlaps an expert GEMM. Those ties are policy, not
 # measurement -- a single bench point can be off 20%.
+# A gfx1250 key ``(world_size, None, None, None)`` is the row of every shape of that world size
+# without one of its own (_any_shape). Its buckets come from several shapes: hidden 4096 / 5120 /
+# 7168 at topk 3 to 8, one run each, and none is wider than 64 blocks.
 _DISPATCH_TABLE: dict = {
     # EP8 model shapes and dtypes with no IntraNodeV2 rule; a dtype on 64 blocks
     # throughout has no row. The gfx942/gfx950 dispatch derives its warps, so the warp
@@ -235,6 +262,24 @@ _DISPATCH_TABLE: dict = {
     # the expert count does not (64 vs 96 agreed within ~2%), and the dtype only does
     # for fp4 at topk 6.
     "gfx1250": {
+        # Dispatch us, hidden 5120 topk 6, bf16 | fp4:
+        #   ct     64x4   64x8  64x16  64x24 |  64x4   64x8  64x16  64x24
+        #   256    21.8   24.3   25.6   27.3 |  20.3   20.5   33.4   33.4
+        #   2048   70.5   59.6   59.1   73.1 |  73.7   44.2   43.6   49.1
+        #   8192  233.5  185.7  171.3  195.4 | 236.8  137.6   99.7   90.8
+        (4, None, None, None): {None: ((256, 64, 4), (2048, 64, 8), (None, 64, 16))},
+        # One token a warp pays for a short fp4 row: at 640 to 1024 tokens 64x16 runs 24 to 26 us
+        # and 64x8 29 to 30 (hidden 1536 to 4096). fp8, bf16 and hidden 5120 up tie.
+        (4, range(1024, 4097), None, None): {
+            None: ((256, 64, 4), (2048, 64, 8), (None, 64, 16)),
+            "fp4": (
+                (256, 64, 4),
+                (512, 64, 8),
+                (1024, 64, 16),
+                (2048, 64, 8),
+                (None, 64, 16),
+            ),
+        },
         # topk 8 (256 experts at EP4). All three dtypes agree here.
         #   ct     64x8   64x16  128x16 256x16      (bf16 / fp8 / fp4)
         #   512    75.0    92.7   92.5   92.4  |  72.7 73.9 73.2 73.6 | 71.2 72.8 73.5 73.0
@@ -417,6 +462,50 @@ _COMBINE_TABLE: dict = {
         (16, 7168, 8, None): ((None, 64, 8),),
     },
     "gfx1250": {
+        # A 512-warp grid gives some warps a second token past 512 and leaves them half full below
+        # it, so 64x16 leads between 257 and 512 tokens and 64x8 up to 1500; past 2048 the row
+        # length decides. Combine us, 64x8 | 64x16:
+        #   ct    2048 topk 8 | 4096 topk 8 | 5120 topk 6 | 7168 topk 8
+        #   300    17.6  13.8 |  20.1  16.8 |  21.4  20.7 |  25.1  24.6
+        #   700    24.1  26.4 |  28.5  32.5 |  31.0  32.5 |  37.7  41.7
+        #   1300   37.9  39.8 |  44.2  49.6 |  47.2  57.4 |  56.8  73.7
+        #   4096   92.8  91.5 | 109.1  92.5 | 118.7 107.8 | 145.5 153.7
+        (4, range(1024, 3840), None, None): (
+            (256, 64, 8),
+            (512, 64, 16),
+            (None, 64, 8),
+        ),
+        (4, range(3840, 4864), None, None): (
+            (256, 64, 8),
+            (512, 64, 16),
+            (1536, 64, 8),
+            (None, 64, 16),
+        ),
+        (4, range(4864, 5888), None, None): (
+            (128, 64, 8),
+            (1024, 64, 16),
+            (1536, 64, 8),
+            (None, 64, 16),
+        ),
+        (4, range(5888, 8193), None, None): (
+            (128, 64, 8),
+            (320, 64, 16),
+            (None, 64, 8),
+        ),
+        # The longest row takes 64x16 in two more places. topk 8, combine us, 64x8 | 64x16:
+        #   700 tokens 51.9 | 48.6, 1024 56.6 | 53.1, 1300 72.9 | 82.7, 2048 96.0 | 92.0
+        (4, 8192, None, None): (
+            (128, 64, 8),
+            (320, 64, 16),
+            (512, 64, 8),
+            (1024, 64, 16),
+            (1536, 64, 8),
+            (None, 64, 16),
+        ),
+        # The default geometry, as rows: only an op with a schedule takes the bf16 push combine.
+        (8, None, None, None): ((None, 64, 8),),
+        (16, None, None, None): ((None, 64, 8),),
+        (32, None, None, None): ((None, 64, 8),),
         # topk 9 = 8 routed + 1 shared.
         (4, 7168, 9, None): (
             (64, 64, 4),
@@ -444,12 +533,53 @@ _COMBINE_TABLE: dict = {
     },
 }
 
+# The quantized push combine at EP4, every topk, fp4 and fp8 alike. 24 warps overlap the passes
+# of a token and win once the rows of a call fill them: the longer the row, the sooner.
+# Combine us, topk 8, fp4:
+#   hidden        2048        |        4096        |        7168
+#   ct     64x8  64x16  64x24 |  64x8  64x16  64x24 |  64x8  64x16  64x24
+#   500    16.2   14.6   18.0 |  18.6   16.5   21.0 |  22.1   20.2   24.7
+#   1024   21.2   18.2   22.9 |  26.6   22.4   26.7 |  39.5   34.5   31.5
+#   2048   36.5   26.1   32.3 |  48.8   43.3   37.5 |  70.9   65.5   46.8
+#   8192  121.5   86.6   84.4 | 171.3  134.4  100.0 | 241.4  215.5  136.3
+_EP4_PUSH_ROWS: dict = {
+    (4, 1024, None, None): ((None, 64, 8),),
+    (4, range(1025, 2304), None, None): ((256, 64, 8), (None, 64, 16)),
+    (4, range(2304, 3072), None, None): ((256, 64, 8), (4096, 64, 16), (None, 64, 24)),
+    (4, range(3072, 3840), None, None): ((256, 64, 8), (2048, 64, 16), (None, 64, 24)),
+    (4, range(3840, 4864), None, None): ((256, 64, 8), (1400, 64, 16), (None, 64, 24)),
+    (4, range(4864, 5888), None, None): ((256, 64, 8), (896, 64, 16), (None, 64, 24)),
+    (4, range(5888, 6912), None, None): ((256, 64, 8), (640, 64, 16), (None, 64, 24)),
+    (4, 7168, None, None): ((256, 64, 8), (640, 64, 16), (None, 64, 24)),
+    # A sixteenth of LDS does not hold most of these rows and their bf16 source.
+    (4, range(6912, 8193), None, None): ((512, 64, 8), (None, 64, 24)),
+}
+
 _COMBINE_PUSH_TABLE: dict = {
     "fp4_blockwise_1x32": {
         "gfx1250/96cu": {
+            # Combine us, hidden 5120 topk 6, fp4 | fp8:
+            #   ct     64x8  64x16  64x24 |  64x8  64x16  64x24
+            #   256    22.5   28.2   28.6 |  29.8   35.0   36.2
+            #   512    32.9   37.0   37.0 |  49.1   47.7   48.3
+            #   2048   89.2   76.8   78.2 | 130.6  120.1  121.9
+            #   8192  278.3  244.2  242.1 | 459.6  407.1  408.0
+            (8, None, None, None): ((512, 64, 8), (None, 64, 16)),
             (8, 7168, 6, None): ((None, 32, 16),),
         },
         "gfx1250": {
+            **_EP4_PUSH_ROWS,
+            # Combine us at 1000 tokens, hidden 5120:   64x16  64x24
+            #   topk 3                                   22.1   25.8
+            #   topk 6                                   26.5   26.2
+            (4, range(4864, 5888), None, None): (
+                (256, 64, 8),
+                (1024, 64, 16),
+                (None, 64, 24),
+            ),
+            (8, None, None, None): ((1536, 64, 8), (None, 64, 24)),
+            (16, None, None, None): ((2048, 64, 8), (None, 64, 24)),
+            (32, None, None, None): ((512, 64, 8), (2047, 64, 16), (None, 64, 24)),
             # EP4 64x24 runs the overlapped path too; from 2048 tokens a rank it is ahead of 64x16
             # (-1.9 at 2048, -17 at 4096, -46 at 8192, -109 at 16384: 361.9 -> 252.4) and below it
             # behind (+0.7 at 1792, +4.0 at 1536, +8.1 at 1024).
@@ -529,9 +659,27 @@ _COMBINE_PUSH_TABLE: dict = {
     },
     "fp8_blockwise_1x32": {
         "gfx1250/96cu": {
+            (8, None, None, None): ((512, 64, 8), (None, 64, 16)),
             (8, 7168, 6, None): ((None, 32, 16),),
         },
         "gfx1250": {
+            **_EP4_PUSH_ROWS,
+            # 24 warps do not pay for an fp8 row on two trays. Combine us, 64x8 | 64x16 | 64x24:
+            #   ct    5120 topk 5          | 7168 topk 8
+            #   2048   62.0   62.8   60.8  | 113.2  112.1  133.0
+            #   4096  102.2  109.8  104.5  | 200.0  195.3  230.0
+            # 16 warps pay only between, and more so for a wide row. 64x8 | 64x16:
+            #   ct    2048 topk 6   | 5120 topk 3   | 5120 topk 5   | 8192 topk 5
+            #   768    22.5   26.4  |  29.3   33.0  |  40.0   36.2  |  56.9   53.0
+            #   1024   26.4   28.1  |  35.8   34.8  |  42.8   40.9  |  73.2   62.9
+            (8, None, None, None): ((None, 64, 8),),
+            (8, range(6912, 8193), None, None): (
+                (512, 64, 8),
+                (1024, 64, 16),
+                (None, 64, 8),
+            ),
+            (16, None, None, None): ((2048, 64, 8), (None, 64, 24)),
+            (32, None, None, None): ((512, 64, 8), (2047, 64, 16), (None, 64, 24)),
             # 128x16 is ahead of 64x16 from 512 to 1536 tokens a rank (-3.6, -7.0, -14.6 at topk 6).
             # It stays ahead of 128x24 through 2048 at topk 6 (-3.5) but only through 1792 at topk 9
             # (-3.2); at 2048 topk 9 128x24 is ahead by 1.8.
@@ -565,10 +713,31 @@ _COMBINE_PUSH_TABLE: dict = {
 
 _BF16_PUSH_TABLE: dict = {
     "gfx1250": {
-        (4, 7168, 6, None): ((128, 64, 8), (512, 64, 16), (None, 64, 24)),
-        (8, 7168, 6, None): ((192, 64, 8), (512, 64, 16), (None, 64, 24)),
+        # Combine us, hidden 5120 topk 6, against the gather it replaces:
+        #   ct    gather   64x8  64x16  64x24
+        #   256     23.9   21.4   20.7   24.3
+        #   512     33.2   34.5   33.3   32.5
+        #   2048    82.4  104.2   97.9   69.5
+        #   8192   290.3  395.9  374.5  219.2
+        (4, None, None, None): ((512, 64, 16), (None, 64, 24)),
+        (4, range(6912, 8193), None, None): ((320, 64, 16), (None, 64, 24)),
+        # Two trays, combine us, 64x8 | 64x16 | 64x24. The token count sets the edges, not the
+        # row length or topk:
+        #   ct    4096 topk 8         | 5120 topk 5         | 7168 topk 8
+        #   160    20.6   25.1   27.6 |  19.9   25.2   27.5 |  30.7   35.6   40.0
+        #   256    28.8   28.8   31.4 |  25.3   27.2   29.9 |  44.7   42.0   46.2
+        #   384    40.6   33.4   39.0 |  37.3   32.2   36.0 |  65.2   49.2   53.7
+        #   512    49.6   37.9   41.5 |  43.6   36.4   39.3 |  79.9   63.5   69.5
+        #   768    76.3   52.8   51.3 |  67.9   47.4   46.3 | 130.6   85.4   79.0
+        (8, None, None, None): ((256, 64, 8), (512, 64, 16), (None, 64, 24)),
+        (16, None, None, None): ((None, 64, 16),),
     },
     "gfx1250/96cu": {
+        #   ct    gather   64x8  64x16  64x24
+        #   96      37.3   24.4   30.4   32.4
+        #   512    110.7   94.3   69.3   69.4
+        #   4096   882.1  792.2  387.9  389.2
+        (8, None, None, None): ((192, 64, 8), (None, 64, 16)),
         (8, 7168, 6, None): ((128, 32, 8), (None, 32, 16)),
         (8, 7168, 8, None): ((None, 64, 16),),
         (16, 7168, 8, None): ((None, 64, 16),),
@@ -578,62 +747,129 @@ _BF16_PUSH_TABLE: dict = {
 _LL128_TABLE: dict = {
     "fp4_blockwise_1x32": {
         "gfx1250/96cu": {
+            # Dispatch + combine us, hidden 5120 topk 6 fp4, against the schedule's kernels:
+            #   ct           16     64    128    192    256
+            #   schedule   43.2   45.1   47.2   50.1   53.8
+            #   LL128      25.1   30.3   38.4   47.6   54.1
+            (8, None, None, None): {
+                "bf16": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
+                "fp8": dict(max_tok=192, dispatch=(64, 8), combine=(64, 8)),
+                "fp4": dict(max_tok=192, dispatch=(64, 8), combine=(64, 8)),
+            },
             (8, 7168, 6, None): {
                 "fp4": dict(max_tok=128, dispatch=(32, 16), combine=(32, 8))
             },
         },
         "gfx1250": {
-            (4, 7168, 6, None): {
-                "fp4": dict(max_tok=256, dispatch=(64, 16), combine=(64, 16))
+            (4, None, None, None): {
+                "bf16": dict(max_tok=256, dispatch=(64, 8), combine=(64, 8)),
+                "fp8": dict(max_tok=256, dispatch=(64, 8), combine=(64, 8)),
+                "fp4": dict(max_tok=256, dispatch=(64, 8), combine=(64, 8)),
             },
-            (8, 7168, 6, None): {
-                "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
+            (8, None, None, None): {
+                "bf16": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8)),
+                "fp8": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8)),
+                "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8)),
+            },
+            # 16 warps leave the fp4 dispatch no room for its metadata at hidden 3840 to 4864.
+            (16, None, None, None): {
+                "bf16": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
+                "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
+                "fp4": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
+            },
+            (32, None, None, None): {
+                "fp4": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8)),
             },
             (16, 7168, 6, None): {
                 "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
-            (32, 7168, 6, None): {
-                "fp4": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8))
             },
         },
     },
     "fp8_blockwise_1x32": {
         "gfx1250/96cu": {
+            (8, None, None, None): {
+                "bf16": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
+                "fp8": dict(max_tok=192, dispatch=(64, 8), combine=(64, 8)),
+                "fp4": dict(max_tok=192, dispatch=(64, 8), combine=(64, 8)),
+            },
             (8, 7168, 6, None): {
                 "fp8": dict(max_tok=64, dispatch=(32, 16), combine=(32, 8))
             },
         },
         "gfx1250": {
-            (4, 7168, 6, None): {
-                "fp8": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8))
+            (4, None, None, None): {
+                "bf16": dict(max_tok=256, dispatch=(64, 8), combine=(64, 8)),
+                "fp8": dict(max_tok=192, dispatch=(64, 8), combine=(64, 8)),
+                "fp4": dict(max_tok=256, dispatch=(64, 8), combine=(64, 8)),
             },
-            (8, 7168, 6, None): {
-                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
+            # Past 160 tokens a bf16 row this long is faster on the schedule (51.1 us against 47.5
+            # at 256).
+            (4, range(7680, 8193), None, None): {
+                "bf16": dict(max_tok=160, dispatch=(64, 8), combine=(64, 8)),
+                "fp8": dict(max_tok=192, dispatch=(64, 8), combine=(64, 8)),
+                "fp4": dict(max_tok=256, dispatch=(64, 8), combine=(64, 8)),
             },
-            (16, 7168, 6, None): {
-                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
+            (8, None, None, None): {
+                "bf16": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8)),
+                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8)),
+                "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8)),
             },
-            (32, 7168, 6, None): {
-                "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8))
+            # 16 warps leave the fp4 dispatch no room for its metadata at hidden 3840 to 4864.
+            (16, None, None, None): {
+                "bf16": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
+                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8)),
+                "fp4": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
+            },
+            (32, None, None, None): {
+                "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
+                "fp4": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
             },
         },
     },
     "none": {
         "gfx1250": {
-            (4, 7168, 6, None): {
-                "bf16": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
-                "fp8": dict(max_tok=64, dispatch=(64, 8), combine=(64, 16)),
+            # Dispatch + combine us, hidden 5120 topk 6 bf16, against the schedule's kernels:
+            #   ct           16     64    128    192
+            #   schedule   37.5   38.6   38.5   40.1
+            #   LL128      24.8   28.6   37.2   49.4
+            (4, None, None, None): {
+                "bf16": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
+                "fp8": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
             },
-            (8, 7168, 6, None): {
-                "bf16": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
-                "fp8": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
+            # A bf16 row this long is faster on the schedule at 128 tokens (42.9 us against 38.6).
+            (4, range(7680, 8193), None, None): {
+                "bf16": dict(max_tok=112, dispatch=(64, 8), combine=(64, 8)),
+                "fp8": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
             },
-            (16, 7168, 6, None): {
+            # Above 64 tokens the plans send a row through TDM (kTdmSend); a limit of 64 keeps every
+            # call off it. Dispatch + combine us, two trays, 7168 topk 8 bf16:
+            #   ct            8     48     64     80     96
+            #   limit 64   24.5   42.8   48.9
+            #   limit 96   23.3   32.0   36.8   41.2   44.5
+            #   schedule   36.9   40.5   43.6   42.4
+            (8, None, None, None): {
+                "bf16": dict(max_tok=96, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=96, dispatch=(64, 16), combine=(64, 16)),
+            },
+            # Rows this wide cross earlier. LL128 | schedule, us:
+            #   ct    7168 topk 8 fp8 | 8192 topk 8 bf16
+            #   64      35.0   43.6   |   40.7   43.1
+            #   80      44.0   42.7   |   46.6   43.6
+            #   96      47.9   43.9   |
+            (8, range(6912, 8193), None, None): {
+                "bf16": dict(max_tok=72, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=72, dispatch=(64, 16), combine=(64, 16)),
+            },
+            (16, None, None, None): {
                 "bf16": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
                 "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
             },
         },
         "gfx1250/96cu": {
+            (8, None, None, None): {
+                "bf16": dict(max_tok=128, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 16)),
+            },
             (8, 7168, 6, None): {
                 "bf16": dict(max_tok=63, dispatch=(32, 16), combine=(32, 16)),
             },
@@ -649,37 +885,10 @@ _LL128_TABLE: dict = {
 
 
 # Tuning profiles. "peak" is the tables above. "capped" keeps every grid at or under
-# _CAPPED_BLOCKS, for an op that shares the GPU with the expert GEMMs: a capped lookup takes
-# the shape's _CAPPED_* rows, else its peak rows with each wider bucket on 64 blocks of the
-# larger of its warp count and the default's (16 dispatch, 8 combine). The _CAPPED_* tables
-# hold only the rows that differ.
+# _CAPPED_BLOCKS, for an op that shares the GPU with the expert GEMMs: a shape whose own row
+# has a wider bucket takes the general rows (_any_shape), which were tuned within it.
 PROFILES = ("peak", "capped")
 _CAPPED_BLOCKS = 64
-
-_CAPPED_DISPATCH_TABLE: dict = {
-    "gfx1250": {
-        # hidden 5120, both DeepSeek-V4.1-Flash MoEs, every dispatch dtype. Graph us, one
-        # run, topk 6 bf16 / fp8 / fp4:
-        #   ct     64x4   64x8  64x16 |  64x4   64x8  64x16 |  64x4   64x8  64x16
-        #   256    21.8   24.3   25.6 |  20.7   22.0   24.3 |  20.3   20.4   32.6
-        #   1024   42.5   39.4   39.9 |  40.9   32.7   33.5 |  42.8   32.5   32.5
-        #   2048   70.5   59.6   59.3 |  72.0   46.8   45.2 |  73.7   44.6   43.6
-        #   8192  233.5  184.5  170.6 | 253.6  142.3  107.8 | 236.8  130.0   99.6
-        (4, 5120, 6, 96): {None: ((256, 64, 4), (1024, 64, 8), (None, 64, 16))},
-        (4, 5120, 3, 32): {None: ((256, 64, 4), (1024, 64, 8), (None, 64, 16))},
-    },
-}
-
-_CAPPED_COMBINE_TABLE: dict = {
-    "gfx1250": {
-        # hidden 5120: 64x16 past 128 tokens (topk 6: 16.2 / 36.7 / 197.4 at 256 / 1024 /
-        # 8192 against 16.6 / 38.0 / 228.6 for 64x8; topk 3 the same way).
-        (4, 5120, 6, 96): ((128, 64, 8), (None, 64, 16)),
-        (4, 5120, 3, 32): ((128, 64, 8), (None, 64, 16)),
-    },
-}
-
-_CAPPED_COMBINE_PUSH_TABLE: dict = {}
 
 # The scatter combine off gfx125x, quantized or not: device -> shape -> buckets.
 _SCATTER_COMBINE_TABLE: dict = {
@@ -739,14 +948,16 @@ def _warn_no_capped_rows(phase, shape, key) -> None:
     )
 
 
-def _capped(phase, own, peak, shape, key, default_warp):
-    """A capped phase: its own rows, else the peak rows with every bucket wider than
-    _CAPPED_BLOCKS put on _CAPPED_BLOCKS blocks of max(its warps, ``default_warp``).
-    Keeping the warp count keeps the bucket's LDS, so the geometry stays launchable."""
-    if own is not None:
-        return own
+def _capped(phase, peak, general, shape, key, default_warp):
+    """A capped phase: the peak rows if none is wider than _CAPPED_BLOCKS, else the
+    ``general`` rows (_any_shape), which were tuned within it. A device without general
+    rows puts the wide buckets on _CAPPED_BLOCKS blocks of max(their warps,
+    ``default_warp``): that keeps the LDS a warp has, so it launches, but nobody
+    measured it."""
     if peak is None or all(row[1] <= _CAPPED_BLOCKS for row in peak):
         return peak
+    if general is not None:
+        return general
     _warn_no_capped_rows(phase, shape, key)
     rows = []
     for edge, block, warp in peak:
@@ -766,6 +977,24 @@ def _resolve_quant(quant_type, devs):
     group of the device the tables are read for."""
     gfx125x = bool(devs[0]) and is_gfx125x_arch(devs[0])
     return resolve_quant_type(quant_type, gfx125x)
+
+
+def _ll128_builds(world_size, hidden_dim, topk, dtype, quant_type):
+    """Whether the LL128 kernels build for this row: the static_asserts of EpStageOk,
+    EpCombineLl1250x and EpFp4ReduceWs in ep_intranode_1250x.hpp."""
+    row = {"bf16": 2 * hidden_dim, "fp8": hidden_dim, "fp4": hidden_dim // 2}[dtype]
+    if topk > 16 or row % 16:
+        return False
+    if quant_type == "none":
+        return True
+    data = (hidden_dim if quant_type.startswith("fp8") else hidden_dim // 2) + (
+        hidden_dim // 32
+    )
+    # Past eight rows a token they are summed from a ring in LDS, a quarter a loading warp.
+    rows, wire = min(topk, world_size), -(-data // 128) * 128
+    if rows > 8 and 4 * rows * wire > 327680 - 1024:
+        return False
+    return hidden_dim % 256 == 0
 
 
 def ll128(
@@ -790,6 +1019,9 @@ def ll128(
         plan = entry.get(dtype) if entry else None
         if plan is not None:
             break
+    if plan is None and _ll128_builds(world_size, hidden_dim, topk, dtype, quant_type):
+        plan = _any_shape(per_device, devs, world_size, hidden_dim) or {}
+        plan = plan.get(dtype)
     if plan is None:
         return None
     if max_tok <= plan["max_tok"]:
@@ -805,7 +1037,7 @@ def ll128(
 
 def bf16_push(world_size, hidden_dim, topk, experts_per_rank=None):
     devs = _device_keys()
-    if devs[0] == "gfx1250-strict":
+    if devs[0] == "gfx1250-strict" or hidden_dim % 256:
         return None
     return _first_bucket(
         _BF16_PUSH_TABLE, devs, world_size, hidden_dim, topk, experts_per_rank
@@ -1131,25 +1363,16 @@ def lookup(
     if disp is not None:
         # None is the "every dtype measured the same" key; an exact dtype overrides it.
         disp = disp.get(wire) or disp.get(None)
-    capped_disp = _first_bucket(_CAPPED_DISPATCH_TABLE, devs, *shape)
-    if capped_disp is not None:
-        capped_disp = capped_disp.get(wire) or capped_disp.get(None)
     # Combine: the quant type's push rows (gfx125x) or scatter rows (elsewhere), else the
-    # gather rows; a capped row comes from
-    # the same table as the peak row it stands for, or from its own push table.
-    comb = capped_comb = None
+    # gather rows.
+    comb = None
     if quant_type in _COMBINE_PUSH_TABLE:
         comb = _first_bucket(_COMBINE_PUSH_TABLE[quant_type], devs, *shape)
-        capped_comb = _first_bucket(
-            _CAPPED_COMBINE_PUSH_TABLE.get(quant_type, {}), devs, *shape
-        )
     gfx125x = bool(devs[0]) and is_gfx125x_arch(devs[0])
     if comb is None and (quant_type != "none" or scatter) and not gfx125x:
         comb = _first_bucket(_SCATTER_COMBINE_TABLE, devs, *shape)
     if comb is None:
         comb = _first_bucket(_COMBINE_TABLE, devs, *shape)
-        if capped_comb is None:
-            capped_comb = _first_bucket(_CAPPED_COMBINE_TABLE, devs, *shape)
     if dispatch_dtype is None:
         dispatch_dtype, combine_dtype = _wire_dtypes(wire)
     # The IntraNodeV2 tables time the gather combine, so a quantized or scatter
@@ -1168,13 +1391,24 @@ def lookup(
         if quant_type == "none" and not scatter:
             comb = table_comb or comb
     if profile == "capped":
+        general = _any_shape(_DISPATCH_TABLE, devs, world_size, hidden_dim) or {}
         disp = _capped(
-            "dispatch", capped_disp, disp, shape, wire, base["warp_num_per_block"]
+            "dispatch",
+            disp,
+            general.get(wire) or general.get(None),
+            shape,
+            wire,
+            base["warp_num_per_block"],
         )
         comb = _capped(
             "combine",
-            capped_comb,
             comb,
+            _any_shape(
+                _COMBINE_PUSH_TABLE.get(quant_type, _COMBINE_TABLE),
+                devs,
+                world_size,
+                hidden_dim,
+            ),
             shape,
             quant_type,
             base["combine_warp_num_per_block"],

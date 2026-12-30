@@ -299,6 +299,26 @@ inter-node bandwidth and latency meshes over every NIC pair, on host memory and
 on GPU memory. Exits non-zero if any check failed, and reports the fabric
 topology, which decides what can run on it.
 
+This sends traffic that saturates the NICs for minutes, so it asks first; a script, which has
+no terminal to answer on, passes `--yes` (`mori check <peer_ip> --yes`) or stops with exit
+status 2. To check a host others are using, or to compare two hosts, use the
+read-only checks (AINIC only; the peer needs ssh access and `python3`, not MoRI):
+
+```bash
+mori check --json             # this host (or: tools/env_check.sh --json). Prints JSON to a pipe; on a
+                              # terminal, text, and the JSON to ./mori-check-<time>.json (-o FILE)
+mori check <peer> --json      # both hosts compared, and which NICs reach each other (five 4 KB
+                              # RDMA writes per NIC pair)
+mori check a b --no-local --json   # two other hosts
+mori check <peer> --json --traffic # also bandwidth, latency, atomics: loads the NICs, asks first
+mori record <peer> -d 30s     # NIC counters of both hosts at once, summarized (asks first)
+mori setup --dry-run          # what `mori setup` would write, what that changes, and to which
+                              # NICs and ports; changes nothing
+mori xgmi-netmon summary DIR  # XGMI bandwidth per GPU and link of a recording; --json
+mori schema [COMMAND]         # options, output fields and errors as JSON, for agents
+mori skills install           # copy the agent skills (mori-check, ...) to .claude/skills
+```
+
 ### Install
 
 MoRI can be installed in three ways: from PyPI (stable), nightly pre-built wheels (latest dev), or from source.

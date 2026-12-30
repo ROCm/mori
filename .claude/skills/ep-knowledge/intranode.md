@@ -44,6 +44,12 @@ The agent's Rules hold; one box adds these.
   `DWPB` is set (`hip_backend._dispatch_warps`), so there the 16 does not apply.
   Read only the leg you swept. (That an override drops the whole schedule is
   the agent's Rules.)
+- **Sweep token counts that are not powers of two** (100, 200, 700, 1500) and topk that
+  does not divide 32 (5, 6, 7, 9). Powers of two hide the branches that are fast only
+  when a count divides the grid: a 200-token gather once took 4x a 256-token one.
+- **A smaller call is never slower.** `bench_ep.py` prints `# SLOW` for a point that takes
+  over 1.05x a point with more tokens; hold topk to the same rule. The cause is a wrong
+  branch or a wrong table row, so fix that, not the kernel's inner loop.
 - **bench_ep checks what it can.** It verifies the gather against an identity
   expert; the scatter combines run unchecked (`"verified": "none"`, `UNCHECKED`
   in `ep.py run`'s summary) -- their correctness comes from `test_op.py`.

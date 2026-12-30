@@ -208,6 +208,8 @@ class TuningKeyTest(unittest.TestCase):
         for quant in tc._COMBINE_PUSH_TABLE.values():
             for dev in ("gfx1250", "gfx1250-strict"):
                 shapes |= set(quant.get(dev, {}))
+        # A row for every shape of a world size is read through a shape no table lists.
+        shapes = {(w, h or 6144, k or 5, epr) for (w, h, k, epr) in shapes}
         quants = ["none", *tc._COMBINE_PUSH_TABLE]
         for world, hidden, topk, epr in sorted(shapes, key=str):
             for dtype in ("bf16", "fp8", "fp4"):
