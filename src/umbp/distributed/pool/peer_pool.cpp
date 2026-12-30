@@ -211,10 +211,16 @@ bool PeerPool::EnqueueTransition(TransitionJob job) {
     return false;
   }
   job.token = ++transition_tokens_;
+  job.queued_at = std::chrono::steady_clock::now();
   if (job.source_tier < queued_by_tier_.size()) ++queued_by_tier_[job.source_tier];
   transition_queue_.push_back(std::move(job));
   transition_cv_.notify_one();
   return true;
+}
+
+uint64_t PeerPool::ChargedBytesLocked(const std::string& key, uint32_t backend_id) const {
+  auto* held_on = backends_ == nullptr ? nullptr : backends_->Get(backend_id);
+  return held_on == nullptr ? 0 : held_on->GetHolding(key).charged_bytes;
 }
 
 bool PeerPool::TransitionQueued(const std::string& key) {
@@ -357,6 +363,7 @@ size_t PeerPool::EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex ti
     // A class that is dropped rather than demoted is not offloaded ahead of time either.
     if (!rules_.ShouldDemote(placed)) return;
     candidates.push_back({TierTransitionKind::kOffload, key, backend_id, tier_index});
+    candidates.back().bytes = ChargedBytesLocked(key, backend_id);
   };
 
   // Coldest first: access_order_ keeps the hottest key at the front, so walking
@@ -738,6 +745,9 @@ void PeerPool::TransitionWorkerLoop() {
           bound != queued_transition_keys_.end() && bound->second.token == job.token;
       if (current && retry && !stop_transition_worker_) {
         if (job.attempts < UINT8_MAX) ++job.attempts;
+        // This attempt's wait starts now: the backoff above is not time the job
+        // spent waiting for a worker, and the deque stays ordered by queued_at.
+        job.queued_at = std::chrono::steady_clock::now();
         transition_queue_.push_back(std::move(job));  // still bound, still counted
         transition_cv_.notify_one();
       } else if (current) {
@@ -2098,6 +2108,10 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     }
     TransitionJob job{TierTransitionKind::kOffload, requests[index].key, source_id, *tier_index};
     job.evict = true;
+    // The offer size the caller gave, else what the source charges: the same
+    // pair the leaving-bytes bookkeeping below settles on.
+    job.bytes = requests[index].bytes != 0 ? requests[index].bytes
+                                           : ChargedBytesLocked(requests[index].key, source_id);
     if (EnqueueTransition(std::move(job))) {
       out[index].outcome = PoolEvictOutcome::kDemotionQueued;
       // On its way out: a weighted pass counts its bytes once (LeavingBytes)
@@ -2837,6 +2851,39 @@ TierTransitionMetrics PeerPool::TransitionMetrics() const {
 std::map<std::string, uint64_t> PeerPool::TierReadHits() const {
   std::lock_guard<std::mutex> lock(operation_mutex_);
   return tier_read_hits_;
+}
+
+TierTransitionSnapshot PeerPool::TransitionSnapshot() const {
+  TierTransitionSnapshot snap;
+  std::lock_guard<std::mutex> operation_lock(operation_mutex_);
+  snap.totals = transition_metrics_;
+  snap.read_hits = tier_read_hits_;
+  // Every path that moves a key's bytes -- the worker, PromoteForRead and
+  // Prefetch -- puts the key here in PlanTransitionLocked just before the pool
+  // lock is dropped for the copy, and FinishTransitionLocked takes it out in
+  // the same locked step that records the outcome.  So this counts jobs whose
+  // bytes are in flight and nothing else: a finished job is gone from the set
+  // by the time its success or failure is visible in `totals`, and a job
+  // waiting out a retry backoff, or one whose placement went stale before it
+  // ran, was never in it.
+  snap.live.running = migrating_keys_.size();
+
+  // transition_mutex_ inside operation_mutex_, the order the worker and
+  // ClearLocal take them in.
+  std::lock_guard<std::mutex> transition_lock(transition_mutex_);
+  const auto now = std::chrono::steady_clock::now();
+  snap.live.queued = transition_queue_.size();
+  for (const TransitionJob& job : transition_queue_) {
+    snap.live.queued_bytes += job.bytes;
+    if (job.queued_at == std::chrono::steady_clock::time_point{}) continue;
+    const auto waited =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - job.queued_at).count();
+    if (waited > 0) {
+      snap.live.queue_oldest_ms =
+          std::max(snap.live.queue_oldest_ms, static_cast<uint64_t>(waited));
+    }
+  }
+  return snap;
 }
 
 }  // namespace mori::umbp

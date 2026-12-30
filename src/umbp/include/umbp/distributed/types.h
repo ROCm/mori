@@ -140,6 +140,47 @@ struct TierTransitionMetrics {
   std::map<std::string, uint64_t> write_bytes;  // committed into each target medium
 };
 
+// How much tier-transition work this pool is holding right now, as read at the
+// instant of the sample.  Gauges, every one of them: they fall back to zero
+// when the queue drains, which is the opposite of what TierTransitionMetrics
+// above does, and reading them with rate() would be meaningless.
+struct TierQueueGauges {
+  // Jobs on the transition queue waiting for the worker.  Disjoint from
+  // `running`: a job is popped off the queue before it runs.
+  uint64_t queued = 0;
+  // Jobs whose bytes are moving right now.  Not "jobs with a bookkeeping
+  // entry": a job that has finished leaves this count in the same locked step
+  // that records its outcome, so a completed job is never still counted here.
+  uint64_t running = 0;
+  // Charged bytes of the `queued` jobs, as each key measured when it was
+  // queued -- and still measures: a key already in the pool is never rewritten
+  // in place (BatchAllocate answers kSuccessAlreadyExists and allocates
+  // nothing), and one that is removed to be re-put at another size goes through
+  // UnbindTransitionLocked, which ends its job's binding.  So for every job
+  // that can still run this is exact.  A job whose placement went stale counts
+  // the charge it was queued with: it is an entry the worker has yet to pop,
+  // and it will move no bytes at all.  There is no `running_bytes` beside it
+  // because migrating_keys_ is a set of keys, with no size to add up.
+  uint64_t queued_bytes = 0;
+  // How long the longest-waiting job on the queue has been there.  Milliseconds
+  // because the metric is published with a scale; computed at the sample, never
+  // stored, so it keeps growing while a stuck queue does not move.  Zero when
+  // the queue is empty.
+  uint64_t queue_oldest_ms = 0;
+};
+
+// One reading of everything the metrics tick publishes about tier transitions.
+// Taken together under the pool lock (and, for the queue, the transition lock
+// inside it) so the cumulative totals and the live depth describe the same
+// instant: sampled separately they tear, and a reader sees combinations that
+// never happened -- a queue of zero next to totals that moved, or running work
+// no total has accounted for yet.
+struct TierTransitionSnapshot {
+  TierTransitionMetrics totals;
+  TierQueueGauges live;
+  std::map<std::string, uint64_t> read_hits;  // PeerPool::TierReadHits
+};
+
 // Local watermark eviction counters; bytes freed are counted by
 // InstrumentedBackend.
 struct LocalEvictionMetrics {
