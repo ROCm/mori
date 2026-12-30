@@ -1753,6 +1753,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
     finally:
         pc_win.close()
         pc_mem.close()
+    _emit_result(rank, "test_5_fused_single_launch")
 
 
 def _build_megamoe_e2e_context(
