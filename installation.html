@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Install MORI &mdash; MORI development (3497d716c) documentation</title>
+  <title>Install MORI &mdash; MORI development (d8191ce16) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=7a6716f0"></script>
+      <script src="_static/documentation_options.js?v=41aeefb4"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -243,6 +243,24 @@ corresponding userspace library from your NIC vendor.</p>
 inter-node bandwidth and latency meshes over every NIC pair, on host memory and
 on GPU memory. Exits non-zero if any check failed, and reports the fabric
 topology, which decides what can run on it.</p>
+<p>This sends traffic that saturates the NICs for minutes, so it asks first; a script, which has
+no terminal to answer on, passes <code class="docutils literal notranslate"><span class="pre">--yes</span></code> (<code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">check</span> <span class="pre">&lt;peer_ip&gt;</span> <span class="pre">--yes</span></code>) or stops with exit
+status 2. To check a host others are using, or to compare two hosts, use the
+read-only checks (AINIC only; the peer needs ssh access and <code class="docutils literal notranslate"><span class="pre">python3</span></code>, not MoRI):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>mori<span class="w"> </span>check<span class="w"> </span>--json<span class="w">             </span><span class="c1"># this host (or: tools/env_check.sh --json). Prints JSON to a pipe; on a</span>
+<span class="w">                              </span><span class="c1"># terminal, text, and the JSON to ./mori-check-&lt;time&gt;.json (-o FILE)</span>
+mori<span class="w"> </span>check<span class="w"> </span>&lt;peer&gt;<span class="w"> </span>--json<span class="w">      </span><span class="c1"># both hosts compared, and which NICs reach each other (five 4 KB</span>
+<span class="w">                              </span><span class="c1"># RDMA writes per NIC pair)</span>
+mori<span class="w"> </span>check<span class="w"> </span>a<span class="w"> </span>b<span class="w"> </span>--no-local<span class="w"> </span>--json<span class="w">   </span><span class="c1"># two other hosts</span>
+mori<span class="w"> </span>check<span class="w"> </span>&lt;peer&gt;<span class="w"> </span>--json<span class="w"> </span>--traffic<span class="w"> </span><span class="c1"># also bandwidth, latency, atomics: loads the NICs, asks first</span>
+mori<span class="w"> </span>record<span class="w"> </span>&lt;peer&gt;<span class="w"> </span>-d<span class="w"> </span>30s<span class="w">     </span><span class="c1"># NIC counters of both hosts at once, summarized (asks first)</span>
+mori<span class="w"> </span>setup<span class="w"> </span>--dry-run<span class="w">          </span><span class="c1"># what `mori setup` would write, what that changes, and to which</span>
+<span class="w">                              </span><span class="c1"># NICs and ports; changes nothing</span>
+mori<span class="w"> </span>xgmi-netmon<span class="w"> </span>summary<span class="w"> </span>DIR<span class="w">  </span><span class="c1"># XGMI bandwidth per GPU and link of a recording; --json</span>
+mori<span class="w"> </span>schema<span class="w"> </span><span class="o">[</span>COMMAND<span class="o">]</span><span class="w">         </span><span class="c1"># options, output fields and errors as JSON, for agents</span>
+mori<span class="w"> </span>skills<span class="w"> </span>install<span class="w">           </span><span class="c1"># copy the agent skills (mori-check, ...) to .claude/skills</span>
+</pre></div>
+</div>
 </section>
 <section id="install">
 <h3>Install<a class="headerlink" href="#install" title="Link to this heading"></a></h3>
