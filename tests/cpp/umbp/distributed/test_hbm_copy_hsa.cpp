@@ -384,6 +384,16 @@ TEST(HsaBatchCopy, RequestedIgnoresEmptyZeroOffAndFalse) {
   EXPECT_FALSE(requested("false"));
 }
 
+// Which servers send the copies between host memory and their GPUs to the SDMA engines untold.
+TEST(HbmSdmaByDefault, OnGfx1250InTheModeThatUsesAllEngines) {
+  EXPECT_TRUE(HbmSdmaByDefault(true, nullptr, nullptr));
+  EXPECT_TRUE(HbmSdmaByDefault(true, "1", "0"));
+  EXPECT_FALSE(HbmSdmaByDefault(false, nullptr, nullptr));  // another GPU as well
+  EXPECT_FALSE(HbmSdmaByDefault(true, "0", nullptr));       // ROCr is told to do without them
+  EXPECT_FALSE(HbmSdmaByDefault(true, nullptr, "1"));
+  EXPECT_FALSE(HbmSdmaByDefault(true, nullptr, ""));
+}
+
 // Which servers send their copies over the fabric to the SDMA engines untold.
 TEST(FabricSdmaByDefault, OnGfx1250ForAServerThatCopiesOverTheFabric) {
   EXPECT_TRUE(FabricSdmaByDefault(true, "/k.hsaco", nullptr, nullptr));
@@ -429,9 +439,12 @@ TEST(FabricSdmaByDefault, FollowsTheHostAndTheEnvironment) {
   ::unsetenv("HSA_ENABLE_SDMA");
   ::setenv("HSA_SDMA_LINEAR_B2B", "1", 1);
   EXPECT_FALSE(FabricSdmaByDefault());
+  EXPECT_FALSE(HbmSdmaByDefault());
   ::setenv("HSA_SDMA_LINEAR_B2B", "0", 1);
   ::unsetenv("UMBP_FABRIC_KERNEL_PATH");
   EXPECT_FALSE(FabricSdmaByDefault());
+  // The copies inside the node do not ask for the fabric.
+  EXPECT_EQ(HbmSdmaByDefault(), mori::io::fabric::RocrHasBatchCopy() && EveryGpuIsGfx1250());
 }
 
 // What the server says it has turned on is what nobody else has said anything about.

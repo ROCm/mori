@@ -44,7 +44,8 @@ enum class HsaCopyStatus {
 // fragments of one batch go to the engine back to back instead of one runtime
 // submission each.  Host <-> GPU, or GPU -> GPU between two devices.
 //
-// Off unless UMBP_HBM_COPY_HSA is set, and it also needs the ROCr mode that
+// Off unless UMBP_HBM_COPY_HSA is set (the standalone server sets it on gfx1250, see
+// HbmSdmaByDefault), and it also needs the ROCr mode that
 // HsaSdmaLinearB2bValue() names in HSA_SDMA_LINEAR_B2B: back-to-back, 1, on gfx9;
 // 0, which fans the fragments out over the engines, on gfx1250.  ROCr reads it
 // once, when it initialises, so it has to be in the environment before the
@@ -81,6 +82,19 @@ bool HsaBatchCopyRequested();
 // Reads KFD's topology and nothing else, so a program can call it before its
 // first HIP call, to put the value in the environment.
 const char* HsaSdmaLinearB2bValue();
+
+// Whether a server's copies between host memory and its GPUs, and between two of its GPUs, go
+// to the SDMA engines when the environment has no UMBP_HBM_COPY_HSA.  Yes on a host with gfx1250
+// GPUs alone, in the ROCr mode that uses all their engines (`linear_b2b`, HSA_SDMA_LINEAR_B2B:
+// "0", or unset, which the server then makes "0"), and not where ROCr is told to do without them
+// (`enable_sdma`, HSA_ENABLE_SDMA: "0").  Measured there with fragments of 2 KiB to 2 MiB on GPUs
+// that are computing: the engines copy between 5 % slower and twice as fast as the gather kernel,
+// and what is computing keeps 92 % or more of its speed.  Next to the gather kernel, work that
+// waits for GPU memory keeps 6 to 25 % of it from 8 KiB a fragment on.
+bool HbmSdmaByDefault(bool every_gpu_is_gfx1250, const char* enable_sdma, const char* linear_b2b);
+// The same for this host and this process's environment.  Can be called before the first HIP
+// call, as HsaSdmaLinearB2bValue().  False when ROCr has no batch copy.
+bool HbmSdmaByDefault();
 
 // Whether the copies a server makes over the fabric go to the SDMA engines when the
 // environment has neither MORI_IO_FABRIC_COPY_SDMA nor UMBP_L1_FABRIC_COPY_SDMA.  Yes for a

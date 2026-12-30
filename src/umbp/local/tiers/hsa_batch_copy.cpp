@@ -97,10 +97,21 @@ void MarkNotTaken(HsaCopyBatch* batches, size_t count, const char* why) {
 
 const char* HsaSdmaLinearB2bValue() { return EveryHostGpu().gfx125 ? "0" : "1"; }
 
+bool HbmSdmaByDefault(bool every_gpu_is_gfx1250, const char* enable_sdma, const char* linear_b2b) {
+  return every_gpu_is_gfx1250 && !SdmaIsOff(enable_sdma) &&
+         (linear_b2b == nullptr || std::strcmp(linear_b2b, "0") == 0);
+}
+
+bool HbmSdmaByDefault() {
+  return io::fabric::RocrHasBatchCopy() &&
+         HbmSdmaByDefault(EveryHostGpu().gfx1250, std::getenv("HSA_ENABLE_SDMA"),
+                          std::getenv("HSA_SDMA_LINEAR_B2B"));
+}
+
 bool FabricSdmaByDefault(bool every_gpu_is_gfx1250, const char* kernel_path,
                          const char* enable_sdma, const char* linear_b2b) {
-  return every_gpu_is_gfx1250 && kernel_path != nullptr && *kernel_path != '\0' &&
-         !SdmaIsOff(enable_sdma) && (linear_b2b == nullptr || std::strcmp(linear_b2b, "0") == 0);
+  return kernel_path != nullptr && *kernel_path != '\0' &&
+         HbmSdmaByDefault(every_gpu_is_gfx1250, enable_sdma, linear_b2b);
 }
 
 bool FabricSdmaByDefault() {
