@@ -2168,278 +2168,20 @@ def run_test_6_megamoe_e2e(
                     rel_hot_c < 1e-2
                 ), f"6C migrated replica mismatch rel_l2={rel_hot_c:.5f}"
 
-                # ---- 6D: Race-free aux_stream 2-layer HIP Graph capture & 16x replay ----
-                with AsyncExpertMigrator(
-                    comm,
-                    num_layers=2,
-                    epr=epr,
-                    world_size=world_size,
-                    expert_byte_sizes=mig_c.expert_byte_sizes,
-                    queue_id=2,
-                    device=device,
-                ) as mig_d:
-                    mig_d.register_layer(0, w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
-                    mig_d.register_layer(1, w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
-                    mig_d.set_policy(
-                        min_total_ema=1 << 29,
-                        elect_interval=4,
-                        min_skew_streak=1,
-                        commit_delay=1,
-                    )
-                    aux_st = torch.cuda.Stream(device=device)
-                    mig_d.set_aux_stream(aux_st)
-                    rs_d0 = make_route_state(
-                        log2phy,
-                        rc,
-                        world_size=world_size,
-                        policy=LplbPolicy(
-                            algo="decode", update_every=1, ema_shift=0, sbm=24
-                        ),
-                    )
-                    rs_d1 = make_route_state(
-                        log2phy,
-                        rc,
-                        world_size=world_size,
-                        policy=LplbPolicy(
-                            algo="decode", update_every=1, ema_shift=0, sbm=24
-                        ),
-                    )
-                    # Warmup + capture 2 layers (L0 forks aux_stream, L1 joins aux_stream before MegaMoeOp
-                    # and runs inline on main stream so endCapture needs zero extra user calls!).
-                    cap_d = torch.cuda.Stream(device=device)
-                    with torch.cuda.stream(cap_d):
-                        for _ in range(2):
-                            op(
-                                x_s,
-                                wts_s,
-                                ids_log_s,
-                                expert_weights=w_c,
-                                max_tokens=T_small,
-                                route_state=rs_d0,
-                                route_mode="decode",
-                                migrator=mig_d,
-                                layer_id=0,
-                            )
-                            op(
-                                x_s,
-                                wts_s,
-                                ids_log_s,
-                                expert_weights=w_c,
-                                max_tokens=T_small,
-                                route_state=rs_d1,
-                                route_mode="decode",
-                                migrator=mig_d,
-                                layer_id=1,
-                            )
-                    cap_d.synchronize()
-                    comm.barrier()
-                    g_6d = torch.cuda.CUDAGraph()
-                    with torch.cuda.stream(cap_d):
-                        g_6d.capture_begin()
-                        op(
-                            x_s,
-                            wts_s,
-                            ids_log_s,
-                            expert_weights=w_c,
-                            max_tokens=T_small,
-                            route_state=rs_d0,
-                            route_mode="decode",
-                            migrator=mig_d,
-                            layer_id=0,
-                        )
-                        op(
-                            x_s,
-                            wts_s,
-                            ids_log_s,
-                            expert_weights=w_c,
-                            max_tokens=T_small,
-                            route_state=rs_d1,
-                            route_mode="decode",
-                            migrator=mig_d,
-                            layer_id=1,
-                        )
-                        g_6d.capture_end()
-                    cap_d.synchronize()
-                    comm.barrier()
-                    with torch.cuda.stream(cap_d):
-                        for _ in range(16):
-                            g_6d.replay()
-                    cap_d.synchronize()
-                    comm.barrier()
-                    assert all_ranks_equal(
-                        rs_d0, world_size
-                    ), "6D aux_stream CG L0 diverged!"
-                    assert all_ranks_equal(
-                        rs_d1, world_size
-                    ), "6D aux_stream CG L1 diverged!"
-                    assert (
-                        int(rs_d0[7].item()) >= 18
-                    ), f"6D L0 step_count={int(rs_d0[7].item())}"
-                    assert (
-                        int(rs_d1[7].item()) >= 18
-                    ), f"6D L1 step_count={int(rs_d1[7].item())}"
             finally:
                 pass
 
-            # ---- 6E: Pure single-stream 1-launch route(L)+fused(L-1) HIP Graph replay ----
-            exp_sizes_6e = tuple(
+            # ---- 6D: Post-step outside-CG 3-stage step_layer() pipeline (zero migrator in CG) ----
+            exp_sizes_6d = tuple(
                 int(t.numel() * t.element_size() // epr)
                 for t in (w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
             )
             with AsyncExpertMigrator(
                 comm,
-                num_layers=2,
-                epr=epr,
-                world_size=world_size,
-                expert_byte_sizes=exp_sizes_6e,
-                queue_id=2,
-                device=device,
-            ) as mig_e:
-                mig_e.register_layer(0, w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
-                mig_e.register_layer(1, w_c.w1, w_c.w1_scale, w_c.w2, w_c.w2_scale)
-                mig_e.set_policy(
-                    min_total_ema=1,
-                    skew_num=11,
-                    skew_den=10,
-                    min_ratio_num=11,
-                    min_ratio_den=10,
-                    cooldown_steps=4,
-                    elect_interval=4,
-                    min_skew_streak=1,
-                    commit_delay=1,
-                )
-                mig_e.set_defer_to_next_route(True)
-                rs_e0 = make_route_state(
-                    log2phy,
-                    rc,
-                    world_size=world_size,
-                    policy=LplbPolicy(
-                        algo="decode", update_every=1, ema_shift=0, sbm=24
-                    ),
-                )
-                rs_e1 = make_route_state(
-                    log2phy,
-                    rc,
-                    world_size=world_size,
-                    policy=LplbPolicy(
-                        algo="decode", update_every=1, ema_shift=0, sbm=24
-                    ),
-                )
-                out_e0 = torch.empty(
-                    (T_small, hidden), dtype=torch.bfloat16, device=device
-                )
-                out_e1 = torch.empty(
-                    (T_small, hidden), dtype=torch.bfloat16, device=device
-                )
-                cap_e = torch.cuda.Stream(device=device)
-                with torch.cuda.stream(cap_e):
-                    for _ in range(2):
-                        op(
-                            x_s,
-                            wts_s,
-                            ids_log_s,
-                            expert_weights=w_c,
-                            out=out_e0,
-                            max_tokens=T_small,
-                            route_state=rs_e0,
-                            route_mode="decode",
-                            migrator=mig_e,
-                            layer_id=0,
-                        )
-                        assert (
-                            mig_e.has_pending_fused()
-                        ), "6E expected L0 fused deferred"
-                        op(
-                            x_s,
-                            wts_s,
-                            ids_log_s,
-                            expert_weights=w_c,
-                            out=out_e1,
-                            max_tokens=T_small,
-                            route_state=rs_e1,
-                            route_mode="decode",
-                            migrator=mig_e,
-                            layer_id=1,
-                        )
-                        assert (
-                            not mig_e.has_pending_fused()
-                        ), "6E expected L1 inline flush"
-                cap_e.synchronize()
-                comm.barrier()
-                g_6e = torch.cuda.CUDAGraph()
-                with torch.cuda.stream(cap_e):
-                    g_6e.capture_begin()
-                    op(
-                        x_s,
-                        wts_s,
-                        ids_log_s,
-                        expert_weights=w_c,
-                        out=out_e0,
-                        max_tokens=T_small,
-                        route_state=rs_e0,
-                        route_mode="decode",
-                        migrator=mig_e,
-                        layer_id=0,
-                    )
-                    op(
-                        x_s,
-                        wts_s,
-                        ids_log_s,
-                        expert_weights=w_c,
-                        out=out_e1,
-                        max_tokens=T_small,
-                        route_state=rs_e1,
-                        route_mode="decode",
-                        migrator=mig_e,
-                        layer_id=1,
-                    )
-                    g_6e.capture_end()
-                assert (
-                    not mig_e.has_pending_fused()
-                ), "6E capture left dangling pending fused"
-                cap_e.synchronize()
-                comm.barrier()
-                with torch.cuda.stream(cap_e):
-                    for _ in range(16):
-                        g_6e.replay()
-                cap_e.synchronize()
-                comm.barrier()
-                # Reference check: standalone fast_eplb_route + op on final rs_e1 must match out_e1
-                out_e1_ref = op(
-                    x_s,
-                    wts_s,
-                    ids_log_s,
-                    expert_weights=w_c,
-                    max_tokens=T_small,
-                    route_state=rs_e1,
-                    route_mode="decode",
-                )
-                torch.cuda.synchronize()
-                comm.barrier()
-                rel_6e = (
-                    (out_e1.float() - out_e1_ref.float()).norm()
-                    / out_e1_ref.float().norm().clamp(min=1e-6)
-                ).item()
-                assert (
-                    rel_6e == 0.0
-                ), f"6E single-launch route+fused mismatch: rel_l2={rel_6e:.2e}"
-                assert all_ranks_equal(rs_e0, world_size), "6E defer CG L0 diverged!"
-                assert all_ranks_equal(rs_e1, world_size), "6E defer CG L1 diverged!"
-                assert (
-                    int(rs_e0[7].item()) >= 18
-                ), f"6E L0 step_count={int(rs_e0[7].item())}"
-                assert (
-                    int(rs_e1[7].item()) >= 18
-                ), f"6E L1 step_count={int(rs_e1[7].item())}"
-                tel_6e = mig_e.snapshot_telemetry()
-
-            # ---- 6F: Post-step outside-CG 3-stage step_layer() pipeline (zero migrator in CG) ----
-            with AsyncExpertMigrator(
-                comm,
                 world_size=world_size,
                 epr=epr,
                 num_layers=2,
-                expert_byte_sizes=exp_sizes_6e,
+                expert_byte_sizes=exp_sizes_6d,
                 queue_id=2,
                 device=device,
             ) as mig_f:
@@ -2576,19 +2318,19 @@ def run_test_6_megamoe_e2e(
                 ).item()
                 assert (
                     rel_6f == 0.0
-                ), f"6F post-step step_layer mismatch: rel_l2={rel_6f:.2e}"
-                assert all_ranks_equal(rs_f0, world_size), "6F post-step L0 diverged!"
-                assert all_ranks_equal(rs_f1, world_size), "6F post-step L1 diverged!"
+                ), f"6D post-step step_layer mismatch: rel_l2={rel_6f:.2e}"
+                assert all_ranks_equal(rs_f0, world_size), "6D post-step L0 diverged!"
+                assert all_ranks_equal(rs_f1, world_size), "6D post-step L1 diverged!"
                 assert (
                     int(rs_f0[7].item()) == 18
-                ), f"6F L0 step_count={int(rs_f0[7].item())} (step_layer must not bump st[7])"
+                ), f"6D L0 step_count={int(rs_f0[7].item())} (step_layer must not bump st[7])"
                 assert (
                     int(rs_f1[7].item()) == 19
-                ), f"6F L1 step_count={int(rs_f1[7].item())} (18 CG + 1 ref)"
+                ), f"6D L1 step_count={int(rs_f1[7].item())} (18 CG + 1 ref)"
                 tel_6f = mig_f.snapshot_telemetry()
                 assert (
                     int(tel_6f["commit_active"]) > 0
-                ), f"6F expected >=1 post-step commit, got {tel_6f}"
+                ), f"6D expected >=1 post-step commit, got {tel_6f}"
 
             if rank == 0:
                 print(
@@ -2599,10 +2341,7 @@ def run_test_6_megamoe_e2e(
                     f"6C direct update_every=4 elect_interval=4 16x no-barrier delayed-dst={dst_rank_6c} "
                     f"rel_l2_hot={rel_hot_c:.2e}, elect->first_use(3 steps)={elect_to_first_use_us:.1f}us, "
                     f"commit_wait={tel_6c_after['commit_wait_avg_us']:.1f}us; "
-                    f"6D aux_cg steps={int(rs_d0[7].item())}/{int(rs_d1[7].item())}; "
-                    f"6E defer_1launch_cg rel_l2={rel_6e:.2e}, steps={int(rs_e0[7].item())}/{int(rs_e1[7].item())}, "
-                    f"commits={int(tel_6e['commit_active'])}; "
-                    f"6F post_step_cg rel_l2={rel_6f:.2e}, steps={int(rs_f0[7].item())}/{int(rs_f1[7].item())}, "
+                    f"6D post_step_cg rel_l2={rel_6f:.2e}, steps={int(rs_f0[7].item())}/{int(rs_f1[7].item())}, "
                     f"commits={int(tel_6f['commit_active'])})",
                     flush=True,
                 )

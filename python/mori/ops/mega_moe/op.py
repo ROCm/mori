@@ -805,22 +805,10 @@ class MegaMoeOp:
                     stacklevel=2,
                 )
             dense = not fuse
-        if migrator is not None:
-            migrator.join_aux_stream(st)
         if route_state is not None and tokens > 0:
-            if migrator is not None and migrator.has_pending_fused():
-                topk_ids = migrator.launch_fused_with_route(
-                    topk_ids,
-                    route_state,
-                    out=self._rs_ids_buf[:tokens],
-                    stream=st,
-                )
-            else:
-                topk_ids = _rs.fast_eplb_route(
-                    topk_ids, route_state, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
-                )
-        elif migrator is not None and migrator.has_pending_fused():
-            migrator.flush_pending_fused(st)
+            topk_ids = _rs.fast_eplb_route(
+                topk_ids, route_state, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
+            )
         num_passes = 1
         if small:
             self._call_small(x, topk_weights, topk_ids, w, out, st, fuse, second)
