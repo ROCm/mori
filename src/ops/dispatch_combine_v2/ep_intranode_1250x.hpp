@@ -5844,16 +5844,22 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
       const unsigned long long me = fm & __ballot(rq == myPe);
       if (!me) continue;
       const int k = __popcll(fm & (me - 1ull));
+      // As in the push loop below: m is the sender's place in its pair group, and the
+      // row every member of the group gets this result at is m * pairT + t.
+      const int m = pairSize > 1 ? s % pairSize : 0;
+      if (pairSize > 1 && t >= pairT) continue;
       if (used) __builtin_amdgcn_s_wait_tensorcnt(0);
       used = true;
 #pragma unroll
       for (int i = 0; i < kTU; ++i)
         *reinterpret_cast<uint4*>(tile + i * kUnitB + laneId * 16) = w[i];
       asm volatile("s_wait_dscnt 0x0" ::: "memory");
-      TdmIssueStore<int, 0, 0, kEpLlTdmCpol>(
-          reinterpret_cast<int*>(EpPeer<char>(wr, s, args.offOutTok) + kLandOff +
-                                 ((size_t)t * kRows + k) * kLlRowB + (size_t)c0 * kUnitB),
-          reinterpret_cast<int*>(tile), TdmShape<int>(min(kTU, kUnits - c0) * kUnitB / 4));
+      for (int p = s - m; p < s - m + pairSize; ++p)
+        TdmIssueStore<int, 0, 0, kEpLlTdmCpol>(
+            reinterpret_cast<int*>(EpPeer<char>(wr, p, args.offOutTok) + kLandOff +
+                                   ((size_t)(m * pairT + t) * kRows + k) * kLlRowB +
+                                   (size_t)c0 * kUnitB),
+            reinterpret_cast<int*>(tile), TdmShape<int>(min(kTU, kUnits - c0) * kUnitB / 4));
     }
   }
   const int nItems = tdmSend ? 0 : nRecv * kParts;
