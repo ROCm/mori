@@ -321,6 +321,11 @@ TEST(Sizes, StagingMatchesThePinnedLayout) {
   EXPECT_EQ(EpStagingTotalBytes(c), 12746752u);
   c.scaleBytes = 0;
   EXPECT_EQ(EpStagingTotalBytes(c), 4358144u);
+  c.numExpertPerToken = 16;
+  EXPECT_EQ(EpStagingTotalBytes(c), 4358144u);
+  c.numExpertPerToken = 17;  // past 16 experts a staged row doubles
+  EXPECT_EQ(EpStagingTotalBytes(c), 8552448u);
+  c.numExpertPerToken = 8;
   c.worldSize = 32;
   c.scaleBytes = 224;
   EXPECT_EQ(EpStagingTotalBytes(c), 50987008u);

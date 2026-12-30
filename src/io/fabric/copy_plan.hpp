@@ -69,12 +69,20 @@ std::vector<SdmaOp> PlanSdmaOps(const std::vector<CopySegment>& segments,
 // Whether the environment asks for `name`: set, and not "", "0", "off" or "false".
 bool EnvAsks(const char* name);
 
+// Why this process cannot send fabric copies to the SDMA engines; empty when it
+// can. Either its ROCr has no batch copy (`rocrHasBatchCopy`, from
+// RocrHasBatchCopy()), or it runs with HSA_ENABLE_SDMA=0: ROCr would then still
+// accept a batch copy, run every segment as a kernel of its own, one after
+// another, and report success.
+std::string SdmaObstacle(bool rocrHasBatchCopy);
+
 // What to tell a process that sends fabric copies to the SDMA engines of a GPU
 // of `arch` (HIP's gcnArchName) about its HSA_SDMA_LINEAR_B2B, `mode` (nullptr
 // when unset); empty when the mode suits the GPU. On gfx1250 a copy of
 // thousands of small segments keeps the copy kernel's rate in mode 0 and
-// reaches about 40 % of it in mode 1 or with the variable unset. ROCr reads the
-// variable once, at the process's first HIP call, so only the process's start
-// can set it.
+// reaches about 40 % of it in mode 1. With the variable unset ROCr chooses for
+// each op: mode 1 when all its segments have 16 to 64 KiB, else mode 0. ROCr
+// reads the variable once, at the process's first HIP call, so only the
+// process's start can set it.
 std::string SdmaModeAdvice(const char* mode, const char* arch);
 }  // namespace mori::io::fabric

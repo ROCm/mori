@@ -1355,7 +1355,7 @@
           "id": 16,
           "type": "table",
           "title": "${target:text}: offline report summary (fixed experiment window; does not change with zoom)",
-          "description": "The offline report's numbers for the experiment's common recording window (ainic-netmon-report shows the window). p99 and the time above 80 % use fine-grained observations only; the average includes long observations.",
+          "description": "The offline report's numbers for the experiment's common recording window (ainic-netmon-report shows the window). Peak and p99 are over 10 ms; they and the time above 80 % use fine-grained observations only; the average includes long observations.",
           "datasource": {
             "type": "prometheus",
             "uid": "netmon-vm"

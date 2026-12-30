@@ -6,6 +6,18 @@ target_compile_definitions(
   netmon_tests PRIVATE NETMON_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME netmon_tests COMMAND netmon_tests)
 
+# `record` never starts unasked: without --yes and without a terminal it stops. -d
+# bounds the run should that ever break on a host that has NICs.
+add_test(
+  NAME netmon_record_needs_yes
+  COMMAND
+    sh -c
+    "$<TARGET_FILE:ainic-netmon> record -d 1s -o ${CMAKE_CURRENT_BINARY_DIR}/unasked </dev/null"
+)
+set_tests_properties(
+  netmon_record_needs_yes PROPERTIES PASS_REGULAR_EXPRESSION
+                                     "not recorded: there is no terminal to ask")
+
 add_executable(netmon_live_replay live_replay.cc)
 target_link_libraries(netmon_live_replay PRIVATE netmon_core)
 target_compile_options(netmon_live_replay PRIVATE -Wall -Wextra)

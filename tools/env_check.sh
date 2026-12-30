@@ -30,6 +30,7 @@ set -uo pipefail
 # that a bad flag can die() with a formatted message).
 PEER_IP=""
 USE_GPU_MEM=true         # --no-gpu-mem: force the mesh onto host memory
+ASSUME_YES=false         # --yes: the traffic tests were agreed to, do not ask
 # First place resolve_perftest() looks, ahead of $PATH. Point this at a
 # ROCm-capable perftest build if one is not already on $PATH.
 MORI_PERFTEST_PREFIX="${MORI_PERFTEST_PREFIX:-$HOME/.local/mori-perftest}"
@@ -104,6 +105,9 @@ log_skip()  { echo -e "${YELLOW}[SKIP]${NC} $*"; }
 
 die() { log_fail "$@"; exit 1; }
 
+# result <table> <from> <to> <value> [limit]: a number for mori_probe.py (--traffic)
+result() { [[ -z "${MORI_CHECK_RESULTS:-}" ]] || printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5:-}" >> "$MORI_CHECK_RESULTS"; }
+
 # ============================ arguments =========================
 
 usage() {
@@ -114,10 +118,21 @@ Usage: $(basename "$0") [options] [peer_ip]
                           against this host as well. Local-only if omitted (the
                           atomic check then loops back on each local NIC).
 
+Read-only, no load on the network (AINIC only; see --json --help):
+  --json                  check this host, or compare it with one or more peers
+                          and test which NICs reach each other (a few small messages).
+                          Text and a JSON file on a terminal, JSON on a pipe.
+                          --only, --qps, --no-local and --from-json select this too.
+  --json --traffic        and the checks below, which load the network, in the JSON.
+  --schema                print the options, output fields and errors as JSON.
+
 Options:
   --no-gpu-mem            run the bandwidth/latency mesh on host memory instead
                           of GPU memory. The mesh uses GPU memory by default,
                           since that is the path MORI actually transfers over.
+  --yes                   do not ask before sending traffic: the users of the
+                          hosts agreed. Needed wherever there is no terminal to
+                          ask (a script, ssh without a tty, an agent).
   -h, --help              show this help
 
 Environment:
@@ -128,16 +143,26 @@ Environment:
 Exit status:
   0   every check passed, or was skipped for a missing tool
   1   at least one check FAILed, or a fatal prerequisite was missing
+  2   not confirmed (see --yes): nothing was checked and no traffic was sent
 
   A skipped check is not a failure: a missing perftest or nicctl leaves the
   status at 0, since the check could not run rather than having found a fault.
 EOF
 }
 
+# Any read-only option hands the whole command line to mori_probe.py.
+for _arg in "$@"; do
+    case "$_arg" in
+        --json|--traffic|--schema|--qps|--no-local|--only|--only=*|--from-json|--from-json=*)
+            exec python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/mori_probe.py" "$@" ;;
+    esac
+done
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --no-gpu-mem)       USE_GPU_MEM=false ;;
+            --yes)              ASSUME_YES=true ;;
             -h|--help)          usage; exit 0 ;;
             -*)                 usage >&2; die "unknown option: $1" ;;
             *)
@@ -149,6 +174,26 @@ parse_args() {
     done
 }
 parse_args "$@"
+
+# Everything below ends in bandwidth, atomic and latency tests that saturate the NICs for
+# minutes. They never start unasked: a terminal is asked, anything else (a script, an agent)
+# has to pass --yes. The exit is 2, not 1: nothing was found, because nothing was checked.
+confirm_traffic() {
+    $ASSUME_YES && return 0
+    local where="this host" answer=""
+    [[ -z "$PEER_IP" ]] || where+=" and $PEER_IP"
+    echo "This sends traffic that saturates the NICs of $where for minutes and slows down any job there." >&2
+    echo "The read-only checks (--json) send none." >&2
+    if [[ -t 0 ]]; then
+        read -r -p "Go on? [y/N] " answer
+        [[ "$answer" == [yY] ]] && return 0
+        echo "Nothing was sent." >&2
+    else
+        echo "Nothing was sent: there is no terminal to ask. Ask the users of the hosts, then repeat with --yes." >&2
+    fi
+    exit 2
+}
+confirm_traffic
 
 require_cmd() {
     command -v "$1" > /dev/null 2>&1 || die "$1 not found. Please install it first."
@@ -234,8 +279,10 @@ SSH_USER="${SSH_USER:-${SUDO_USER:-$(whoami)}}"
 # so per-pair runs skip the TCP+auth handshake (~0.5-1s each) and don't hit sshd
 # MaxStartups. The socket must be writable by the user that actually runs ssh.
 SSH_MUX_DIR="${TMPDIR:-/tmp}/.envcheck_sshmux.${SUDO_USER:-${USER:-$(id -un)}}"
+# %C, a hash, not %r@%h:%p: a socket path holds ~100 characters, and with a peer named in
+# full (52 characters on the AMD clusters) ssh refused to start, for every test with the peer.
 SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR \
--o ControlMaster=auto -o ControlPath=$SSH_MUX_DIR/%r@%h:%p -o ControlPersist=60"
+-o ControlMaster=auto -o ControlPath=$SSH_MUX_DIR/%C -o ControlPersist=60"
 # When running under sudo (HOME=/root), ssh would use root's keys. Drop back to the
 # invoking user so their ~/.ssh key is used. SSH_PREFIX is empty otherwise.
 if [[ "$EUID" -eq 0 && -n "${SUDO_USER:-}" ]]; then
@@ -247,9 +294,13 @@ else
 fi
 
 # Open one master connection up front so the first mesh pairs reuse it immediately.
+# Every test with the peer starts its servers over it: without ssh, stop and say why
+# (it used to go on, find no perftest "on the peer", and end with "no failures").
 ssh_warm() {
-    local host="$1"
-    "${SSH_PREFIX[@]}" ssh $SSH_OPTS "$SSH_USER@$host" true 2>/dev/null
+    local host="$1" said
+    # $( ) does not wait for the master left behind: ssh points its stderr at /dev/null
+    said=$("${SSH_PREFIX[@]}" ssh $SSH_OPTS "$SSH_USER@$host" true 2>&1) \
+        || die "cannot ssh to $SSH_USER@$host, which the tests with it need: ${said:-ssh said nothing}"
 }
 ssh_cleanup() {
     [[ -d "$SSH_MUX_DIR" ]] || return 0
@@ -1040,6 +1091,7 @@ gpu_mesh_check() {
     local ok=0 slow=0 dead=0 v gpu
     for (( i=0; i<diag_gated; i++ )); do
         v="${RCELL[$i,$i]:-x}"; gpu="${MESH_RGPU[${R[$i]}]:-?}"
+        result "$label GPU memory serial" "${R[$i]}" "${C[$i]}" "$v" "$thr"
         if [[ "$v" =~ ^[0-9.]+$ ]]; then
             if awk -v v="$v" -v t="$thr" -v d="$dir" \
                    'BEGIN{exit !((d=="min" && v<t) || (d=="max" && v>t))}'; then
@@ -1131,9 +1183,15 @@ mesh_execute() {
     [[ -n "$iters" ]] && extra="$extra -n $iters"
 
     local tmpd; tmpd=$(mktemp -d)
-    local i j port running=0
-    for (( i=0; i<nr; i++ )); do
-        for (( j=0; j<nc; j++ )); do
+    local i j k port running=0
+    # One diagonal after the other (row i with column i+k), not row by row: the probes
+    # of a diagonal use different NICs on both sides (only where two diagonals meet can
+    # a NIC serve two). Row by row, those that ran at once were the probes of one client
+    # NIC and shared its line rate, the first row most: between two AINIC hosts, 3 to 6
+    # of its 8 pairs came out at half speed in every run.
+    for (( k=0; k<nc; k++ )); do
+        for (( i=0; i<nr; i++ )); do
+            j=$(( (i + k) % nc ))
             if [[ "$self_skip" == "true" && "${_row[$i]}" == "${_col[$j]}" ]] \
                || [[ "$diag_only" == "true" && $i -ne $j ]]; then
                 printf -- '-' > "$tmpd/$i.$j"; continue
@@ -1164,8 +1222,13 @@ mesh_execute() {
                 fi
                 for (( try=0; try<=MESH_RETRIES; try++ )); do
                     tport=$(( port + try * nr * nc ))   # fresh port each try (old server may linger)
-                    local sa="-p $tport -x ${_cgid[${_col[$j]}]} --sl $MORI_RDMA_SL $extra$sgpu"
-                    local ca="-p $tport -x ${_rgid[${_row[$i]}]} --sl $MORI_RDMA_SL $extra$cgpu"
+                    # SL and traffic class, as a MORI job sets them. With --sl alone the
+                    # probes were not in MORI's class: of two into one NIC, two packets in
+                    # three were retransmissions, with no ECN mark. With the class there
+                    # were none, and ECN marks instead (AINIC, 2026-12-28).
+                    local cls="--sl $MORI_RDMA_SL --tclass $MORI_RDMA_TC"
+                    local sa="-p $tport -x ${_cgid[${_col[$j]}]} $cls $extra$sgpu"
+                    local ca="-p $tport -x ${_rgid[${_row[$i]}]} $cls $extra$cgpu"
                     # Server is wrapped in `timeout` so an unreachable pair can never make
                     # `wait` block forever (no client ever connects -> server self-exits).
                     if $is_local; then
@@ -1227,6 +1290,7 @@ mesh_report() {
         local row; row=$(printf "  %-10s" "$(echo "${_row[$i]}" | sed 's/bnxt_//')")
         for (( j=0; j<nc; j++ )); do
             local c="${_cell[$i,$j]}"
+            result "$title" "${_row[$i]}" "${_col[$j]}" "$c"
             # 6 spaces + 1 glyph = 7 cols, matching the header's `printf " %6s"`
             # columns. Color escapes have zero display width, so pad by hand.
             if [[ "$c" == "-" ]]; then row+="      -"
@@ -1578,6 +1642,25 @@ check_qos() {
     log_ok "selected SL=$MORI_RDMA_SL  TC=$MORI_RDMA_TC  (priority $best_prio, DSCP $best_dscp, bw=${best_bw}%)"
 }
 
+# A NIC whose driver gave up on it still has an ACTIVE port, its GID and its place in
+# ibv_devices; only using it shows (known-issues skill, Issue 11). Before the DCQCN step, which
+# reads such a NIC as "Disabled" and stops there.
+check_nic_register() {
+    step "check that every NIC registers memory"
+
+    local out status text note
+    out=$(python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/mori_probe.py" --json --only rdma.register |
+        python3 -c 'import json, sys
+c = json.load(sys.stdin)["checks"][0]
+print(c["status"], c["summary"], c.get("next", {}).get("note", ""), sep="\n")' 2>/dev/null)
+    { read -r status; read -r text; read -r note; } <<< "$out"
+    case "$status" in
+        pass) log_ok "$text" ;;
+        fail) log_fail "$text"; echo "       $note" ;;
+        *)    log_skip "${text:-mori_probe.py gave no result}" ;;
+    esac
+}
+
 check_dcqcn() {
     step "check DCQCN"
 
@@ -1902,9 +1985,14 @@ check_atomic() {
 
     # No bandwidth threshold: 8-byte atomics measure op latency, not the fabric,
     # and loopback numbers are not comparable to inter-node ones. Pass/fail only.
-    local hdead=0 hflaky=0 gfail=0 gpass=0 gskip=0 hp line
+    local hdead=0 hflaky=0 gfail=0 gpass=0 gskip=0 hp line v
     for (( i=0; i<n; i++ )); do
         hp=${HPASS[$i]:-0}
+        result "atomic host" "${AR[$i]}" "${AC[$i]}" "$hp/$ATOMIC_RUNS"
+        if [[ -n "$gpu_ok" ]] && (( hp > 0 )); then
+            v=ok; [[ -n "${GMODE[$i]:-}" ]] || v=skip; [[ -z "${GFAILRUN[$i]:-}" ]] || v=fail
+            result "atomic gpu" "${AR[$i]}" "${AC[$i]}" "$v"
+        fi
         line=$(printf "  %-12s <-> %-12s :" "${AR[$i]}" "${AC[$i]}")
         if (( hp == 0 )); then
             hdead=$(( hdead + 1 ))
@@ -2846,6 +2934,7 @@ case "$_dominant_vendor" in
     ionic)
         if [[ "$_nicctl_ok" == "true" ]]; then
             check_versions
+            check_nic_register
             check_qos
             check_dcqcn
             # check_versions already covered the IBGDA minimum and the driver;
@@ -2853,6 +2942,7 @@ case "$_dominant_vendor" in
             [[ -n "$HOST_VIRT" ]] && check_ainic_sysfs_versions false
         else
             check_ainic_sysfs_versions true
+            check_nic_register
             log_warn "skipping nicctl-based QoS/DCQCN checks: $_nicctl_why"
             log_warn "  SL/TC cannot be derived without nicctl; the meshes run with SL=$MORI_RDMA_SL"
         fi

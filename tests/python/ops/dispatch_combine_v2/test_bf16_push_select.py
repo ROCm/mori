@@ -30,8 +30,8 @@ from mori.ops.dispatch_combine_v2 import EpDispatchCombineConfig, EpDispatchComb
 from mori.ops.dispatch_combine_v2.hip_backend import ll128_layout
 from mori.ops.dispatch_combine_v2.hip_tuning_configs import bf16_push
 
-HIDDEN = 7168
-TOPK = 6
+HIDDEN = int(os.environ.get("HIDDEN", 7168))
+TOPK = int(os.environ.get("TOPK", 6))
 EPR = int(os.environ.get("EPR", 8))
 M = int(os.environ.get("M", 8192))
 ROUNDS = int(os.environ.get("ROUNDS", 2))

@@ -232,12 +232,28 @@ int main() {
       CHECK(EnvAsks(name));
     }
     unsetenv(name);
+    // The engines take no copies without the batch copy, nor with HSA_ENABLE_SDMA=0.
+    unsetenv("HSA_ENABLE_SDMA");
+    CHECK(SdmaObstacle(true).empty());
+    CHECK(SdmaObstacle(false).find("hsa_amd_memory_async_batch_copy") != std::string::npos);
+    for (const char* on : {"", "1", "00"}) {  // ROCr takes only "0" as off
+      setenv("HSA_ENABLE_SDMA", on, 1);
+      CHECK(SdmaObstacle(true).empty());
+    }
+    setenv("HSA_ENABLE_SDMA", "0", 1);
+    CHECK(SdmaObstacle(true).find("HSA_ENABLE_SDMA=0") != std::string::npos);
+    CHECK(!SdmaObstacle(false).empty());
+    unsetenv("HSA_ENABLE_SDMA");
     // The SDMA mode is only something to say on gfx1250, outside mode 0.
     CHECK(SdmaModeAdvice("0", "gfx1250").empty());
     CHECK(SdmaModeAdvice("0", "gfx1251").empty());
     CHECK(!SdmaModeAdvice("1", "gfx1250").empty());
     CHECK(!SdmaModeAdvice(nullptr, "gfx1250").empty());
     CHECK(SdmaModeAdvice(nullptr, "gfx1250").find("not set") != std::string::npos);
+    // Unset is slow for one range of sizes only; ROCr reads an odd value as unset.
+    CHECK(SdmaModeAdvice(nullptr, "gfx1250").find("16 to 64 KiB") != std::string::npos);
+    CHECK(SdmaModeAdvice("1", "gfx1250").find("16 to 64 KiB") == std::string::npos);
+    CHECK(SdmaModeAdvice("", "gfx1250") == SdmaModeAdvice(nullptr, "gfx1250"));
     CHECK(!SdmaModeAdvice("1", "gfx1250:sramecc+:xnack-").empty());
     CHECK(SdmaModeAdvice("1", "gfx942").empty());
     CHECK(SdmaModeAdvice(nullptr, "gfx950").empty());

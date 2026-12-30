@@ -6,7 +6,7 @@ NICs. A standalone C++17 tool: libc only, no root, no dependency on the rest of 
 
 | Path | What |
 |---|---|
-| `src/` | the `xgmi-netmon` binary: `list`, `record`, `import` |
+| `src/` | the `xgmi-netmon` binary: `list`, `record`, `import`, `summary` |
 | `tests/` | unit tests (no GPU needed), `gpu_metrics` captures from MI355X |
 | `peer_copy_traffic.py` | torch peer copies with known byte counts, to check the numbers |
 | `../../examples/monitoring/netmon/` | the VictoriaMetrics + Grafana stack shared with ainic-netmon; `grafana/dashboards/xgmi.json` is this tool's dashboard (data source `netmon-vm`) |
@@ -33,13 +33,17 @@ with those of `ainic-netmon` (`.github/workflows/netmon.yml`).
 ```
 examples/monitoring/netmon/up.sh /tmp/netmon-data    # shared stack, :8428 + :3000; local disk, not NFS
 xgmi-netmon list                                     # GPUs, XGMI port -> peer GPU, link max
-xgmi-netmon record -o /shared/exp42/{host} -d 60s    # record only
-xgmi-netmon record -o /shared/exp42/{host} --push http://127.0.0.1:8428   # and show live
+xgmi-netmon record -o /shared/exp42/{host} -d 60s --yes    # record only
+xgmi-netmon record -o /shared/exp42/{host} --push http://127.0.0.1:8428 --yes   # and show live
 xgmi-netmon import /shared/exp42/nodeA /shared/exp42/nodeB [--replace]
 examples/monitoring/netmon/down.sh                         # keeps the data directory
+xgmi-netmon summary /shared/exp42/nodeA [--json] [--window 10,20] [--bins 1]   # no stack needed
 ```
 
 - Run the recorder on the host, not in a container (it reads `/sys/class/drm`). No root needed.
+- `record` asks before it starts: it reads `gpu_metrics` of every GPU every period, and the effect
+  on a running job is not measured. Where there is no terminal to ask (a script, ssh, an agent) it
+  stops with exit status 2 unless `--yes` is given.
 - `{host}` expands to the host id (the full hostname, or `--host-id`). The
   experiment defaults to the name of the parent directory (`exp42`); `--experiment` sets it.
   The output directory may hold the files of other tools (ainic-netmon writes `nic_*`), so both
@@ -56,6 +60,12 @@ examples/monitoring/netmon/down.sh                         # keeps the data dire
 - `import` writes the same points as the live push (same code; checked point by point). It
   refuses an experiment and host that already have data; `--replace` deletes their `xgmi_*`
   series first. Imported data becomes visible in VictoriaMetrics after up to ~10 s.
+- `summary` reads the files alone: per GPU and link the average, p99 and peak over 10 ms, the share
+  of the time above 80 % of the capacity, and the coverage. `--json` prints `xgmi.summary/v1` for
+  scripts and agents, `--bins` adds a time series. Same interval rules as `import`. Flags:
+  `low_coverage` (under 90 %: short peaks may be missing), `invalid_intervals` (a counter went down
+  or was not physical), `link_without_data` (a link had no valid interval: sent or received leaves
+  it out and may be too low), `peer_not_recorded` (received is unknown), `no_data`.
 - View: `ssh -L 3000:127.0.0.1:3000 <grafana host>`, open `http://localhost:3000`, pick
   experiment, host and the time range.
 

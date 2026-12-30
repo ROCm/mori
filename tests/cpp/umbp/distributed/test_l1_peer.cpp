@@ -87,24 +87,35 @@ class TestMemory final : public MemoryApi {
     return true;
   }
   bool Synchronize(int, std::string*) override { return true; }
-  CopyOutcome CopyBatchTracked(int, const std::vector<Fragment>& fragments) override {
+  CopyOutcome CopyBatchTracked(int device, const std::vector<Fragment>& fragments) override {
     ++copies;
-    last_fragments = fragments;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);  // one call a part, side by side
+      last_fragments = fragments;
+      if (!std::is_sorted(fragments.begin(), fragments.end(),
+                          [](const auto& a, const auto& b) { return a.dst < b.dst; }))
+        unsorted.insert(device);
+    }
     if (on_copy) on_copy();
-    if (!outcome.ok) return outcome;
+    const CopyOutcome& result = device == failing_device ? failure : outcome;
+    if (!result.ok) return result;
     for (const auto& fragment : fragments) std::memcpy(fragment.dst, fragment.src, fragment.bytes);
-    return outcome;
+    return result;
   }
   std::atomic<int> imports{0}, unimports{0}, copies{0};
   bool fail_import = false;
   CopyOutcome outcome{true, true, {}};
+  int failing_device = -1;  // whose copies come out as `failure`
+  CopyOutcome failure;
   std::vector<Fragment> last_fragments;
+  std::set<int> unsorted;  // devices given a batch not in the order of its destinations
   std::function<void()> on_copy;
   std::function<void()> on_import;
   std::function<void(int, void*)> on_unimport;
 
  private:
   std::shared_ptr<Directory> directory_;
+  std::mutex mutex_;
 };
 
 class LoopPeer final : public PeerApi {
@@ -115,7 +126,9 @@ class LoopPeer final : public PeerApi {
                         const std::string& layout = "") override {
     ++probes;
     if (on_probe) on_probe();
+    if (before_max_keys && keys.size() > 128) return {Status::Error("oversized request"), {}};
     auto result = owner->Probe(group, keys, units, layout);
+    if (before_max_keys) result.max_keys = 0;
     if (on_probe_result) on_probe_result(result);
     return result;
   }
@@ -150,6 +163,8 @@ class LoopPeer final : public PeerApi {
   std::atomic<bool> lose_release{false};
   std::atomic<bool> restarted{false};
   std::atomic<bool> throw_release{false};
+  // A server from before it said how many keys it takes: it takes 128.
+  std::atomic<bool> before_max_keys{false};
   PeerReadRequest last;
   std::function<void()> on_probe;
   std::function<void(PeerProbeResult&)> on_probe_result;
@@ -514,6 +529,42 @@ TEST_F(L1PeerTest, SourceRequiresCommitAndMatchingGroupAndLayout) {
   EXPECT_FALSE(source->Probe("g", {"a"}, {8, 4}).status.ok);
 }
 
+// One group can hold pools of several shapes. A key only a pool of another shape
+// has is not there for the reader, whatever pool the key before it was in.
+TEST_F(L1PeerTest, AKeyInAPoolOfAnotherShapeEndsTheRead) {
+  for (uint32_t part : {0u, 1u}) {
+    const std::string handle = Descriptor(3 + part, kBytes);
+    (*directory)[handle] = std::vector<unsigned char>(kBytes);
+    if (part == 0) handles["wide"] = handle;
+    ASSERT_TRUE(
+        source->Attach("wide", "g", part, kBytes, {handle, 0, "hip_fabric"}, PartSpec{part, 2})
+            .status.ok);
+    const auto bound =
+        source->BindLayout("wide", part == 0 ? kLayout : Layout{kSlots, {{8, 7}}}, part);
+    ASSERT_TRUE(bound.ok) << bound.error;
+  }
+  Publish(*source, "src", {"a", "c"});
+  Publish(*source, "wide", {"b"});
+  auto read = Read("narrow");
+  read.keys = {"a", "c", "b"};
+  EXPECT_EQ(source->Probe("g", read.keys, read.unit_bytes).available, 2u);
+  auto got = source->AcquireRead(read);
+  EXPECT_EQ(got.available, 2u);
+  EXPECT_EQ(got.sources.size(), 1u);
+  read = Read("wide");
+  read.keys = {"b", "a"};
+  read.unit_bytes = {16, 4, 7};
+  read.layout = "parts-v1:[16,4,][7,]";
+  EXPECT_EQ(source->Probe("g", read.keys, read.unit_bytes, read.layout).available, 1u);
+  got = source->AcquireRead(read);
+  EXPECT_EQ(got.available, 1u);
+  ASSERT_EQ(got.sources.size(), 1u);
+  EXPECT_EQ(got.sources[0].size(), 3u);
+  for (const char* operation : {"narrow", "wide"}) {
+    EXPECT_TRUE(source->ReleaseRead(Read(operation).operation_id, source->Incarnation(), true).ok);
+  }
+}
+
 TEST_F(L1PeerTest, ReadGrantsAreIdempotentAndRejectStaleOwnersOrOperationReuse) {
   auto slots = Publish(*source, "src", {"a"});
   const auto request = Read();
@@ -524,7 +575,8 @@ TEST_F(L1PeerTest, ReadGrantsAreIdempotentAndRejectStaleOwnersOrOperationReuse) 
   auto first = source->AcquireRead(request);
   ASSERT_EQ(first.available, 1u);
   auto replay = source->AcquireRead(request);
-  EXPECT_EQ(replay.regions.size(), first.regions.size());
+  EXPECT_EQ(replay.sources.size(), first.sources.size());
+  EXPECT_EQ(replay.slots.size(), first.slots.size());
   EXPECT_EQ(replay.handles, first.handles);
   invalid = request;
   invalid.keys = {"b"};
@@ -540,7 +592,8 @@ TEST_F(L1PeerTest, ReadGrantsAreIdempotentAndRejectStaleOwnersOrOperationReuse) 
   // Both snapshots own their descriptors after the grant and source pool are gone.
   EXPECT_EQ(first.handles, (std::vector<std::string>{handles["src"]}));
   EXPECT_EQ(replay.handles, first.handles);
-  for (const auto& region : replay.regions) EXPECT_EQ(region.handle_index, 0u);
+  ASSERT_EQ(replay.sources.size(), 1u);
+  for (const auto& region : replay.sources[0]) EXPECT_EQ(region.handle_index, 0u);
 }
 
 TEST_F(L1PeerTest, PeerReadPinsProtectTheUpstreamKeptEvictionList) {
@@ -871,12 +924,15 @@ TEST_P(L1PeerHintTest, StaleOwnerRetriesOnlyAfterConfirmedRelease) {
 INSTANTIATE_TEST_SUITE_P(Release, L1PeerHintTest,
                          ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 
+// Reads of a peer that takes 128 keys a call, unless a test says otherwise.
 class L1PeerFetchTest : public L1PeerTest {
  protected:
-  void SetUp() override {
-    layout = {300, {{0, 16}, {300 * 16 + 16, 4}}};
-    arena_bytes = 300 * 20 + 32;
+  void SetUp() override { SetUp(300); }
+  void SetUp(uint32_t slots) {
+    layout = {slots, {{0, 16}, {slots * uint64_t{16} + 16, 4}}};
+    arena_bytes = slots * uint64_t{20} + 32;
     L1PeerTest::SetUp();
+    peer->before_max_keys = true;
     for (uint32_t i = 0; i < layout.num_slots; ++i) keys.push_back(std::to_string(i));
     Publish(*source, "src", keys);
     options = Destinations(keys.size());
@@ -939,10 +995,15 @@ TEST_P(L1PeerFailureTest, LaterWindowFailureReleasesPinsAndWritersForRetry) {
     if (fault == "AcquireReply") read.status = Status::Error("injected lost Acquire reply");
     if (fault == "Import") dest_api->fail_import = true;
     if (fault == "DrainedCopy") dest_api->outcome = {false, true, "injected drained failure"};
-    if (fault == "WrongUnit") ++read.regions.back().bytes;
-    if (fault == "OutOfRange") read.regions.back().offset = UINT64_MAX;
-    if (fault == "HandleIndex") read.regions.back().handle_index = read.handles.size();
+    if (fault == "WrongUnit") ++read.sources.back().back().bytes;
+    if (fault == "OutOfRange") read.sources.back().back().offset = UINT64_MAX;
+    if (fault == "HandleIndex") read.sources.back().back().handle_index = read.handles.size();
     if (fault == "Descriptor") read.handles.back()[0] = '!';
+    if (fault == "MissingRegion") read.sources.back().pop_back();
+    if (fault == "SourceIndex") read.slots.back().source = read.sources.size();
+    if (fault == "SlotPastTheEnd") read.slots.back().slot = 400;
+    if (fault == "LastSlotNumber") read.slots.front().slot = UINT32_MAX;
+    if (fault == "MissingSlot") read.slots.pop_back();
   };
   ExpectPrefix(dest->Fetch("dst", keys, options), 128);
   EXPECT_EQ(peer->acquires, 2);
@@ -959,8 +1020,108 @@ TEST_P(L1PeerFailureTest, LaterWindowFailureReleasesPinsAndWritersForRetry) {
 }
 INSTANTIATE_TEST_SUITE_P(Failures, L1PeerFailureTest,
                          ::testing::Values("Import", "AcquireReply", "DrainedCopy", "WrongUnit",
-                                           "OutOfRange", "HandleIndex", "Descriptor"),
+                                           "OutOfRange", "HandleIndex", "Descriptor",
+                                           "MissingRegion", "SourceIndex", "SlotPastTheEnd",
+                                           "LastSlotNumber", "MissingSlot"),
                          [](const auto& info) { return info.param; });
+
+// A peer that says how many keys it takes is asked for that many at once.
+class L1PeerLongReadTest : public L1PeerFetchTest {
+ protected:
+  void SetUp() override {
+    L1PeerFetchTest::SetUp(2500);
+    peer->before_max_keys = false;
+    limit = source->Probe("g", {}, {16, 4}).max_keys;
+    ASSERT_GT(limit, 128u);
+    ASSERT_LT(limit, keys.size());
+    peer->on_acquire = [&](PeerReadResult&) { asked.push_back(peer->last.keys.size()); };
+  }
+  std::vector<size_t> Windows(size_t first) const {
+    std::vector<size_t> windows{first};
+    for (size_t left = keys.size() - first; left > 0; left -= windows.back())
+      windows.push_back(std::min<size_t>(left, limit));
+    return windows;
+  }
+  void Forget() {
+    asked.clear();
+    std::fill(directory->at(handles["dst"]).begin(), directory->at(handles["dst"]).end(), 0xDA);
+  }
+  uint32_t limit = 0;
+  std::vector<size_t> asked;
+};
+
+TEST_F(L1PeerLongReadTest, AsksForAsManyKeysAsThePeerSaidItTakes) {
+  // Nothing is known of the peer before its first answer.
+  ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
+  EXPECT_EQ(asked, Windows(128));
+  Forget();
+  ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
+  EXPECT_EQ(asked, Windows(limit));
+  EXPECT_EQ(peer->releases, peer->acquires);
+  EXPECT_EQ(dest_api->imports - dest_api->unimports, 1);
+  // One more than it takes, it refuses.
+  std::vector<std::string> many(limit + 1, "0");
+  EXPECT_FALSE(source->Probe("g", many, {16, 4}).status.ok);
+  auto read = Read("many");
+  read.keys = many;
+  EXPECT_FALSE(source->AcquireRead(read).status.ok);
+  many.pop_back();
+  EXPECT_EQ(source->Probe("g", many, {16, 4}).available, limit);
+}
+
+TEST_F(L1PeerLongReadTest, AProbeIsTheHintForOneReadOfAllItFound) {
+  ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
+  Forget();
+  const std::vector<std::string> run(keys.begin(), keys.begin() + 700);
+  EXPECT_EQ(Probe(run).available, run.size());
+  const int probes = peer->probes;
+  ExpectPrefix(dest->Fetch("dst", run, options), run.size());
+  EXPECT_EQ(peer->probes, probes);
+  EXPECT_EQ(asked, (std::vector<size_t>{run.size()}));
+}
+
+TEST_F(L1PeerLongReadTest, AnOlderServerInThePeersPlaceIsAskedForLess) {
+  ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
+  Forget();
+  peer->before_max_keys = true;
+  // It does not take the first question; the second is one it takes.
+  EXPECT_TRUE(dest->Fetch("dst", keys, options).slots.empty());
+  EXPECT_TRUE(asked.empty());
+  ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
+  EXPECT_EQ(asked.size(), (keys.size() + 127) / 128);
+  EXPECT_EQ(*std::max_element(asked.begin(), asked.end()), 128u);
+}
+
+TEST_F(L1PeerLongReadTest, OneReadStopsAtTheFirstMissingKeyAndPinsNothingAfterIt) {
+  ExpectPrefix(dest->Fetch("dst", keys, options), keys.size());
+  Forget();
+  ASSERT_TRUE(source->Apply("src", {{OpKind::kPublish, 500, "hole"}}).ok);
+  bool pinned = false, past = false;
+  peer->on_acquire = [&](PeerReadResult& read) {
+    EXPECT_EQ(read.available, 500u);
+    pinned = !source->Apply("src", {{OpKind::kPublish, 499, "changed"}}).ok;
+    past = source->Apply("src", {{OpKind::kPublish, 501, keys[501]}}).ok;
+  };
+  ExpectPrefix(dest->Fetch("dst", keys, options), 500);
+  EXPECT_TRUE(pinned);
+  EXPECT_TRUE(past);
+  EXPECT_TRUE(source->Detach("src").ok);
+  EXPECT_TRUE(dest->Detach("dst").ok);
+}
+
+// The backend checks and plans hundreds of thousands of fragments in one pass
+// when they come in the order of their destinations, whatever order the keys'
+// slots are in.
+TEST_F(L1PeerLongReadTest, BatchesComeInTheOrderOfTheirDestinations) {
+  std::reverse(options.dst_slots.begin(), options.dst_slots.end());
+  for (size_t i = 0; i + 7 < options.dst_slots.size(); i += 5)
+    std::swap(options.dst_slots[i], options.dst_slots[i + 7]);
+  const auto result = dest->Fetch("dst", keys, options);
+  ASSERT_EQ(result.slots, options.dst_slots);
+  EXPECT_TRUE(dest_api->unsorted.empty());
+  for (size_t k = 0; k < keys.size(); ++k)
+    ASSERT_TRUE(Equals("dst", options.dst_slots[k], static_cast<unsigned char>(11 + k))) << k;
+}
 
 TEST_F(L1PeerFetchTest, LostReleaseRetriesAfterReturningCompletedPrefix) {
   ASSERT_EQ(Probe(keys).available, keys.size());
@@ -1033,7 +1194,11 @@ TEST_F(L1PeerFetchTest, UnknownLaterCompletionRetainsCurrentGrantAndQuarantines)
   }
 }
 
-TEST(L1MultipartPeer, CanonicalM3ShapeCopiesAcrossPartitionsAndBoundedWindows) {
+class L1MultipartPeer : public ::testing::TestWithParam<bool> {};
+INSTANTIATE_TEST_SUITE_P(Peers, L1MultipartPeer, ::testing::Bool(),
+                         [](const auto& info) { return info.param ? "Older" : "Current"; });
+
+TEST_P(L1MultipartPeer, CanonicalM3ShapeCopiesAcrossPartitions) {
   for (uint32_t src_parts : {1u, 4u}) {
     for (uint32_t dst_parts : {1u, 4u}) {
       auto directory = std::make_shared<Directory>();
@@ -1041,6 +1206,7 @@ TEST(L1MultipartPeer, CanonicalM3ShapeCopiesAcrossPartitionsAndBoundedWindows) {
       auto dst_api = std::make_shared<TestMemory>(directory);
       PoolManager source(src_api), dest(dst_api);
       auto peer = std::make_shared<LoopPeer>(&source);
+      peer->before_max_keys = GetParam();
       dest.ConfigurePeers({peer});
       constexpr uint32_t slots = 40, count = 36;
       std::vector<Layout> src(src_parts), dst(dst_parts);
@@ -1095,15 +1261,18 @@ TEST(L1MultipartPeer, CanonicalM3ShapeCopiesAcrossPartitionsAndBoundedWindows) {
       FetchOptions options;
       options.dst_slots = dest.Allocate("dst", count).slots;
       peer->on_acquire = [&](PeerReadResult& read) {
-        EXPECT_LE(read.regions.size(), 8192u);
+        ASSERT_EQ(read.sources.size(), 1u);
+        EXPECT_EQ(read.sources[0].size(), 380u);
         EXPECT_FALSE(read.layout.empty());
         EXPECT_EQ(read.handles.size(), src_parts);
       };
       auto got = dest.Fetch("dst", keys, options);
       ASSERT_TRUE(got.status.ok) << got.status.error;
       ASSERT_EQ(got.slots, options.dst_slots);
-      EXPECT_EQ(peer->acquires, 2);  // 380 regions: at most 21 keys per grant.
-      EXPECT_EQ(peer->releases, 2);
+      // 380 regions: at most 21 keys a grant for an older peer.
+      EXPECT_EQ(peer->acquires, GetParam() ? 2 : 1);
+      EXPECT_EQ(peer->releases, peer->acquires);
+      EXPECT_TRUE(dst_api->unsorted.empty());
       uint64_t payload = 0;
       for (uint32_t p = 0; p < dst.size(); ++p) {
         auto expected = std::vector<unsigned char>(directory->at(dst_handles[p]).size(), 0xDA);
@@ -1162,10 +1331,8 @@ TEST_F(L1PeerTest, MultipartFailureNeverPublishesPartiallyCopiedSlots) {
   // all submitted writes are known complete. Child teardown is host-only.
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_EXIT(([&] {
-                dest_api->on_copy = [&] {
-                  if (dest_api->copies == 2)
-                    dest_api->outcome = {false, false, "second GPU unknown"};
-                };
+                dest_api->failing_device = 1;
+                dest_api->failure = {false, false, "second GPU unknown"};
                 const auto got = dest->Fetch("dst", {"a"}, options);
                 const bool retained = got.completion_unknown && got.slots.empty() &&
                                       !got.status.ok && peer->releases == 0 &&
@@ -1174,16 +1341,23 @@ TEST_F(L1PeerTest, MultipartFailureNeverPublishesPartiallyCopiedSlots) {
                 _exit(retained ? 0 : 1);
               }()),
               ::testing::ExitedWithCode(0), "");
-  dest_api->on_copy = [&] {
-    if (dest_api->copies == 2) dest_api->outcome = {false, true, "second device failed, drained"};
-  };
+  dest_api->failing_device = 1;
+  dest_api->failure = {false, true, "second device failed, drained"};
   const auto failed = dest->Fetch("dst", {"a"}, options);
   EXPECT_TRUE(failed.slots.empty());
   EXPECT_FALSE(failed.completion_unknown);
   EXPECT_EQ(peer->releases, 1);
-  dest_api->outcome = {true, true, {}};
-  dest_api->on_copy = {};
+  dest_api->failing_device = -1;
+  // Neither GPU's copy waits for the other's.
+  std::promise<void> both;
+  auto arrived = both.get_future().share();
+  std::atomic<int> under_way{0};
+  dest_api->on_copy = [&] {
+    if (++under_way == 2) both.set_value();
+    EXPECT_EQ(arrived.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  };
   EXPECT_EQ(dest->Fetch("dst", {"a"}, options).slots, options.dst_slots);
+  dest_api->on_copy = {};
   EXPECT_TRUE(source->Detach("src").ok);
   EXPECT_TRUE(dest->Detach("dst").ok);
 }

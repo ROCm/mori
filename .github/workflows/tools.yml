@@ -1,0 +1,47 @@
+name: tools unit tests
+
+# tests/tools: the read-only `mori check` and `mori setup` against faked hosts, and the skills
+# in the package. They need no GPU, no NIC and no mori build.
+on:
+  push:
+    branches: [main]
+    paths:
+      - tools/mori_*.py
+      - tools/env_check.sh
+      - tools/env_setup.sh
+      - tools/mori.conf
+      - python/mori/cli.py
+      - setup.py
+      - .claude/skills/**
+      - tests/tools/**
+      - .github/workflows/tools.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/mori_*.py
+      - tools/env_check.sh
+      - tools/env_setup.sh
+      - tools/mori.conf
+      - python/mori/cli.py
+      - setup.py
+      - .claude/skills/**
+      - tests/tools/**
+      - .github/workflows/tools.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tools-unit-test:
+    name: tools unit test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests/tools -v
