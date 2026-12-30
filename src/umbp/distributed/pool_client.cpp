@@ -729,6 +729,23 @@ PoolClient::SlotPlan FromAllocateSlotResponse(const ::umbp::AllocateSlotResponse
 //  reason: the wire reports success per transfer, not per key.
 // ---------------------------------------------------------------------------
 
+// Whether one of them can be the fault of the node at the other end.
+bool BlamesPeer(const std::vector<TransferFailure>& failures) {
+  return std::any_of(failures.begin(), failures.end(), [](const auto& f) { return !f.refused; });
+}
+
+// Whether the node is left out of lookups now, by what the transfers of one call tell of it.
+template <typename Entry>
+bool NoteTransfers(UnreadablePeers& peers, const std::string& node_id,
+                   UnreadablePeers::Clock::time_point started,
+                   const std::vector<TransferFailure>& failures,
+                   const std::vector<Entry>& entries) {
+  if (BlamesPeer(failures)) return peers.TransferFailed(node_id, started);
+  if (std::any_of(entries.begin(), entries.end(), [](const Entry& e) { return !e.failed; }))
+    peers.Worked(node_id);
+  return false;
+}
+
 template <typename Entry>
 void ApplyTransferFailures(std::vector<Entry>& entries,
                            const std::vector<TransferFailure>& failures, const char* what) {
@@ -1377,8 +1394,7 @@ bool PoolClient::RoutePuts(const char* call, const std::vector<std::string>& key
                            std::vector<std::optional<RoutePutResult>>* routes) {
   grpc::Status status;
   if (HasMaster()) {
-    const std::unordered_set<std::string> excludes;
-    status = master_client_->BatchRoutePut(keys, sizes, excludes, routes);
+    status = master_client_->BatchRoutePut(keys, sizes, unreadable_peers_.Current(), routes);
   }
   // Without a master this node is the whole cluster.  A master that does not
   // answer hears of what is stored here in the meantime when it is back.
@@ -2874,6 +2890,7 @@ std::unique_ptr<PoolClient::RemotePutInFlight> PoolClient::SubmitRemoteBatchPut(
         "[PoolClient] SubmitRemoteBatchPut: peer service connection unavailable, node='{}' "
         "addr='{}' items={}",
         first.route.node_id, first.route.peer_address, items.size());
+    unreadable_peers_.Failed(first.route.node_id);
     fail_all();
     return nullptr;
   }
@@ -2958,6 +2975,8 @@ void PoolClient::WaitRemoteBatchPut(RemotePutInFlight& f, std::vector<PutEntryOu
   if (f.handle != nullptr) f.handle->Wait(&failures);
   ApplyTransferFailures(f.entries, failures, "RemotePut");
   FinalizeRemotePutEntries(f.entries, f.abort_slots, results, *f.peer, f.stub);
+  // One that cannot be read from is not to be written to again at once either.
+  NoteTransfers(unreadable_peers_, f.peer->node_id, f.started, failures, f.entries);
 }
 
 bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items,
@@ -2996,6 +3015,7 @@ bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items
   if (!alloc_status.ok() || alloc_resp.entries_size() != static_cast<int>(items.size())) {
     MORI_UMBP_WARN("[PoolClient] BatchAllocateSlots failed on {}: {}", items.front().route.node_id,
                    alloc_status.error_message());
+    if (MasterClient::NoAnswer(alloc_status)) unreadable_peers_.Failed(items.front().route.node_id);
     for (const auto& item : items) (*results)[item.index] = PutEntryOutcome::kFailed;
     return false;
   }
@@ -3238,6 +3258,7 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
       const std::string& node_id = entries[commit_indices.front()].item->route.node_id;
       MORI_UMBP_WARN("[PoolClient] BatchCommitSlots failed on {}: {}", node_id,
                      commit_status.error_message());
+      if (MasterClient::NoAnswer(commit_status)) unreadable_peers_.Failed(node_id);
     } else {
       peer.closed_since = 0;
       for (size_t i = 0; i < commit_indices.size(); ++i) {
@@ -3425,7 +3446,7 @@ bool PoolClient::RouteGetsInto(const std::vector<std::string>& keys,
   route_keys.reserve(indices.size());
   for (size_t i : indices) route_keys.push_back(keys[i]);
 
-  std::unordered_set<std::string> excludes;
+  auto excludes = unreadable_peers_.Current();
   if (exclude_self) excludes.insert(config_.master_config.node_id);
 
   std::vector<std::optional<RouteGetResult>> answers;
@@ -3663,7 +3684,8 @@ bool PoolClient::RouteAllRangesUpFront(const std::vector<std::string>& keys, dou
     preroutes->assign(keys.size(), std::nullopt);
     return true;
   }
-  std::unordered_set<std::string> excludes{config_.master_config.node_id};
+  auto excludes = unreadable_peers_.Current();
+  excludes.insert(config_.master_config.node_id);
   PhaseTimer route_timer(route_sink);
   auto status = master_client_->BatchRouteGet(keys, excludes, preroutes);
   if (!status.ok()) {
@@ -3687,7 +3709,8 @@ bool PoolClient::RouteMissedRanges(const std::vector<std::string>& route_keys,
     routes->reserve(missed.size());
     for (size_t index : missed) routes->push_back(preroutes[index]);
   } else {
-    std::unordered_set<std::string> excludes{config_.master_config.node_id};
+    auto excludes = unreadable_peers_.Current();
+    excludes.insert(config_.master_config.node_id);
     PhaseTimer route_timer(route_sink);
     auto status = master_client_->BatchRouteGet(route_keys, excludes, routes);
     if (!status.ok()) {
@@ -5168,6 +5191,7 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
     if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED ||
         status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
       return false;
+    if (MasterClient::NoAnswer(status)) unreadable_peers_.Failed(peer.node_id);
     ::umbp::BatchAbortSlotsRequest end;
     end.set_reader_id(request.reader_id());
     end.set_pushes_up_to(request.number());
@@ -5179,6 +5203,7 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
     return true;
   }
   peer.closed_since = 0;
+  unreadable_peers_.Worked(peer.node_id);
   std::vector<BatchGetItem> unpushed;
   for (size_t i = 0; i < items.size(); ++i) {
     if (!response.success(static_cast<int>(i))) {
@@ -5301,6 +5326,7 @@ std::unique_ptr<PoolClient::RemoteGetInFlight> PoolClient::SubmitRemoteBatchGet(
         "[PoolClient] SubmitRemoteBatchGet: peer service connection unavailable, node='{}' "
         "addr='{}' items={}",
         first.route.node_id, first.route.peer_address, items.size());
+    unreadable_peers_.Failed(first.route.node_id);
     fail_all();
     return nullptr;
   }
@@ -5403,7 +5429,17 @@ void PoolClient::WaitRemoteBatchGet(RemoteGetInFlight& f, std::vector<bool>* res
   // its own, outside `final_`, because it is a network round trip.
   if (f.peer != nullptr) {
     PhaseTimer check_timer(t_remote_leg ? t_remote_leg->check : nullptr);
-    ValidateRemoteGetEntries(*f.peer, f.entries);
+    // The NIC of a process that hangs goes on answering reads.
+    bool left_out = true;
+    if (!ValidateRemoteGetEntries(*f.peer, f.entries)) {
+      unreadable_peers_.Failed(f.peer->node_id);
+    } else {
+      left_out = NoteTransfers(unreadable_peers_, f.peer->node_id, f.started, failures, f.entries);
+    }
+    for (const auto& failure : failures) {
+      if (left_out && !failure.refused) continue;
+      for (size_t tag : failure.tags) unreadable_keys_.Failed(*f.entries[tag].item->key);
+    }
   }
   // Nothing to copy out here even for a staged read: the engine owns its bounce
   // pool and lands the bytes in the user's dst before its Wait returns.
@@ -5460,6 +5496,9 @@ bool PoolClient::PrepareRemoteGetEntries(const std::vector<BatchGetItem>& items,
         BatchResolveKeyCount(resolve_resp) != static_cast<int>(items.size())) {
       MORI_UMBP_WARN("[PoolClient] BatchResolveKeys failed on {}: {}", items.front().route.node_id,
                      resolve_status.error_message());
+      // One that was busy gets only what is left of the time.
+      if (busy_attempts == 0 && MasterClient::NoAnswer(resolve_status))
+        unreadable_peers_.Failed(peer.node_id);
       for (const auto& item : items) (*results)[item.index] = false;
       return false;
     }
@@ -5708,9 +5747,9 @@ void PoolClient::FinalizeRemoteGetEntries(std::vector<RemoteGetEntry>& entries,
   }
 }
 
-void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
+bool PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
                                           std::vector<RemoteGetEntry>& entries) {
-  if (!RemoteReadValidateEnabled()) return;
+  if (!RemoteReadValidateEnabled()) return true;
 
   // Name every entry that carries a generation.  0 means the medium does not
   // stamp copies, or the peer predates the field and so has no ValidateReads to
@@ -5732,7 +5771,7 @@ void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
     req.add_backend_id(entry.plan.backend_id);
     req.add_generation(entry.generation);
   }
-  if (req.keys_size() == 0) return;
+  if (req.keys_size() == 0) return true;
 
   auto drop = [&](const std::vector<size_t>& which, const char* reason) {
     for (size_t i : which) entries[i].failed = true;
@@ -5752,25 +5791,27 @@ void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
     ctx.set_deadline(std::chrono::system_clock::now() + ResolveBusyRetryTimeout());
     status = stub->ValidateReads(&ctx, req, &resp);
   }
+  const bool answers = !MasterClient::NoAnswer(status);
   if (!status.ok() || resp.still_valid_size() != req.keys_size()) {
     // Nothing landed: the call was only a release, and the leases time out.
-    if (asked.empty()) return;
+    if (asked.empty()) return answers;
     MORI_UMBP_WARN("[PoolClient] ValidateReads failed on {} ({} keys): {}", peer.node_id,
                    asked.size(), status.ok() ? "answer count mismatch" : status.error_message());
     drop(asked, "unverified");
-    return;
+    return answers;
   }
 
   std::vector<size_t> stale;
   for (size_t j = 0; j < asked.size(); ++j) {
     if (!resp.still_valid(asked_slot[j])) stale.push_back(asked[j]);
   }
-  if (stale.empty()) return;
+  if (stale.empty()) return true;
   MORI_UMBP_WARN(
       "[PoolClient] BatchGet: {} of {} remote reads from {} changed under the read, returned "
       "as misses (first key='{}')",
       stale.size(), asked.size(), peer.node_id, *entries[stale.front()].item->key);
   drop(stale, "stale");
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -5877,13 +5918,22 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
   if (!HasMaster()) return out;
 
   std::vector<bool> remote;
-  auto status = master_client_->BatchLookup(unknown, &remote);
+  grpc::Status status;
+  if (const auto unreadable = unreadable_peers_.Current(); unreadable.empty()) {
+    status = master_client_->BatchLookup(unknown, &remote);
+  } else {
+    // A lookup cannot leave nodes out.  This counts as a use of the keys as well, which does
+    // no harm for the seconds it lasts.
+    std::vector<std::optional<RouteGetResult>> routes;
+    status = master_client_->BatchRouteGet(unknown, unreadable, &routes);
+    for (const auto& route : routes) remote.push_back(route.has_value());
+  }
   // A lookup failure must not downgrade a local hit to a miss: the local half of
   // the answer did not depend on the RPC.  Only the keys we could not answer
   // ourselves fall back to false.
   if (!status.ok() || remote.size() != unknown.size()) return out;
   for (size_t j = 0; j < unknown_indices.size(); ++j) {
-    if (remote[j]) out[unknown_indices[j]] = true;
+    if (remote[j] && !unreadable_keys_.LeftOut(unknown[j])) out[unknown_indices[j]] = true;
   }
   return out;
 }

@@ -103,6 +103,8 @@ class MoriIoEngine::RdmaHandle final : public TransferHandle {
         f.code = set->statuses[g].CodeUint32();
         f.message = set->statuses[g].Message();
         f.endpoint = set->endpoints[g];
+        f.refused = set->statuses[g].LocalFault() ||
+                    set->statuses[g].Code() == mori::io::StatusCode::ERR_INVALID_ARGS;
         failures->push_back(std::move(f));
       }
     }

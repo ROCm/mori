@@ -49,6 +49,7 @@
 #include "umbp/distributed/pool_platform.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 #include "umbp/distributed/types.h"
+#include "umbp/distributed/unreadable_peers.h"
 #include "umbp/local/host_mem_allocator.h"
 #include "umbp_peer.grpc.pb.h"
 
@@ -435,6 +436,9 @@ class PoolClient {
       static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count())};
 
   bool EnsurePeerServiceConnection(PeerConnection& peer);
+
+  UnreadablePeers unreadable_peers_;
+  UnreadableKeys unreadable_keys_;
 
   // Use the registered region and byte offset when available, otherwise classify the pointer and
   // use offset zero.
@@ -1166,7 +1170,8 @@ class PoolClient {
   // while the RDMA read runs, so ask it whether each copy read is still the one
   // it resolved.  Marks entries whose copy changed (or that cannot be
   // confirmed) failed, so they become misses instead of another key's bytes.
-  void ValidateRemoteGetEntries(PeerConnection& peer, std::vector<RemoteGetEntry>& entries);
+  // Returns whether the peer answered.
+  bool ValidateRemoteGetEntries(PeerConnection& peer, std::vector<RemoteGetEntry>& entries);
 
   // Asks the owner to copy these keys' ranges straight into the caller's
   // exportable HBM. True when the batch was settled that way (results
@@ -1188,6 +1193,7 @@ class PoolClient {
     PeerConnection* peer = nullptr;
     std::vector<RemoteGetEntry> entries;
     std::unique_ptr<TransferHandle> handle;
+    UnreadablePeers::Clock::time_point started = UnreadablePeers::Clock::now();
     bool drained = false;
   };
 
@@ -1216,6 +1222,7 @@ class PoolClient {
     // entry.failed slots and aborts the union (peer Abort is idempotent).
     std::vector<uint64_t> abort_slots;
     std::unique_ptr<TransferHandle> handle;
+    UnreadablePeers::Clock::time_point started = UnreadablePeers::Clock::now();
     bool drained = false;
   };
 

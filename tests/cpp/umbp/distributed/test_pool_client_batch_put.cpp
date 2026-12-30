@@ -309,11 +309,13 @@ TEST_F(BatchPutWarnTest, BufferTheNicRefusesFailsItsPutsOnly) {
               (std::vector<bool>{false, true}))
         << "of one call";
   }
-  // And so for reads: the other node is not to blame.
-  for (int i = 0; i < 100 && !caller_->Exists("good-0"); ++i)
+  // And so for reads.  An engine that asks again is told that it lacks this key, or it would
+  // load that once more; the other node is not to blame, and its other keys stay.
+  const std::vector<std::string> keys = {"good-0", "good-1"};
+  for (int i = 0; i < 100 && caller_->BatchExists(keys) != std::vector<bool>{true, true}; ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   EXPECT_FALSE(caller_->Get("good-0", refused, kPerKey));
-  EXPECT_TRUE(caller_->Exists("good-0"));
+  EXPECT_EQ(caller_->BatchExists(keys), (std::vector<bool>{false, true}));
   EXPECT_TRUE(caller_->Get("good-0", registered_buf_, kPerKey));
   caller_->DeregisterMemory(refused);
   caller_->DeregisterMemory(registered_buf_);
@@ -347,6 +349,7 @@ TEST(FirstConnectionTest, ToANodeThatIsGoneFailsTheTransferOnly) {
   handle->Wait(&failures);
   ASSERT_EQ(failures.size(), 1u);
   EXPECT_EQ(failures.front().tags, std::vector<size_t>{7});
+  EXPECT_FALSE(failures.front().refused);
   caller->Deregister(local);
 }
 

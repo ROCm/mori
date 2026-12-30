@@ -293,6 +293,11 @@ add_executable(test_umbp_range_map test_range_map.cpp)
 target_link_libraries(test_umbp_range_map PRIVATE umbp_common gtest_main)
 add_test(NAME umbp_range_map COMMAND test_umbp_range_map)
 
+# test_umbp_unreadable_peers — how long a node that could not be read from is left out.
+add_executable(test_umbp_unreadable_peers test_unreadable_peers.cpp)
+target_link_libraries(test_umbp_unreadable_peers PRIVATE umbp_common gtest_main)
+add_test(NAME umbp_unreadable_peers COMMAND test_umbp_unreadable_peers)
+
 set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
                      umbp_medium_selection umbp_tier_benchmark
                      umbp_client_metrics_pool_bytes umbp_tags_real_master

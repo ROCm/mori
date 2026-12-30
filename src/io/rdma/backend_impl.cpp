@@ -772,7 +772,7 @@ bool RdmaManager::RejectIfPortDown(const EpPairVec& eps, TransferStatus* status)
     meta->diagnostics.MarkRootCause();
     meta->diagnostics.TryMarkLogged(internal::IoFailureKind::RootCause);
     const auto& [device, port] = availDevices[ep.ldevId];
-    status->Update(
+    status->FailLocally(
         StatusCode::ERR_RDMA_OP,
         "local port " + device->Name() + ":" + std::to_string(port) +
             " is down (IBV_EVENT_PORT_ERR); rejecting new submissions until it is ACTIVE again");
