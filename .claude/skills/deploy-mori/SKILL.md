@@ -473,11 +473,8 @@ versioned `/opt/rocm-7.2.4`).
 
 ### 4.1 — Build and install
 
-`pybind11` is a required build dep missing from `pyproject.toml`:
-
 ```bash
 sudo docker exec -w $MORI_REPO_DIR $CONTAINER_NAME bash -c "
-pip install pybind11 -q
 rm -rf build   # clear stale cmake cache — old build/ can hardcode a wrong ROCm version
 pip install .
 "
@@ -502,8 +499,9 @@ On shared-library errors (`libibverbs.so`, …):
 
 ```bash
 sudo docker exec $CONTAINER_NAME bash -c "
-ldd \$(python3 -c \"import mori._C; print(mori._C.__file__)\") | grep 'not found'
 ldconfig
+cd \$(python3 -c \"import importlib.util as u; print(u.find_spec('mori').submodule_search_locations[0])\")
+ldd libmori_*.so | grep 'not found'
 "
 ```
 
@@ -527,8 +525,22 @@ ibv_devinfo | head -20
 
 ## Step 7: Run `mori check` / `mori setup`
 
+Start with the read-only check: it changes nothing, puts no load on the network, and is safe on
+a host others are using. `mori check <peer> --json` does the same on both nodes, compares them and
+tests with a few small messages which NICs reach each other (the `mori-check` skill explains the
+output).
+
 ```bash
-sudo docker exec $CONTAINER_NAME bash -c "mori check"
+sudo docker exec $CONTAINER_NAME bash -c "mori check --json"
+```
+
+The full check adds bandwidth, atomics and latency. It saturates the NICs for minutes, so it
+asks before it starts, and where there is no terminal to ask, as here, it stops unless `--yes`
+is given. Pass `--yes` only if the user said that the hosts are theirs alone and may be loaded;
+otherwise ask first:
+
+```bash
+sudo docker exec $CONTAINER_NAME bash -c "mori check --yes"
 ```
 
 `mori check` validates the RDMA stack in these steps (vendor-specific variants,
@@ -629,10 +641,13 @@ cover every mlx5 device.
 
 If any step shows `[FAIL]`:
 
-- `sudo docker exec $CONTAINER_NAME bash -c "mori setup"` auto-applies
-  QoS/PFC/DCQCN on ionic/bnxt/mlx5. Env vars don't persist in the calling
-  shell; use `source $(mori setup --path)` to export them. On mlx5, a
-  DCQCN fix may need a firmware reset/reboot to take effect — see 3c.
+- QoS/PFC/DCQCN: `sudo docker exec $CONTAINER_NAME bash -c "mori setup"` fixes them, but it
+  rewrites the QoS of every NIC on the host, for everyone using it. Run `mori setup --dry-run`
+  first (it changes nothing) and show the user what it lists. **Run `mori setup` only after
+  they confirmed those values and agreed** (the steps are in the `mori-check` skill). It exits
+  non-zero when a step failed. Env vars don't persist in the calling shell; `source $(mori
+  setup --path)` exports them. On mlx5, a DCQCN fix may need a firmware reset/reboot to take
+  effect — see 3c.
 - Still failing: `sudo docker exec $CONTAINER_NAME bash -c "mori diagnose"`.
 
 ### mlx5 hardware faults (CQ errors / firmware health)
@@ -696,7 +711,8 @@ needs `hipcc`, at least 2 GPUs and ~2 GB of VRAM; it allocates VMM memory on one
 peer access from another, and reads whether the buffer stayed in VRAM:
 
 ```bash
-sudo docker exec -w "$MORI_REPO_DIR/.claude/skills/known-issues" $CONTAINER_NAME bash -c "
+# KNOWN_ISSUES_DIR: the directory of the known-issues skill, as the container sees it
+sudo docker exec -w "$KNOWN_ISSUES_DIR" $CONTAINER_NAME bash -c "
 hipcc -O3 --offload-arch=\$(rocminfo | grep -m1 -o 'gfx[0-9a-f]*') vmm_peer_probe.cpp -o /tmp/vmm_peer_probe &&
 /tmp/vmm_peer_probe 1 0 2"
 ```
@@ -738,7 +754,7 @@ performance problem that only shows up on one machine. The most common:
   ```
 
   Both must print `=y`. In a container without the config, see Step 8 above. Details:
-  `.claude/skills/known-issues/SKILL.md`.
+  Issue 1 of the `known-issues` skill.
 
 - **amdgpu miscounts VRAM registered with a NIC** (MoRI-IO, UMBP): after registration,
   allocations and kernel loads fail with OOM although VRAM is free. Every public

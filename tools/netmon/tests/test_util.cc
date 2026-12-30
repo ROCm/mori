@@ -83,6 +83,9 @@ TEST(RecordArgs_) {
   CHECK(!a.sources_auto && a.want_rdma && a.want_ipc && !a.want_ethtool);
   CHECK(a.tags.size() == 2 && a.tags["role"] == "D");
   CHECK(ExpandHost(a.out, "n1") == "/x/n1");
+  CHECK(!a.yes);  // never implied: main.cc asks, or stops when there is nobody to ask
+  RecordArgs y;
+  CHECK(Parse({"-o", "a", "--yes"}, &y, &e) && y.yes);
   RecordArgs b;
   CHECK(!Parse({"-o", "a", "-o", "b"}, &b, &e));  // duplicate single-value option
   RecordArgs c;
