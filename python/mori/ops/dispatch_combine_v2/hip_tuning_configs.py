@@ -664,7 +664,20 @@ _COMBINE_PUSH_TABLE: dict = {
         },
         "gfx1250": {
             **_EP4_PUSH_ROWS,
-            (8, None, None, None): ((1536, 64, 8), (None, 64, 24)),
+            # 24 warps do not pay for an fp8 row on two trays. Combine us, 64x8 | 64x16 | 64x24:
+            #   ct    5120 topk 5          | 7168 topk 8
+            #   2048   62.0   62.8   60.8  | 113.2  112.1  133.0
+            #   4096  102.2  109.8  104.5  | 200.0  195.3  230.0
+            # 16 warps pay only between, and more so for a wide row. 64x8 | 64x16:
+            #   ct    2048 topk 6   | 5120 topk 3   | 5120 topk 5   | 8192 topk 5
+            #   768    22.5   26.4  |  29.3   33.0  |  40.0   36.2  |  56.9   53.0
+            #   1024   26.4   28.1  |  35.8   34.8  |  42.8   40.9  |  73.2   62.9
+            (8, None, None, None): ((None, 64, 8),),
+            (8, range(6912, 8193), None, None): (
+                (512, 64, 8),
+                (1024, 64, 16),
+                (None, 64, 8),
+            ),
             (16, None, None, None): ((2048, 64, 8), (None, 64, 24)),
             (32, None, None, None): ((512, 64, 8), (2047, 64, 16), (None, 64, 24)),
             # 128x16 is ahead of 64x16 from 512 to 1536 tokens a rank (-3.6, -7.0, -14.6 at topk 6).
@@ -708,9 +721,16 @@ _BF16_PUSH_TABLE: dict = {
         #   8192   290.3  395.9  374.5  219.2
         (4, None, None, None): ((512, 64, 16), (None, 64, 24)),
         (4, range(6912, 8193), None, None): ((320, 64, 16), (None, 64, 24)),
-        (8, None, None, None): ((192, 64, 8), (512, 64, 16), (None, 64, 24)),
+        # Two trays, combine us, 64x8 | 64x16 | 64x24. The token count sets the edges, not the
+        # row length or topk:
+        #   ct    4096 topk 8         | 5120 topk 5         | 7168 topk 8
+        #   160    20.6   25.1   27.6 |  19.9   25.2   27.5 |  30.7   35.6   40.0
+        #   256    28.8   28.8   31.4 |  25.3   27.2   29.9 |  44.7   42.0   46.2
+        #   384    40.6   33.4   39.0 |  37.3   32.2   36.0 |  65.2   49.2   53.7
+        #   512    49.6   37.9   41.5 |  43.6   36.4   39.3 |  79.9   63.5   69.5
+        #   768    76.3   52.8   51.3 |  67.9   47.4   46.3 | 130.6   85.4   79.0
+        (8, None, None, None): ((256, 64, 8), (512, 64, 16), (None, 64, 24)),
         (16, None, None, None): ((None, 64, 16),),
-        (8, 7168, 6, None): ((192, 64, 8), (512, 64, 16), (None, 64, 24)),
     },
     "gfx1250/96cu": {
         #   ct    gather   64x8  64x16  64x24
@@ -760,14 +780,8 @@ _LL128_TABLE: dict = {
             (32, None, None, None): {
                 "fp4": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8)),
             },
-            (8, 7168, 6, None): {
-                "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
             (16, 7168, 6, None): {
                 "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
-            (32, 7168, 6, None): {
-                "fp4": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8))
             },
         },
     },
@@ -810,15 +824,6 @@ _LL128_TABLE: dict = {
                 "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
                 "fp4": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
             },
-            (8, 7168, 6, None): {
-                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
-            (16, 7168, 6, None): {
-                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
-            (32, 7168, 6, None): {
-                "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8))
-            },
         },
     },
     "none": {
@@ -836,19 +841,26 @@ _LL128_TABLE: dict = {
                 "bf16": dict(max_tok=112, dispatch=(64, 8), combine=(64, 8)),
                 "fp8": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
             },
+            # Above 64 tokens the plans send a row through TDM (kTdmSend); a limit of 64 keeps every
+            # call off it. Dispatch + combine us, two trays, 7168 topk 8 bf16:
+            #   ct            8     48     64     80     96
+            #   limit 64   24.5   42.8   48.9
+            #   limit 96   23.3   32.0   36.8   41.2   44.5
+            #   schedule   36.9   40.5   43.6   42.4
             (8, None, None, None): {
-                "bf16": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
-                "fp8": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
+                "bf16": dict(max_tok=96, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=96, dispatch=(64, 16), combine=(64, 16)),
+            },
+            # Rows this wide cross earlier. LL128 | schedule, us:
+            #   ct    7168 topk 8 fp8 | 8192 topk 8 bf16
+            #   64      35.0   43.6   |   40.7   43.1
+            #   80      44.0   42.7   |   46.6   43.6
+            #   96      47.9   43.9   |
+            (8, range(6912, 8193), None, None): {
+                "bf16": dict(max_tok=72, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=72, dispatch=(64, 16), combine=(64, 16)),
             },
             (16, None, None, None): {
-                "bf16": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
-                "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
-            },
-            (8, 7168, 6, None): {
-                "bf16": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
-                "fp8": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
-            },
-            (16, 7168, 6, None): {
                 "bf16": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
                 "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
             },

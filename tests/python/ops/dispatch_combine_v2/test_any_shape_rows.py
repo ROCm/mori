@@ -103,6 +103,14 @@ def test_an_unlisted_shape_has_ll128_and_bf16_push(gfx1250, world, hidden, topk)
         assert max(plan["dispatch"][0], plan["combine"][0]) <= tc._CAPPED_BLOCKS
 
 
+@pytest.mark.parametrize("hidden, topk", UNLISTED)
+@pytest.mark.parametrize("world", [4, 8])
+def test_the_ll128_limit_leaves_room_for_the_tdm_send(gfx1250, world, hidden, topk):
+    # kTdmSend in ep_intranode_1250x.hpp is off for a plan of 64 tokens or fewer.
+    for dtype in ("bf16", "fp8"):
+        assert tc.ll128(world, hidden, topk, dtype, 4096)["max_tok"] > 64
+
+
 def test_a_listed_shape_keeps_its_own_row(gfx1250):
     for table in tables():
         for dev in tc._device_keys():
