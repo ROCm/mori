@@ -51,8 +51,8 @@ Rules (tools/netmon README, design §7.4 / §9):
     (max(configured interval, median observed spacing)) is "low resolution": it only gives the
     interval average and is drawn and counted separately.
   * Stats: average = sum of valid increments / sum of their durations (low-res included);
-    peak (10 ms), p99 and time above a threshold use normal-resolution intervals only,
-    time-weighted, and come with their coverage.
+    peak and p99 are over 10 ms windows; they and the time above a threshold use
+    normal-resolution intervals only and come with their coverage.
 
 Only numpy (and plotly for `report`) are needed; nothing here imports mori.
 """
@@ -436,47 +436,45 @@ def series_stats(r, w0, w1, scale, threshold=None):
     )
     vals = r.rate[normal] * scale
     wts = r.dt[normal]
-    out["p99"] = weighted_quantile(vals, wts, 0.99)
+    # p99 and peak over the same windows: a single interval is off by the error of two sample
+    # times, so its p99 can be above the 10 ms peak. Coarser sampling has only the intervals.
+    windows = window_rates(r, normal, scale)
+    if len(windows):
+        out["peak10"] = float(windows.max())
+        out["p99"] = weighted_quantile(windows, np.ones(len(windows)), 0.99)
+    else:
+        out["peak10"], out["p99"] = float("nan"), weighted_quantile(vals, wts, 0.99)
     out["above"] = (
         float(wts[vals > threshold].sum() / wts.sum())
         if threshold and wts.sum() > 0
         else float("nan")
     )
-    out["peak10"] = peak_over_window(r, normal, scale)
     return out
 
 
-def peak_over_window(r, mask, scale):
-    """Max rate over 10 ms windows lying entirely in normal-resolution coverage.
+def window_rates(r, mask, scale):
+    """Rates over 10 ms windows lying entirely in normal-resolution coverage.
 
     Only intervals no longer than the window can resolve 10 ms: longer ones cut the runs (an
     interval average is not a 10 ms rate) without discarding the usable data around them.
     Windows step by half a window and always include the one ending at the run's end.
     """
     idx = np.flatnonzero(mask & (r.dt <= PEAK_WINDOW_NS))
-    if len(idx) == 0:
-        return float("nan")
-    breaks = np.flatnonzero(np.diff(idx) != 1)
-    starts = np.concatenate([[0], breaks + 1])
-    ends = np.concatenate([breaks + 1, [len(idx)]])
-    best = float("nan")
-    for a, b in zip(starts, ends):
-        ii = idx[a:b]
+    out = [np.zeros(0)]
+    for ii in filter(len, np.split(idx, np.flatnonzero(np.diff(idx) != 1) + 1)):
         t = np.concatenate([[r.t_start[ii[0]]], r.t_end[ii]])
         c = np.concatenate([[0.0], np.cumsum(r.dv[ii])])
         last = t[-1] - PEAK_WINDOW_NS
         if last < t[0]:
             continue
         g = np.unique(np.append(np.arange(t[0], last, PEAK_WINDOW_NS / 2), last))
-        rr = (
+        out.append(
             (np.interp(g + PEAK_WINDOW_NS, t, c) - np.interp(g, t, c))
             / PEAK_WINDOW_NS
             * 1e9
             * scale
         )
-        m = float(rr.max())
-        best = m if np.isnan(best) else max(best, m)
-    return best
+    return np.concatenate(out)
 
 
 # --------------------------------------------------------------------------- report
@@ -783,7 +781,10 @@ def parse_window(spec, w0, w1):
 
     s, e = one(a), one(b)
     if not (w0 <= s < e <= w1):
-        raise SystemExit(f"--window {spec} is outside the common recording window")
+        raise SystemExit(
+            f"--window {spec} is outside the common recording window "
+            f"(0 to {(w1 - w0) / 1e9:.2f} s)"
+        )
     return s, e
 
 
@@ -806,6 +807,25 @@ def plotted_streams(runs, nics):
     return out
 
 
+def run_span(r, whole=False):
+    """Wall-clock window of one recording: the span of its plotted (rdma/ipc) streams.
+    ethtool samples once per second and is not plotted, so it must not shrink the window.
+    whole: without such a stream, all of the recording.
+    """
+    ws = [
+        s.times()[1]
+        for s in r.streams
+        if s.source in ("rdma", "ipc") and len(s.rec) > 1
+    ]
+    ws = [w[np.isfinite(w)] for w in ws]
+    ws = [w for w in ws if len(w) > 1]
+    if not ws and whole and r.meta.get("end"):  # null: not finished
+        return tuple(float(r.meta[at]["realtime_ns"]) for at in ("start", "end"))
+    if not ws:
+        raise SystemExit(f"{r.dir}: no rdma/ipc samples")
+    return min(w[0] for w in ws), max(w[-1] for w in ws)
+
+
 def cmd_report(args):
     try:
         import plotly  # noqa: F401
@@ -815,19 +835,9 @@ def cmd_report(args):
     notes = []
     starts, ends = [], []
     for r in runs:
-        # Window of one recording: span of its plotted (rdma/ipc) streams. ethtool samples once
-        # per second and is not plotted, so it must not shrink the window.
-        ws = [
-            s.times()[1]
-            for s in r.streams
-            if s.source in ("rdma", "ipc") and len(s.rec) > 1
-        ]
-        ws = [w[np.isfinite(w)] for w in ws]
-        ws = [w for w in ws if len(w) > 1]
-        if not ws:
-            raise SystemExit(f"{r.dir}: no rdma/ipc samples")
-        starts.append(min(w[0] for w in ws))
-        ends.append(max(w[-1] for w in ws))
+        a, b = run_span(r)
+        starts.append(a)
+        ends.append(b)
         if r.status not in ("complete", "interrupted"):
             notes.append(
                 f"{r.host}: recording status is '{r.status}' (not finished normally); data up to the last whole record is shown."
@@ -928,9 +938,9 @@ def cmd_report(args):
     )
     notes.insert(
         0,
-        "Rates in Gb/s from RDMA payload bytes unless noted. Peak/p99/'>80% line' use "
-        "normal-resolution intervals only (time-weighted); 'coverage' is their share of the "
-        "window. Dashed lines are low-resolution intervals (interval averages, e.g. firmware "
+        "Rates in Gb/s from RDMA payload bytes unless noted. Peak and p99 are over 10 ms; "
+        "they and '>80% line' use normal-resolution intervals only; 'coverage' is their share "
+        "of the window. Dashed lines are low-resolution intervals (interval averages, e.g. firmware "
         "stalls); the shaded band in the overview is the min-max envelope per time bin, "
         "the solid line its average. All times UTC.",
     )
@@ -939,6 +949,225 @@ def cmd_report(args):
         f"wrote {args.output} ({size / 1e6:.1f} MB, {len(figs)} NIC panels, window {span:.3f} s, {mode})"
     )
     print_table(rows)
+
+
+# --------------------------------------------------------------------------- summary
+
+SUMMARY_SCHEMA = "netmon.summary/v1"
+MIN_COVERAGE = 0.9  # below this, peak and p99 may have missed what happened
+PAUSE = ["frames_rx_pripause", "frames_tx_pripause"]
+PORT_ERRORS = ["frames_rx_bad_fcs", "frames_rx_stomped_crc", "frames_rx_dropped"]
+SEQ_GAP = "resp_rx_outouf_seq"  # the driver's spelling
+# "retransmissions" instead of "few_retransmissions". Judgment calls, not limits of the NIC.
+RETX_RATIO = 1e-3
+TIMEOUTS_PER_S = 1.0
+EVENT_GAP_NS = 100 * 10**6  # closer retransmissions, on any NIC, are one event
+MAX_EVENTS = 20
+
+
+def finite(x, digits=3):
+    return round(float(x), digits) if x is not None and np.isfinite(x) else None
+
+
+def summarize_nic(run, netdev, w0, w1):
+    line = run.speed.get(netdev, -1)
+    line_gbps = line / 1e3 if line and line > 0 else None
+    meta = next((n for n in run.meta.get("nics", []) if n["netdev"] == netdev), {})
+    nic = {
+        "netdev": netdev,
+        "ibdev": meta.get("ibdev"),  # the name `mori check` uses
+        "line_gbps": line_gbps,
+        "flags": [],
+    }
+    for src, tx, rx, label in (
+        ("rdma", RDMA_TX, RDMA_RX, "rdma_gbps"),
+        ("ipc", IPC_TX, IPC_RX, "wire_gbps"),
+    ):
+        s = run.stream(netdev, src)
+        if s is None:
+            continue
+        nic[label] = {}
+        for name, d in ((tx, "tx"), (rx, "rx")):
+            x = series_stats(
+                Rates(s, name), w0, w1, 8 / 1e9, line_gbps * 0.8 if line_gbps else None
+            )
+            nic[label][d] = {
+                "avg": finite(x["avg"]),
+                "p99": finite(x["p99"]),
+                "peak_10ms": finite(x["peak10"]),
+                "above_80pct_line": finite(x["above"]),
+                "coverage": finite(x["coverage"]),
+            }
+            if x["coverage"] < MIN_COVERAGE and "low_coverage" not in nic["flags"]:
+                nic["flags"].append("low_coverage")
+    if all(x["avg"] is None for x in nic.get("rdma_gbps", {}).values()):
+        nic["flags"].insert(0, "no_data")  # its RDMA counters: unknown, not idle
+
+    # Totals over the window; a counter the recording does not have is named instead.
+    totals, missing = {}, []
+    for src, wanted in (
+        ("rdma", ["tx_rdma_ucast_pkts", *CONGESTION, "req_rx_pkt_seq_err", SEQ_GAP]),
+        ("ethtool", PAUSE + PORT_ERRORS),
+    ):
+        s = run.stream(netdev, src)
+        for name in wanted:
+            if s is None or s.col(name) is None:
+                missing.append(name)
+                continue
+            r = Rates(s, name)
+            m = r.clip(w0, w1)
+            totals[name] = int(r.dv[m].sum()) if m.any() else None
+    nic["totals"], nic["not_recorded"] = totals, missing
+    sent, retx = totals.get("tx_rdma_ucast_pkts"), totals.get("tx_rdma_retx_pkts")
+    if sent and retx is not None:
+        nic["retx_ratio"] = finite(retx / sent, 6)
+    timeouts = totals.get("tx_rdma_ack_timeout") or 0
+    if retx or timeouts:
+        much = (sent and (retx or 0) / sent >= RETX_RATIO) or (
+            timeouts / ((w1 - w0) / 1e9) >= TIMEOUTS_PER_S
+        )
+        nic["flags"].append("retransmissions" if much else "few_retransmissions")
+    return nic
+
+
+def loss_events(run, netdevs, w0, w1, origin, counter):
+    """When `counter` rose, and on which NICs together; times from `origin`."""
+    hits = []
+    for nd in netdevs:
+        s = run.stream(nd, "rdma")
+        if s is None or s.col(counter) is None:
+            continue
+        r = Rates(s, counter)
+        for i in np.flatnonzero(r.clip(w0, w1) & (r.dv > 0)):
+            hits.append((r.w_start[i], r.w_end[i], nd, int(r.dv[i])))
+    events = []
+    for a, b, nd, n in sorted(hits):
+        if not events or a - events[-1]["end"] > EVENT_GAP_NS:
+            events.append({"start": a, "end": b, "count": {}})
+        e = events[-1]
+        e["end"] = max(e["end"], b)
+        e["count"][nd] = e["count"].get(nd, 0) + n
+    biggest = sorted(events, key=lambda e: -sum(e["count"].values()))[:MAX_EVENTS]
+    out = [
+        {
+            "start": finite((e["start"] - origin) / 1e9),
+            "end": finite((e["end"] - origin) / 1e9),
+            "utc": _dt.datetime.fromtimestamp(
+                e["start"] / 1e9, _dt.timezone.utc
+            ).isoformat(timespec="milliseconds"),
+            "count": e["count"],
+        }
+        for e in sorted(biggest, key=lambda e: e["start"])
+    ]
+    return out, len(events)
+
+
+def bin_series(run, netdev, w0, w1, seconds):
+    """What happened when: rates and counts per bin. None where nothing was sampled."""
+    # whole bins, then the rest. Not arange(w0, w1, step): it can end on w1 or past it, and
+    # with ns as floats a window of 45 bins is 45.00005 of them
+    step = seconds * 1e9
+    whole = max(1, int(np.ceil((w1 - w0) / step - 1e-3)))
+    edges = np.append(w0 + step * np.arange(whole), w1)
+    out = {"seconds": seconds}
+    s = run.stream(netdev, "rdma")
+    if s is None:
+        return out
+    for name, key in (
+        (RDMA_TX, "tx_gbps"),
+        (RDMA_RX, "rx_gbps"),
+        *zip(CONGESTION, CONGESTION),
+    ):
+        if s.col(name) is None:
+            continue
+        r = Rates(s, name)
+        m = r.clip(w0, w1)
+        dv = np.histogram(r.w_end[m], edges, weights=r.dv[m])[0]
+        dt = np.histogram(r.w_end[m], edges, weights=r.dt[m])[0]
+        if key != name:
+            dv = dv * 8 / np.maximum(dt, 1)
+            out[key] = [finite(v, 1) if t else None for v, t in zip(dv, dt)]
+        else:
+            out[key] = [int(v) if t else None for v, t in zip(dv, dt)]
+    return out
+
+
+def cmd_summary(args):
+    out = []
+    for d in args.run_dirs:
+        r = Run(d)
+        # a host whose RDMA counters cannot be read must not hide the others
+        origin, w1 = run_span(r, whole=True)
+        w0 = origin
+        if args.window:
+            w0, w1 = parse_window(args.window, w0, w1)
+        start = _dt.datetime.fromtimestamp(w0 / 1e9, _dt.timezone.utc)
+        # also a NIC of which nothing could be recorded
+        nics = dict.fromkeys(n["netdev"] for n in r.meta.get("nics", []))
+        nics = [*nics, *(n for n in r.netdevs() if n not in nics)]
+        nics = [n for n in nics if not args.nics or n in args.nics]
+        rows = [summarize_nic(r, n, w0, w1) for n in nics]
+        events, n_events = loss_events(r, nics, w0, w1, origin, "tx_rdma_retx_pkts")
+        gaps, n_gaps = loss_events(r, nics, w0, w1, origin, SEQ_GAP)
+        if args.bins:
+            for row in rows:
+                row["bins"] = bin_series(r, row["netdev"], w0, w1, args.bins)
+        out.append(
+            {
+                "host": r.host,
+                "dir": d,
+                "status": r.status,
+                "start_utc": start.isoformat(timespec="milliseconds"),
+                "seconds": finite((w1 - w0) / 1e9),
+                "not_recorded": r.meta.get("degraded", []),
+                "retx_events": events,  # the largest, if there are more
+                "retx_events_total": n_events,
+                "seq_gap_events": gaps,  # receiver side: where packets were missing
+                "seq_gap_events_total": n_gaps,
+                "nics": rows,
+            }
+        )
+    if args.json:
+        print(
+            json.dumps({"schema": SUMMARY_SCHEMA, "recordings": out}, allow_nan=False)
+        )
+        return
+    for r in out:
+        print(f"{r['host']}: {r['seconds']} s from {r['start_utc']} ({r['status']})")
+        for key, what, unit in (
+            ("retx_events", "retransmitted", "packets"),
+            ("seq_gap_events", "received with packets missing", "gaps"),
+        ):
+            if r[key]:
+                print(f"  {what}: {r[key + '_total']} events")
+            for e in r[key]:
+                on = ", ".join(e["count"])
+                total = sum(e["count"].values())
+                print(
+                    f"    {e['start']:.2f}-{e['end']:.2f} s ({e['utc'][11:23]} UTC):"
+                    f" {total} {unit} on {len(e['count'])} NIC(s): {on}"
+                )
+        for n in r["nics"]:
+            rd = n.get("rdma_gbps")
+            rate = (
+                "  ".join(
+                    f"{d} avg {v['avg']} p99 {v['p99']} peak {v['peak_10ms']} Gb/s"
+                    for d, v in rd.items()
+                )
+                if rd
+                else "no rdma stream"
+            )
+            name = f"{n['netdev']} ({n['ibdev']})" if n["ibdev"] else n["netdev"]
+            print(f"  {name}: {rate}")
+            seen = "  ".join(f"{k} {v}" for k, v in n["totals"].items())
+            print(f"    totals: {seen}")
+            if n["flags"]:
+                print(f"    flags: {', '.join(n['flags'])}")
+            if n["not_recorded"]:
+                print(f"    not recorded: {', '.join(n['not_recorded'])}")
+            for k, v in n.get("bins", {}).items():
+                if k != "seconds" and any(v):
+                    print(f"    {k} per {args.bins:g} s: {v}")
 
 
 def fmt(x):
@@ -1041,6 +1270,16 @@ def main(argv=None):
     r.add_argument(
         "--max-points", type=int, default=2_000_000, help="detail window point limit"
     )
+    m = sub.add_parser(
+        "summary", help="per-NIC rates, congestion and retransmission totals"
+    )
+    m.add_argument("run_dirs", nargs="+")
+    m.add_argument("--json", action="store_true", help=f"print {SUMMARY_SCHEMA} JSON")
+    m.add_argument(
+        "--bins", type=float, metavar="SEC", help="also a time series, SEC per point"
+    )
+    m.add_argument("--window", help="START,END: seconds from each recording's start")
+    m.add_argument("--nics", type=lambda s: s.split(","), help="only these netdevs")
     c = sub.add_parser("csv", help="raw values or rates as CSV")
     c.add_argument("run_dir")
     c.add_argument("--nic")
@@ -1054,6 +1293,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.cmd == "report":
         cmd_report(args)
+    elif args.cmd == "summary":
+        cmd_summary(args)
     else:
         cmd_csv(args)
 

@@ -770,6 +770,8 @@ def test_staging_bytes_matches_the_device_layout():
         pytest.skip("only the gfx125x dispatch stages")
     assert ep_staging_bytes(8, 4096, 224) == 6455296
     assert ep_staging_bytes(8, 4096, 0) == 4358144
+    assert ep_staging_bytes(8, 4096, 0, topk=16) == 4358144
+    assert ep_staging_bytes(8, 4096, 0, topk=17) == 8552448
     assert ep_staging_bytes(32, 4096, 224) == 19529728
     assert ep_staging_bytes(2, 600, 224, 300) == 690944
     # max_recv not a multiple of 32 is the only shape among realistic configs

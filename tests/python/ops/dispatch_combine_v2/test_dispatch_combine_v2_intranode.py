@@ -337,7 +337,7 @@ _GFX950_ONLY = {"fp4-gather"}
 
 # The gfx125x default backend is hip, which serves gather and the push quant combine
 # (test_op passes it no weights: it folds none), in bf16 / fp32, with no plain scatter,
-# no std_moe, no routing replay, and a quant hidden dim only in multiples of 1024
+# no std_moe, no routing replay, and a quant hidden dim only in multiples of 256
 # (hip_backend._unsupported). Those modes are the backend's answer there, not a
 # failure, so they are dropped from the launch as well as skipped: the modes all share
 # one launch, and an unserved one aborts it before the rest run. The quant types the
@@ -348,7 +348,7 @@ _GFX125X_UNSERVED = {
     if _IS_GFX125X
     and (
         (env.get("COMBINE") == "scatter" and env.get("QUANT", "none") == "none")
-        or (env.get("QUANT", "none") != "none" and int(env.get("HIDDEN", 7168)) % 1024)
+        or (env.get("QUANT", "none") != "none" and int(env.get("HIDDEN", 7168)) % 256)
         or env.get("DTYPE") == "fp8"
         or env.get("STDMOE")
         or env.get("REPLAY")

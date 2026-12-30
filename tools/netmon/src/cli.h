@@ -45,6 +45,7 @@ struct RecordArgs {
   std::string owner;
   bool sudo = false;
   bool quiet = false;
+  bool yes = false;  // the users of the host know: do not ask before recording
   // live push (NETMON_LIVE_PUSH_DESIGN)
   std::string push_url;
   std::string experiment;

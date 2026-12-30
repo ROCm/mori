@@ -45,14 +45,16 @@ def shapes():
     for table in (
         tc._DISPATCH_TABLE,
         tc._COMBINE_TABLE,
-        tc._CAPPED_DISPATCH_TABLE,
-        tc._CAPPED_COMBINE_TABLE,
         *tc._COMBINE_PUSH_TABLE.values(),
-        *tc._CAPPED_COMBINE_PUSH_TABLE.values(),
     ):
         for dev in ("gfx1250", "gfx1250-strict"):
             found |= set(table.get(dev, {}))
-    return sorted(found, key=str)
+
+    # A row for many shapes is read through a shape no table lists.
+    def hidden(h):
+        return h[-1] // 256 * 256 if isinstance(h, range) else h or 6144
+
+    return sorted({(w, hidden(h), k or 5, epr) for (w, h, k, epr) in found}, key=str)
 
 
 def every_lookup(**kw):
@@ -100,29 +102,33 @@ def test_capped_reuses_peak_rows_that_fit(gfx1250):
             assert t == peak[key], key
 
 
-def test_capped_takes_its_own_rows(gfx1250):
+def test_capped_runs_the_general_rows_for_a_wide_row(gfx1250, caplog):
+    tc._warn_no_capped_rows.cache_clear()
+    for topk in (6, 8, 9):
+        for dtype in DTYPES:
+            for quant in ("none", "fp4_blockwise_1x32", "fp8_blockwise_1x32"):
+                kw = dict(dtype=dtype, quant_type=quant, profile="capped")
+                # Topk 7 has no row of its own.
+                general = tc.lookup(4, 7168, 7, **kw)
+                assert tc.lookup(4, 7168, topk, **kw) == general, (topk, dtype, quant)
     for topk, epr in ((6, 96), (3, 32)):
-        t = tc.lookup(4, 5120, topk, experts_per_rank=epr, profile="capped")
-        assert t["schedule"] == (
-            (128, 64, 4, 64, 8),
-            (256, 64, 4, 64, 16),
-            (1024, 64, 8, 64, 16),
-            (None, 64, 16, 64, 16),
-        )
+        rows = tc.lookup(4, 5120, topk, experts_per_rank=epr, profile="capped")
+        assert rows == tc.lookup(4, 5120, 7, profile="capped")
+    assert "no capped" not in caplog.text
 
 
 def test_capped_without_rows_keeps_the_buckets_that_fit_and_warns(gfx1250, caplog):
     tc._warn_no_capped_rows.cache_clear()
-    peak = tc.lookup(4, 7168, 8, dtype="bf16", profile="peak")
-    capped = tc.lookup(4, 7168, 8, dtype="bf16", profile="capped")
+    peak = tc.lookup(8, 7168, 6, dtype="fp4", profile="peak")
+    capped = tc.lookup(8, 7168, 6, dtype="fp4", profile="capped")
 
     def dispatch_at(t, ct):
         return tc.pick_bucket(t["schedule"], ct)[1:3]
 
-    assert dispatch_at(peak, 256) == dispatch_at(capped, 256) == (64, 8)
+    assert dispatch_at(peak, 1536) == dispatch_at(capped, 1536) == (64, 24)
     assert dispatch_at(peak, 8192)[0] > tc._CAPPED_BLOCKS
     assert dispatch_at(capped, 8192) == (64, 16)
-    assert "no capped dispatch rows for EP4 hidden 7168 topk 8" in caplog.text
+    assert "no capped dispatch rows for EP8 hidden 7168 topk 6" in caplog.text
 
 
 def test_capped_keeps_a_fitting_bucket_after_a_wide_one(gfx1250, monkeypatch):
@@ -130,31 +136,24 @@ def test_capped_keeps_a_fitting_bucket_after_a_wide_one(gfx1250, monkeypatch):
     peak = ((512, 64, 8), (4096, 256, 8), (8192, 64, 16), (None, 192, 32))
     monkeypatch.setitem(tc._DISPATCH_TABLE, "gfx1250", {shape: {None: peak}})
     t = tc.lookup(4, 4096, 8, profile="capped")
-    assert tuple(row[:3] for row in t["schedule"]) == (
-        (512, 64, 8),
-        (8192, 64, 16),
-        (None, 64, 32),
-    )
+    # The combine brings bucket edges of its own, so read the dispatch at token counts.
+    for tok, want in ((1, 8), (512, 8), (513, 16), (8192, 16), (8193, 32)):
+        assert tc.pick_bucket(t["schedule"], tok)[1:3] == (64, want), tok
 
 
-def test_capped_push_buckets_keep_their_warps(gfx1250):
+def test_capped_push_buckets_keep_their_warps(gfx1250, monkeypatch):
     kw = dict(dtype="fp4", quant_type="fp4_blockwise")
+    shape = (4, 7168, 6, None)
+    rows = tc._COMBINE_PUSH_TABLE["fp4_blockwise_1x32"]["gfx1250"][shape]
+    monkeypatch.setitem(
+        tc._COMBINE_PUSH_TABLE, "fp4_blockwise_1x32", {"gfx1250": {shape: rows}}
+    )
     peak = tc.lookup(4, 7168, 6, profile="peak", **kw)["schedule"]
     capped = tc.lookup(4, 7168, 6, profile="capped", **kw)["schedule"]
     wide = [(row[0], row[4]) for row in peak if row[3] > tc._CAPPED_BLOCKS]
     assert wide
     for ct, warps in wide:
         assert tc.pick_bucket(capped, ct)[3:] == (tc._CAPPED_BLOCKS, warps)
-
-
-def test_capped_push_row_without_a_peak_push_row(gfx1250, monkeypatch):
-    shape = (4, 4096, 8, None)
-    rows = ((None, 64, 24),)
-    monkeypatch.setitem(
-        tc._CAPPED_COMBINE_PUSH_TABLE, "fp8_blockwise_1x32", {"gfx1250": {shape: rows}}
-    )
-    t = tc.lookup(4, 4096, 8, quant_type="fp8_blockwise", profile="capped")
-    assert {row[3:] for row in t["schedule"]} == {(64, 24)}
 
 
 def test_profile_precedence(monkeypatch):

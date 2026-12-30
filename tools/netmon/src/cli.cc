@@ -49,6 +49,10 @@ const char* RecordUsage() {
       --owner UID:GID    when running as root: owner of the output (see README)
       --sudo             not root: re-run this binary with sudo (asks for the password)
   -q, --quiet            no per-second console summary
+      --yes              do not ask before recording. Recording sends no traffic, but polls
+                         the NIC firmware (about 500 requests per second and NIC by default);
+                         the effect on a running job is not measured. Without a terminal to
+                         ask (a script, ssh, an agent) it stops unless --yes is given.
 
   live push to VictoriaMetrics (view in Grafana while recording; see examples/monitoring/netmon):
       --push URL         e.g. http://127.0.0.1:8428. The recording is unaffected if VictoriaMetrics
@@ -134,6 +138,7 @@ bool ParseRecordArgs(int argc, char** argv, RecordArgs* a, std::string* error) {
     kCpus,
     kOwner,
     kSudo,
+    kYes,
     kPush,
     kExperiment,
     kPushInterval,
@@ -152,6 +157,7 @@ bool ParseRecordArgs(int argc, char** argv, RecordArgs* a, std::string* error) {
       {"cpus", required_argument, nullptr, kCpus},
       {"owner", required_argument, nullptr, kOwner},
       {"sudo", no_argument, nullptr, kSudo},
+      {"yes", no_argument, nullptr, kYes},
       {"quiet", no_argument, nullptr, 'q'},
       {"help", no_argument, nullptr, 'h'},
       {"push", required_argument, nullptr, kPush},
@@ -244,6 +250,9 @@ bool ParseRecordArgs(int argc, char** argv, RecordArgs* a, std::string* error) {
         break;
       case kSudo:
         a->sudo = true;
+        break;
+      case kYes:
+        a->yes = true;
         break;
       case 'q':
         a->quiet = true;

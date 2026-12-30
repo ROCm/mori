@@ -10,6 +10,12 @@ include tools/build_shmem_bitcode.sh
 include tools/env_check.sh
 include tools/env_setup.sh
 include tools/diagnose_env.sh
+include tools/mori.conf
+include tools/mori_probe.py
+graft .claude/skills/mori-check
+graft .claude/skills/deploy-mori
+graft .claude/skills/known-issues
+graft .claude/skills/io-ep-nic-sharing
 graft tools/netmon
 graft tools/xgmi_netmon
 global-exclude __pycache__ *.py[cod]

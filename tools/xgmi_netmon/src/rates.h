@@ -19,7 +19,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Interval rules, shared by the live push and the importer so both write the same points.
+// Interval rules, shared by the live push, the importer and the summary so they agree.
 //
 // For consecutive snapshots of one GPU:
 //   dt = delta firmware_timestamp * 10 ns   (no point if dt <= 0)
@@ -56,6 +56,27 @@ struct RateStats {
   uint64_t implausible = 0;  // link-direction intervals dropped: rate > 2x link max
 };
 
+// One interval between two snapshots, index [port][0 = rd, 1 = wr].
+struct Interval {
+  double dt = 0;               // seconds
+  bool ok[kNumLinks][2] = {};  // false: no valid value for this link and direction
+  uint64_t bytes[kNumLinks][2] = {};
+};
+
+class Intervals {
+ public:
+  Intervals(const int peer[kNumLinks], double link_max);
+  // The interval that `s` ends; false if there is none (first snapshot, stale timestamp).
+  bool Next(const Snapshot& s, Interval* out);
+  RateStats stats;
+
+ private:
+  bool connected_[kNumLinks] = {};
+  double link_max_;
+  bool have_prev_ = false;
+  Snapshot prev_;
+};
+
 // A JSON string literal, with quotes.
 std::string JsonString(const std::string& s);
 // PromQL label value escaping (\, ", newline), for selectors.
@@ -71,7 +92,7 @@ class RateCalc {
   uint64_t pending() const { return pending_; }
   // Appends one JSON line per series that has pending points, and clears them.
   void Flush(std::string* out);
-  const RateStats& stats() const { return stats_; }
+  const RateStats& stats() const { return intervals_.stats; }
 
  private:
   struct Series {
@@ -84,12 +105,8 @@ class RateCalc {
   Series pcie_;
   bool has_pcie_;
   Series link_[kNumLinks][2][2];  // [port][0 = rd, 1 = wr][0 = bytes, 1 = rate]
-  bool connected_[kNumLinks] = {};
-  double link_max_;
-  bool have_prev_ = false;
-  Snapshot prev_;
+  Intervals intervals_;
   uint64_t pending_ = 0;
-  RateStats stats_;
 };
 
 }  // namespace xgmi

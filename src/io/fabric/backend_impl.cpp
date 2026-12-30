@@ -73,6 +73,15 @@ uint32_t ReadFabricCopyMaxBlocks() {
   return kDefaultFabricCopyMaxBlocks;
 }
 
+// Whether MORI_IO_FABRIC_COPY_SDMA is set and this process can follow it.
+bool ReadFabricCopySdma() {
+  if (!fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA")) return false;
+  const std::string obstacle = fabric::SdmaObstacle(fabric::RocrHasBatchCopy());
+  if (obstacle.empty()) return true;
+  MORI_IO_WARN("FABRIC: MORI_IO_FABRIC_COPY_SDMA is set but {}, keeping the copy kernel", obstacle);
+  return false;
+}
+
 // Lowercase a PCI bus ID so HIP (may return uppercase) and sysfs (lowercase)
 // spellings compare equal.
 std::string NormalizeBusId(const std::string& busId) {
@@ -483,7 +492,7 @@ FabricBackend::FabricBackend(EngineKey k, const IOEngineConfig& /*engConfig*/,
       config(beConfig),
       myPid(static_cast<int>(getpid())),
       fabricCopyMaxBlocks_(ReadFabricCopyMaxBlocks()),
-      fabricCopySdma_(fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA") && fabric::RocrHasBatchCopy()) {
+      fabricCopySdma_(ReadFabricCopySdma()) {
   char hostname[HOST_NAME_MAX];
   gethostname(hostname, HOST_NAME_MAX);
   myHostname = std::string(hostname);
@@ -497,10 +506,6 @@ FabricBackend::FabricBackend(EngineKey k, const IOEngineConfig& /*engConfig*/,
     MORI_IO_INFO(
         "FABRIC: MORI_IO_FABRIC_COPY_SDMA: copies go to the SDMA engines, and to the "
         "copy kernel when those do not start one");
-  } else if (fabric::EnvAsks("MORI_IO_FABRIC_COPY_SDMA")) {
-    MORI_IO_WARN(
-        "FABRIC: MORI_IO_FABRIC_COPY_SDMA is set but this ROCr has no "
-        "hsa_amd_memory_async_batch_copy, keeping the copy kernel");
   }
   Initialize();
   if (fabricCopySdma_) {

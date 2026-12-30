@@ -12,7 +12,8 @@ description: >-
 
 # MORI-IO next to MoRI EP
 
-The settings, their caveats and the measurements are in `docs/MORI-IO-GUIDE.md`, section "Sharing NICs with MoRI
+The settings, their caveats and the measurements are in
+[docs/MORI-IO-GUIDE.md](https://github.com/ROCm/mori/blob/main/docs/MORI-IO-GUIDE.md), section "Sharing NICs with MoRI
 EP". This is the procedure. Do not assume a cluster's QoS; read it.
 
 ## 1. Collect the facts

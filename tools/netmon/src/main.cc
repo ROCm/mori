@@ -193,6 +193,28 @@ int CmdVerify(int argc, char** argv) {
   return failures ? 1 : 0;
 }
 
+// Recording sends nothing, but every sample asks the NIC firmware for its counters, and what
+// that costs a running job is not measured. So it never starts unasked: a terminal is asked,
+// anything else (a script, ssh without a tty, an agent) has to pass --yes.
+bool ConfirmRecording(bool yes) {
+  if (yes) return true;
+  fprintf(stderr,
+          "Recording sends no traffic, but polls the NIC firmware: by default about 500 requests "
+          "per second and NIC. The effect on a running job is not measured.\n");
+  if (!isatty(STDIN_FILENO)) {
+    fprintf(stderr,
+            "error: not recorded: there is no terminal to ask. Tell the users of this host, "
+            "then repeat with --yes.\n");
+    return false;
+  }
+  fprintf(stderr, "Go on? [y/N] ");
+  char line[64] = "";
+  const std::string answer = fgets(line, sizeof(line), stdin) ? Trim(line) : "";
+  if (answer == "y" || answer == "Y") return true;
+  fprintf(stderr, "not recorded\n");
+  return false;
+}
+
 int CmdRecord(int argc, char** argv) {
   RecordArgs a;
   std::string err;
@@ -204,10 +226,12 @@ int CmdRecord(int argc, char** argv) {
     fprintf(stderr, "error: %s\n\n%s", err.c_str(), RecordUsage());
     return kExitSetup;
   }
+  if (!ConfirmRecording(a.yes)) return kExitSetup;
 
   // --sudo: explicit re-exec of this binary by absolute path; never implicit.
   if (a.sudo && !IsRoot()) {
     std::vector<std::string> args(argv, argv + argc);  // argv[0] is "record"
+    if (!a.yes) args.push_back("--yes");  // asked above: the copy sudo runs must not ask again
     auto sv = BuildSudoArgv(SelfExePath(), args, getuid(), getgid());
     std::vector<char*> cargv;
     for (auto& s : sv) cargv.push_back(s.data());
