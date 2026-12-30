@@ -121,6 +121,15 @@ def _stop_master_process(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
+def test_master_exits_cleanly_when_told_to_stop():
+    proc = _start_master_process(f"127.0.0.1:{_get_free_port()}")
+    proc.terminate()
+    try:
+        assert proc.wait(timeout=10) == 0
+    finally:
+        proc.kill()
+
+
 @contextlib.contextmanager
 def _running_master(address: str, metrics_port: int = 0):
     proc = _start_master_process(address, metrics_port)

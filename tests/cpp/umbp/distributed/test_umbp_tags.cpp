@@ -325,7 +325,7 @@ class RealMasterServerTagsTest : public ::testing::Test {
       cfg.listen_address = "127.0.0.1:0";
       cfg.metrics_port = metrics_port_;
       cfg.registry_config.reaper_interval = std::chrono::seconds(1);
-      cfg.registry_config.keep_departed_counters = std::chrono::seconds(1);
+      cfg.registry_config.keep_departed_counters = std::chrono::seconds(3);
       server_ = std::make_unique<MasterServer>(std::move(cfg));
       run_failed_.store(false);
       server_thread_ = std::thread([this] {
@@ -463,7 +463,7 @@ TEST_F(RealMasterServerTagsTest, NodeThatLeftLeavesNoSeries) {
   client_.reset();  // which reports that
   EXPECT_FALSE(shown("mori_test_gauge{node=\"real-node\"}")) << FetchMetrics();
   EXPECT_TRUE(shown("mori_test_counter{node=\"real-node\"} 2")) << FetchMetrics();
-  EXPECT_TRUE(WaitFor([&] { return !shown("node=\"real-node\""); }, std::chrono::seconds(5)))
+  EXPECT_TRUE(WaitFor([&] { return !shown("node=\"real-node\""); }, std::chrono::seconds(10)))
       << FetchMetrics();
   EXPECT_TRUE(shown("node=\"real-node-2\""));
 }

@@ -211,7 +211,7 @@ void InMemoryMasterMetadataStore::NoteBlocksStored(const std::string& node_id,
 
 void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
     const std::string& node_id, const std::vector<KvEvent>& adds,
-    std::chrono::system_clock::time_point now) {
+    std::chrono::system_clock::time_point now, uint64_t full_sync) {
   // Group ADDs by destination shard up front so each shard is locked once.
   std::vector<std::vector<const KvEvent*>> adds_by_shard(num_shards_);
   for (const auto& ev : adds) {
@@ -226,12 +226,21 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
   // others not — see the atomicity contract in master_metadata_store.h.
   std::vector<std::string> gone;
   std::vector<std::string>* const note_gone = NotesBlocksGone() ? &gone : nullptr;
+  bool overtaken = false;
   for (size_t si = 0; si < num_shards_; ++si) {
     std::unordered_set<std::string> next_keys;
     for (const KvEvent* ev : adds_by_shard[si]) next_keys.insert(ev->key);
 
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
+    // A node gives up on one that takes long and sends another, and then what it stored
+    // since. Of all that nothing may go back to what the first one says.
+    uint64_t& last = sh.full_sync[node_id];
+    if (full_sync < last) {
+      overtaken = true;
+      continue;
+    }
+    last = full_sync;
     // Keep leases and recency even when this node owns the only copy of a retained key.
     RemoveNodeLocationsLocked(sh, node_id, next_keys, note_gone);
     for (const KvEvent* ev : adds_by_shard[si]) {
@@ -242,10 +251,11 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
     if (!next_keys.empty()) sh.node_to_keys.emplace(node_id, std::move(next_keys));
   }
   if (!gone.empty()) blocks_gone_(std::move(gone));
-  NoteBlocksStored(node_id, adds);
+  if (!overtaken) NoteBlocksStored(node_id, adds);
 }
 
-void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& node_id) {
+void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& node_id,
+                                                             uint64_t full_sync) {
   // O(N_node_in_shard) per shard via the reverse index (not a full scan).
   // UnregisterClient/ExpireStaleClients hit this per dead node.
   std::vector<std::string> gone;
@@ -254,6 +264,11 @@ void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& 
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
     RemoveNodeLocationsLocked(sh, node_id, {}, note_gone);
+    if (full_sync != 0) {
+      sh.full_sync[node_id] = full_sync;
+    } else {
+      sh.full_sync.erase(node_id);
+    }
   }
   if (!gone.empty()) blocks_gone_(std::move(gone));
 }
@@ -322,8 +337,9 @@ bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& regis
   // A node that registers starts over.  One replaced before the reaper got to it
   // still has the keys it held back then.
   if (has_external_kv) RemoveExternalKvByNodeLocked(registration.node_id);
+  const uint64_t full_sync = ++full_syncs_;  // counts as one, of nothing
   lock.unlock();
-  if (replaced) RemoveBlocksByNodeInShards(registration.node_id);
+  if (replaced) RemoveBlocksByNodeInShards(registration.node_id, full_sync);
 
   std::string tags_str;
   for (const auto& t : registration.tags) {
@@ -361,6 +377,7 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
     bool is_full_sync, const std::map<std::string, LogicalTierCapacity>& logical_caps) {
   // Release meta_mutex_ before applying events so separate shards can advance in parallel.
   bool apply = false;
+  uint64_t full_sync = 0;
   std::shared_lock wipe_lock(node_wipe_mutex_, std::defer_lock);
   if (is_full_sync) wipe_lock.lock();
   {
@@ -399,17 +416,21 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
     record.logical_tier_capacities = logical_caps;
     record.last_applied_seq = seq;
     apply = true;
+    if (is_full_sync) full_sync = ++full_syncs_;
   }
 
   // meta_mutex_ released: apply events to the block shards without it held.
   if (apply) {
     if (is_full_sync) {
-      ReplaceNodeLocationsInShards(node_id, events, now);
+      ReplaceNodeLocationsInShards(node_id, events, now, full_sync);
     } else {
       ApplyEventsToShards(node_id, events, now);
       // Its process can have ended meanwhile, and its keys with it: a wipe that
       // came too early for these leaves them to us.
-      if (!IsClientAlive(node_id)) RemoveBlocksByNodeInShards(node_id);
+      if (!IsClientAlive(node_id)) {
+        std::unique_lock wipe(node_wipe_mutex_);  // not into a full sync that brings it back
+        if (!IsClientAlive(node_id)) RemoveBlocksByNodeInShards(node_id);
+      }
     }
   }
   return HeartbeatResult{HeartbeatResult::APPLIED, seq};

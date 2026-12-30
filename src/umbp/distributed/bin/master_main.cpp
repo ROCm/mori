@@ -57,8 +57,6 @@ int main(int argc, char** argv) {
   MORI_UMBP_INFO("[Master] Resolved route-put strategy: select_algo={} node_affinity={}",
                  config.route_put_algo, config.route_put_affinity);
 
-  mori::umbp::MasterServer server(std::move(config));
-
   mori::umbp::HangUpOnCrash();
   sigset_t signal_set;
   sigemptyset(&signal_set);
@@ -66,12 +64,15 @@ int main(int argc, char** argv) {
   sigaddset(&signal_set, SIGTERM);
 
   // Block signals in this thread so the waiter thread can synchronously
-  // receive them via sigtimedwait.
+  // receive them via sigtimedwait.  Before the server starts its threads, which
+  // inherit it: a signal that one of them took would end the process at once.
   const int block_rc = pthread_sigmask(SIG_BLOCK, &signal_set, nullptr);
   if (block_rc != 0) {
     MORI_UMBP_ERROR("[Master] Failed to block signals: {}", std::strerror(block_rc));
     return 1;
   }
+
+  mori::umbp::MasterServer server(std::move(config));
 
   std::atomic<bool> stop_signal_waiter{false};
   std::thread signal_waiter([&server, &signal_set, &stop_signal_waiter]() {
