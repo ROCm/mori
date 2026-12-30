@@ -30,9 +30,10 @@
 
 namespace mori::io::fabric {
 
-// What a caller of ROCr's batch copy (hsa_amd_memory_async_batch_copy) needs
-// around the copy itself, kept once for the two that drive it directly: the
-// SDMA fabric copy (sdma_copy.cpp) and UMBP's batch copy inside a node
+// What a caller of ROCr's copies (hsa_amd_memory_async_batch_copy and
+// ..._copy_on_engine) needs around the copy itself, kept once for the three
+// that drive them directly: the SDMA fabric copy (sdma_copy.cpp), the XGMI
+// backend's (src/io/xgmi/sdma_copy.cpp) and UMBP's batch copy inside a node
 // (src/umbp/local/tiers/hsa_batch_copy.cpp). How a copy is cut into ops,
 // submitted, waited for and given up on stays with each of them.
 
@@ -65,6 +66,8 @@ const HsaAgents& GetHsaAgents();
 // for are worth when a batch is small. Called from many threads.
 class HsaSignalPool {
  public:
+  // `gpuOnly`: the signals raise no interrupt, so every waiter has to poll.
+  explicit HsaSignalPool(bool gpuOnly = false) : gpuOnly_(gpuOnly) {}
   // A signal set to 1, ready to be a copy's completion signal, whether it is
   // new or one a finished copy gave back. False when none could be created.
   bool Acquire(hsa_signal_t* signal);
@@ -72,12 +75,14 @@ class HsaSignalPool {
   void Release(hsa_signal_t signal);
 
  private:
+  const bool gpuOnly_;
   std::mutex mutex_;
   std::vector<hsa_signal_t> idle_;
 };
 
-// The process's pool. Never destroyed: a copy can still be in flight, and a
+// The process's pools. Never destroyed: a copy can still be in flight, and a
 // worker thread still copying, during static teardown.
 HsaSignalPool& HsaSignals();
+HsaSignalPool& HsaGpuOnlySignals();
 
 }  // namespace mori::io::fabric

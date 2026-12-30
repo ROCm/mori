@@ -995,8 +995,12 @@ void XgmiBackend::BatchReadWriteTogether(const std::vector<BatchTransfer>& trans
       XgmiBackendSession& session = *item.session;
       std::shared_ptr<const xgmi::SdmaRoute> route = session.sdma.direct;
       std::string error;
-      // Data crosses a link faster when the GPU that has it sends it.
-      if (isRead && helps(item, session.remoteDevice)) {
+      // Data crosses a link faster when the GPU that has it sends it. Batches stay on this GPU's.
+      const bool oneByOne =
+          std::any_of(item.segments.begin(), item.segments.end(), [](const MergedSeg& segment) {
+            return segment.sz > 0 && !xgmi::CopiesInBatch(segment.sz);
+          });
+      if (isRead && oneByOne && helps(item, session.remoteDevice)) {
         if (auto theirs =
                 xgmi::FindSdmaRoute(busIdOfDevice[session.remoteDevice], busIdOfDevice[localDevice],
                                     /*spareOnly=*/false, &error)) {

@@ -74,6 +74,7 @@ CASES = {
         *(RELAYED if torch.cuda.device_count() > 2 else ()),
         *("batches_write", "batches_read"),
         *("strided_OFF", "strided_PREFER", "strided_REQUIRE"),
+        "vmm",  # last: a copy to memory the GPU does not map ends the process
     ),
     "HSA_SDMA_LINEAR_B2B=0": ("batches_write", "batches_read"),
     "HSA_ENABLE_PEER_SDMA=0": ("told_PREFER", "told_REQUIRE", "strided_PREFER"),
@@ -328,6 +329,77 @@ def test_memory_a_gpu_does_not_map_is_not_copied_by_it():
     output_of("expandable", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True")
 
 
+class _Location(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _Access(ctypes.Structure):
+    _fields_ = [("location", _Location), ("flags", ctypes.c_int)]
+
+
+class _Allocation(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("handle_type", ctypes.c_int),
+        ("location", _Location),
+        ("reserved", ctypes.c_ubyte * 64),
+    ]
+
+
+def run_vmm():
+    """Memory of GPU 1 in three VMM mappings, of which GPU 0 maps the last one only later. The
+    range starts in the middle of the first and ends early in the last."""
+    from mori.jit.hip_driver import _get_hip_lib
+
+    hip, chunk, on_gpu = _get_hip_lib(), 2 << 20, 1  # hipMemLocationTypeDevice
+
+    def call(name, *args):
+        err = getattr(hip, name)(*args)
+        assert err == 0, f"{name}: {err}"
+
+    def map_on(gpu, at, size):
+        access = _Access(_Location(on_gpu, gpu), 3)  # read and write
+        args = ctypes.c_void_p(at), ctypes.c_size_t(size), ctypes.byref(access)
+        call("hipMemSetAccess", *args, ctypes.c_size_t(1))
+
+    size, zero = ctypes.c_size_t(chunk), ctypes.c_size_t(0)
+    base = ctypes.c_void_p()
+    args = ctypes.c_size_t(3 * chunk), zero, None, ctypes.c_ulonglong(0)
+    call("hipMemAddressReserve", ctypes.byref(base), *args)
+    prop = _Allocation(1, 0, _Location(on_gpu, 1))  # hipMemAllocationTypePinned
+    for i in range(3):
+        handle, at = ctypes.c_void_p(), base.value + i * chunk
+        args = ctypes.byref(prop), ctypes.c_ulonglong(0)
+        call("hipMemCreate", ctypes.byref(handle), size, *args)
+        args = ctypes.c_void_p(at), size, zero, handle, ctypes.c_ulonglong(0)
+        call("hipMemMap", *args)
+        map_on(1, at, chunk)
+        if i < 2:
+            map_on(0, at, chunk)
+
+    a, b = make_pair("sdma_vmm")
+    start, nbytes = base.value + chunk // 2, 2 * chunk - chunk // 4
+    src = torch.randint(0, 256, (nbytes,), dtype=torch.uint8).to("cuda:0")
+    torch.cuda.synchronize(0)
+    local = a.register_torch_tensor(src)
+
+    def write():
+        remote = b.register_memory(start, nbytes, 1, MemoryLocationType.GPU)
+        status = a.write(local, 0, remote, 0, nbytes, a.allocate_transfer_uid())
+        status.Wait()
+        return status
+
+    status = write()
+    assert status.Failed() and "does not map both ends" in status.Message()
+    map_on(0, base.value + 2 * chunk, chunk)
+    wait_ok(write())
+    assert torch.equal(_view(start, nbytes, 1).cpu(), src.cpu())
+
+
+def test_every_mapping_of_a_range_counts():
+    output_of("vmm")
+
+
 def _slot_owner(conn, slot_bytes, rounds):
     """Child: two receive slots in uncached memory of its own, checked after every write."""
     try:
@@ -575,6 +647,8 @@ def run_case(case):
         return
     if what == "expandable":
         run_skewed("write", may_refuse=True)
+    elif what == "vmm":
+        run_vmm()
     elif what == "small":
         run_skewed("write", sizes=[4 << 10])
     else:

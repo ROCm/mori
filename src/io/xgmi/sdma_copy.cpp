@@ -48,6 +48,7 @@ namespace {
 // It is waited for as long as it takes: its destination is not safe before.
 constexpr double kStallSeconds = 30;
 constexpr auto kSpin = std::chrono::microseconds(50);
+constexpr uintptr_t kVmmPage = 4096;  // no VMM mapping is smaller
 constexpr auto kSleep = std::chrono::microseconds(20);
 
 int64_t NowNs() {
@@ -106,26 +107,6 @@ std::unordered_map<std::string, Agent> BuildAgents() {
   return agents;
 }
 
-// The first CPU, for copies between a GPU and host memory.
-hsa_agent_t HostAgent() {
-  static const hsa_agent_t host = [] {
-    hsa_agent_t found{};
-    hsa_iterate_agents(
-        [](hsa_agent_t handle, void* data) {
-          hsa_device_type_t type;
-          if (hsa_agent_get_info(handle, HSA_AGENT_INFO_DEVICE, &type) != HSA_STATUS_SUCCESS ||
-              type != HSA_DEVICE_TYPE_CPU) {
-            return HSA_STATUS_SUCCESS;
-          }
-          *static_cast<hsa_agent_t*>(data) = handle;
-          return HSA_STATUS_INFO_BREAK;
-        },
-        &found);
-    return found;
-  }();
-  return host;
-}
-
 const std::unordered_map<std::string, Agent>& Agents() {
   static const auto agents = BuildAgents();
   return agents;
@@ -137,36 +118,8 @@ uint32_t RecommendedEngines(hsa_agent_t local, hsa_agent_t peer) {
   return mask;
 }
 
-// Completion signals, reused. They raise no interrupt: every waiter polls.
-class SignalPool {
- public:
-  bool Acquire(hsa_signal_t* signal) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (!idle_.empty()) {
-        *signal = idle_.back();
-        idle_.pop_back();
-        return true;
-      }
-    }
-    return hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, signal) ==
-           HSA_STATUS_SUCCESS;
-  }
-  void Release(hsa_signal_t signal) {
-    std::lock_guard<std::mutex> lock(mu_);
-    idle_.push_back(signal);
-  }
-
- private:
-  std::mutex mu_;
-  std::vector<hsa_signal_t> idle_;
-};
-
-SignalPool& Signals() {
-  // Never destroyed: a copy can still be in flight during static teardown.
-  static SignalPool* pool = new SignalPool();
-  return *pool;
-}
+// They raise no interrupt: every waiter here polls.
+fabric::HsaSignalPool& Signals() { return fabric::HsaGpuOnlySignals(); }
 
 std::atomic<bool>& Latched() {
   static std::atomic<bool> latched{false};
@@ -206,7 +159,6 @@ bool TryEngine(hsa_agent_t gpu, hsa_agent_t other, uint32_t engine) {
   }();
   hsa_signal_t signal{};
   if (scratch == nullptr || !Signals().Acquire(&signal)) return false;
-  hsa_signal_store_relaxed(signal, 1);
   const CopySegment segment{reinterpret_cast<uintptr_t>(scratch),
                             reinterpret_cast<uintptr_t>(scratch + 1), sizeof(uint64_t)};
   SdmaRoute route;
@@ -292,12 +244,19 @@ hsa_status_t PostBatch(const CopySegment* const*, size_t, const SdmaRoute&, hsa_
 
 // Whether batches of this GPU run on SDMA: its first engine too may have no free queue.
 bool BatchesRunOnSdma(uint64_t gpu) {
-  static std::mutex mu;
-  static auto* known = new std::map<uint64_t, bool>();
-  std::lock_guard<std::mutex> lock(mu);
-  const auto [it, isNew] = known->try_emplace(gpu, false);
-  if (isNew) it->second = TryEngine(hsa_agent_t{gpu}, HostAgent(), kBatchEngine);
-  return it->second;
+  struct Entry {
+    std::once_flag tried;
+    bool onSdma{false};
+  };
+  static std::mutex mu;  // of the map only: trying an engine can take long
+  static auto* known = new std::map<uint64_t, Entry>();
+  std::unique_lock<std::mutex> lock(mu);
+  Entry& entry = (*known)[gpu];
+  lock.unlock();
+  std::call_once(entry.tried, [&] {
+    entry.onSdma = TryEngine(hsa_agent_t{gpu}, fabric::GetHsaAgents().cpu, kBatchEngine);
+  });
+  return entry.onSdma;
 }
 
 }  // namespace
@@ -399,33 +358,69 @@ uint64_t GpuHandle(const std::string& busId) {
   return it == Agents().end() ? 0 : it->second.handle.handle;
 }
 
+namespace {
+
+// The allocation or VMM mapping that holds `at`, or a page of it when its start is not known.
+struct Mapping {
+  uintptr_t end{0};  // 0: none there
+  bool whole{true};
+  std::vector<uint64_t> gpus;
+};
+
+// `start`: where the mapping starts if it is a VMM one, for which ROCr gives its size but not
+// its start; 0 when not known.
+Mapping MappingAt(uintptr_t at, uintptr_t start) {
+  hsa_amd_pointer_info_t info{};
+  info.size = sizeof(info);
+  uint32_t count = 0;
+  hsa_agent_t* agents = nullptr;
+  Mapping mapping;
+  if (hsa_amd_pointer_info(reinterpret_cast<void*>(at), &info, std::malloc, &count, &agents) !=
+          HSA_STATUS_SUCCESS ||
+      info.type == HSA_EXT_POINTER_TYPE_UNKNOWN || info.agentBaseAddress == nullptr) {
+    return mapping;
+  }
+  for (uint32_t i = 0; i < count; ++i) mapping.gpus.push_back(agents[i].handle);
+  std::free(agents);
+  if (info.type != HSA_EXT_POINTER_TYPE_HSA_VMEM) {
+    mapping.end = reinterpret_cast<uintptr_t>(info.agentBaseAddress) + info.sizeInBytes;
+  } else if (start != 0 && start <= at && at < start + info.sizeInBytes) {
+    mapping.end = start + info.sizeInBytes;
+  } else {
+    mapping.end = (at / kVmmPage + 1) * kVmmPage;
+    mapping.whole = false;
+  }
+  return mapping;
+}
+
+}  // namespace
+
 std::vector<uint64_t> GpusMapping(const void* ptr, size_t size) {
   std::vector<uint64_t> gpus;
-  const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + size;
-  for (uintptr_t at = reinterpret_cast<uintptr_t>(ptr); at < end;) {
-    hsa_amd_pointer_info_t info{};
-    info.size = sizeof(info);
-    uint32_t count = 0;
-    hsa_agent_t* agents = nullptr;
-    const bool known = hsa_amd_pointer_info(reinterpret_cast<void*>(at), &info, std::malloc, &count,
-                                            &agents) == HSA_STATUS_SUCCESS &&
-                       info.type != HSA_EXT_POINTER_TYPE_UNKNOWN && info.agentBaseAddress;
-    std::vector<uint64_t> here;
-    for (uint32_t i = 0; known && i < count; ++i) here.push_back(agents[i].handle);
-    std::free(agents);
-    if (at == reinterpret_cast<uintptr_t>(ptr)) {
-      gpus = std::move(here);
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+  void* base = nullptr;
+  size_t unused = 0;
+  if (hipMemGetAddressRange(&base, &unused, const_cast<void*>(ptr)) != hipSuccess) {
+    (void)hipGetLastError();
+    base = nullptr;
+  }
+  uintptr_t start = reinterpret_cast<uintptr_t>(base);
+  for (uintptr_t at = begin; at < begin + size;) {
+    Mapping mapping = MappingAt(at, start);
+    if (mapping.end <= at) return {};
+    if (at == begin) {
+      gpus = std::move(mapping.gpus);
     } else {
       gpus.erase(std::remove_if(gpus.begin(), gpus.end(),
                                 [&](uint64_t gpu) {
-                                  return std::find(here.begin(), here.end(), gpu) == here.end();
+                                  return std::find(mapping.gpus.begin(), mapping.gpus.end(), gpu) ==
+                                         mapping.gpus.end();
                                 }),
                  gpus.end());
     }
     if (gpus.empty()) break;
-    const uintptr_t next = reinterpret_cast<uintptr_t>(info.agentBaseAddress) + info.sizeInBytes;
-    if (next <= at) return {};
-    at = next;
+    at = mapping.end;
+    start = mapping.whole ? at : 0;  // the next one starts where this one ends
   }
   return gpus;
 }
@@ -443,7 +438,6 @@ std::shared_ptr<SdmaCopy> SdmaCopy::Submit(const std::vector<RoutedCopy>& copies
       copy->error_ = "hsa_amd_signal_create failed";
       return false;
     }
-    hsa_signal_store_relaxed(signal, 1);
     if (const hsa_status_t status = submit(signal); status != HSA_STATUS_SUCCESS) {
       Signals().Release(signal);
       copy->error_ = std::string(call) + " status " + std::to_string(status);
@@ -474,13 +468,13 @@ std::shared_ptr<SdmaCopy> SdmaCopy::Submit(const std::vector<RoutedCopy>& copies
   if (ok && !small.empty()) {
     MORI_IO_TRACE("XGMI: {} submissions of the SDMA batch copy", copy->pending_.size());
   }
-  std::unordered_map<const SdmaRoute*, size_t> posted;  // the engines of a route take turns
   for (const RoutedCopy& one : copies) {
     if (!ok) break;
     if (CopiesInBatch(one.segment.size) && small.count(one.route) > 0) continue;
     // Whole, not cut: one copy of 64 MiB is faster than eight on both engines.
     const std::vector<uint32_t>& engines = one.route->engines;
-    const uint32_t engine = engines[posted[one.route]++ % engines.size()];
+    const uint32_t engine =
+        engines[one.route->turn.fetch_add(1, std::memory_order_relaxed) % engines.size()];
     ok = post("hsa_amd_memory_async_copy_on_engine", [&](hsa_signal_t signal) {
       return PostCopy(one.segment, *one.route, engine, signal);
     });

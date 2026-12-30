@@ -37,8 +37,6 @@ const HsaAgents& GetHsaAgents() {
   static const HsaAgents none;
   return none;
 }
-bool HsaSignalPool::Acquire(hsa_signal_t*) { return false; }
-void HsaSignalPool::Release(hsa_signal_t) {}
 
 #else
 
@@ -120,6 +118,8 @@ const HsaAgents& GetHsaAgents() {
   return *agents;
 }
 
+#endif  // HSA_AMD_MEMORY_COPY_OP_VERSION
+
 bool HsaSignalPool::Acquire(hsa_signal_t* signal) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -131,7 +131,8 @@ bool HsaSignalPool::Acquire(hsa_signal_t* signal) {
       return true;
     }
   }
-  return hsa_signal_create(1, 0, nullptr, signal) == HSA_STATUS_SUCCESS;
+  return hsa_amd_signal_create(1, 0, nullptr, gpuOnly_ ? HSA_AMD_SIGNAL_AMD_GPU_ONLY : 0, signal) ==
+         HSA_STATUS_SUCCESS;
 }
 
 void HsaSignalPool::Release(hsa_signal_t signal) {
@@ -139,10 +140,13 @@ void HsaSignalPool::Release(hsa_signal_t signal) {
   idle_.push_back(signal);
 }
 
-#endif  // HSA_AMD_MEMORY_COPY_OP_VERSION
-
 HsaSignalPool& HsaSignals() {
   static HsaSignalPool* pool = new HsaSignalPool();
+  return *pool;
+}
+
+HsaSignalPool& HsaGpuOnlySignals() {
+  static HsaSignalPool* pool = new HsaSignalPool(/*gpuOnly=*/true);
   return *pool;
 }
 

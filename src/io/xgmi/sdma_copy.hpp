@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -38,6 +39,7 @@ struct SdmaRoute {
   uint64_t gpu{0};    // whose engines
   uint64_t other{0};  // the other end of the link
   std::vector<uint32_t> engines;
+  mutable std::atomic<uint32_t> turn{0};  // the engines take turns, over all transfers
 };
 
 // The route from GPU `gpu` to GPU `other`, given by PCI bus id ("0000:c1:00.0"), so a peer hidden
