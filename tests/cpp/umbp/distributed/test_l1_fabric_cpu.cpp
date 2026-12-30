@@ -215,6 +215,7 @@ class L1FabricCpuTest : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
+    unsetenv("HSA_ENABLE_SDMA");
     setenv("UMBP_L1_FABRIC_COPY_SDMA", GetParam() ? "1" : "0", 1);
     sdma_result = fabric::SdmaCopy::State::kDone;
     on_wait = on_usable = nullptr;
@@ -279,6 +280,24 @@ TEST_P(L1FabricCpuTest, CopiesScatteredFragmentsInAnyOrder) {
   }
   EXPECT_EQ(submits, GetParam() ? 2 : 0);
   EXPECT_EQ(launches != 0, !GetParam());
+  api->Unimport(0, dst.token);
+  api->Unimport(1, src.token);
+}
+
+// ROCr would take the batch and run every fragment as a kernel of its own.
+TEST_P(L1FabricCpuTest, KeepsTheKernelWhenRocrDoesWithoutTheEngines) {
+  setenv("HSA_ENABLE_SDMA", "0", 1);
+  api = MakeFabricMemoryApi("kernel");
+  unsetenv("HSA_ENABLE_SDMA");
+  const Mapped dst = Import(0, Handle(1)), src = Import(1, Handle(2));
+  std::memset(src.base, 5, 128);
+  const auto outcome =
+      api->CopyBatchTracked(0, {{dst.base, src.base, 64, 1}, {dst.base + 256, src.base, 64, 1}});
+  ASSERT_TRUE(outcome.ok) << outcome.error;
+  EXPECT_EQ(std::memcmp(dst.base, src.base, 64), 0);
+  EXPECT_EQ(std::memcmp(dst.base + 256, src.base, 64), 0);
+  EXPECT_EQ(submits, 0);
+  EXPECT_NE(launches, 0);
   api->Unimport(0, dst.token);
   api->Unimport(1, src.token);
 }
