@@ -1012,6 +1012,7 @@ TEST_F(PoolClientRangesTest, GpuSingleRangeUsesPagedGather) {
   ASSERT_TRUE(target_->RegisterMemory(gpu, 128, mori::io::MemoryLocationType::GPU, 0,
                                       MemoryRegistration::kLocalCopyOnly));
   ASSERT_EQ(hipMemset(gpu, 0x5a, 128), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // or it can land on top of what is read
   const auto before = DeviceGatherLaunchCount();
   ASSERT_EQ(target_->BatchGetRanges({"single-range"}, {{static_cast<char*>(gpu) + 16}},
                                     {{source.size()}}, {{0}}),
@@ -1067,6 +1068,7 @@ TEST_F(PoolClientRangesTest, GpuRangesUseGatherKernel) {
       dst_ptrs[key].push_back(allocation.ptr);
     }
   }
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // or a memset can land on top of what is read
   auto get = target_->BatchGetRanges(gpu_keys, dst_ptrs, {get_sizes, get_sizes},
                                      {get_offsets, get_offsets});
   ASSERT_EQ(get, std::vector<bool>({true, true}));
