@@ -181,6 +181,40 @@
 #define MORI_UMBP_METRIC_CLIENT_TIER_READ_HITS_HELP \
   "Reads served by each logical tier of this client's pool"
 
+// --- Live tier-transition queue -------------------------------------------
+// The counters above say what has happened; none of them says what is waiting.
+// A pool whose transitions all succeed can still be hours behind, and the only
+// sign is depth: jobs on the queue, bytes they stand for, and how long the one
+// at the head has been there.  All gauges, sampled with the counters in one
+// locked reading (PeerPool::TransitionSnapshot) so a scrape never pairs an
+// empty queue with totals that just moved.
+
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS "mori_umbp_client_tier_transition_jobs"
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS_HELP                                       \
+  "Tier transitions in flight on this client's pool right now, by state. queued: on the "       \
+  "transition queue, waiting for the worker. running: bytes moving, which is every path that "  \
+  "copies -- the worker, promote-on-read and prefetch -- and only for as long as the copy "     \
+  "itself: a job that has finished leaves this count in the same locked step that adds it to "  \
+  "mori_umbp_client_tier_transitions_total, and one waiting out a retry backoff is in neither " \
+  "state. The two are disjoint; a job is taken off the queue before it runs"
+
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUED_BYTES \
+  "mori_umbp_client_tier_transition_queued_bytes"
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUED_BYTES_HELP                               \
+  "Bytes the queued tier transitions stand for, as each key's source medium charged for it "    \
+  "when the job was queued -- which is also what it still charges, since a key already in the " \
+  "pool cannot be rewritten in place and a key that leaves takes its job's binding with it. "   \
+  "Not bytes in flight: the running jobs are not counted here. A medium that reports no "       \
+  "charge at all contributes 0"
+
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUE_OLDEST \
+  "mori_umbp_client_tier_transition_queue_oldest_seconds"
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUE_OLDEST_HELP                             \
+  "How long the longest-waiting job on the transition queue has been waiting, worked out at " \
+  "the scrape and never cached -- a queue that has stopped moving is exactly when this has "  \
+  "to keep climbing. 0 when the queue is empty, and the queued job count says which of the "  \
+  "two a 0 is. A retry re-enters the queue, so its wait starts again from the re-queue"
+
 // --- Local watermark eviction ----------------------------------------------
 // event=round|key|no_candidate|stalled|master_key (LocalEvictionMetrics); bytes
 // freed are in the backend evict series.

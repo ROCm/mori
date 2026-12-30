@@ -6207,7 +6207,17 @@ void PoolClient::PublishComponentMetrics() {
       samples.push_back(MetricSample{name, help, std::move(labels), value});
     };
 
-    const TierTransitionMetrics tiers = default_pool_->TransitionMetrics();
+    const auto gauge = [&samples](const char* name, const char* help, MetricLabels labels,
+                                  uint64_t value, double scale = 1.0) {
+      samples.push_back(
+          MetricSample{name, help, std::move(labels), value, MetricKind::kGauge, scale});
+    };
+
+    // One locked reading: the totals, the read hits and the live queue depth
+    // all describe the same instant.  Sampling them apart is what lets a scrape
+    // show a drained queue beside totals that have not caught up with it.
+    const TierTransitionSnapshot snapshot = default_pool_->TransitionSnapshot();
+    const TierTransitionMetrics& tiers = snapshot.totals;
     sample(MORI_UMBP_METRIC_CLIENT_TIER_TRANSITIONS, MORI_UMBP_METRIC_CLIENT_TIER_TRANSITIONS_HELP,
            {{"outcome", "attempted"}}, tiers.attempted);
     sample(MORI_UMBP_METRIC_CLIENT_TIER_TRANSITIONS, MORI_UMBP_METRIC_CLIENT_TIER_TRANSITIONS_HELP,
@@ -6241,10 +6251,26 @@ void PoolClient::PublishComponentMetrics() {
              MORI_UMBP_METRIC_CLIENT_TIER_MOVE_WRITE_BYTES_HELP, {{"medium", medium}}, bytes);
     }
 
-    for (const auto& [tier, hits] : default_pool_->TierReadHits()) {
+    for (const auto& [tier, hits] : snapshot.read_hits) {
       sample(MORI_UMBP_METRIC_CLIENT_TIER_READ_HITS, MORI_UMBP_METRIC_CLIENT_TIER_READ_HITS_HELP,
              {{"tier", tier}}, hits);
     }
+
+    // Live queue depth.  Both states every tick, zeros included: a gauge that
+    // stops being published goes stale, and an idle queue is a reading, not an
+    // absence.
+    gauge(MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS,
+          MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS_HELP, {{"state", "queued"}},
+          snapshot.live.queued);
+    gauge(MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS,
+          MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS_HELP, {{"state", "running"}},
+          snapshot.live.running);
+    gauge(MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUED_BYTES,
+          MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUED_BYTES_HELP, {},
+          snapshot.live.queued_bytes);
+    gauge(MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUE_OLDEST,
+          MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUE_OLDEST_HELP, {},
+          snapshot.live.queue_oldest_ms, 1e-3);
 
     const LocalEvictionMetrics local = default_pool_->LocalEvictionStats();
     sample(MORI_UMBP_METRIC_CLIENT_LOCAL_EVICT, MORI_UMBP_METRIC_CLIENT_LOCAL_EVICT_HELP,
