@@ -54,20 +54,21 @@ class ConnectionWatch {
     while (queue_.AsyncNext(&tag, &changed, now) == grpc::CompletionQueue::GOT_EVENT) {
       lost |= changed;
     }
-    if (lost || now >= next_) Watch();
+    if (lost || std::chrono::steady_clock::now() >= next_) Watch();
     return lost;
   }
 
  private:
   // Overlaps the next one, so that no moment goes unobserved.
   void Watch() {
-    next_ = std::chrono::system_clock::now() + kPeriod;
-    channel_.NotifyOnStateChange(GRPC_CHANNEL_READY, next_ + kPeriod, &queue_, /*tag=*/nullptr);
+    next_ = std::chrono::steady_clock::now() + kPeriod;
+    channel_.NotifyOnStateChange(GRPC_CHANNEL_READY, std::chrono::system_clock::now() + 2 * kPeriod,
+                                 &queue_, /*tag=*/nullptr);
   }
 
   grpc::Channel& channel_;
   grpc::CompletionQueue queue_;
-  std::chrono::system_clock::time_point next_;
+  std::chrono::steady_clock::time_point next_;
 };
 
 }  // namespace mori::umbp

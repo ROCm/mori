@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <map>
 #include <string>
 #include <thread>
@@ -328,6 +329,42 @@ TEST(InMemoryStore, HeartbeatFullSyncReplaces) {
 // ---------------------------------------------------------------------------
 // ExpireStaleClients — flip to EXPIRED, keep row, cascade, idempotent
 // ---------------------------------------------------------------------------
+
+// The node gave up on it, sent another and then what it stored since, while the master was
+// still at the first one.
+TEST(InMemoryStore, AnAbandonedFullSyncUndoesNothingThatCameAfterIt) {
+  for (const bool registers : {false, true}) {
+    InMemoryMasterMetadataStore store;
+    RegisterAlive(store, "n1");
+    std::promise<void> begun, go_on;
+    std::atomic<bool> hold{true};
+    // Asked for once a heartbeat has been accepted, before it changes the index.
+    store.SetBlocksGoneObserver([](std::vector<std::string>) {},
+                                [&] {
+                                  if (!hold.exchange(false)) return true;
+                                  begun.set_value();
+                                  go_on.get_future().wait();
+                                  return true;
+                                });
+    auto abandoned = std::async(std::launch::async, [&] {
+      store.ApplyHeartbeat("n1", 0, kT0, Caps(),
+                           {Add("evicted", TierType::HBM, 1), Add("held", TierType::HBM, 1)},
+                           /*is_full_sync=*/true);
+    });
+    begun.get_future().wait();
+    if (registers) {
+      ASSERT_TRUE(store.RegisterClient(MakeReg("n1"), kT0 + 1min, 30s));
+    } else {
+      store.ApplyHeartbeat("n1", 0, kT0 + 5s, Caps(), {}, /*is_full_sync=*/true);
+    }
+    Beat(store, "n1", 1, {Add("held", TierType::HBM, 1), Add("new", TierType::HBM, 1)}, kT0 + 1min);
+    go_on.set_value();
+    abandoned.get();
+    EXPECT_TRUE(store.LookupBlock("evicted").empty());
+    EXPECT_FALSE(store.LookupBlock("held").empty());
+    EXPECT_FALSE(store.LookupBlock("new").empty());
+  }
+}
 
 TEST(InMemoryStore, ExpireStaleFlipsKeepsRowAndCascades) {
   InMemoryMasterMetadataStore store;

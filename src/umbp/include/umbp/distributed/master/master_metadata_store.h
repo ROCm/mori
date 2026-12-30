@@ -130,7 +130,8 @@ namespace mori::umbp {
 // All benign: a lingering location for a non-ALIVE node is filtered out by
 // GetAlivePeerView (router.cpp), so it never routes to a dead node. (A node
 // sends one heartbeat at a time. One it gave up on can still be applied next to
-// the one after it, which the sequence numbers sort out.)
+// the ones after it: the sequence numbers sort deltas out, and in each shard a
+// full sync does nothing once a later one has been there.)
 class IMasterMetadataStore {
  public:
   virtual ~IMasterMetadataStore() = default;

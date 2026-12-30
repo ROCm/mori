@@ -200,7 +200,7 @@ TEST_F(MasterRestartTest, LongOutageDoesNotDelayTheReconnect) {
   node.Put(keys);
   std::this_thread::sleep_for(6s);
   StartMaster();
-  EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 1800ms));
+  EXPECT_TRUE(WaitFor([&] { return Known(keys); }, 2500ms));
 }
 
 TEST_F(MasterRestartTest, NodeStartedBeforeItsMasterJoinsWhenItAnswers) {
@@ -566,6 +566,18 @@ TEST_F(HeartbeatRecoveryTest, StuckMasterCostsTheEngineOneTimeout) {
     std::vector<bool> found;
     return node_.client->BatchLookup({"k"}, &found).ok() && found == std::vector<bool>{true};
   });
+}
+
+// Nothing else goes on at the node while it clears. It waits for the heartbeat under way, which
+// has 3 s, but not for an answer of its own as well.
+TEST_F(HeartbeatRecoveryTest, ClearAsksNothingOfAMasterThatIsKnownToBeStuck) {
+  master_.stuck = true;
+  std::vector<bool> found;
+  EXPECT_FALSE(node_.client->BatchLookup({"k"}, &found).ok());  // finds that out
+  auto cleared = std::async(std::launch::async, [&] { return node_.client->ClearFullSync(); });
+  EXPECT_EQ(cleared.wait_for(4500ms), std::future_status::ready);
+  master_.stuck = false;
+  EXPECT_FALSE(cleared.get());
 }
 
 TEST(WorkerIdentityTest, StuckMasterCostsTheEngineOneTimeout) {

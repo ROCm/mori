@@ -671,7 +671,10 @@ bool MasterClient::ClearFullSync() {
   // No bundles: ReplaceNodeLocations({}) drops every prior placement for this node.
 
   ::umbp::HeartbeatResponse resp;
-  const grpc::Status status = SendHeartbeatRpcLocked(req, &resp);
+  // No other call goes on while this one waits, so not for a master that is known not to answer.
+  const grpc::Status status =
+      master_silent_ ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "the master does not answer")
+                     : SendHeartbeatRpcLocked(req, &resp);
   if (!status.ok()) {
     MORI_UMBP_WARN("[Client] Clear full-sync RPC failed: {}", status.error_message());
     // The first heartbeat to get through carries all this node holds, and so
@@ -686,7 +689,7 @@ bool MasterClient::ClearFullSync() {
   for (auto* backend : backends) backend->ClearFullSyncAcked();
   if (!status.ok() || reregister_) FlushHeartbeat();
   if (!status.ok()) return false;
-  if (reregister_) return true;  // a master that lost this node lost all it held
+  if (reregister_ && !start_over_) return true;  // a master that lost this node lost all it held
 
   auto external_status = RevokeAllExternalKvBlocksForNode(config_.node_id);
   if (!external_status.ok()) {
@@ -758,13 +761,13 @@ void MasterClient::HeartbeatLoop() {
       hb_cv_.wait_for(lock, std::min<Clock::duration>(due - Clock::now(), ConnectionWatch::kPeriod),
                       [&] { return !heartbeat_running_ || flush(); });
       if (!heartbeat_running_) break;
-      // The connection breaks the moment the master's process ends.  A node that
-      // asks from then on finds the next master once it is up, not an interval
-      // later.
-      const bool lost = connection.Lost();
-      if (!flush() && Clock::now() < due && !lost) continue;
-      flush_requested_ = false;
+      if (flush()) due = Clock::now();
     }
+    // The connection breaks the moment the master's process ends.  A node that
+    // asks from then on finds the next master once it is up, not an interval
+    // later.  Looked at without the lock, which puts take to ask for a flush.
+    if (!connection.Lost() && Clock::now() < due) continue;
+    flush_requested_ = false;  // ahead of what it was asked for
 
     // Wait for the connection instead of looking at it again later: unless
     // something waits, gRPC may take seconds to notice that one was made.

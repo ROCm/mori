@@ -31,6 +31,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
@@ -1205,6 +1206,7 @@ void MasterServer::Expire(std::chrono::system_clock::time_point cutoff,
 void MasterServer::ReaperLoop() {
   const auto expiry =
       config_.registry_config.heartbeat_ttl * config_.registry_config.max_missed_heartbeats;
+  auto last = std::chrono::steady_clock::now();
   while (reaper_running_) {
     {
       std::unique_lock lock(reaper_cv_mutex_);
@@ -1212,6 +1214,10 @@ void MasterServer::ReaperLoop() {
                           [this] { return !reaper_running_.load(); });
     }
     if (!reaper_running_) break;
+    // A master that stood still has heard from nobody meanwhile, and all the nodes
+    // look dead.  They have until the next round to be heard.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - std::exchange(last, now) > 2 * config_.registry_config.reaper_interval) continue;
     Expire(std::chrono::system_clock::now() - expiry, {});
     service_->DropCountersOfDeparted();
     // An L1 server that went silent is noticed on another one's call; this

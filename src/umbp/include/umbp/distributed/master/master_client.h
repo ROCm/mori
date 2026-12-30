@@ -174,7 +174,7 @@ class MasterClient : public MetricSink {
 
   // Call ClearLocal on every bound backend first, including SSD. False when the master did not
   // confirm the empty full sync or the external KV revocation; the heartbeat then goes on telling
-  // it of the clear. Writes are enabled again either way.
+  // it that the keys are gone, but not of the external KV. Writes are enabled again either way.
   bool ClearFullSync();
 
   // --- Client-side metrics ---

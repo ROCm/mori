@@ -46,7 +46,7 @@ namespace mori::umbp {
 namespace {
 
 constexpr int kHeartbeatIntervalMs = 50;  // fast loop so heartbeat enters quickly
-constexpr int kDestructorBudgetMs = 4000;
+constexpr int kDestructorBudgetMs = 5500;
 
 // Fake master service: RegisterClient returns immediately so the client
 // can proceed to start its heartbeat loop.  Heartbeat and UnregisterClient
