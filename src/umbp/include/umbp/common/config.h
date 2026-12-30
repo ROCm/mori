@@ -610,8 +610,9 @@ struct UMBPDistributedConfig {
 struct UMBPStandaloneProcessConfig {
   std::string address;      // e.g. unix:///run/umbp/standalone/node0.grpc.sock
   bool auto_start = false;  // opt-in fork+exec convenience path
-  // How long the client waits for the server when it starts, and then for the server
-  // to take the descriptor of each host buffer that the application registers.
+  // How long the client waits for the server when it starts, and later for each thing
+  // the application asks of it that the server takes one after the other: to take the
+  // descriptor of a buffer, or, while it restarts, to register one or to close.
   int startup_timeout_ms = 30000;
   // Deadline on Exists/BatchExists/BatchExistsConsecutive and the external-KV
   // lookups. One that gets no answer within it reports a miss. 0 waits for ever.

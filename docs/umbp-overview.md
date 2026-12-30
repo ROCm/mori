@@ -62,6 +62,15 @@ unless those are already set.
   (`Restart=always`) or `docker run --restart=always`. UMBP does not start them
   again, and an engine set to start the server (`auto_start`) does so only once.
   The engines attach to a restarted server on their own. Its cache starts empty.
+- **Give the master an address that stays**: an IP, or a name that resolves while the
+  master is down as well, such as a Kubernetes Service with a cluster IP and not a
+  headless one. gRPC waits longer and longer, up to two minutes, before it looks up a
+  name again that did not resolve, and the nodes find the new master only then.
+- **At an upgrade from a version without this, end the old server before the new one
+  starts**: when it ends it removes the sockets, whoever made them. Restart the engines
+  too, since an old client does not attach to a restarted server. Where nodes copy to each
+  other over UALink, upgrade all servers together: when a copy that an old one makes breaks
+  off, the engine that waits for it stops using its shared GPU pools until it restarts.
 - **Give the server a container of its own.** A server that an engine started
   ends with the engine's container, and the cache with it. The engines and the
   server share the directory of its socket as a volume, `/run/umbp/standalone`
@@ -82,6 +91,10 @@ unless those are already set.
   Otherwise an engine that keeps its KV cache in GPU memory fails to register it
   and does not start. The errors and their causes are in
   [known issue 12](https://github.com/ROCm/mori/blob/main/.claude/skills/known-issues/SKILL.md).
+- **With HIP 7.2, set `HSA_ENABLE_IPC_MODE_LEGACY=1`** for the engines and the server.
+  Otherwise the runtime keeps GPU memory in use that the server has closed, until
+  the server exits, and an engine that is restarted runs out of memory. HIP 7.15
+  and 7.16 (`hipconfig --version`) do not.
 - **The server needs the GPUs of its engines.** Without them it serves host memory
   only. It takes about 2.6 GiB on each GPU it sees (MI355X), so leave room for it
   in the engine's memory fraction.
