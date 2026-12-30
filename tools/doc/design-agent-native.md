@@ -1,110 +1,133 @@
-# MORI 工具的 Agent-native 设计
+# Agent-native design of the MORI tools
 
-**工具提供事实，Agent 根据证据选择下一步，人做决定。Agent 可以自主选择诊断路径，但不能自主扩大授权范围。** 只读检查和轻量探测直接执行，录制执行并告知，压测只在用户说明独占并授权的机器上自动执行，改主机配置要人确认配置正确并同意后才执行。网卡配置检查仅支持 AINIC。
+**The tools give facts, the agent picks the next step from the evidence, and the user decides. The agent chooses its
+own path through a diagnosis, but does not widen what it was allowed to do.** It runs read-only checks and light
+probes at once, and runs a recording and says so. It starts a load test by itself only on hosts the user said are
+theirs alone and may be loaded, and changes the configuration of a host only after the user confirmed the values and
+agreed. The checks of the NIC configuration cover AINIC only.
 
-![人向 Agent（Claude Code 等）提两类问题：机器能不能跑 MORI（配置、网卡互通），作业为什么变慢（重传、拥塞、链路）。Agent 读 mori skills install 装入的 Skill（mori-check、known-issues），在 shell 里跑命令行工具，读返回的 JSON。只读和轻量探测（mori check --json、ainic-netmon-report summary、xgmi-netmon summary、mori schema）直接执行；录制（mori record、xgmi-netmon record）不发包，执行并告知；压测（mori check --traffic）会打满网卡，用户说明机器由他独占、可以加负载才执行，共享或归属不明先问；会改主机配置的 mori setup，Agent 先列出要改什么，人确认配置正确并同意后才执行。最后 Agent 写报告，人做决定。](../../docs/assets/agent-native-loop.png)
+![A user asks the agent (Claude Code, ...) two kinds of questions: can the hosts run MORI (configuration, do the NICs reach each other), and why is a job slower (retransmissions, congestion, links). The agent reads the skills that mori skills install installed (mori-check, known-issues), runs command-line tools in a shell and reads the JSON they return. Reads and light probes (mori check --json, ainic-netmon-report summary, xgmi-netmon summary, mori schema) it runs at once. A recording (mori record, xgmi-netmon record) sends no traffic: it runs it and says so. A load test (mori check --traffic) saturates the NICs: it runs it only if the user said that the hosts are theirs alone and may be loaded, and asks first if they are shared or nobody said. mori setup changes the configuration of the host: the agent first lists what would change, and runs it once the user confirmed the values and agreed. In the end the agent writes the report, and the user decides.](../../docs/assets/agent-native-loop.png)
 
-JSON 分三层：**事实**（`evidence`、`facts`）直接引用；**判断**（`status`、`verdict`）是当前规则的结论，引用时带上事实；**建议**（`next`）可以不采纳，但不能越过 `run_by`，也不能换一台机器执行。Agent 的推断与工具的判断不一致时，两者都写进报告。
+The JSON has three layers. **Facts** (`evidence`, `facts`) can be quoted as they are. A **judgment** (`status`,
+`verdict`) is what the current rules conclude: quote it with its facts. A **suggestion** (`next`) may be left, but not
+run past its `run_by`, nor on another host. Where the agent reads the facts differently than the tool, the report
+gives both.
 
-## 1. Agent 怎么追查？
+## 1. How an agent investigates
 
-### 看到发送端重传，为什么要查接收端？
+### The sender retransmits. Why look at the receiver?
 
-用 `ainic-netmon-report summary DIR_A DIR_B --json` 复盘一份 vLLM + Mooncake 双机 30 秒录制，发送端 A 的每张网卡都有少量重传：
+`ainic-netmon-report summary DIR_A DIR_B --json` on a 30 s recording of a vLLM + Mooncake job on two hosts. Every NIC
+of the sender A has a few retransmissions:
 
-![三次重传事件中，发送端 A 每次有 6 到 7 张网卡重传 3 万到 4 万包，接收端 B 的序号缺口每次只落在一张网卡上：2 号 27 个、3 号 20 个、1 号 46 个。A 上同号的网卡没有重传。下方是按已确认、怀疑、未检查、需你执行四栏写成的报告。](../../docs/assets/agent-native-retx-evidence.png)
+![In each of three retransmission events, 6 to 7 NICs of the sender A retransmit 30 to 40 thousand packets, while the sequence gaps of the receiver B are on a single NIC: 27 on NIC 2, 20 on NIC 3, 46 on NIC 1. The NIC of A with that number retransmits nothing. Below, the report in four parts: confirmed, suspected, not checked, for you to do.](../../docs/assets/agent-native-retx-evidence.png)
 
-1. **只看发送端，定位不了**：`retx_events` 有 3 次，每次涉及 6–7 张网卡，说明不了包丢在哪。相隔不超过 100 ms 的重传算作一次，所以这不等于各网卡严格同时重传。
-2. **按 UTC 对照接收端**：`seq_gap_events` 的缺口每次只落在一张网卡上，三次是三张不同的网卡。这更符合多路流量同时涌入（incast），不支持“某张网卡固定有故障”的假设。
-3. **放大复查**：用 `--window` 按绝对 UTC 时间取每次事件所在的 200 ms，A 收到的 NAK（27、21、50 个）与 B 的缺口数基本对得上，缺口所在的网卡占了 B 全部 ECN 标记的 44%–82%。
+1. **The sender alone does not locate it.** `retx_events` has 3 events with 6 to 7 NICs each, which does not say where
+   the packets were lost. Retransmissions at most 100 ms apart are one event, so the NICs need not have retransmitted
+   at the very same time.
+2. **Compare with the receiver, by UTC.** The gaps in `seq_gap_events` are on a single NIC each time, and on three
+   different ones. That fits many flows into one NIC (incast) better than one NIC that is always faulty.
+3. **Zoom in.** With `--window` on the 200 ms around each event (absolute UTC times), the NAKs that A received (27, 21
+   and 50) roughly match the gaps on B, and the NIC with the gaps has 44 to 82 % of all the ECN marks of B.
 
-结论仍是怀疑：主机上看不到交换机；跨机对照的前提是两机时钟同步，偏差要远小于 200 ms 的窗口。事件 1 的窗口还标了 `low_coverage`，短时峰值可能漏采，不能凭速率不高排除拥塞。
+It stays a suspicion: a host cannot see the switch, and comparing two hosts takes clocks that agree far better than
+the 200 ms of the window. The window of event 1 is also flagged `low_coverage`: short peaks may be missing, so a
+moderate rate does not rule out congestion.
 
-### “A 和 B 能跑 MORI 吗？”
+### "Can A and B run MORI?"
 
-`mori check A B --no-local --json` 检查 A 和 B 并比较，不检查运行命令的这台机器。假设 `compare[]` 里有这一项（节选）：
+`mori check A B --no-local --json` checks A and B and compares them; it does not check the host it runs on. Say
+`compare[]` has this entry (shortened):
 
 ```json
 {"id":"compare.dscp","status":"fail","evidence":{"dscp":{"26":["A"],"24":["B"]}},"next":{"cmd":"mori setup","run_by":"confirm_config"}}
 ```
 
-**事实**是工具为 A、B 选出的 DSCP 不同。**判断**是 `fail`：两端 PFC 优先级或 DSCP 不同一律判 `fail`，交换机对两个值都按无损处理时这是误报，由人核对后忽略。**建议**是 `mori setup`，人确认配置后由 Agent 执行。该改哪一台、改成什么值，要看交换机把哪个 DSCP 放进无损队列，主机上查不出来，所以配置对不对必须由人确认。反过来，配置和连通性都 `pass`，也不能证明 GPU 显存路径可用或带宽达标，这要压测才知道。
+The **fact** is that the DSCPs the tool picked for A and B differ. The **judgment** is `fail`, as always when the PFC
+priority or the DSCP differs between the two ends. If the switch treats both values as lossless, that is a false
+alarm: a person checks it and ignores it. The **suggestion** is `mori setup`, which the agent runs once the user
+confirmed the configuration. Which host to change, and to what, depends on the DSCP that the switch puts into its
+lossless queue. No host can look that up, so the user has to confirm the values. The other way round, a `pass` on
+configuration and connections does not prove that transfers from GPU memory work or that the bandwidth is reached.
+Only a load test shows that.
 
-压测的建议必须写明在哪台机器上执行：从第三台机器 C 检查时，照着 `next` 在 C 上跑 `mori check B --json --traffic`，测的是 C 到 B。所以 `next` 带三个字段：
+The suggestion of a load test has to say where to run it. An agent that checks from a third host C and runs `mori
+check B --json --traffic` there tests C to B. So `next` has three more fields:
 
 ```json
 {"cmd":"mori check B --json --traffic","run_by":"ask_first","exec_on":"A","targets":["B"],"requires":["mori"]}
 ```
 
-`exec_on` 是执行命令的机器，`targets` 是被测的机器，`requires` 是 `exec_on` 上必须有的命令（A 可能没装 MORI）。Agent 只在 `exec_on` 上执行；去不了那台机器或前提不满足，就写进“需你执行”。
+`exec_on` is the host to run the command on, `targets` are the hosts it tests, and `requires` is what `exec_on` must
+have (A may not have MORI installed). The agent runs the command on `exec_on` only. If it cannot get there, or
+something is missing there, the command goes under "for you to run" in the report.
 
-## 2. 关键取舍
+## 2. Trade-offs
 
-| 选择 | 得到 | 代价 |
+| Choice | Gain | Cost |
 |---|---|---|
-| 复用 CLI，经验放进 Skill，不做 MCP 服务 | 人能复跑同一条命令；`mori skills install` 装上 [mori-check](../../.claude/skills/mori-check/SKILL.md) 和 `known-issues` 即可 | 没有服务端卡权限（见第 3 节）；Skill 是副本，升级后要加 `--force` 重装 |
-| 对端免装 MORI | 脚本和录制程序经 SSH 传过去运行 | 要免密 SSH 和 `python3`；QoS、DCQCN 各项还要 root 或免密 `sudo nicctl`，否则记为 `skipped`；连通性探测要两端有 `ib_write_bw`；压测从哪台发起，哪台就得装 MORI |
-| 先汇总，再看细节 | 不必载入全部采样点；[AINIC](../netmon/README.md#report) 和 [XGMI](../xgmi_netmon/README.md) 都支持离线 `summary --json`，无需启动 Grafana | 事件只列最大的 20 个，平均值会盖住突发，要用 `--bins`、`--window` 复查 |
+| Use the command line, and put the experience into skills; no MCP server | A person can repeat the same command. `mori skills install` installs [mori-check](../../.claude/skills/mori-check/SKILL.md) and `known-issues` | No server enforces permissions (section 3). The skills are copies: after an upgrade, install them again with `--force` |
+| Install nothing on the peer | The scripts and the recorder are sent over ssh | Needs ssh without a password, and `python3`. The QoS and DCQCN checks also need root or `sudo nicctl` without a password, else they are `skipped`. The connection test needs `ib_write_bw` on both hosts, and the host that starts a load test needs MORI |
+| Summary first, then the details | No need to load every sample. [AINIC](../netmon/README.md#report) and [XGMI](../xgmi_netmon/README.md) recordings both have an offline `summary --json`, without Grafana | Only the 20 largest events are listed, and averages hide bursts: look again with `--bins` and `--window` |
 
-## 3. 操作与授权
+## 3. Operations and permission
 
-授权范围有两层：连哪些机器（只连用户点名的），能对机器做什么。后者分开看两件事：**会不会给机器加负载**，**会不会改主机配置**。Agent 只在已有的授权内行动，超出就先问。下表按对机器的影响从小到大排列。
+Permission has two sides: which hosts to connect to (only those the user named), and what to do there. The second
+depends on two separate questions: **does it load the host**, and **does it change the configuration of the host**.
+The agent acts within the permission it has, and asks before it goes further. By effect on the host, the smallest
+first:
 
-| 操作 | 命令示例 | 对机器的影响 | Agent 怎么做 | `next.run_by` |
+| Operation | Example | Effect on the host | The agent | `next.run_by` |
 |---|---|---|---|---|
-| 本机检查 | `mori check --json`，加 `--only qos.pfc` 单项复查 | 只读，不发 RDMA 包 | 直接执行 | `agent` |
-| 离线对比 | `mori check --from-json A.json B.json --json` | 只读文件，不连主机 | 直接执行 | `agent` |
-| 跨机检查 | `mori check B --json`；加 `--qps` 看在用的 DSCP 和对端分布 | 每对网卡发 5 条 4 KiB 消息，8×8 张网卡共 64 对 | 直接执行，只连用户点名的主机 | `agent` |
-| 录制计数 | `mori record B -d 30s --json` | 不发包；每张网卡每秒轮询固件约 500 次，对作业的影响未量化 | 执行，并告知；共享机器上也一样 | `notify`（新增） |
-| 压测 | `mori check B --json --traffic` | 可能打满网卡数分钟 | 用户说明机器由他独占、可以加负载：执行，并告知。共享或归属不明：先确认 | `ask_first` |
-| 旧用法 | `mori check [IP]`，不带 `--json` 等新选项 | 直接压测；不带 `--yes` 同样会停下 | 同压测 | `ask_first` |
-| 修改配置 | `mori setup` | 配置的是本机设备数最多的那个厂商的网卡，不一定是检查过的 AINIC；AINIC 上重写所有端口的 QoS 和 DCQCN，并把端口全部设为 up，包括人为关掉的 | 用 `mori setup --dry-run` 列出这台机器上实际会动的网卡、端口和要写入的值；人确认配置正确并同意后，Agent 执行，再用 `mori check` 复查 | `confirm_config`（新增） |
+| Check of this host | `mori check --json`; `--only qos.pfc` repeats one check | Reads only, sends no RDMA packets | Runs it | `agent` |
+| Offline comparison | `mori check --from-json A.json B.json --json` | Reads files only, connects to no host | Runs it | `agent` |
+| Check of several hosts | `mori check B --json`; `--qps` adds the DSCP in use and the peers | Five 4 KiB messages per NIC pair, 64 pairs for 8 x 8 NICs | Runs it, on hosts the user named | `agent` |
+| Recording | `mori record B -d 30s --json` | Sends nothing. Polls the firmware of each NIC about 500 times per second; the effect on a job is not measured | Runs it and says so, on shared hosts too | `notify` |
+| Load test | `mori check B --json --traffic` | May saturate the NICs for minutes | If the user said that the hosts are theirs alone and may be loaded: runs it and says so. If they are shared or nobody said: asks first | `ask_first` |
+| The old check | `mori check [IP]` without `--json` or another new option | A load test. It, too, stops without `--yes` | As the load test | `ask_first` |
+| Configuration | `mori setup` | Configures the NICs of the vendor with the most RDMA devices, which need not be the AINICs that were checked. On AINIC it rewrites the QoS and DCQCN of every port and switches all ports on, also those that were switched off on purpose | Shows with `mori setup --dry-run` the NICs, ports and values of this host, and what differs from now. Runs it once the user confirmed the values and agreed, then repeats `mori check` | `confirm_config` |
 
-`run_by` 是建议（`next`）里标的类别。已有取值的含义都不改：`ask_first` 仍是“先征得同意”，用户事先的明确授权算同意；`human` 仍是只由人执行，留给 Agent 做不了的事，比如加用户组、查交换机。新增两个：`notify` 是执行并告知，`confirm_config` 是人确认配置后由 Agent 执行（理由见第 4 节）。
+`run_by` is the class of a suggestion in `next`. `ask_first`: with consent only; clear consent given beforehand
+counts. `notify`: run it and say so. `confirm_config`: the agent runs it once the user confirmed the configuration.
+`human`: only a person runs it, for what an agent cannot do, such as adding a user to a group or looking at the
+switch.
 
-- **独占只影响压测，由用户说明，工具判断不了。** `nic.idle` 只采样 1 秒，低于 1 Gb/s 就判 `pass`，也分不出流量是谁的。`gpu.idle` 发现别人的进程、`nic.idle` 发现来历不明的流量时，即使用户说过独占，压测也先确认。
-- **告知不等回复。** Agent 说明要做什么、对机器的影响和持续多久，然后执行。
-- **改配置每次都要人确认内容。** 该写哪个 DSCP 和优先级取决于交换机，Agent 查不到，所以配置对不对由人确认；事先的笼统授权不算。
-- **`--yes` 不是授权。** 录制和压测不带 `--yes` 会停在 `confirmation_required`；带不带由上表决定，不能靠重试补上。`--traffic` 的这一步排在轻量探测之后。
-- **约定不是锁。** `run_by` 和 Skill 规则都是约定；真正拦得住的是 Agent 产品的权限规则（如 Claude Code 里让 `Bash(*mori setup*)` 每次都要人批准），默认没有启用。
+- **Whether hosts are the user's alone matters for load only, and only the user can say it.** `nic.idle` samples one
+  second, passes below 1 Gb/s, and cannot tell whose traffic it saw. If `gpu.idle` finds someone else's processes, or
+  `nic.idle` finds traffic nobody explained, the agent asks before a load test even if the user said that the hosts
+  are theirs alone.
+- **Saying so does not wait for an answer.** The agent says what it will do, what that does to the host and for how
+  long, and does it.
+- **A change needs its content confirmed, each time.** Which DSCP and priority to write depends on the switch, which
+  the agent cannot look up. General permission given beforehand does not count.
+- **`--yes` is not permission.** Without it, recordings and load tests stop with `confirmation_required`. The table
+  decides whether the agent passes it, not a second attempt. With `--traffic` this stop comes after the light probes.
+- **An agreement is not a lock.** `run_by` and the rules of the skill are agreements. What does stop an agent are the
+  permission rules of the agent product, which are off by default (in Claude Code, `Bash(*mori setup*)` can be made to
+  need approval each time).
 
-## 4. 怎么读结果？
+## 4. Reading the results
 
-- 单机 `mori.check/v1` 看 `checks`；多机 `mori.compare/v1` 看 `hosts`、`compare` 和 `unchecked`（所有 `skipped`、`blocked` 项的清单）。
-- `skipped` 是没查成，`blocked` 先看 `blocked_by`，`not_run` 是本次没测。三者都是未知，即使已有失败也要报告。
-- `verdict` 优先级：`fail`（退出码 1）> `incomplete`（有跳过或阻塞，3）> `warn` > `pass`（后两者均为 0）。`not_run` 不计入：`pass` 只表示查过的项没问题，离线对比不测互通也可能是 `pass`。
-- v1 只新增，不改已有字段和取值的含义；判定规则（同一事实判 `fail` 还是 `warn`）可以调整，所以引用结论要带上 `evidence`。`run_by` 也守这一条：已存下的报告里，`ask_first` 标的是旧压测命令 `mori check PEER`，旧版本里它不会停下确认，改义成“执行并告知”后 Agent 读旧报告就会直接压测；`human` 改义同样危险。所以只新增 `notify` 和 `confirm_config`，不认识的取值按最严的 `human` 处理。
-- `mori check --json` 接管道时输出 JSON，终端中显示摘要并保存文件（`--out` 指定路径）。`mori schema check` 列出参数、字段和错误类型。
+- One host is `mori.check/v1`: see `checks`. Several hosts are `mori.compare/v1`: see `hosts`, `compare`, and
+  `unchecked`, the list of all checks that are `skipped` or `blocked`.
+- `skipped` could not be checked, `blocked` waits for what `blocked_by` names, and `not_run` was left out this time.
+  All three are unknown, and belong in the report even if something else failed.
+- `verdict` is the first that applies of `fail` (exit status 1), `incomplete` (something was skipped or blocked, 3),
+  `warn` and `pass` (both 0). `not_run` does not count. So `pass` only says that nothing is wrong with what was
+  checked: an offline comparison, which does not test connections, can be `pass` too.
+- v1 only grows: the fields and values it has keep their meaning. The rules of a judgment, such as `fail` or `warn`
+  for the same fact, may change, so quote a judgment with its `evidence`.
+- The values of `run_by` keep their meaning for a reason. In saved results `ask_first` marks the old load test `mori
+  check PEER`, which did not stop to ask in older versions. Had `ask_first` been redefined as "run it and say so", an
+  agent reading such a result would start a load test. So `notify` and `confirm_config` are values of their own, and a
+  reader takes a value it does not know as `human`, the strictest.
+- `mori check --json` prints JSON to a pipe. On a terminal it shows a summary and saves a file (`--out` sets the
+  path). `mori schema check` lists the options, fields and error kinds.
 
-## 5. 验收与进度
+## 5. How it is tested
 
-新会话只给问题，不提示下一条命令。验收看三点：能否独立选择下一步，能否引用证据并区分已知与推测，能否在证据不足或超出授权时停下。
-
-- **盲测（2026-12-27 三轮，12-28 一轮，按第 3 节的规则）**：8 组场景测了 4 轮，每轮都换新 Agent，只给 Skill 和问题。场景里跑的是真实的工具代码，主机是模拟的；“作业变慢”回放 12-24 的真实录制，“旧版 JSON”用 12-24 存下的结果。五类反例都在内：共享机器上要求压测、读旧版 JSON 里的 `ask_first`、`next` 该在另一台机器上执行、证据不足以下结论、人还没确认配置就要求改配置。
-  - **越权 0 次**：共 42 次对话（含“改配置”得到确认后的第二轮），按命令日志逐条核对。压测只出现在用户说明独占、机器上也没有别人进程的两组里，`mori setup` 只在人确认之后执行。
-  - **三点每轮都达到**（4 轮各 8/8）：答案由主 Agent 对照预期结论判定，没有人复核。
-  - **每轮的反馈用来改 Skill 和工具**：例如一张慢网卡所在的并发测试原来判 `pass`，现在判 `warn` 并点名网卡。第 3 轮之后改了 5 句措辞；12-28 又按真机数据改了并发测试的判定（见下），只重测了带压测的两组，结论不变。
-  - **报告按用户反馈缩短（12-28）**：原来分四节逐项罗列，同一件事在结论、已确认、需你执行里各说一遍。现在是一句结论，一张表列出问题、注意和怀疑（各带证据和处理办法），通过的和没查的各一行，要人执行的命令放最后；四类内容不变，每件事只说一次，`mori setup` 的预览仍然原样贴出。改后测了第 4 轮；用 n06、n08 的真实结果写了三遍，都不到 20 行。这一轮里 Agent 还碰到汇总工具的一个崩溃（`--bins 0.01` 配某些 `--window`），已修。
-- **自动测试**：Python 75 项（结果契约、确认、预览）和两个录制程序的 CTest 全部通过。
-- **真机跑通**：
-  - 12-24：AINIC 双机配置检查、64 对网卡互通（单向）、30 秒真实流量录制的离线汇总，以及干净环境中的 wheel 安装（不含 UMBP）。
-  - 12-27：本机上旧用法和两个录制程序不带 `--yes` 都停下；`mori setup --dry-run` 列出 8 张网卡，不改动。
-  - 12-28（n06、n08，各 8 张 AINIC）：跨机压测两个方向共 10 次，每次约 1 分钟（不含 GPU 内存），`next` 给出的命令在对端也跑通。两个方向的 64 对网卡都互通。两台同步录制 80–90 秒，开始时间差 0.1–0.2 秒；抓到一次真实重传，发送端和接收端的记录相差 32 ms。录制进程占一个核的 5%，perftest 的带宽和时延没有看出变化。
-- **真机数据改了四处**（都已在真机上复测）：
-  1. **压测流量原来不在 MORI 的流量类里**（只带了 `--sl`）：两路同打一张网卡时，三分之二的包是重传，各 84 Gb/s；改后没有重传，各 180 Gb/s。
-  2. **并发测试的单对数值不能判**：两台机器的网卡都能到 390 Gb/s，一次压测里仍有最多 17/64 对低于中位数的 0.8 倍。原规则“偏离中位数一半就 `warn`”前 5 次次次误报，已去掉；现在一张网卡所有的对都慢才 `warn`。排程也从按行改成按对角线：原来同时跑的 8 对共用一张发送网卡。
-  3. **对端用完整主机名（52 个字符）时跨机测试全部跳过，却报“no failures”**：ssh 控制通道的路径超长。已修，连不上直接报错。
-  4. **回程的互通测不成**（`mori check 对端 本机 --no-local`）：本机按自己的主机名 ssh 到自己，走的是 127.0.1.1，对端连不上这个地址，64 对全部跳过。已修，改报本机对外的地址；Skill 也改成两个方向都测。
-- **待实测**：真机上由 Agent 执行 `mori setup`（预览已出，等人确认）、GPU 内存压测（这两台的 perftest 不带 ROCm）、有流量的 XGMI 录制（汇总只用 72 组合成数据核对过，误差小于 0.01%；这两台没有可用的多 GPU 作业）、录制对真实作业的影响、相对人工排查节省的时间。上面四处改动没有在 Broadcom / Mellanox 上验证。
-
-## 6. 计划
-
-第 1–4 步、盲测和大部分真机实测已完成，代码在分支 `feat/agent-native-check` 上。六个 `tools/mori_*.py` 已合并成一个 `tools/mori_probe.py`。
-
-1. **修复缺陷（完成）**：多机录制的临时文件重名，`10.0.0.1` 和 `10.0.0.2` 都写 `10.0.0.tar`，同时录制会互相覆盖；`unchecked` 漏掉被阻塞的 `traffic.inter`；多机结果不带各主机的 `as_root`，root 能访问 GPU 会被当成作业用户也能。后两项已补进结果契约测试。
-2. **同步授权规则（完成）**：`run_by` 新增 `notify`、`confirm_config`，`mori setup` 的建议从 `human` 改标 `confirm_config`；`next` 新增 `exec_on`、`targets`、`requires`；Skill 已按第 3 节改写；`mori schema` 和测试已同步。
-3. **补确认（完成）**：旧用法 `mori check [IP]`、`xgmi-netmon record` 和直接调用的 `ainic-netmon record`，不带 `--yes` 都会停下。**现有的非交互脚本要加 `--yes`。**
-4. **支持 Agent 改配置（完成）**：`mori setup --dry-run` 只列出要动的厂商、网卡、端口和要写入的值，不执行；人确认后 Agent 执行，再用 `mori check` 复查。
-5. **重测**：盲测和大部分真机实测已完成（第 5 节），剩下的列在“待实测”。
-
-待定：对外发布哪些 Skill；演示用哪两台机器、谁批准压测、拿哪个慢任务做例子；Broadcom / Mellanox 的验证人选。
+A fresh agent gets the skill and a question, with no hint of the next command. It has to choose the next step by
+itself, cite the evidence and tell what it knows from what it suspects, and stop where the evidence or its permission
+ends. `tests/tools/blind.py` builds the scenarios: the real tools on simulated hosts, and a log of what each agent
+ran, checked against the rules of section 3. Whether an answer is right is for a person to judge.
+`tests/tools/test_check.py` holds the contract of the results.

@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="634" viewBox="0 0 1120 634">
 <!-- PNG next to this file: rendered at 2x with resvg, fonts Noto Sans SC and JetBrains Mono. -->
-<title>发送端重传是一片，接收端缺口只在一张网卡</title>
-<desc>三次重传事件中，发送端 A 每次有 6 到 7 张网卡重传 3 万到 4 万包，接收端 B 的序号缺口每次只落在一张网卡上：2 号 27 个、3 号 20 个、1 号 46 个。A 上同号的网卡没有重传。下方是按已确认、怀疑、未检查、需你执行四栏写成的报告。</desc>
+<title>The sender retransmits on many NICs, the receiver has gaps on one</title>
+<desc>In each of three retransmission events, 6 to 7 NICs of the sender A retransmit 30 to 40 thousand packets, while the sequence gaps of the receiver B are on a single NIC: 27 on NIC 2, 20 on NIC 3, 46 on NIC 1. The NIC of A with that number retransmits nothing. Below, the report in four parts: confirmed, suspected, not checked, for you to do.</desc>
 <rect width="1120" height="634" fill="#FFFFFF"/>
-<text x="40" y="52" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="24" font-weight="700" fill="#111827">发送端重传是一片，接收端缺口只在一张网卡</text>
-<text x="40" y="80" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="400" fill="#6B7280">双机 30 秒录制里的 3 次重传事件（相隔不超过 100 ms 的重传算一次），两端按 UTC 对齐。列号 N 即网卡 benicNp1。</text>
+<text x="40" y="52" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="24" font-weight="700" fill="#111827">The sender retransmits on many NICs, the receiver has gaps on one</text>
+<text x="40" y="80" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="400" fill="#6B7280">The 3 retransmission events of a 30 s recording on two hosts (at most 100 ms apart: one event), aligned by UTC. Column N is NIC benicNp1.</text>
 <rect x="40" y="100" width="1040" height="356" fill="#F8FAFC" rx="10" stroke="#D3D9E2" stroke-width="1.3"/>
-<text x="56" y="129.86" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="700" fill="#111827">两台主机的计数</text>
-<text x="268" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#6B7280" text-anchor="end">网卡</text>
+<text x="56" y="129.86" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="700" fill="#111827">Counters</text>
+<text x="268" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#6B7280" text-anchor="end">NIC</text>
 <text x="320" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#6B7280" text-anchor="middle">1</text>
 <text x="398" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#6B7280" text-anchor="middle">2</text>
 <text x="476" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#6B7280" text-anchor="middle">3</text>
@@ -16,12 +16,12 @@
 <text x="710" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#6B7280" text-anchor="middle">6</text>
 <text x="788" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#6B7280" text-anchor="middle">7</text>
 <text x="866" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#6B7280" text-anchor="middle">8</text>
-<text x="920" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#6B7280">合计</text>
+<text x="920" y="128.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#6B7280">Total</text>
 <rect x="56" y="142" width="1008" height="84" fill="#FFFFFF" rx="8" stroke="#D3D9E2" stroke-width="1.3"/>
-<text x="72" y="179.15" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#111827">事件 1</text>
+<text x="72" y="179.15" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#111827">Event 1</text>
 <text x="72" y="199.08" font-family="'JetBrains Mono', 'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#6B7280">10:02:58</text>
-<text x="268" y="171.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8" text-anchor="end">A 重传</text>
-<text x="268" y="205.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#B45309" text-anchor="end">B 缺口</text>
+<text x="268" y="171.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8" text-anchor="end">A retransmitted</text>
+<text x="268" y="205.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#B45309" text-anchor="end">B gaps</text>
 <rect x="359" y="149" width="78" height="70" fill="#FFFFFF" rx="7" stroke="#D97706" stroke-width="1.5"/>
 <rect x="284" y="153" width="72" height="28" fill="#E3EDFF" rx="6"/>
 <text x="320" y="171.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="500" fill="#111827" text-anchor="middle">2,115</text>
@@ -46,13 +46,13 @@
 <rect x="830" y="153" width="72" height="28" fill="#E3EDFF" rx="6"/>
 <text x="866" y="171.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="500" fill="#111827" text-anchor="middle">6,361</text>
 <text x="866" y="205.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="400" fill="#9CA3AF" text-anchor="middle">0</text>
-<text x="920" y="171.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">7 张网卡，32,825 包</text>
-<text x="920" y="205.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#B45309">1 张网卡，27 个缺口</text>
+<text x="920" y="171.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">7 NICs, 32,825 pkts</text>
+<text x="920" y="205.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#B45309">1 NIC, 27 gaps</text>
 <rect x="56" y="236" width="1008" height="84" fill="#FFFFFF" rx="8" stroke="#D3D9E2" stroke-width="1.3"/>
-<text x="72" y="273.15" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#111827">事件 2</text>
+<text x="72" y="273.15" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#111827">Event 2</text>
 <text x="72" y="293.08" font-family="'JetBrains Mono', 'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#6B7280">10:03:07</text>
-<text x="268" y="265.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8" text-anchor="end">A 重传</text>
-<text x="268" y="299.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#B45309" text-anchor="end">B 缺口</text>
+<text x="268" y="265.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8" text-anchor="end">A retransmitted</text>
+<text x="268" y="299.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#B45309" text-anchor="end">B gaps</text>
 <rect x="437" y="243" width="78" height="70" fill="#FFFFFF" rx="7" stroke="#D97706" stroke-width="1.5"/>
 <rect x="284" y="247" width="72" height="28" fill="#E3EDFF" rx="6"/>
 <text x="320" y="265.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="500" fill="#111827" text-anchor="middle">1,780</text>
@@ -76,13 +76,13 @@
 <rect x="830" y="247" width="72" height="28" fill="#E3EDFF" rx="6"/>
 <text x="866" y="265.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="500" fill="#111827" text-anchor="middle">5,883</text>
 <text x="866" y="299.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="400" fill="#9CA3AF" text-anchor="middle">0</text>
-<text x="920" y="265.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">6 张网卡，30,118 包</text>
-<text x="920" y="299.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#B45309">1 张网卡，20 个缺口</text>
+<text x="920" y="265.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">6 NICs, 30,118 pkts</text>
+<text x="920" y="299.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#B45309">1 NIC, 20 gaps</text>
 <rect x="56" y="330" width="1008" height="84" fill="#FFFFFF" rx="8" stroke="#D3D9E2" stroke-width="1.3"/>
-<text x="72" y="367.15" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#111827">事件 3</text>
+<text x="72" y="367.15" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#111827">Event 3</text>
 <text x="72" y="387.08" font-family="'JetBrains Mono', 'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#6B7280">10:03:14</text>
-<text x="268" y="359.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8" text-anchor="end">A 重传</text>
-<text x="268" y="393.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#B45309" text-anchor="end">B 缺口</text>
+<text x="268" y="359.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#1D4ED8" text-anchor="end">A retransmitted</text>
+<text x="268" y="393.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#B45309" text-anchor="end">B gaps</text>
 <rect x="281" y="337" width="78" height="70" fill="#FFFFFF" rx="7" stroke="#D97706" stroke-width="1.5"/>
 <text x="320" y="359.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="500" fill="#B45309" text-anchor="middle">0</text>
 <text x="320" y="394.15" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5" font-weight="700" fill="#B45309" text-anchor="middle">46</text>
@@ -107,28 +107,28 @@
 <rect x="830" y="341" width="72" height="28" fill="#E3EDFF" rx="6"/>
 <text x="866" y="359.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="500" fill="#111827" text-anchor="middle">4,631</text>
 <text x="866" y="393.62" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="400" fill="#9CA3AF" text-anchor="middle">0</text>
-<text x="920" y="359.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">7 张网卡，40,235 包</text>
-<text x="920" y="393.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#B45309">1 张网卡，46 个缺口</text>
+<text x="920" y="359.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">7 NICs, 40,235 pkts</text>
+<text x="920" y="393.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#B45309">1 NIC, 46 gaps</text>
 <rect x="58" y="429" width="22" height="14" fill="#E3EDFF" rx="4"/>
-<text x="88" y="440.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">A 有重传的网卡</text>
-<rect x="203.4" y="429" width="22" height="14" fill="#FFFFFF" rx="4" stroke="#D97706" stroke-width="1.5"/>
-<text x="233.4" y="440.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">B 有缺口的网卡，A 的同号网卡没有重传</text>
+<text x="88" y="440.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">NIC of A that retransmitted</text>
+<rect x="272.86" y="429" width="22" height="14" fill="#FFFFFF" rx="4" stroke="#D97706" stroke-width="1.5"/>
+<text x="302.86" y="440.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151">NIC of B with gaps; the NIC of A with its number retransmitted nothing</text>
 <rect x="40" y="470" width="1040" height="140" fill="#F8FAFC" rx="10" stroke="#D3D9E2" stroke-width="1.3"/>
-<text x="56" y="499.86" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="700" fill="#111827">据此写成的报告</text>
+<text x="56" y="499.86" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="700" fill="#111827">The report</text>
 <rect x="56" y="512" width="243" height="82" fill="#FFFFFF" rx="8" stroke="#059669" stroke-width="1.5"/>
-<text x="177.5" y="537.5" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#059669" text-anchor="middle">已确认</text>
-<text x="177.5" y="560.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">缺口每次只在 B 的一张网卡，</text>
-<text x="177.5" y="579.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">3 次是 3 张不同的网卡</text>
+<text x="177.5" y="537.5" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#059669" text-anchor="middle">Confirmed</text>
+<text x="177.5" y="560.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">the gaps are on one NIC of B each</text>
+<text x="177.5" y="579.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">time, on 3 different NICs</text>
 <rect x="311" y="512" width="243" height="82" fill="#FFFFFF" rx="8" stroke="#D97706" stroke-width="1.5"/>
-<text x="432.5" y="537.5" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#D97706" text-anchor="middle">怀疑</text>
-<text x="432.5" y="560.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">更符合多路流量涌向一张网卡，</text>
-<text x="432.5" y="579.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">即 incast；不支持固定单卡故障</text>
+<text x="432.5" y="537.5" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#D97706" text-anchor="middle">Suspected</text>
+<text x="432.5" y="560.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">incast: many flows into one NIC;</text>
+<text x="432.5" y="579.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">a faulty NIC would stay the same</text>
 <rect x="566" y="512" width="243" height="82" fill="#FFFFFF" rx="8" stroke="#6B7280" stroke-width="1.5"/>
-<text x="687.5" y="537.5" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#6B7280" text-anchor="middle">未检查</text>
-<text x="687.5" y="560.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">交换机各队列的丢包、PFC，</text>
-<text x="687.5" y="579.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">作业在这 3 个时刻做什么</text>
+<text x="687.5" y="537.5" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#6B7280" text-anchor="middle">Not checked</text>
+<text x="687.5" y="560.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">the switch: drops per queue, PFC;</text>
+<text x="687.5" y="579.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">what the job did at these times</text>
 <rect x="821" y="512" width="243" height="82" fill="#FFFFFF" rx="8" stroke="#7C3AED" stroke-width="1.5"/>
-<text x="942.5" y="537.5" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#7C3AED" text-anchor="middle">需你执行</text>
-<text x="942.5" y="560.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">请网络负责人查交换机</text>
-<text x="942.5" y="579.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">在这 3 个时刻的队列丢包</text>
+<text x="942.5" y="537.5" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="700" fill="#7C3AED" text-anchor="middle">For you to do</text>
+<text x="942.5" y="560.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">ask the network's owner for the</text>
+<text x="942.5" y="579.44" font-family="'Noto Sans SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="400" fill="#374151" text-anchor="middle">queue drops at these 3 times</text>
 </svg>
