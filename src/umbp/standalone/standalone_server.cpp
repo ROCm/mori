@@ -1951,8 +1951,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return false;
     }
 
-    int32_t status = RegisterFd(fd, msg, gpu) ? 0 : -1;
-    SendStatus(client_fd, status);
+    const bool registered = RegisterFd(fd, msg, gpu);
+    if (!SendStatus(client_fd, registered ? 0 : -1) && registered) {
+      // The client gave up on it meanwhile, and would never deregister it.
+      DropRegion(std::string(msg.client_id), msg.worker_base);
+    }
     return false;
   }
 
@@ -2129,6 +2132,29 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     RegisteredMemory old = *existing;
     *existing = entry;
     return old;
+  }
+
+  void DropRegion(const std::string& client_id, uint64_t worker_base) {
+    DropUnclaimedMappings(&client_id);
+    std::shared_ptr<ClientMemory> client;
+    {
+      std::lock_guard<std::mutex> lock(memory_mu_);
+      const auto it = memory_.find(client_id);
+      if (it == memory_.end()) return;
+      client = it->second;
+    }
+    std::optional<RegisteredMemory> dropped;
+    {
+      std::unique_lock<std::shared_mutex> lock(client->in_use);
+      auto& regions = client->regions;
+      const auto it =
+          std::find_if(regions.begin(), regions.end(),
+                       [&](const RegisteredMemory& mem) { return mem.worker_base == worker_base; });
+      if (it == regions.end()) return;
+      dropped = *it;
+      regions.erase(it);
+    }
+    ReleaseRegisteredMemory(*dropped);
   }
 
   void ConfirmHostRegistration(const ::umbp::RegisterMemoryRequest& request,

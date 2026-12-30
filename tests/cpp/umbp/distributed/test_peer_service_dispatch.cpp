@@ -1138,6 +1138,8 @@ TEST_F(PeerServiceDirectRanges, APushThatThrewHasNoKnownEnd) {
   EXPECT_TRUE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_));
   end.set_reader_id("reader");
   EXPECT_FALSE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_));
+  end.set_pushes_up_to(2);  // the next one it loses has an end
+  EXPECT_TRUE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_));
 
   // An older reader numbers nothing, so that nothing of it is ended.
   request.set_reader_id("older reader");

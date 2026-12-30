@@ -335,7 +335,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 
   // -------- Heartbeat (event-driven) --------
 
-  grpc::Status Heartbeat(grpc::ServerContext* /*ctx*/, const ::umbp::HeartbeatRequest* request,
+  grpc::Status Heartbeat(grpc::ServerContext* ctx, const ::umbp::HeartbeatRequest* request,
                          ::umbp::HeartbeatResponse* response) override {
     NotePeerDriven(request->node_id(), request->peer_driven_eviction());
     std::map<TierType, TierCapacity> caps;
@@ -383,6 +383,9 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
         for (const auto& ev : bundle.events) events.push_back(ev);
       }
       const bool expired = !store_.IsClientAlive(request->node_id());
+      // The node gave up on this one while it was unpacked, and what it sent since may
+      // be here already.
+      if (ctx->IsCancelled()) return grpc::Status::CANCELLED;
       auto result = store_.ApplyHeartbeat(request->node_id(), request->delta_seq_baseline(), now,
                                           caps, events, /*is_full_sync=*/true, logical_caps);
       if (result.status == HeartbeatResult::UNKNOWN) {

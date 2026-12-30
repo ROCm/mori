@@ -98,6 +98,7 @@ class PeerWatch {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopping_) return;
       stopping_ = true;
+      peers_.clear();  // the queue owns them
     }
     queue_.Shutdown();
     thread_.join();

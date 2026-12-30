@@ -458,7 +458,8 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     }
     if (request->pushes_up_to() > 0) {
       std::lock_guard<std::mutex> lock(ended_pushes_mutex_);
-      response->set_pushes_ended(!ended_pushes_[request->reader_id()].one_threw);
+      response->set_pushes_ended(ended_pushes_[request->reader_id()].threw <
+                                 request->pushes_up_to());
     }
     return grpc::Status::OK;
   }
@@ -497,7 +498,8 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       pushed = pool_->PushToReader(keys, ranges, reader, over);
     } catch (...) {
       std::lock_guard<std::mutex> lock(ended_pushes_mutex_);
-      ended_pushes_[request->reader_id()].one_threw = true;
+      uint64_t& threw = ended_pushes_[request->reader_id()].threw;
+      threw = std::max(threw, request->number());
       throw;
     }
     for (int i = 0; i < n && static_cast<size_t>(i) < pushed.size(); ++i) {
@@ -638,10 +640,11 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
   std::atomic<bool> closing_{false};
 
   // By reader, for those that lost a push: up to which number they copy nothing
-  // any more, and whether one ended with an exception, its copies who knows how.
+  // any more, and the last one that ended with an exception, its copies who knows how.
+  // The reader heard of an earlier one when it lost that.
   struct EndedPushes {
     uint64_t up_to = 0;
-    bool one_threw = false;
+    uint64_t threw = 0;
   };
   std::mutex ended_pushes_mutex_;
   std::unordered_map<std::string, EndedPushes> ended_pushes_;

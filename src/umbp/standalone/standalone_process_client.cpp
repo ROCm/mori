@@ -39,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
@@ -599,8 +600,12 @@ void StandaloneProcessClient::WatchServer() {
 }
 
 bool StandaloneProcessClient::Attach() {
-  // Keeps RegisterMemory, DeregisterMemory and Close out; calls go on, and miss.
-  std::shared_lock lk(op_mutex_);
+  // Keeps RegisterMemory, DeregisterMemory and Close out; calls go on, and miss.  Whoever
+  // has it now may be waiting for a server that dies.
+  std::shared_lock lk(op_mutex_, std::defer_lock);
+  while (!lk.try_lock_for(ConnectionWatch::kPeriod)) {
+    if (closing_ || ServerDied()) return false;
+  }
   const bool ranged = supports_ranged_io_;
   std::vector<RegisteredRegion> regions;
   std::optional<::umbp::StandaloneKvIndexerConfig> kv_indexer;
@@ -663,7 +668,9 @@ bool StandaloneProcessClient::ForgetIfFreed(const RegisteredRegion& region) {
   {
     std::lock_guard<std::mutex> lock(registration_mu_);
     regions_.erase(std::remove_if(regions_.begin(), regions_.end(),
-                                  [&](const RegisteredRegion& r) { return r.base == region.base; }),
+                                  [&](const RegisteredRegion& r) {
+                                    return r.base == region.base && r.kind == region.kind;
+                                  }),
                    regions_.end());
   }
   if (region.kind == RegionKind::kHostShm) HostMemAllocator::ReleaseShmAllocation(region.base);
@@ -1494,17 +1501,12 @@ bool StandaloneProcessClient::RegisterHostShmMemory(uintptr_t ptr, size_t size) 
 
     const uintptr_t base = reinterpret_cast<uintptr_t>(allocation->base);
     std::lock_guard<std::mutex> lock(registration_mu_);
-    auto existing = std::find_if(regions_.begin(), regions_.end(),
-                                 [&](const RegisteredRegion& r) { return r.base == base; });
-    if (existing != regions_.end()) {
-      // Same region re-registered: keep the existing entry and drop the freshly
-      // acquired duplicate allocation (its refcount is balanced by the Release).
-      existing->size = allocation->mapped_size;
-      HostMemAllocator::ReleaseShmAllocation(base);
-    } else {
-      regions_.push_back({base, allocation->mapped_size, RegionKind::kHostShm});
-    }
+    const bool again = std::any_of(regions_.begin(), regions_.end(), [&](const auto& r) {
+      return r.base == base && r.kind == RegionKind::kHostShm;
+    });
+    AddRegionLocked({base, allocation->mapped_size, RegionKind::kHostShm});
     acquired_kept = true;
+    if (again) HostMemAllocator::ReleaseShmAllocation(base);  // it holds it already
   } catch (...) {
     if (!acquired_kept) {
       HostMemAllocator::ReleaseShmAllocation(reinterpret_cast<uintptr_t>(allocation->base));
@@ -1527,8 +1529,7 @@ void StandaloneProcessClient::DeregisterMemoryLocked() {
   // One RPC tears down all of this client's regions server-side (UnmapClient),
   // so a single DeregisterMemory call covers every region.
   ServerCall call(*this);
-  // No data call is under way, so nothing uses the memory. What a server that hangs has
-  // not released by then goes with the lifeline.
+  // No data call is under way, so nothing uses the memory.
   SetDeadline(&call.context, standalone_config_.startup_timeout_ms);
   ::umbp::DeregisterMemoryRequest req;
   req.set_client_id(client_id);
@@ -1543,9 +1544,14 @@ void StandaloneProcessClient::DeregisterMemoryLocked() {
     throw std::runtime_error("standalone DeregisterMemory RPC failed: " + status.error_message());
   }
 
+  // One that hangs may come to this later, or never. It releases the memory when the
+  // lifeline ends, and what is registered from now on belongs to another client.
+  const bool hangs = status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED;
+  if (hangs && lifeline_fd_ >= 0) close(std::exchange(lifeline_fd_, -1));
   {
     std::lock_guard<std::mutex> lock(registration_mu_);
     regions_.clear();
+    if (hangs) client_id_.clear();
   }
   for (const auto& region : regions) {
     if (region.kind == RegionKind::kHostShm) {

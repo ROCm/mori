@@ -93,18 +93,18 @@ class LockFileCleanup : public ::testing::Environment {
 };
 const auto* const kLockFileCleanup = ::testing::AddGlobalTestEnvironment(new LockFileCleanup);
 
-// How many host buffers this process maps.
-int HostBufferMappings() {
-  std::ifstream maps("/proc/self/maps");
+// How many host buffers a process maps.
+int HostBufferMappings(const std::string& process = "self") {
+  std::ifstream maps("/proc/" + process + "/maps");
   int count = 0;
   for (std::string line; std::getline(maps, line);)
     count += line.find("memfd:umbp_host_buffer") != std::string::npos;
   return count;
 }
 
-bool AwaitHostBufferMappings(int count) {
+bool AwaitHostBufferMappings(int count, const std::string& process = "self") {
   for (int i = 0; i < 500; ++i) {
-    if (HostBufferMappings() == count) return true;
+    if (HostBufferMappings(process) == count) return true;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   return false;
@@ -626,6 +626,49 @@ TEST(StandaloneShmIpcTest, WorkerWaitsForItsTurnAtARestartedServer) {
   allocator.Free(handle);
 }
 
+// A worker that gives up while a busy server has not come to its memory yet knows nothing of
+// a registration that is made afterwards.
+TEST(StandaloneShmIpcTest, AServerKeepsNoMemoryOfAWorkerThatGaveUpOnIt) {
+  const std::string address =
+      "unix:///tmp/umbp_standalone_gave_up_" + std::to_string(getpid()) + ".grpc.sock";
+  UMBPConfig cfg;
+  cfg.dram.capacity_bytes = 1 << 20;
+  cfg.ssd.enabled = false;
+  setenv("UMBP_STANDALONE_FD_HANDSHAKE_TIMEOUT_MS", "1500", 1);
+  standalone::StandaloneServer server(cfg, address);
+  ASSERT_TRUE(server.Start());
+  const std::string path = standalone::DeriveFdSocketPath(address);
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymousShm;
+  HostBufferHandle handle = allocator.Alloc(4096, opts);
+  const auto base = reinterpret_cast<uintptr_t>(handle.ptr);
+  auto allocation = HostMemAllocator::AcquireShmAllocation(base, handle.mapped_size);
+  ASSERT_TRUE(allocation.has_value());
+  const int before = HostBufferMappings();
+  std::string error;
+  const auto send = [&](const standalone::GiveUp& give_up) {
+    return standalone::SendFdRegistration(path, allocation->fd, "worker", base, handle.mapped_size,
+                                          /*timeout_ms=*/0, &error, nullptr, give_up);
+  };
+  const int silent = ConnectTo(path);  // keeps the server busy for a while
+  ASSERT_GE(silent, 0);
+  EXPECT_NE(send([] { return true; }), 0);
+  // Served after both.
+  const int last = ConnectTo(path);
+  char end;
+  EXPECT_LE(recv(last, &end, 1, 0), 0);
+  EXPECT_EQ(HostBufferMappings(), before);
+  EXPECT_EQ(send([] { return false; }), 0) << error;
+  EXPECT_EQ(HostBufferMappings(), before + 1);
+  close(silent);
+  close(last);
+  server.Shutdown();
+  HostMemAllocator::ReleaseShmAllocation(base);
+  allocator.Free(handle);
+  unsetenv("UMBP_STANDALONE_FD_HANDSHAKE_TIMEOUT_MS");
+}
+
 int ListenAt(const std::string& path) {
   const int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   sockaddr_un addr;
@@ -772,6 +815,42 @@ TEST(StandaloneShmIpcTest, CloseLetsGoOfTheBuffersOfAFrozenServer) {
   client->Close();
   allocator.Free(handle);
   EXPECT_FALSE(MapsHostBufferAt(base));
+  kill(server, SIGKILL);
+  waitpid(server, nullptr, 0);
+}
+
+// Or it stands still while a client that goes on takes its memory back.
+TEST(StandaloneShmIpcTest, AServerThatMissedADeregistrationLetsGoOfTheMemoryLater) {
+  const std::string address =
+      "unix:///tmp/umbp_standalone_missed_" + std::to_string(getpid()) + ".grpc.sock";
+  const pid_t server = SpawnSelf("StandaloneShmIpcTest.DISABLED_ServeUntilTerminated",
+                                 {"UMBP_TEST_SERVE_ADDRESS=" + address});
+  ASSERT_GT(server, 0);
+  const std::string process = std::to_string(server);
+  UMBPConfig cfg;
+  cfg.ssd.enabled = false;
+  cfg.standalone_process.emplace().address = address;
+  CreateUMBPClient(cfg)->Close();  // it has started
+  cfg.standalone_process->startup_timeout_ms = 1000;
+  auto client = CreateUMBPClient(cfg);
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymousShm;
+  HostBufferHandle before = allocator.Alloc(4096, opts), after = allocator.Alloc(4096, opts);
+  const auto base = reinterpret_cast<uintptr_t>(after.ptr);
+  const int of_its_own = HostBufferMappings(process);
+  ASSERT_TRUE(client->RegisterMemory(reinterpret_cast<uintptr_t>(before.ptr), before.mapped_size));
+  EXPECT_EQ(HostBufferMappings(process), of_its_own + 1);
+  kill(server, SIGSTOP);
+  waitpid(server, nullptr, WUNTRACED);
+  client->DeregisterMemory(reinterpret_cast<uintptr_t>(before.ptr));
+  kill(server, SIGCONT);
+  ASSERT_TRUE(client->RegisterMemory(base, after.mapped_size));
+  EXPECT_TRUE(AwaitHostBufferMappings(of_its_own + 1, process));
+  EXPECT_TRUE(client->Put("key", base, 16));
+  client->Close();
+  allocator.Free(before);
+  allocator.Free(after);
   kill(server, SIGKILL);
   waitpid(server, nullptr, 0);
 }

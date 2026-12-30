@@ -276,6 +276,16 @@ grpc::Status MasterClient::RegisterLocked(
   supports_peer_driven_eviction_ = resp.supports_peer_driven_eviction();
   aggregate_backend_capacities_ =
       aggregate_backend_capacities_requested_ && supports_max_allocatable_capacity_;
+  if (peer_driven_requested_ && !supports_peer_driven_eviction_) {
+    MORI_UMBP_WARN(
+        "[Client] master predates peer-driven eviction: it may also evict this node in its "
+        "rounds, and master_ranked falls back to local LRU");
+  }
+  if (aggregate_backend_capacities_requested_ && !supports_max_allocatable_capacity_) {
+    MORI_UMBP_WARN(
+        "[Client] Master lacks max_allocatable_bytes support; tiered placement remains "
+        "enabled but capacity advertisement is limited to the first instance per tier");
+  }
   return status;
 }
 
@@ -312,6 +322,7 @@ grpc::Status MasterClient::ReregisterLocked() {
     if (status.ok()) status = RegisterLocked(caps, logical_caps);
   }
   if (!status.ok()) return status;
+  if (!start_over_) external_kv_cleared_ = false;  // it has none of this node
   reregister_ = start_over_ = false;
 
   // A master that just registered this node has none of its keys, so there is
@@ -679,7 +690,7 @@ bool MasterClient::ClearFullSync() {
     MORI_UMBP_WARN("[Client] Clear full-sync RPC failed: {}", status.error_message());
     // The first heartbeat to get through carries all this node holds, and so
     // tells the master of the clear as well.
-    heartbeat_failed_ = true;
+    heartbeat_failed_ = external_kv_cleared_ = true;
     std::lock_guard state_lock(hb_state_mutex_);
     full_sync_pending_ = true;
   }
@@ -692,7 +703,8 @@ bool MasterClient::ClearFullSync() {
   if (reregister_ && !start_over_) return true;  // a master that lost this node lost all it held
 
   auto external_status = RevokeAllExternalKvBlocksForNode(config_.node_id);
-  if (!external_status.ok()) {
+  external_kv_cleared_ = !external_status.ok();
+  if (external_kv_cleared_) {
     MORI_UMBP_WARN("[Client] Clear external KV revoke failed: {}", external_status.error_message());
     return false;
   }
@@ -871,6 +883,9 @@ grpc::Status MasterClient::SendHeartbeatOnce() {
   };
   const grpc::Status status = send();
   heartbeat_failed_ = !status.ok();
+  if (status.ok() && external_kv_cleared_) {
+    external_kv_cleared_ = !RevokeAllExternalKvBlocksForNode(config_.node_id).ok();
+  }
   return status;
 }
 

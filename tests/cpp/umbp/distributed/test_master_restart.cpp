@@ -334,6 +334,9 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   grpc::Status RevokeAllExternalKvBlocksForNode(
       grpc::ServerContext*, const ::umbp::RevokeAllExternalKvBlocksForNodeRequest*,
       ::umbp::RevokeAllExternalKvBlocksForNodeResponse*) override {
+    std::lock_guard<std::mutex> lock(mu);
+    if (away) return Away();
+    ++external_revocations;
     return grpc::Status::OK;
   }
 
@@ -357,7 +360,8 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   uint64_t acks_ahead = 0;  // acknowledges that much more than it has
   int full_syncs = 0;       // that carried keys
   int unregistrations = 0;
-  double counted = 0;  // of "test_counter"
+  int external_revocations = 0;  // of all that a node registered
+  double counted = 0;            // of "test_counter"
   size_t events = 0;
   std::set<std::string> keys;
   std::string address_;
@@ -545,6 +549,13 @@ TEST_F(HeartbeatRecoveryTest, ClearDuringAnOutageKeepsTheNodeUsable) {
   Put({"new"});
   master_.Set(&master_.away, false);
   EXPECT_TRUE(WaitFor([&] { return master_.Has({"new"}); }, 5s));
+  const auto revoked = [&] {
+    std::lock_guard<std::mutex> lock(master_.mu);
+    return master_.external_revocations;
+  };
+  EXPECT_TRUE(WaitFor([&] { return revoked() == 1; }, 5s));
+  std::this_thread::sleep_for(300ms);  // some heartbeats
+  EXPECT_EQ(revoked(), 1);
 }
 
 // Runs `call` a number of times against a stuck master: what an engine that looks

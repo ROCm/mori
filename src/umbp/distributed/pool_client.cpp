@@ -1171,12 +1171,8 @@ bool PoolClient::Init() {
       Shutdown();
       return false;
     }
-    if (registered && self_evicting && !master_client_->PeerDrivenEviction()) {
-      MORI_UMBP_WARN(
-          "[PoolClient] master predates peer-driven eviction: it may also evict this node in its "
-          "rounds, and master_ranked falls back to local LRU");
-    } else if (config_.eviction_mode == PeerEvictionMode::kMasterRanked &&
-               default_pool_ != nullptr) {
+    if (config_.eviction_mode == PeerEvictionMode::kMasterRanked && default_pool_ != nullptr &&
+        (!registered || master_client_->PeerDrivenEviction())) {
       default_pool_->SetEvictionCandidateSource(
           [client = master_client_.get()](TierType tier, const std::string& logical_tier,
                                           uint64_t bytes) {
@@ -1187,11 +1183,6 @@ bool PoolClient::Init() {
     MORI_UMBP_INFO("[PoolClient] eviction mode: {}",
                    kModeNames[static_cast<int>(config_.eviction_mode)]);
     if (config_.master_config.auto_heartbeat) master_client_->StartHeartbeat();
-    if (registered && tiered_placement && !master_client_->SupportsMaxAllocatableCapacity()) {
-      MORI_UMBP_WARN(
-          "[PoolClient] Master lacks max_allocatable_bytes support; tiered placement remains "
-          "enabled but capacity advertisement is limited to the first instance per tier");
-    }
   }
 
   // Start the async re-cache worker only when something can feed it and this

@@ -174,7 +174,7 @@ class MasterClient : public MetricSink {
 
   // Call ClearLocal on every bound backend first, including SSD. False when the master did not
   // confirm the empty full sync or the external KV revocation; the heartbeat then goes on telling
-  // it that the keys are gone, but not of the external KV. Writes are enabled again either way.
+  // it. Writes are enabled again either way.
   bool ClearFullSync();
 
   // --- Client-side metrics ---
@@ -273,7 +273,7 @@ class MasterClient : public MetricSink {
   // it too so it cannot race with the heartbeat thread.
   std::mutex hb_send_mutex_;
 
-  // Both under hb_send_mutex_.  The next heartbeat first registers this node and
+  // All under hb_send_mutex_.  The next heartbeat first registers this node and
   // reports all its keys: the master has no record of it, or it chose to start
   // over.
   bool reregister_ = false;
@@ -282,6 +282,8 @@ class MasterClient : public MetricSink {
   // The last heartbeat failed, so the next one asks before it sends (see
   // SendHeartbeatOnce).
   bool heartbeat_failed_ = false;
+  // The master has not heard yet that ClearFullSync() revoked all external KV.
+  bool external_kv_cleared_ = false;
 
   // Protects fields shared between the heartbeat thread, RegisterSelf,
   // and ClearFullSync: outbox_, next_bundle_seq_, hb_last_acked_seq_,
