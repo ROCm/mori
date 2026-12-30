@@ -51,7 +51,8 @@ typedef struct mori_sim_transfer_t {
   // The transfers of one queue go one after another, in the order of begin. A number of this
   // process; 0 = no queue.
   uint64_t queue;
-  // CLOCK_MONOTONIC: from when to when it holds its queue with the links to itself.
+  // CLOCK_MONOTONIC: from when to when it holds its queue, fixed costs included, with the links to
+  // itself.
   int64_t start_ns, end_ns;
   int read;           // the side that posts it reads
   int traffic_class;  // of RDMA, -1 = not set
@@ -67,12 +68,13 @@ typedef struct mori_sim_link_model_t {
   // 0: there is no such path.
   double (*rate)(uint64_t src, uint64_t dst, int transport);
 
-  // Optional: the three are NULL, or `size` ends before them, when each transfer is alone.
-  // A transfer starts: a number for it, or 0 when it shares nothing.
+  // Optional: the three are NULL, or `size` ends before them, when each transfer is alone. mori
+  // holds locks when it calls them, to keep the order of a queue: they have to return at once. A
+  // transfer starts: a number for it, or 0 when it shares nothing.
   uint64_t (*begin)(const mori_sim_transfer_t* transfer);
   // When it is over (CLOCK_MONOTONIC), as known now: at end_ns, or later by what the others on its
-  // links take. The time can still move while it is ahead, so mori asks again then. A time that has
-  // passed is final and frees the number.
+  // links take. The time can still move while it is ahead, so mori asks again then, or after a
+  // second when it is further away. A time that has passed is final and frees the number.
   int64_t (*finish)(uint64_t transfer);
   void (*cancel)(uint64_t transfer);
 } mori_sim_link_model_t;

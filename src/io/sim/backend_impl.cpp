@@ -42,6 +42,7 @@
 #include <system_error>
 #include <utility>
 
+#include "mori/application/transport/rdma/rdma.hpp"
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
 #include "mori/utils/env_utils.hpp"
@@ -445,10 +446,10 @@ SimBackend::SimBackend(BackendType type, const EngineDesc& self, const IOEngineC
   // Runs this many times faster.
   env::Override("MORI_IO_SIM_TIME_SCALE", timeScale_, ParsePositiveDouble);
   links_ = SimLinks::Get();
-  if (mori::env::GetInt("MORI_IO_TC_DISABLE").value_or(0) != 1) {
-    for (const char* name : {"MORI_RDMA_TC", "MORI_IO_TC"}) {
-      trafficClass_ = mori::env::GetInt(name).value_or(trafficClass_);
-    }
+  if (!application::ReadIoTrafficClassDisableEnv()) {  // as the QPs of the RDMA backend
+    auto tc = application::ReadIoTrafficClassEnv();
+    if (!tc) tc = application::ReadRdmaTrafficClassEnv();
+    if (tc) trafficClass_ = *tc;
   }
 
   if (HasControlPlane()) {

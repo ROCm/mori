@@ -710,7 +710,7 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::ReserveCosts(
   // Charge fixed latency once per path and GPU in this submit batch, independent of page
   // fragmentation.
   std::map<Queue, long double> service_ns, local_service_ns, post_ns;
-  std::map<std::pair<size_t, int>, long double> share_ns;  // of the copies between host and GPU
+  std::vector<std::pair<std::pair<size_t, int>, long double>> local_ns;  // in the order of service
   long double private_ns = 0, local_private_ns = 0;
   const bool ssd_write = costs.count({11, -1}) || costs.count({14, -1});
   for (const auto& [key, cost] : costs) {
@@ -757,8 +757,8 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::ReserveCosts(
       post_ns[queue] += duration - service;
     }
     service_ns[queue] += service;
-    if (IsHostGpu(i) && gpu >= 0) share_ns[key] = service;
     if (i < 4 || i >= 6) {
+      local_ns.emplace_back(key, service);
       local_private_ns = std::max(local_private_ns, duration);
       local_service_ns[queue] += service;
     }
@@ -797,11 +797,13 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::ReserveCosts(
   // Commit only after every deadline passed overflow validation.
   for (const auto& [queue, end] : next) available_[queue] = end;
   Reservation reservation{*finish, *local_finish, {}};
-  for (const auto& [key, service] : share_ns) {  // one after another, as they share the queue
+  for (const auto& [key, service] : local_ns) {
     const Queue queue = QueueOf(*paths_[key.first], key.second);
     const auto end = Deadline(begin[queue], service);
-    Share(key.first, key.second, costs.at(key).bytes, available_[queue], begin[queue], *end,
-          &reservation.shared);
+    if (key.second >= 0) {
+      Share(key.first, key.second, costs.at(key).bytes, available_[queue], begin[queue], *end,
+            &reservation.shared);
+    }
     begin[queue] = *end;
   }
   return reservation;

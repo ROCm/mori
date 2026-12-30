@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <thread>
@@ -1107,6 +1108,26 @@ TEST_F(SimTest, SharedLinksMoveTheEndOfACopy) {
                           int64_t{i == 0 ? 2 : 100}, int64_t{bytes}, int64_t{0}, int64_t{-1}));
       EXPECT_NEAR((to - from) / 1e6, 50, 0.1);
     }
+  }
+
+  // A copy inside the host uses the same queue: the copy to the GPU has the time after it.
+  std::filesystem::remove(log);
+  Profile(R"({"cpu_cpu":{"channel":"one","latency_ns":0,"bandwidth_bytes_per_second":16384000},
+      "cpu_gpu":{"channel":"one","latency_ns":0,"bandwidth_bytes_per_second":8192000},
+      "gpu_cpu":{"channel":"store","latency_ns":0,"bandwidth_bytes_per_second":8192000}})");
+  {
+    SimTransferEngine engine(Config().sim.profile_path);
+    const auto other = TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes);
+    const auto start = Clock::now();
+    ASSERT_TRUE(
+        engine.Transfer({{host, 0, other, 0, bytes, 0}, {host, 0, gpu, 0, bytes, 1}}, nullptr));
+    EXPECT_NEAR(ms(start), 25 + 90, 12);
+    ASSERT_EQ(lines("begin").size(), 1u);
+    std::istringstream in(lines("begin")[0]);
+    std::vector<std::string> words(std::istream_iterator<std::string>(in), {});
+    const auto from = std::stoll(words.at(7)), to = std::stoll(words.at(8));
+    EXPECT_NEAR(from / 1e6 - start.time_since_epoch().count() / 1e6, 25, 5);
+    EXPECT_NEAR((to - from) / 1e6, 50, 0.1);
   }
 
   // The ranks of a server: each copy goes to the GPU that its rank placed.

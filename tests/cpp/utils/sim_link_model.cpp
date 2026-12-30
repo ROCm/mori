@@ -55,7 +55,8 @@ double Rate(uint64_t src, uint64_t dst, int transport) {
 }
 
 // With TEST_SHARED_LINKS=<ms>,<log>: transfers share the links. Each is over that much later, half
-// of which is known only when its time is asked for again. The log has a line per call.
+// of which is known only when its time is asked for again. With 0 ms, nothing is known the first
+// time. The log has a line per call.
 std::mutex mu;
 std::map<uint64_t, int64_t> ends;
 std::string log_path;
@@ -97,6 +98,7 @@ int64_t Finish(uint64_t id) {
   if (end > Now()) return end;
   if (!moved[id]) {
     moved[id] = true;
+    if (delay_ns == 0) return INT64_MAX;
     return it->second = end + delay_ns / 2;
   }
   ends.erase(it);

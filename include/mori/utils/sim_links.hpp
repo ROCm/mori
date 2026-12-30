@@ -108,10 +108,10 @@ class SimLinks {
   }
 
   // When it is over, as known now, not before `end`. Final, and the number is free, once that has
-  // passed.
+  // passed. At most a second ahead of now, so any time does for "not known yet".
   Clock::time_point Finish(uint64_t transfer, Clock::time_point end) const {
-    return std::max(end, Clock::time_point(std::chrono::duration_cast<Clock::duration>(
-                             std::chrono::nanoseconds(model_.finish(transfer)))));
+    const Clock::time_point over(std::chrono::nanoseconds(model_.finish(transfer)));
+    return std::max(end, std::min(over, Clock::now() + std::chrono::seconds(1)));
   }
 
   void Cancel(uint64_t transfer) const {

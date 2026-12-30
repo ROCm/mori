@@ -496,10 +496,11 @@ then has three more functions:
   holds that queue when it is alone.
 - `finish`: when the transfer is over, as known now. That can be later than its time alone, never
   earlier, and later transfers can still move it: MORI asks when the transfer is due, and again if
-  the answer is still ahead.
+  the answer is still ahead, at least once a second.
 - `cancel`: the transfer stopped, because its peer was fenced or its engine closed.
 
-How the processes of a run share this state is up to the library. The times are `CLOCK_MONOTONIC`,
+MORI holds locks during these calls, so they have to return at once. How the processes of a run share
+this state is up to the library. The times are `CLOCK_MONOTONIC`,
 so they compare across the processes of one host. With `MORI_IO_SIM_TIME_SCALE` other than 1 the
 transfers of MORI-IO stay alone.
 

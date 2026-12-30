@@ -76,6 +76,7 @@ def sim_env(monkeypatch):
         "MORI_SIM_LINK_LIB",
         "MORI_RDMA_TC",
         "MORI_IO_TC",
+        "MORI_IO_TC_DISABLE",
         "HIP_VISIBLE_DEVICES",
         "CUDA_VISIBLE_DEVICES",
         "ROCR_VISIBLE_DEVICES",
@@ -385,6 +386,49 @@ def test_shared_links_and_the_posting_time(sim_env, link_model, tmp_path):
         connect(a, b)
         pair = gpu_mem(a, 1 << 30, device=1), gpu_mem(b, 1 << 30)
         assert_close_ms(writes_ms(a, [pair], size), want)
+
+
+def test_shared_links_that_do_not_know_the_end_yet(sim_env, link_model, tmp_path):
+    # Any later time stands for "not known": asked again after a second, and nothing waits for it.
+    log = shared_links(sim_env, link_model, tmp_path, 0)
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    pair = gpu_mem(a, 1 << 30), gpu_mem(b, 1 << 30)
+    start, submits, sts = time.monotonic(), [], []
+    for _ in range(5):
+        t = time.monotonic()
+        sts += a.batch_write(
+            [pair[0]], [[0]], [pair[1]], [[0]], [[MiB]], [a.allocate_transfer_uid()]
+        )
+        submits.append(time.monotonic() - t)
+        time.sleep(0.05)
+    assert max(submits) < 0.1
+    assert a.wait_all(sts) == StatusCode.SUCCESS
+    assert 1.0 < time.monotonic() - start < 1.6
+    assert sum(r[0] == "over" for r in log()) == 5
+
+
+@pytest.mark.parametrize(
+    "env, tc",
+    [
+        ({"MORI_RDMA_TC": "104"}, 104),
+        ({"MORI_RDMA_TC": "104", "MORI_IO_TC": "96"}, 96),
+        ({"MORI_RDMA_TC": "104", "MORI_IO_TC": "300"}, 104),
+        ({"MORI_RDMA_TC": "104", "MORI_IO_TC": "-1"}, 104),
+        ({"MORI_RDMA_TC": "104", "MORI_IO_TC_DISABLE": "1"}, -1),
+        ({}, -1),
+    ],
+)
+def test_shared_links_get_the_traffic_class_of_the_qps(
+    sim_env, link_model, tmp_path, env, tc
+):
+    log = shared_links(sim_env, link_model, tmp_path, 1)
+    for name, value in env.items():
+        sim_env.setenv(name, value)
+    a, b = make_engine("pf"), make_engine("dc")
+    connect(a, b)
+    writes_ms(a, [(gpu_mem(a, MiB), gpu_mem(b, MiB))], MiB)
+    assert int(log()[0][-1]) == tc
 
 
 def test_a_transfer_that_stops_leaves_the_shared_links(sim_env, link_model, tmp_path):
