@@ -951,31 +951,26 @@ class MegaMoeOp:
         w = self._weights if expert_weights is None else self._bind(expert_weights)
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
-        ids = torch.full((1, self.topk), -1, dtype=torch.int32, device=self.device)
-        wts = torch.zeros(1, self.topk, dtype=torch.float32, device=self.device)
-        x = torch.zeros(1, self.hidden, dtype=torch.bfloat16, device=self.device)
-        sx = (
-            torch.zeros(1, self.shared_hidden, dtype=torch.bfloat16, device=self.device)
-            if self.shared_hidden
-            else None
-        )
-        # every T below is 1, so only the small path's shared dense-rows check can vary with it;
-        # the big path's shared build is chosen by bound, which max_tokens sets.
-        warned = self._warned
-        self._warned = True
-        st = torch.cuda.current_stream(self.device)
+        calls = []  # (tokens, max_tokens, with shared_dense)
+        small_to = self._small_top
         if self._small is not None:
-            fp4 = bool(self.shared_inter) and w.shared.fmt == "mxfp4"
-            for m, ro in self._small.warm_tokens(self._small_top, bool(self.shared_inter), fp4):
-                xm = x if m == 1 else torch.zeros(m, self.hidden, dtype=torch.bfloat16, device=self.device)
-                wm = wts if m == 1 else torch.zeros(m, self.topk, dtype=torch.float32, device=self.device)
-                im = ids if m == 1 else torch.full((m, self.topk), -1, dtype=torch.int32, device=self.device)
-                side = (sx, self.shared_buf[:1]) if sx is not None else None
-                self._small(xm, wm, im, m, w, self.out_buf.data_ptr(), st, routed_only=ro, side=side)
-        for b in self._choose.warm_bounds(self.max_tok, self._small_top):
-            self(x, wts, ids, expert_weights=w, max_tokens=b, shared_x=sx)
-            if self.shared_inter:
-                self(x, wts, ids, expert_weights=w, max_tokens=b, shared_dense=lambda t: t)
+            fp4 = w.shared is not None and w.shared.fmt == "mxfp4"
+            calls += [(t, small_to, False) for t in self._small.warm_tokens(small_to, fp4=fp4)]
+            calls += [(t, small_to, True) for t in self._small.warm_tokens(small_to, routed_only=True, fp4=fp4)]
+        if self.m_max > small_to:
+            second = self._second
+            phase = second and (second.phase_key, second.phase_steps)
+            calls += [(t, mt, False) for t, mt in self._choose.warm_calls(small_to + 1, phase)]
+        warned, self._warned = self._warned, True  # these calls' outputs are nobody's
+        for tokens, max_tokens, dense in calls:
+            x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
+            ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
+            wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
+            sx = None
+            if self._second is not None:
+                sx = torch.zeros((tokens, self.shared_hidden), dtype=torch.bfloat16, device=self.device)
+            self(x, wts, ids, expert_weights=w, max_tokens=max_tokens, shared_x=sx,
+                 shared_dense=torch.zeros_like if dense else None)  # fmt: skip
         self._warned = warned
         if self._second is not None and self._small is not None:
             self._second.warmup(w.shared)
