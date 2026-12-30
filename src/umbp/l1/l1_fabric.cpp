@@ -333,6 +333,10 @@ class FabricMemoryApi final : public MemoryApi {
     // copy the engines did not take, or did not finish, is done again by the
     // kernel below: by then none of it is in flight.
     if (sdma_ && fabric::SdmaCopyUsable()) {
+      lock.lock();
+      // Copies run side by side: another one may have ended unknown meanwhile.
+      if (unknown_) return {false, false, "previous FABRIC copy completion unknown"};
+      lock.unlock();
       std::string sdma_error;
       if (auto sdma = fabric::SdmaCopy::Submit(dst_device, segments, &sdma_error)) {
         switch (sdma->Wait()) {
