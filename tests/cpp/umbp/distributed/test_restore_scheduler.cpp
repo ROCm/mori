@@ -258,6 +258,40 @@ TEST(RestoreScheduler, PagedRestorePreservesShuffledPagesAndGaps) {
       1000));
 }
 
+TEST(RestoreScheduler, PagedChunkMapsEachTouchedPageOnce) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  constexpr size_t kPage = 64 << 10;
+  AlignedBuffer host(4 * kPage);
+  for (size_t i = 0; i < host.size(); ++i) host.data()[i] = static_cast<char>(i % 251);
+  HostTierRegistration registration(host.data(), host.size());
+  if (!registration.GatherableOn(0)) GTEST_SKIP() << "host region not gatherable";
+  void* ptr = nullptr;
+  ASSERT_EQ(hipMalloc(&ptr, 512), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> destination(ptr, hipFree);
+  auto* dst = static_cast<char*>(ptr);
+  const std::vector<const void*> pages{host.data(), host.data() + kPage, nullptr,
+                                       host.data() + 3 * kPage};
+  // Revisit page zero out of order, cross into page one and skip the unmapped gap.
+  std::vector<DeviceGatherRange> ranges{{dst + 496, 0, 3 * kPage, 16},
+                                        {dst + 480, 0, kPage - 8, 16}};
+  for (size_t i = 0; i < 60; ++i) ranges.push_back({dst + i * 8, 0, i * 8, 8});
+  size_t mappings = 0;
+  auto map_host = [&](const void* p, size_t bytes, int device) -> void* {
+    ++mappings;
+    return p ? registration.DeviceAddress(p, bytes, device) : nullptr;
+  };
+  ASSERT_TRUE(TryStripedRestore({0}, kPage, pages, ranges, 0, map_host, 64 << 10));
+  EXPECT_EQ(mappings, 3u);
+  std::vector<char> actual(512);
+  ASSERT_EQ(hipMemcpy(actual.data(), ptr, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(std::memcmp(actual.data(), host.data(), 480), 0);
+  EXPECT_EQ(std::memcmp(actual.data() + 480, host.data() + kPage - 8, 16), 0);
+  EXPECT_EQ(std::memcmp(actual.data() + 496, host.data() + 3 * kPage, 16), 0);
+}
+
 TEST(RestoreScheduler, ConcurrentRestoresReachTheirOwnDestinations) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) GTEST_SKIP() << "needs two GPUs";

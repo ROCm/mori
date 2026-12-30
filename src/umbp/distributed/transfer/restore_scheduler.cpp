@@ -199,14 +199,25 @@ class RestoreScheduler {
     auto& request = *worker.request;
     worker.object_page_offsets.clear();
     worker.pages.clear();
-    for (auto& range : worker.ranges) {
-      const size_t first =
-          request.object_page_offsets[range.object] + range.offset / request.page_size;
-      range.offset %= request.page_size;
-      const size_t count = 1 + (range.offset + range.bytes - 1) / request.page_size;
-      range.object = worker.object_page_offsets.size();
-      worker.object_page_offsets.push_back(worker.pages.size());
-      for (size_t p = first; p < first + count; ++p) {
+    auto by_source = [](const auto& a, const auto& b) {
+      return a.object == b.object ? a.offset < b.offset : a.object < b.object;
+    };
+    auto& ranges = worker.ranges;
+    if (!std::is_sorted(ranges.begin(), ranges.end(), by_source))
+      std::sort(ranges.begin(), ranges.end(), by_source);
+    size_t object = 0, window_start = 0, next_page = 0;
+    for (auto& range : ranges) {
+      const size_t first = range.offset / request.page_size;
+      const size_t last = (range.offset + range.bytes - 1) / request.page_size;
+      if (worker.object_page_offsets.empty() || object != range.object || first > next_page) {
+        object = range.object;
+        window_start = next_page = first;
+        worker.object_page_offsets.push_back(worker.pages.size());
+      }
+      range.object = worker.object_page_offsets.size() - 1;
+      range.offset -= window_start * request.page_size;
+      for (; next_page <= last; ++next_page) {
+        const size_t p = request.object_page_offsets[object] + next_page;
         const void* mapped = request.map_host(request.pages[p], request.page_size, worker.device);
         if (!mapped) return false;
         worker.pages.push_back(mapped);
