@@ -185,7 +185,7 @@ def _cmd_setup(rest: List[str]) -> int:
             "Examples:\n"
             "    mori setup                   # apply NIC config (env vars do NOT persist)\n"
             "    mori setup --config FILE     # use an explicit Ionic QoS config\n"
-            "    mori setup --dry-run         # list what would be written and where; changes nothing\n"
+            "    mori setup --dry-run         # list what would be written and what that changes\n"
             "    source $(mori setup --path)  # apply NIC config AND export MORI_RDMA_SL/TC\n"
             "    mori setup --path            # print only the absolute script path\n"
         ),
@@ -212,7 +212,7 @@ def _cmd_setup(rest: List[str]) -> int:
         action="store_true",
         help=(
             "change nothing: list the vendor, NICs and ports that would be "
-            "configured, the values, and the commands"
+            "configured, the values, which of them differ from now, and the commands"
         ),
     )
     ns = parser.parse_args(rest)

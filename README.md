@@ -312,8 +312,8 @@ mori check <peer> --json      # both hosts compared, and which NICs reach each o
 mori check a b --no-local --json   # two other hosts
 mori check <peer> --json --traffic # also bandwidth, latency, atomics: loads the NICs, asks first
 mori record <peer> -d 30s     # NIC counters of both hosts at once, summarized (asks first)
-mori setup --dry-run          # what `mori setup` would write, and to which NICs and ports;
-                              # changes nothing
+mori setup --dry-run          # what `mori setup` would write, what that changes, and to which
+                              # NICs and ports; changes nothing
 mori xgmi-netmon summary DIR  # XGMI bandwidth per GPU and link of a recording; --json
 mori schema [COMMAND]         # options, output fields and errors as JSON, for agents
 mori skills install           # copy the agent skills (mori-check, ...) to .claude/skills

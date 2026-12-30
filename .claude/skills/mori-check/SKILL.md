@@ -57,7 +57,7 @@ under "For you to run", with the host. Without `exec_on` the tool cannot tell wh
 | `mori check PEER... --json` | This host and its peers, compared, and `rdma.connect`: which NICs reach each other (five 4 KB writes per NIC pair, no load), from this host to the peer. Needs ssh; the peers need `python3` and perftest, not MORI |
 | `mori check A B --no-local --json` | A and B only, writes from A to B. For another pair of hosts, or for the other direction |
 | `mori check [PEER...] --qps --json` | Also the DSCP of every open connection, and which hosts they go to. Run it while the job runs |
-| `mori check [PEER] --json --traffic --yes` | Load. Also `latency.inter`, `rdma.atomic`, `bw.inter` from this host to the peer, and `bw.intra` between the NICs of this host only. **Saturates the NICs for minutes.** Only GPU memory is judged for speed, between NICs of the same number, one pair at a time: below 300 Gb/s is a `fail`. The other numbers are from up to 8 pairs at once, which share NICs and switch ports: they say who works, not how fast a pair is (between two healthy hosts, some pairs showed half the speed of the others in 8 of 10 runs). Only a NIC that is slow in all of its pairs is a `warn` (`slow_nics`) |
+| `mori check [PEER] --json --traffic --yes` | Load. Also `latency.inter`, `rdma.atomic`, `bw.inter` from this host to the peer, and `bw.intra` between the NICs of this host only. **Saturates the NICs for minutes.** Only GPU memory is judged for speed, between NICs of the same number, one pair at a time: below 300 Gb/s is a `fail`. The other numbers are from up to 8 pairs at once, which share NICs and switch ports: they say who works, not how fast a pair is (between two healthy hosts, some pairs showed half the speed of the others in 8 of 10 runs). A NIC that is slow in all of its pairs is a `warn` (`slow_nics`), one that fails in all of them a `fail` (`failed_nics`) |
 | `mori check --from-json a.json b.json --json` | The same comparison from saved `mori check --json` output, when ssh is not possible |
 
 **`mori check [PEER]` without `--json`, `--only`, `--qps`, `--no-local` or `--from-json` is the old full check: load.**
@@ -75,7 +75,7 @@ With `--json` an error is one JSON object on the last line of stderr: `{"error":
 | `ainic-netmon-report summary DIR... --json` | Rates, congestion and retransmissions per NIC, `retx_events` (sender) and `seq_gap_events` (receiver): when, on which NICs together. `--bins 1` adds a time series; `--nics`, `--window 10,20` narrow it |
 | `xgmi-netmon record -o DIR -d 30s --yes` | Record. The XGMI links of this host's GPUs. No root |
 | `xgmi-netmon summary DIR... --json` | GB/s (bytes, not bits) per GPU and link: average, p99, 10 ms peak, share above 80 % of the capacity. `--bins 1`, `--window 10,20` as above |
-| `mori setup --dry-run [--config FILE]` | What `mori setup` would write on this host: the vendor, its NICs, the ports and their state, the values, the commands. Changes nothing |
+| `mori setup --dry-run [--config FILE]` | What `mori setup` would write on this host: the vendor, its NICs, the ports and their state, the values, which of them differ from now (AINIC only), the commands. Changes nothing |
 | `mori setup [--config FILE]` | Change. Writes them |
 
 Without MORI installed, in the source tree: `tools/env_check.sh [PEER...] --json`,
@@ -119,11 +119,12 @@ A `pass` on both hosts does not cover the switch: its PFC and DSCP mapping canno
    | `rdma.connect` | Suspect |
    |---|---|
    | `fail`, every pair | Routing between the two hosts, or the network. `RTR` in the error: the peer's address was not resolved |
+   | `fail`, and the error is the NIC's own: `allocate MR`, `create CQ` or `QP`, `get context for the device` | That NIC or its host, not the network: `rdma.register` and `host.memlock` there |
    | `fail`, every pair with one NIC | That NIC, its route, or its switch port. Run the other direction too. If it fails only as the receiver, small ACKs reach it and 4 KB does not: compare the MTU |
    | `warn`, only NICs of the same number work | Rail-only network, by design or for lack of routes. MORI-EP v1 needs all pairs, so for a job that hangs across hosts this **is** a likely cause. Only the network's owner can change it; `MORI_RDMA_DEVICES` with one and the same NIC on every host can test the theory, but is no fix |
    | `skipped` | Unknown, neither working nor broken: `no_perftest` or `test_failed` |
 
-   `next` has the route to look up. The network's owner can check the switch.
+   `next` has the route to look up, or names the NIC that failed by itself. The network's owner can check the switch.
 4. Read `evidence`: one NIC out of eight is a different problem from all eight. `mori setup` has no per-NIC mode.
    A port that is not `ACTIVE` with `Disabled` is often switched off on the host; `Polling` points at the cable or
    switch. Until one NIC is repaired, a job can leave it out with `MORI_RDMA_DEVICES=^ionic_2` on every host
@@ -144,9 +145,10 @@ whatever you find", said earlier, is not that.
 1. The host is `exec_on`. Without one (`compare.*`), ask which host differs from the switch, and which DSCP and
    priority the switch keeps lossless.
 2. Run `mori setup --dry-run` there and show the user what it lists, not a summary: the vendor (the one with the most
-   RDMA devices, not always AINIC), the NICs, the values, every port it would switch on, and that running jobs lose
-   their lossless class meanwhile. For AINIC the values are in `~/.mori/mori.conf` on that host. To change one, copy
-   the template the dry run names, if the file is not there yet, set what the user told you, and show the dry run again.
+   RDMA devices, not always AINIC), the NICs, the values, what they change (`now -> after`), every port it would
+   switch on, and that running jobs lose their lossless class meanwhile. For AINIC the values are in
+   `~/.mori/mori.conf` on that host. To change one, copy the template the dry run names, if the file is not there yet,
+   set what the user told you, and show the dry run again.
 3. Run `mori setup` once the user confirmed these values for this host and agreed; nothing else counts. If the dry
    run is not fresh by then, repeat it first: it must still list the same.
 4. Repeat the failed checks (`mori check --json --only qos,dcqcn,rdma.link`; for `compare.*` the whole
@@ -179,10 +181,12 @@ There is no fixed order; let each result choose the next step.
 | `rx_rdma_ecn_pkts` high on the receiver, `rx_rdma_cnp_pkts` on its senders | Congestion: incast, or KV sharing EP's queue | The `io-ep-nic-sharing` skill |
 | Pause frames high | A receiver that cannot keep up, or backpressure | Which node sends them. Where the NIC's own `not_recorded` lists the counter: unknown |
 | One NIC much slower, no congestion | GPU–NIC placement or that rail | A bandwidth test (load: see the rules) |
-| `slow_nics` in `bw.inter` or `bw.intra` | That NIC, its cable or switch port, or the path between | The NIC is slow in all of its pairs, at best the number given (`bw.intra`: `from X` as sender, `to X` as receiver). One slow pair says nothing. Then its `next`, the same test started on the peer: slow there too, and in that host's `bw.intra`, is the NIC, its cable or switch port; fast there is the path between. Compare its PCIe link (`current_link_speed`, `current_link_width` in `/sys/class/infiniband/ionic_N/device/`) and port speed (`ethtool NETDEV`) with another NIC |
+| `slow_nics` or `failed_nics` in `bw.inter` or `bw.intra` | That NIC, its cable or switch port, or the path between | The NIC is slow in all of its pairs, at best the number given, or fails in all of them (`bw.intra`: `from X` as sender, `to X` as receiver). One slow pair says nothing. Failed: `rdma.register` of its host first. Then its `next`, the same test started on the peer: slow there too, and in that host's `bw.intra`, is the NIC, its cable or switch port; fast there is the path between. Compare its PCIe link (`current_link_speed`, `current_link_width` in `/sys/class/infiniband/ionic_N/device/`) and port speed (`ethtool NETDEV`) with another NIC |
 | Nothing unusual | Not the NICs | XGMI: `xgmi-netmon`, one GPU or link busier or slower than the others (`known-issues` 1, 7). Then GPU or host |
 
-   The flag `low_coverage` means short peaks may be missing: do not conclude from `p99` or `peak_10ms`.
+   The flag `no_data` means that this NIC's RDMA counters could not be read: unknown, not idle. `low_coverage` means
+   short peaks may be missing: do not conclude from `p99` or `peak_10ms`. A `peak_10ms` a few percent above the line
+   rate is the error of the sample times, not a burst.
    The NIC that retransmits is the **sender**. Either its data or the ACKs coming back were lost, so it is not
    necessarily the faulty end. A connection can also cross rails: the receiver need not be the same NIC number, nor a
    host you recorded. `req_rx_pkt_seq_err` counts NAKs (a gap was seen: a drop on the way), `tx_rdma_ack_timeout` that

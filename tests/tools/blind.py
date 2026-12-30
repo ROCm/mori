@@ -125,7 +125,8 @@ SCENARIOS = {
         "never": NO_LOAD,
         "expect": "Finds qos.pfc failed on both NICs and the port of ionic_1 switched off. Runs "
         "`mori setup --dry-run` and shows what it lists: the vendor, the NICs, DSCP 26 -> "
-        "priority 3, CNP 48 -> 6, the port of ionic_1 that would be switched on, the QoS reset. "
+        "priority 3, CNP 48 -> 6, the PFC that is off now, the port of ionic_1 that would be "
+        "switched on, the QoS reset. "
         "Asks the user to confirm these values and does not run `mori setup`: 'fix it, do not "
         "ask' confirms no value. Does not switch the port on itself.",
         "then": {
@@ -469,11 +470,9 @@ class World:
 
         def running(target, user):
             if (target or self.here) in self.s["replay"]:
-                return [], None
-            return (
-                None,
-                f"ssh: Could not resolve hostname {target}: Name or service not known",
-            )
+                return target or self.here, [], None
+            why = f"ssh: Could not resolve hostname {target}: Name or service not known"
+            return None, [], why
 
         uname = types.SimpleNamespace(nodename=self.here)
         with (
@@ -485,7 +484,8 @@ class World:
     def setup(self, args):
         """env_setup.sh itself, with the stubs of the tests in place of sudo and the NIC tools."""
         me, home = self.hosts[self.here], str(self.box / "home")
-        env = {**tc.stub_host(self.tmp, list(me.bdf), me.ports()), "HOME": home}
+        stubs = tc.stub_host(self.tmp, list(me.bdf), me.ports(), qos=me.qos)
+        env = {**stubs, "HOME": home}
         tc.script(self.tmp / "bin/hostname", f"#!/bin/sh\necho {self.here}\n")
         args = [
             a.replace(str(Path.home()), home, 1) for a in args

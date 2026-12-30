@@ -18,8 +18,8 @@
 # Usage:
 #   mori setup                         # uses ~/.mori/mori.conf
 #   mori setup --config /path/to/conf  # explicit config
-#   mori setup --dry-run               # list what would be written, and to which
-#                                      # NICs and ports; changes nothing
+#   mori setup --dry-run               # list what would be written, what that changes, and
+#                                      # to which NICs and ports; changes nothing
 #   source env_setup.sh                # also exports MORI_RDMA_SL / MORI_RDMA_TC
 #
 # Requires: ionic -> nicctl, sudo; bnxt -> dcb (iproute2), ethtool, configfs,
@@ -591,6 +591,100 @@ ionic_list_ports() {
         END { show() }' <<<"$ports"
 }
 
+# --dry-run: what the NICs have now, where `mori setup` writes something else.
+ionic_list_changes() {
+    local now dcqcn known="ROCE device|profile id [0-9]+ not found"
+    now=$("${SUDO[@]}" nicctl show dcqcn -i "$IONIC_DCQCN_INDEX" 2>&1
+        "${SUDO[@]}" nicctl show qos 2>/dev/null)
+    if [[ "$now" != *"Classification type"* || ! "$now" =~ $known ]]; then
+        echo "    not readable (nicctl show needs root): unknown what changes"
+        return
+    fi
+    # nicctl's name of a DCQCN value = the value after `mori setup`
+    dcqcn="Status=Enabled
+DSCP value used for CNP=$IONIC_CNP_DSCP
+Rate increase in AI phase=$IONIC_DCQCN_AI_RATE
+Rate increase in HAI phase=$IONIC_DCQCN_HAI_RATE
+Rate increase byte count=$IONIC_DCQCN_RATE_INCREASE_BYTE_COUNT
+Rate increase threshold=$IONIC_DCQCN_RATE_INCREASE_THRESHOLD
+Rate increase interval=$IONIC_DCQCN_RATE_INCREASE_INTERVAL
+Rate reduce monitor period=$IONIC_DCQCN_RATE_REDUCE_MONITOR_PERIOD
+Alpha update G value=$IONIC_DCQCN_ALPHA_UPDATE_G
+Alpha update interval=$IONIC_DCQCN_ALPHA_UPDATE_INTERVAL
+Initial alpha value=$IONIC_DCQCN_INITIAL_ALPHA_VALUE
+Token bucket size=$IONIC_DCQCN_TOKEN_BUCKET_SIZE"
+    awk -v devs="$(echo $IONIC_DEVS)" -v dcqcn="$dcqcn" \
+        -v rd="$IONIC_ROCE_DSCP" -v rp="$IONIC_ROCE_PRIO" -v rbw="$IONIC_ROCE_BW" \
+        -v cd="$IONIC_CNP_DSCP" -v cp="$IONIC_CNP_PRIO" -v climit="$IONIC_CNP_RATE_LIMIT" '
+        function value() { sub(/^[^:]*: */, ""); return $0 }
+        # "48 -> 46", with the NICs that have the 48 unless all do; "" where nothing changes
+        function change(kind, key, new, unset,   i, n, v, all, old, nics, many, out) {
+            for (i = 1; i <= last; i++) if (is[i] == kind) {
+                all++
+                v = ((i, key) in now) ? now[i, key] : unset
+                if (v "" == new "") continue
+                if (!(v in many)) old[++n] = v
+                nics[v] = nics[v] (many[v]++ ? ", " : "") nic[i]
+            }
+            for (i = 1; i <= n; i++)
+                out = out (i > 1 ? "; " : "") old[i] (many[old[i]] < all ? " (" nics[old[i]] ")" : "")
+            return n ? out " -> " new : ""
+        }
+        function show(name, text) {
+            if (text == "") return
+            printf "    %-32s  %s\n", name, text
+            some = 1
+        }
+        # now[k, name]: k is an RDMA device for the DCQCN values, a port for the QoS
+        BEGIN {
+            last = split(devs, nic, " ")
+            for (i = 1; i <= last; i++) { is[i] = "dcqcn"; at[nic[i]] = i }
+        }
+        /^NIC /         { sub(/^[^(]*\(/, ""); sub(/\).*/, ""); pci = $0; next }
+        /^ROCE device / { card[pci] = value(); k = at[card[pci]]; next }
+        /^Port /        { k = ++last; is[k] = "qos"; nic[k] = pci in card ? card[pci] : pci; next }
+        /^ +DSCP +:/ {
+            prio = $NF; sub(/ *==>.*/, "")
+            for (n = split(value(), part, /, */); n > 0; n--) {
+                split(part[n] "-" part[n], ends, "-")
+                for (d = ends[1]; d <= ends[2]; d++) now[k, "DSCP " d] = prio
+            }
+            next
+        }
+        /^ +[0-7] +[A-Za-z]+ / {
+            now[k, "priority " $1] = $2 == "DWRR" ? "DWRR " $3 " %" : "strict " $4 " Gb/s"
+        }
+        /^ +[A-Z].* : / { name = $0; gsub(/^ +| *:.*/, "", name); now[k, name] = value() }
+        END {
+            show("classification", change("qos", "Classification type", "DSCP", "unknown"))
+            for (d = 0; d <= 64; d++) {  # neighbours that change alike in one line
+                text = d < 64 ? change("qos", "DSCP " d, d == cd ? cp : d == rd ? rp : 0, "none") : ""
+                if (text == was) continue
+                if (was != "") {
+                    if (!(was in list)) order[++m] = was
+                    list[was] = list[was] (list[was] == "" ? "" : ", ") from (from < d - 1 ? "-" (d - 1) : "")
+                }
+                was = text; from = d
+            }
+            for (i = 1; i <= m; i++) show("priority of DSCP " list[order[i]], order[i])
+            for (p = 0; p < 8; p++)
+                show("bandwidth of priority " p, change("qos", "priority " p, p == 0 ? \
+                    "DWRR " (100 - rbw) " %" : p == rp ? "DWRR " rbw " %" : p == cp ? \
+                    "strict " climit " Gb/s" : "unused", "unused"))
+            show("PFC no-drop priority", change("qos", "PFC no-drop priorities", rp, "none"))
+            show("PFC bitmap", change("qos", "PFC priority bitmap", sprintf("0x%x", 2 ^ rp), "none"))
+            n = split(dcqcn, row, "\n")
+            for (i = 1; i <= n; i++) {
+                split(row[i], f, "=")
+                name = "DCQCN " tolower(substr(f[1], 1, 1)) substr(f[1], 2)
+                if (f[1] == "Status") name = "DCQCN"
+                if (f[1] ~ /CNP/) name = "CNP DSCP"
+                show(name, change("dcqcn", f[1], f[2], "none"))
+            }
+            if (!some) print "    none: the NICs have these values already"
+        }' <<<"$now"
+}
+
 # --dry-run: what is about to change and where, for a person to check against the switch.
 # The commands follow; they are the ones the functions above would run.
 preview_header() {
@@ -621,6 +715,9 @@ preview_header() {
         echo "    other  every other DSCP -> priority 0, $IONIC_NON_RDMA_BW % of the bandwidth"
         echo "    DCQCN  profile $IONIC_DCQCN_INDEX of each device; its parameters are in the commands"
         echo
+        echo "Changes in the values (now -> after):"
+        ionic_list_changes
+        echo
         echo "Ports of every AINIC, each switched on and set to PFC pause:"
         ionic_list_ports
         ;;
@@ -637,6 +734,7 @@ preview_header() {
         echo "    DCQCN  on for every priority where it is off: takes a firmware reset or a reboot"
         ;;
     esac
+    [[ "$SETUP_VENDOR" == ionic ]] || echo "    not compared with what the NICs have now: AINIC only"
     echo
     echo "A job then has to set MORI_RDMA_SL=$prio MORI_RDMA_TC=$(( dscp * 4 )) itself."
     echo "The switch must keep DSCP $dscp / priority $prio lossless too: that cannot be read from this host."
@@ -685,7 +783,7 @@ unset -f ionic_setup_pfc ionic_setup_dcqcn ionic_mori_env_setup \
          _bnxt_cc_write _bnxt_cnp_service_type _bnxt_dcb_clear_app \
          _validate_uint_range _load_ionic_config \
          ib_pci_vendor query_by_vendor query_ionic_devices query_bnxt_devices query_mlx5_devices \
-         ionic_list_ports preview_header log_ok log_warn die
+         ionic_list_ports ionic_list_changes preview_header log_ok log_warn die
 unset IONIC_VENDOR_ID BNXT_VENDOR_ID MLX_VENDOR_ID IONIC_DEVS BNXT_DEVS MLX5_ROCE_DEVS \
       IONIC_ROCE_PRIO IONIC_ROCE_DSCP IONIC_CNP_PRIO IONIC_CNP_DSCP \
       IONIC_ROCE_BW IONIC_NON_RDMA_BW IONIC_CNP_RATE_LIMIT IONIC_DCQCN_INDEX \

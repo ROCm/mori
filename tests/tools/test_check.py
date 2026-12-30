@@ -31,6 +31,7 @@ import json
 import os
 import pty
 import pwd
+import re
 import shutil
 import socket
 import stat
@@ -75,6 +76,26 @@ Port : 0490812b-8ee8-4242-4242-000011010000
     0         DWRR        10        N/A
     {prio}         DWRR        90        N/A
     6         strict      N/A       10
+"""
+
+
+def dcqcn_block(dev, status="Enabled", cnp=48):
+    return f"""
+Lif id                                     : 44000070-0100-0000-4242-0490812b8ee8
+ROCE device                                : {dev}
+  DCQCN profile id                         : 1
+  Status                                   : {status}
+  Rate increase in AI phase                : 160
+  Rate increase byte count                 : 431068
+  Alpha update G value                     : 512
+  Alpha update interval                    : 1
+  Rate increase in HAI phase               : 300
+  Initial alpha value                      : 64
+  Rate reduce monitor period               : 1
+  Rate increase threshold                  : 1
+  Rate increase interval                   : 1
+  Token bucket size                        : 800000
+  DSCP value used for CNP                  : {cnp}
 """
 
 
@@ -142,8 +163,7 @@ class FakeHost:
                 if cmd[-1] == "qos":
                     out += self.qos[dev]
                 else:
-                    out += f"\nROCE device    : {dev}\n  Status   : {self.dcqcn[dev]}\n"
-                    out += "  DSCP value used for CNP    : 48\n"
+                    out += dcqcn_block(dev, self.dcqcn[dev])
             return 0, out
         if cmd[0] == "ibv_devices":
             rows = [f"    {d}   069081fffe2ba040" for d in self.bdf]
@@ -817,11 +837,19 @@ a = sys.argv[1:]
 nic, port = a[a.index("-d") + 1], int(a[a.index("-p") + 1])
 if nic == "dead":
     sys.exit("cannot open the device")
+if nic == "shut":
+    sys.exit(" Couldn't get context for the device")
 if a[-1] == str(port):
     s = socket.create_server(("", port)).accept()[0]
+    if nic == "ill":
+        sys.exit("Couldn't allocate MR with error=19\\nFailed to create MR")
     s.sendall(nic.encode())
     time.sleep(9)
 peer = socket.create_connection((a[-1], port)).recv(99).decode()
+if nic == "ill":
+    sys.exit("Couldn't allocate MR with error=19\\nFailed to create MR")
+if not peer:
+    sys.exit("ethernet_read_keys: Couldn't read remote address")
 if peer == "old":
     sys.exit("Incompatibility issue")
 print(" remote address: ...", flush=True)
@@ -876,6 +904,29 @@ class ConnectTests(Base):
         c = self.connect(["x0", "x1"], ["x0", "x1"])
         self.assertEqual(c["status"], "warn")
         self.assertIn("rail-only", c["summary"])
+
+    def test_a_nic_that_fails_by_itself_is_named_from_both_ends(self):
+        why = {
+            "ill": "Couldn't allocate MR with error=19",
+            "shut": "Couldn't get context for the device",
+        }
+        for nic, said in why.items():
+            for left, right, host in (
+                (["n0", nic], ["n0", "n1"], "A"),
+                (["n0", "n1"], ["n0", nic], "B"),
+            ):
+                c = self.connect(left, right)
+                self.assertEqual(c["status"], "fail")
+                self.assertIn("2 of 4 NIC pairs do not work", c["summary"])
+                self.assertIn(f"every pair with {nic} of {host}", c["summary"])
+                self.assertEqual(list(c["evidence"]["pairs"][0]["fail"]), [said])
+                self.assertNotIn("cmd", c["next"])  # no route explains it
+                self.assertIn(f"{nic} of {host}", c["next"]["note"])
+                self.assertIn("rdma.register", c["next"]["note"])
+        # next to a NIC out of reach, whose route is worth a look
+        c = self.connect(["ill", "n1"], ["n0", "far"])
+        self.assertIn("ip route get", c["next"]["cmd"])
+        self.assertIn("n1 -> far", c["next"]["note"])
 
     def test_a_test_that_did_not_run_is_not_a_failure(self):
         for right in (["dead"], ["n0", "dead"], ["old"]):
@@ -1061,6 +1112,38 @@ class TrafficTests(Base):
             c["latency.inter"]["evidence"]["far_from_median"], {"n0 -> n1": 40}
         )
 
+    def test_a_nic_that_fails_in_every_pair_is_a_failure(self):
+        nics = [f"ionic_{i}" for i in range(8)]
+
+        def intra(broken):
+            rows = [
+                (a, b, "-" if a == b else "x" if broken(a, b) else "371", "")
+                for a in nics
+                for b in nics
+            ]
+            return probe.judge_mesh("bw.intra", rows, "Gb/s")
+
+        c = intra(lambda a, b: "ionic_7" in (a, b))
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("42 of 56 NIC pairs work", c["summary"])
+        self.assertIn("failed in every pair: ionic_7", c["summary"])
+        self.assertEqual(c["evidence"]["failed_nics"], ["ionic_7"])
+        c = intra(lambda a, b: b == "ionic_7" or a == "ionic_2")  # one way only
+        self.assertEqual(c["evidence"]["failed_nics"], ["from ionic_2", "to ionic_7"])
+        c = intra(lambda a, b: a == "ionic_1" and b != "ionic_0")  # no NIC's fault
+        self.assertEqual(c["status"], "warn")
+        self.assertNotIn("failed_nics", c["evidence"])
+        self.assertEqual(intra(lambda a, b: True)["summary"], "no NIC pair works")
+        # between two hosts, with the name of the host
+        t = self.healthy()
+        t["inter"] = self.rows("inter-node BW", n0_n1="x", n1_n1="x")
+        t["lat"] = self.rows("inter-node latency", "5.7", n0_n1="x", n1_n1="x")
+        c = self.check(**t)[1]
+        for i in ("bw.inter", "latency.inter"):
+            self.assertEqual(c[i]["status"], "fail", i)
+            self.assertEqual(c[i]["evidence"]["failed_nics"], ["n1 of node-b"], i)
+        self.assertEqual(c["bw.inter"]["evidence"]["gpu"]["n0 -> n0"], 380)
+
     def test_what_two_hosts_measured(self):
         # n06 -> n08 on 2026-12-28: every NIC reaches 358 to 390 Gb/s at best, a quarter of
         # the pairs half of that. Nothing is wrong there, and nothing may be said
@@ -1224,7 +1307,16 @@ class TrafficTests(Base):
 class RecordTests(Base):
     """`mori record` with an `ssh` that runs the command here and a fake recorder."""
 
-    def record(self, *argv, ssh='exec bash -c "${@: -1}"'):
+    HERE = 'exec bash -c "${@: -1}"'
+    # as if on another host: with an identity of its own
+    PEER = (
+        """export PEER="${@: -2:1}"
+        cat() { [[ $1 == */boot_id ]] && echo "$PEER" || command cat "$@"; }
+        export -f cat; [[ $PEER != *.2 ]] || sleep 0.5; """
+        + HERE
+    )
+
+    def record(self, *argv, ssh=PEER):
         bin_ = self.tmp / "bin"
         bin_.mkdir(exist_ok=True)
         script(bin_ / "ssh", "#!/bin/bash\n" + ssh)
@@ -1262,13 +1354,24 @@ class RecordTests(Base):
     def test_hosts_that_differ_after_the_last_dot(self):
         # 10.0.0.2 answers later: its reply must not be the file 10.0.0.1 used and removed
         peers = ("10.0.0.1", "10.0.0.2")
-        ssh = 'export PEER="${@: -2:1}"; [[ $PEER == *.2 ]] && sleep 0.5\n'
-        ssh += 'exec bash -c "${@: -1}"'
-        rc, _, err = self.record(*peers, "--no-local", "--yes", "-d", "1s", ssh=ssh)
+        rc, _, err = self.record(*peers, "--no-local", "--yes", "-d", "1s")
         self.assertEqual(rc, 0, err)
         for ip in peers:
             self.assertIn(ip, (self.tmp / "out" / ip / "nic_meta.json").read_text())
         self.assertEqual(sorted(p.name for p in (self.tmp / "out").iterdir()), [*peers])
+
+    def test_a_login_banner_comes_before_the_files(self):
+        for banner in ("echo Welcome", "printf 'no newline at the end'"):
+            ssh = f"{banner}; {self.PEER}"
+            rc, _, err = self.record("p1", "--no-local", "--yes", "-d", "1s", ssh=ssh)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(
+                [p.name for p in (self.tmp / "out/p1").iterdir()], ["nic_meta.json"]
+            )
+            shutil.rmtree(self.tmp / "out")
+        rc, _, err = self.record("p1", "--no-local", "--yes", ssh="echo Welcome")
+        self.assertEqual(rc, 4)
+        self.assertIn("unreadable reply", err)
 
     def test_this_host_named_as_a_peer(self):
         # both recordings would go to one directory: refused before anything is recorded
@@ -1279,6 +1382,20 @@ class RecordTests(Base):
         self.assertFalse((self.tmp / "out").exists())
         rc, reports, err = self.record(me, "--no-local", "--yes")
         self.assertEqual((rc, len(reports)), (0, 1), err)
+
+    def test_one_host_by_two_names(self):
+        # its full name, an address, an alias: only the host itself can tell
+        for argv, both in (
+            (["10.0.0.7"], "this host = 10.0.0.7"),
+            (["n1", "n1-ib", "--no-local"], "n1 = n1-ib"),
+        ):
+            stop = mock.patch.object(probe.Parser, "error", side_effect=SystemExit)
+            with stop as error, self.assertRaises(SystemExit):
+                self.record(*argv, "--yes", ssh="echo -n Welcome; " + self.HERE)
+            self.assertIn(
+                f"the same host is given twice: {both}", error.call_args[0][0]
+            )
+            self.assertFalse((self.tmp / "out").exists())
 
     def test_the_one_file_is_mori_record_too(self):
         cmd = [sys.executable, str(TOOLS / "mori_probe.py")]
@@ -1314,6 +1431,7 @@ echo "$name $*" >>"$STUB_LOG"
 case "$name $*" in
   "nicctl show qos") /bin/cat "$QOS_FILE" ;;
   "nicctl show port") /bin/cat "$PORT_FILE" ;;
+  "nicctl show dcqcn"*) /bin/cat "$DCQCN_FILE" ;;
   "dcb app show dev "*) echo "dscp-prio 24:3 46:5" ;;
   "mlxconfig -d "*" q") echo "         ROCE_CC_PRIO_MASK_P1                0" ;;
 esac
@@ -1378,9 +1496,10 @@ Port : 0490812b-a190-4242-4242-000011010000 (eth1/1)
 SUDO_TOOLS = ("sudo", "nicctl", "dcb", "ethtool", "mlnx_qos", "mlxconfig", "mst")
 
 
-def stub_host(tmp, devs, ports=PORTS, fail_on=""):
+def stub_host(tmp, devs, ports=PORTS, fail_on="", qos=None, dcqcn=None):
     """The environment env_setup.sh runs in without touching this host: the RDMA devices
     `devs`, and the stubs above in place of sudo and the NIC tools. Calls go to tmp/log.
+    qos, dcqcn: {device: its block, where that is not the healthy one}.
     """
     bin_ = tmp / "bin"
     bin_.mkdir(exist_ok=True)
@@ -1391,21 +1510,30 @@ def stub_host(tmp, devs, ports=PORTS, fail_on=""):
     rows = "\n".join(f"    {d}   069081fffe2ba040" for d in devs)
     script(bin_ / "ibv_devices", f"#!/bin/bash\necho 'd g\n- -\n{rows}'\n")
     (tmp / "log").write_text("")
-    (tmp / "qos").write_text(qos_block())
     (tmp / "ports").write_text(ports)
+    for name, block, odd in (
+        ("qos", lambda dev: qos_block(), qos or {}),
+        ("dcqcn", dcqcn_block, dcqcn or {}),
+    ):
+        said = ""
+        for dev in (d for d in devs if d.startswith("ionic")):
+            said += f"\nNIC  : 4242-{dev} (0000:{dev[-1]}6:00.0)\n"
+            said += odd.get(dev) or block(dev)
+        (tmp / name).write_text(said)
     return {
         "PATH": f"{bin_}:/usr/bin:/bin",
         "HOME": str(tmp),
         "STUB_LOG": str(tmp / "log"),
         "QOS_FILE": str(tmp / "qos"),
         "PORT_FILE": str(tmp / "ports"),
+        "DCQCN_FILE": str(tmp / "dcqcn"),
         "FAIL_ON": fail_on,
     }
 
 
 class SetupTests(Base):
-    def setup_sh(self, devs, *args, fail_on="", sourced=False, ports=PORTS):
-        env = stub_host(self.tmp, devs, ports, fail_on)
+    def setup_sh(self, devs, *args, sourced=False, **host):
+        env = stub_host(self.tmp, devs, **host)
         log = self.tmp / "log"
         sh = str(TOOLS / "env_setup.sh")
         if sourced:
@@ -1508,10 +1636,77 @@ class SetupTests(Base):
         self.assertEqual((rc, log), (0, ""))
         self.assertIn("would change nothing", out)
 
+    def test_dry_run_shows_what_the_nics_have_now(self):
+        def changes(devs, conf=(), **now):
+            """{what: "now -> after"}, or the one line said instead of a list."""
+            text = (TOOLS / "mori.conf").read_text()
+            for old, new in conf:
+                self.assertIn(old, text)
+                text = text.replace(old, new)
+            (self.tmp / "conf").write_text(text)
+            rc, head, _, _ = self.dry_run(
+                devs, "--config", str(self.tmp / "conf"), **now
+            )
+            self.assertEqual(rc, 0, head)
+            part = head.split("Changes in the values (now -> after):\n")[1]
+            rows = part.split("\n\n")[0].splitlines()
+            if "->" not in rows[0]:
+                (row,) = rows
+                return row.strip()
+            return dict(re.split(r"\s{2,}", r.strip(), maxsplit=1) for r in rows)
+
+        two = ["ionic_0", "ionic_1"]
+        self.assertIn("none", changes(two))
+        # an older file: the user is asked to confirm 46, and has to see that it is 48 now
+        self.assertEqual(
+            changes(two, [("CNP_DSCP=48", "CNP_DSCP=46")]),
+            {
+                "priority of DSCP 46": "0 -> 6",
+                "priority of DSCP 48": "6 -> 0",
+                "CNP DSCP": "48 -> 46",
+            },
+        )
+        # the NICs are named where they do not all have the same
+        odd = dcqcn_block("ionic_1", "Disabled", 24).replace("160", "80")
+        self.assertEqual(
+            changes(two, dcqcn={"ionic_1": odd}, qos={"ionic_1": qos_block(4, 24)}),
+            {
+                "priority of DSCP 24": "4 (ionic_1) -> 0",
+                "priority of DSCP 26": "0 (ionic_1) -> 3",
+                "bandwidth of priority 3": "unused (ionic_1) -> DWRR 90 %",
+                "bandwidth of priority 4": "DWRR 90 % (ionic_1) -> unused",
+                "PFC no-drop priority": "4 (ionic_1) -> 3",
+                "PFC bitmap": "0x10 (ionic_1) -> 0x8",
+                "DCQCN": "Disabled (ionic_1) -> Enabled",
+                "CNP DSCP": "24 (ionic_1) -> 48",
+                "DCQCN rate increase in AI phase": "80 (ionic_1) -> 160",
+            },
+        )
+        # each of two NICs with another value, neither of them the new one
+        got = changes(
+            two, [("DCQCN_AI_RATE=160", "DCQCN_AI_RATE=300")], dcqcn={"ionic_1": odd}
+        )
+        self.assertEqual(
+            got["DCQCN rate increase in AI phase"],
+            "160 (ionic_0); 80 (ionic_1) -> 300",
+        )
+        # a DCQCN profile that the NICs do not have yet
+        lost = "NIC 4242 (0000:06:00.0) : ERROR - DCQCN profile id 1 not found\n"
+        got = changes(two, dcqcn={d: lost for d in two})
+        self.assertEqual(
+            (got["CNP DSCP"], got["DCQCN"]), ("none -> 48", "none -> Enabled")
+        )
+        for command in ("show qos", "show dcqcn"):
+            self.assertIn("not readable", changes(two, fail_on=command))
+        # another vendor's are not read: said, not left out
+        self.assertIn("not compared", self.dry_run(["bnxt_re0"])[1])
+        self.assertIn("not compared", self.dry_run(["mlx5_0"])[1])
+
     def test_dry_run_leaves_nothing_in_a_shell_that_sources_it(self):
         # least of all its own `sudo`, which only lists what it is given
         rc, out, log = self.setup_sh(["ionic_0"], "--dry-run", sourced=True)
-        self.assertEqual(log, "nicctl show port\n")
+        for cmd in log.splitlines():
+            self.assertTrue(cmd.startswith("nicctl show "), cmd)
         self.assertTrue(out.endswith("\nNothing was changed.\nrc=0 TC=\n"), out[-200:])
         _, out, _ = self.setup_sh(["ionic_0"], sourced=True)
         self.assertTrue(out.endswith("rc=0 TC=104\ndeclare -f ionic_reset_qos\n"), out)

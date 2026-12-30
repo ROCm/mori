@@ -204,6 +204,37 @@ class ReportTests(unittest.TestCase):
         run = write_run(self.tmp + "/gap", [spec])
         nic = R.summarize_nic(run, "n0", *R.run_span(run))
         self.assertIn("low_coverage", nic["flags"])
+        self.assertNotIn("no_data", nic["flags"])
+
+    def test_summary_tells_a_nic_without_data_from_an_idle_one(self):
+        t0, rtt, real, err, v = steady(200)
+        idle = {"netdev": "idle", "source": "rdma", "names": [R.RDMA_TX, R.RDMA_RX],
+                "t0": t0, "rtt": rtt, "real": real, "err": err,
+                "values": np.stack([v * 0, v * 0], axis=1)}  # fmt: skip
+        once = {**idle, "netdev": "once", "values": idle["values"][:1]}
+        for k in ("t0", "rtt", "real", "err"):
+            once[k] = idle[k][:1]
+        port = {**idle, "netdev": "port", "source": "ethtool", "names": R.PAUSE}
+        d = self.tmp + "/run"
+        write_run(d, [idle, once, port])
+        with open(d + "/meta.json") as fh:
+            meta = json.load(fh)
+        meta["nics"].append({"netdev": "gone", "ibdev": "ionic_3"})  # no stream at all
+        with open(d + "/meta.json", "w") as fh:
+            json.dump(meta, fh)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            R.main(["summary", "--json", d])
+        (rec,) = json.loads(out.getvalue())["recordings"]
+        flags = {n["netdev"]: n["flags"] for n in rec["nics"]}
+        self.assertEqual(list(flags), ["idle", "once", "port", "gone"])
+        self.assertEqual(flags["idle"], [])
+        for nic in ("once", "port", "gone"):
+            self.assertEqual(flags[nic][0], "no_data", nic)
+        with contextlib.redirect_stdout(out):
+            R.main(["summary", d, "--nics", "gone"])
+        self.assertIn("gone (ionic_3)", out.getvalue())
+        self.assertIn("flags: no_data", out.getvalue())
 
     def one(self, t0, rtt, real, err, v, interval=2 * MS, name="x"):
         run = write_run(
@@ -285,14 +316,27 @@ class ReportTests(unittest.TestCase):
         _, s = self.one(t0, rtt, real, err, v)
         r = R.Rates(s, "tx_rdma_ucast_bytes")
         m = r.valid & ~r.lowres
-        peak = R.peak_over_window(r, m, 8 / 1e9)
-        self.assertTrue(np.isfinite(peak))
+        peak = R.window_rates(r, m, 8 / 1e9).max()
         self.assertGreater(peak, 400.0 + 1.0)  # the last window carries the extra bytes
         # 1 s sampling cannot give a 10 ms peak.
         t0, rtt, real, err, v = steady(5, interval=1000 * MS)
         _, s = self.one(t0, rtt, real, err, v, interval=1000 * MS, name="coarse")
         r = R.Rates(s, "tx_rdma_ucast_bytes")
-        self.assertTrue(np.isnan(R.peak_over_window(r, r.valid & ~r.lowres, 8 / 1e9)))
+        self.assertEqual(len(R.window_rates(r, r.valid & ~r.lowres, 8 / 1e9)), 0)
+        st = R.series_stats(r, *R.run_span(R.Run(self.tmp + "/coarse")), 8 / 1e9)
+        self.assertTrue(np.isnan(st["peak10"]))
+        self.assertAlmostEqual(st["p99"], 400.0, places=3)  # of the intervals, then
+
+    def test_p99_is_not_above_the_peak(self):
+        # 400 Gb/s, every other sample late: 440 and 360 by turns, but not over 10 ms
+        t0, rtt, real, err, v = steady(501)
+        v[1::2] += 5_000_000 * 2
+        _, s = self.one(t0, rtt, real, err, v)
+        r = R.Rates(s, "tx_rdma_ucast_bytes")
+        st = R.series_stats(r, r.w_start[0], r.w_end[-1], 8 / 1e9)
+        self.assertGreater(r.rate.max() * 8 / 1e9, 435)
+        self.assertLessEqual(st["p99"], st["peak10"])
+        self.assertLess(st["peak10"], 410)
 
     def test_one_coarse_interval_only_cuts_the_peak_windows(self):
         # 5 ms sampling with one 12 ms gap (not low-res: 3x baseline is 15 ms): both sides
@@ -307,7 +351,9 @@ class ReportTests(unittest.TestCase):
         r = R.Rates(s, "tx_rdma_ucast_bytes")
         mask = r.valid & ~r.lowres
         self.assertTrue(mask.all())  # the 12 ms interval is not low resolution
-        self.assertAlmostEqual(R.peak_over_window(r, mask, 8 / 1e9), 400.0, places=3)
+        rates = R.window_rates(r, mask, 8 / 1e9)
+        self.assertGreater(len(rates), 2)
+        self.assertAlmostEqual(rates.max(), 400.0, places=3)
 
     def test_budget_respects_nic_filter(self):
         t0, rtt, real, err, v = steady(10)

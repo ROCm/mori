@@ -171,9 +171,9 @@ ainic-netmon-report summary DIR_nodeA DIR_nodeB --json              # numbers on
   listed in `not_recorded`, not reported as 0. `--bins 1` adds a time series with 1 s per point,
   to see when something happened. `retx_events` lists the moments with retransmissions and the NICs
   that had them together, `seq_gap_events` the NICs that received with packets missing. `flags`
-  marks `retransmissions` and `low_coverage` (under 90 % of the window at normal resolution: peaks
-  may be missing); `few_retransmissions` means under 0.1 % of the packets and one ACK timeout per
-  second.
+  marks `retransmissions` (`few_retransmissions`: under 0.1 % of the packets and one ACK timeout per
+  second), `low_coverage` (under 90 % of the window at normal resolution: peaks may be missing) and
+  `no_data` (the RDMA counters of this NIC could not be read: unknown, not idle).
 
 - One panel group per node and NIC: RDMA payload rates, congestion/retransmission rates, and
   with `ipc` the wire rates and PFC pause counters. The default view covers the whole recording
@@ -181,7 +181,8 @@ ainic-netmon-report summary DIR_nodeA DIR_nodeB --json              # numbers on
 - Sample time = `t0 + f * rtt` (f = 0.70 rdma, 0.25 ipc, measured). Requests slower than
   1.5x the median have no reliable snapshot time and are skipped for rates (the interval just
   becomes longer; cumulative counters lose nothing). Intervals longer than 3x the sampling
-  interval are low resolution (dashed). Peak, p99 and time-above-threshold use
-  normal-resolution intervals only and come with their coverage.
-- At 2 ms, single-sample rates on steady traffic scatter by roughly ±5 % (rdma) and ±3 % (ipc);
-  10 ms peaks are within ~3 %.
+  interval are low resolution (dashed). Peak and p99 are over 10 ms windows; they and
+  time-above-threshold use normal-resolution intervals only and come with their coverage.
+- At 2 ms, single-sample rates on steady traffic scatter by roughly ±5 % (rdma) and ±3 % (ipc),
+  10 ms rates by ~3 %. The peak is the largest of thousands of them: on a steady 391 Gb/s it read
+  427. A peak slightly above the line rate is that error, not a burst.

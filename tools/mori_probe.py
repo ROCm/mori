@@ -298,7 +298,7 @@ SETUP = {
     "requires": ["mori"],
     "note": "rewrites the QoS and DCQCN of every AINIC and sets all their ports up; the switch "
     "must use the same priority and DSCP. `mori setup --dry-run` lists what it would write, "
-    "and to which NICs",
+    "what that changes, and on which NICs",
 }
 AS_ROOT = {
     "no_root": {
@@ -1152,6 +1152,12 @@ PAIR_TIMEOUT = 8  # s; a pair without a path does not always report an error
 LIFETIME = 90  # s; nothing started here outlives it
 # ib_write_bw prints one of these after both sides have talked over TCP: the failure is RDMA's
 RDMA_FAILED = re.compile("remote address|to RTR|to RTS")
+# ... and one of these before any packet when its own NIC refuses, whatever the peer
+NIC_FAILED = re.compile(
+    r"\b(allocate|create) .*\b(MR|PD|CQs?|QP)\b|context for the device|set the link layer"
+    "|QP to INIT",
+    re.I,
+)
 
 
 # ---------------------------------------------------------------- on the two hosts
@@ -1191,8 +1197,27 @@ def reachable(addr):
     return addr
 
 
+def outcome(out, end, side):
+    """[status, what it said] of an ib_write_bw that did not work, and `side` where its own
+    NIC refused: 0 the sender's, 1 the receiver's. skipped: RDMA was not reached. end: what to
+    say when it said nothing."""
+    text = out.decode(errors="replace")
+    lines = [x.strip() for x in text.splitlines() if x.strip(" -*")]
+    said = [
+        x for x in lines if re.search("error|fail|couldn't|unable|incompat", x, re.I)
+    ]
+    first = (said or lines or [end])[0]
+    if NIC_FAILED.search(first):
+        return ["fail", first, side]
+    if RDMA_FAILED.search(text):
+        return ["fail", (said or [end])[0]]
+    return ["skipped", first]
+
+
 def serve(jobs):
-    """One ib_write_bw server per job, until stdin closes."""
+    """One ib_write_bw server per job, until stdin closes. Prints where they listen, and at
+    the end the outcome of each: why its NIC refused is not something the sender sees.
+    """
     socks = [socket.socket() for _ in jobs]
     for s in socks:
         s.bind(("", 0))
@@ -1202,10 +1227,12 @@ def serve(jobs):
     addr = (os.environ.get("SSH_CONNECTION", "").split()[2:3] or ["localhost"])[0]
     addr = reachable(addr)
     over = ["--ipv6-addr"] if ":" in addr else []
-    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL}
     procs = [
         subprocess.Popen(
-            [*job, *over, "-p", str(p)], stderr=subprocess.DEVNULL, **quiet
+            [*job, *over, "-p", str(p)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
         for job, p in zip(jobs, ports)
     ]
@@ -1220,13 +1247,18 @@ def serve(jobs):
         ports = [p if p in up else None for p in ports]
         print(json.dumps({"addr": [*over, addr], "ports": ports}), flush=True)
         select.select([0], [], [], LIFETIME)
+        said = []
+        for p in procs:
+            os.set_blocking(p.stdout.fileno(), False)  # it may still run
+            said.append(outcome(p.stdout.read() or b"", "the server did not start", 1))
+        print(json.dumps({"results": said}), flush=True)
     finally:
         for p in procs:
             p.kill()
 
 
 def send(jobs):
-    """Run the clients; print [status, what it said] per job. skipped: RDMA was not reached."""
+    """Run the clients; print the outcome of each."""
 
     def one(job):
         try:
@@ -1237,21 +1269,11 @@ def send(jobs):
                 stderr=subprocess.STDOUT,
                 timeout=PAIR_TIMEOUT,
             )
-            text, end = p.stdout, f"exit {p.returncode}"
-            if p.returncode == 0:
-                return ["pass", ""]
         except subprocess.TimeoutExpired as exc:
-            text, end = exc.stdout or b"", f"no answer within {PAIR_TIMEOUT} s"
-        text = text.decode(errors="replace")
-        lines = [x.strip() for x in text.splitlines() if x.strip(" -")]
-        said = [
-            x
-            for x in lines
-            if re.search("error|fail|couldn't|unable|incompat", x, re.I)
-        ]
-        if RDMA_FAILED.search(text):
-            return ["fail", (said or [end])[0]]
-        return ["skipped", (said or lines or [end])[0]]
+            return outcome(exc.stdout or b"", f"no answer within {PAIR_TIMEOUT} s", 0)
+        if p.returncode == 0:
+            return ["pass", ""]
+        return outcome(p.stdout, f"exit {p.returncode}", 0)
 
     with ThreadPoolExecutor(AT_ONCE) as pool:
         print(json.dumps({"results": list(pool.map(one, jobs))}), flush=True)
@@ -1261,7 +1283,7 @@ def send(jobs):
 
 
 class Remote:
-    """This file, running as `role` on target (None: this host); answer(): its JSON line."""
+    """This file, running as `role` on target (None: this host); answer(): its next JSON line."""
 
     def __init__(self, target, ssh, role, jobs):
         with open(__file__, "rb") as fh:
@@ -1288,7 +1310,9 @@ class Remote:
         except OSError:
             pass  # ssh is gone; answer() reports it
 
-    def answer(self):
+    def answer(self, last=False):
+        if last:
+            self.p.stdin.close()  # ends `serve`
         for line in self.p.stdout:  # a login banner may come first
             if line.startswith((b'{"addr"', b'{"results"')):
                 return json.loads(line)
@@ -1312,7 +1336,7 @@ class Remote:
 
 
 def test_pair(a, b, ssh):
-    """a, b: (target, facts). {(NIC of a, NIC of b): [status, what the tool said]}."""
+    """a, b: (target, facts). {(NIC of a, NIC of b): an outcome()}."""
 
     def job(facts, nic):
         out = [facts["perftest"], "-d", nic, "-x", str(facts["rdma_nics"][nic])]
@@ -1328,12 +1352,13 @@ def test_pair(a, b, ssh):
     pairs = [(x, y) for x in a[1]["rdma_nics"] for y in b[1]["rdma_nics"]]
     with Remote(b[0], ssh, "serve", [job(b[1], y) for _, y in pairs]) as server:
         up = server.answer()
-        out = {p: ["skipped", "the server did not start"] for p in pairs}
         go = [(p, port) for p, port in zip(pairs, up["ports"]) if port]
         jobs = [[*job(a[1], p[0]), "-p", str(port), *up["addr"]] for p, port in go]
         with Remote(a[0], ssh, "send", jobs) as client:
-            out.update(zip([p for p, _ in go], client.answer()["results"]))
-    return out
+            sent = dict(zip([p for p, _ in go], client.answer()["results"]))
+        got = dict(zip(pairs, server.answer(last=True)["results"]))
+    # of a receiver whose own NIC refused, the sender only sees that it went away
+    return {p: got[p] if p not in sent or got[p][2:] else sent[p] for p in pairs}
 
 
 def judge_connect(a, b, results):
@@ -1368,8 +1393,13 @@ def judge_connect(a, b, results):
 
 
 def route(a, b, facts_a, facts_b, results):
-    """What to look at next: the route of one pair that does not work."""
-    bad = [p for p, r in results.items() if r[0] == "fail"]
+    """What to look at next: the route of one pair that does not work, or the NICs that
+    fail by themselves."""
+    bad = [p for p, r in results.items() if r[0] == "fail" and not r[2:]]
+    if not bad:
+        own = {f"{p[r[2]]} of {(a, b)[r[2]]}" for p, r in results.items() if r[2:]}
+        text = f"{names(own)} failed before any packet was sent: not the network. See "
+        return {"note": text + "rdma.register and host.memlock of that host"}
     left, right = (list(dict.fromkeys(p[i] for p in results)) for i in (0, 1))
     x, y = next((p for p in zip(left, right) if p in bad), bad[0])
     ips = [ipaddress.ip_address(f["gids"][n]) for f, n in ((facts_a, x), (facts_b, y))]
@@ -1415,7 +1445,7 @@ def connect(hosts, ssh):
                 continue
             found.append(judge_connect(a, b, results))
             e = {"from": a, "to": b, "pass": 0}
-            for (x, y), (status, said) in results.items():
+            for (x, y), (status, said, *_) in results.items():
                 if status == "pass":
                     e["pass"] += 1
                 else:
@@ -1522,6 +1552,20 @@ SLOW = 0.8  # of what the other NICs reach at best
 ENDS = ("from {}", "to {}")  # the two NICs of a pair, where both are of one host
 
 
+def pair_ends(pair, ends):
+    return [end.format(nic) for end, nic in zip(ends, pair.split(" -> "))]
+
+
+def failed_nics(good, bad, ends):
+    """The NICs that work in no pair, named as in `ends`; without "from" and "to" if both."""
+    works = {nic for pair in good for nic in pair_ends(pair, ends)}
+    out = {nic for pair in bad for nic in pair_ends(pair, ends)} - works
+    if ends is ENDS:
+        both = {x[3:] for x in out if x.startswith("to ") and f"from {x[3:]}" in out}
+        out = {x for x in out if x.split(" ", 1)[1] not in both} | both
+    return sorted(out)
+
+
 def slow_nics(good, ends):
     """({NIC, named as in `ends`: its best pair}, the median of the NICs' best pairs): the
     NICs that are slow in every pair. A pair alone says nothing: pairs measured at once share
@@ -1530,16 +1574,15 @@ def slow_nics(good, ends):
     0.8 of it). That only lowers a number: the best pair of a NIC is what it can do."""
     best = {}
     for pair, v in good.items():
-        a, b = pair.split(" -> ")
-        for nic in (ends[0].format(a), ends[1].format(b)):
+        for nic in pair_ends(pair, ends):
             best[nic] = max(best.get(nic, 0), v)
     ref = statistics.median_high(best.values())  # of two halves, the faster one
     return {nic: v for nic, v in best.items() if v < SLOW * ref}, ref
 
 
 def judge_mesh(cid, rows, unit, ends=ENDS):
-    """A table measured with several pairs at once: who works, and which NIC is slow in
-    every pair. Not how fast a pair is."""
+    """A table measured with several pairs at once: who works, and which NIC fails or is slow
+    in every pair. Not how fast a pair is."""
     good, bad = table_pairs(rows)
     if not good:
         return {"id": cid, "status": "fail", "summary": "no NIC pair works"}
@@ -1557,11 +1600,15 @@ def judge_mesh(cid, rows, unit, ends=ENDS):
         ev.update(slow_nics=slow, nic_best_median=ref)
         text += f"; slow in every pair: {', '.join(slow)} "
         text += f"({span(slow.values(), unit)} at best, the other NICs {ref:g})"
+    failed = failed_nics(good, bad, ends)
+    if failed:
+        ev["failed_nics"] = failed
+        text += f"; failed in every pair: {', '.join(failed)}"
     if bad:
         ev["failed"] = bad
     return {
         "id": cid,
-        "status": "warn" if bad or slow else "pass",
+        "status": "fail" if failed else "warn" if bad or slow else "pass",
         "summary": text,
         "evidence": {"unit": unit, **ev},
     }
@@ -1569,13 +1616,13 @@ def judge_mesh(cid, rows, unit, ends=ENDS):
 
 def judge_bw(rows, gpu, ends):
     c = judge_mesh("bw.inter", rows["bw.inter", "host"], "Gb/s", ends)
-    if c["status"] == "fail":
+    if "evidence" not in c:  # nothing works
         return c
     straight = table_rails(rows["bw.inter", "host"])
     broken = [x for x in c["evidence"].get("failed", []) if x in straight]
     if broken:
         c["status"] = "fail"
-        c["summary"] += f"; NICs of the same number that do not: {', '.join(broken)}"
+        c["summary"] += f"; NICs of the same number that fail: {', '.join(broken)}"
     serial = rows.get(("bw.inter", "gpu"), [])
     good, dead = table_pairs(serial)
     dead += [
@@ -1647,9 +1694,10 @@ def judge_traffic(rows, fails, note, wanted, gpu, ends=ENDS):
             out[cid] = judge_bw(rows, gpu, ends)
         elif cid == "rdma.atomic":
             out[cid] = judge_atomic(rows, gpu)
+        elif cid == "latency.inter":
+            out[cid] = judge_mesh(cid, rows[cid, "host"], "us", ends)
         else:
-            unit = "us" if cid == "latency.inter" else "Gb/s"
-            out[cid] = judge_mesh(cid, rows[cid, "host"], unit)
+            out[cid] = judge_mesh(cid, rows[cid, "host"], "Gb/s")
         out[cid]["summary"] += note
     return out
 
@@ -2054,7 +2102,7 @@ def add_traffic(res, results, local, args, p):
             "targets": [local],
             "requires": ["mori"],
             "note": "the other direction, and that host's NICs among themselves (bw.intra): "
-            "a NIC that is slow every time is the cause, else the path between",
+            "a NIC that is slow or fails every time is the cause, else the path between",
         }
     res["compare"][-1:] = found.values()
     checks = [(n, c) for n, h in res["hosts"].items() for c in h["checks"]]
@@ -2137,6 +2185,7 @@ RECORD_SCRIPT = """set -e
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
 cat >"$d/ainic-netmon"; chmod +x "$d/ainic-netmon"
 "$d/ainic-netmon" record -q -o "$d/rec" -d {seconds}s --host-id "$(hostname -s)" --yes >&2
+echo; echo __TAR__
 tar -C "$d/rec" -cf - ."""
 
 
@@ -2148,19 +2197,25 @@ def command(target, user, script):
     return ["ssh", *SSH_OPTS, "--", dest, "bash -c " + shlex.quote(script)]
 
 
+RUNNING_SCRIPT = """echo; echo "boot_id $(cat /proc/sys/kernel/random/boot_id)"
+ps -eo user:32=,args= | grep '[a]inic-netmon record' || :"""
+
+
 def running(target, user):
-    """(recorders already running there, None) or (None, why the host is not reachable)."""
+    """(which machine it is, recorders already running there, None) or (None, [], why the host
+    is not reachable)."""
     p = subprocess.run(
-        command(
-            target, user, "ps -eo user:32=,args= | grep '[a]inic-netmon record' || :"
-        ),
+        command(target, user, RUNNING_SCRIPT),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     if p.returncode:
-        return None, ssh_error(p.returncode, p.stderr.decode(errors="replace"))[1]
-    return p.stdout.decode(errors="replace").splitlines(), None
+        return None, [], ssh_error(p.returncode, p.stderr.decode(errors="replace"))[1]
+    # a login banner may come first
+    said = p.stdout.decode(errors="replace").partition("\nboot_id ")[2]
+    boot, _, recorders = said.partition("\n")
+    return boot, recorders.splitlines(), None
 
 
 def record(target, user, binary, seconds, out):
@@ -2183,11 +2238,15 @@ def record(target, user, binary, seconds, out):
     if why is None:
         out.mkdir()
         try:
-            with tarfile.open(tar) as t:
-                for m in t:
-                    if m.isfile():  # a flat directory: never write outside `out`
-                        data = t.extractfile(m).read()
-                        (out / os.path.basename(m.name)).write_bytes(data)
+            with open(tar, "rb") as src:
+                for line in src:  # a login banner may come first
+                    if line == b"__TAR__\n":
+                        break
+                with tarfile.open(fileobj=src, mode="r|") as t:
+                    for m in t:
+                        if m.isfile():  # a flat directory: never write outside `out`
+                            data = t.extractfile(m).read()
+                            (out / os.path.basename(m.name)).write_bytes(data)
         except tarfile.TarError as exc:
             why = f"unreadable reply: {exc}"
     tar.unlink()
@@ -2256,14 +2315,22 @@ def record_body(args, p, report):
     name = {t: t or "this host" for t in targets}
     with ThreadPoolExecutor(16) as pool:
         found = list(pool.map(lambda t: running(t, args.user), targets))
-        lost = {}
-        for t, (procs, why) in zip(targets, found):
+        lost, machines = {}, {}
+        for t, (boot, procs, why) in zip(targets, found):
             if why:
                 lost[name[t]] = why
-            for line in procs or []:
+            elif boot:
+                machines.setdefault(boot, []).append(name[t])
+            for line in procs:
                 say(f"{name[t]}: already being recorded: {' '.join(line.split())}")
         if lost:
             return failed(p, lost)
+        twice = [" = ".join(who) for who in machines.values() if len(who) > 1]
+        if twice:
+            p.error(
+                f"the same host is given twice: {'; '.join(twice)} (this host is included by "
+                "default)"
+            )
         say(
             f"Record {', '.join(name.values())} for {args.duration} s. No traffic, but about "
             "500 firmware requests per second and NIC; the effect on a running job is not measured."
@@ -2470,7 +2537,7 @@ def schema(commands=None, version="source"):
         {
             "name": "setup --dry-run",
             "description": "Lists the vendor, NICs, ports and values `setup` would write on "
-            "this host, and its commands; changes nothing",
+            "this host, which of them differ from now, and its commands; changes nothing",
             "mutating": False,
             "args": SETUP_ARGS[:1],
         },

@@ -51,8 +51,8 @@ Rules (tools/netmon README, design §7.4 / §9):
     (max(configured interval, median observed spacing)) is "low resolution": it only gives the
     interval average and is drawn and counted separately.
   * Stats: average = sum of valid increments / sum of their durations (low-res included);
-    peak (10 ms), p99 and time above a threshold use normal-resolution intervals only,
-    time-weighted, and come with their coverage.
+    peak and p99 are over 10 ms windows; they and the time above a threshold use
+    normal-resolution intervals only and come with their coverage.
 
 Only numpy (and plotly for `report`) are needed; nothing here imports mori.
 """
@@ -436,47 +436,45 @@ def series_stats(r, w0, w1, scale, threshold=None):
     )
     vals = r.rate[normal] * scale
     wts = r.dt[normal]
-    out["p99"] = weighted_quantile(vals, wts, 0.99)
+    # p99 and peak over the same windows: a single interval is off by the error of two sample
+    # times, so its p99 can be above the 10 ms peak. Coarser sampling has only the intervals.
+    windows = window_rates(r, normal, scale)
+    if len(windows):
+        out["peak10"] = float(windows.max())
+        out["p99"] = weighted_quantile(windows, np.ones(len(windows)), 0.99)
+    else:
+        out["peak10"], out["p99"] = float("nan"), weighted_quantile(vals, wts, 0.99)
     out["above"] = (
         float(wts[vals > threshold].sum() / wts.sum())
         if threshold and wts.sum() > 0
         else float("nan")
     )
-    out["peak10"] = peak_over_window(r, normal, scale)
     return out
 
 
-def peak_over_window(r, mask, scale):
-    """Max rate over 10 ms windows lying entirely in normal-resolution coverage.
+def window_rates(r, mask, scale):
+    """Rates over 10 ms windows lying entirely in normal-resolution coverage.
 
     Only intervals no longer than the window can resolve 10 ms: longer ones cut the runs (an
     interval average is not a 10 ms rate) without discarding the usable data around them.
     Windows step by half a window and always include the one ending at the run's end.
     """
     idx = np.flatnonzero(mask & (r.dt <= PEAK_WINDOW_NS))
-    if len(idx) == 0:
-        return float("nan")
-    breaks = np.flatnonzero(np.diff(idx) != 1)
-    starts = np.concatenate([[0], breaks + 1])
-    ends = np.concatenate([breaks + 1, [len(idx)]])
-    best = float("nan")
-    for a, b in zip(starts, ends):
-        ii = idx[a:b]
+    out = [np.zeros(0)]
+    for ii in filter(len, np.split(idx, np.flatnonzero(np.diff(idx) != 1) + 1)):
         t = np.concatenate([[r.t_start[ii[0]]], r.t_end[ii]])
         c = np.concatenate([[0.0], np.cumsum(r.dv[ii])])
         last = t[-1] - PEAK_WINDOW_NS
         if last < t[0]:
             continue
         g = np.unique(np.append(np.arange(t[0], last, PEAK_WINDOW_NS / 2), last))
-        rr = (
+        out.append(
             (np.interp(g + PEAK_WINDOW_NS, t, c) - np.interp(g, t, c))
             / PEAK_WINDOW_NS
             * 1e9
             * scale
         )
-        m = float(rr.max())
-        best = m if np.isnan(best) else max(best, m)
-    return best
+    return np.concatenate(out)
 
 
 # --------------------------------------------------------------------------- report
@@ -937,9 +935,9 @@ def cmd_report(args):
     )
     notes.insert(
         0,
-        "Rates in Gb/s from RDMA payload bytes unless noted. Peak/p99/'>80% line' use "
-        "normal-resolution intervals only (time-weighted); 'coverage' is their share of the "
-        "window. Dashed lines are low-resolution intervals (interval averages, e.g. firmware "
+        "Rates in Gb/s from RDMA payload bytes unless noted. Peak and p99 are over 10 ms; "
+        "they and '>80% line' use normal-resolution intervals only; 'coverage' is their share "
+        "of the window. Dashed lines are low-resolution intervals (interval averages, e.g. firmware "
         "stalls); the shaded band in the overview is the min-max envelope per time bin, "
         "the solid line its average. All times UTC.",
     )
@@ -999,6 +997,8 @@ def summarize_nic(run, netdev, w0, w1):
             }
             if x["coverage"] < MIN_COVERAGE and "low_coverage" not in nic["flags"]:
                 nic["flags"].append("low_coverage")
+    if all(x["avg"] is None for x in nic.get("rdma_gbps", {}).values()):
+        nic["flags"].insert(0, "no_data")  # its RDMA counters: unknown, not idle
 
     # Totals over the window; a counter the recording does not have is named instead.
     totals, missing = {}, []
@@ -1098,7 +1098,10 @@ def cmd_summary(args):
         if args.window:
             w0, w1 = parse_window(args.window, w0, w1)
         start = _dt.datetime.fromtimestamp(w0 / 1e9, _dt.timezone.utc)
-        nics = [n for n in r.netdevs() if not args.nics or n in args.nics]
+        # also a NIC of which nothing could be recorded
+        nics = dict.fromkeys(n["netdev"] for n in r.meta.get("nics", []))
+        nics = [*nics, *(n for n in r.netdevs() if n not in nics)]
+        nics = [n for n in nics if not args.nics or n in args.nics]
         rows = [summarize_nic(r, n, w0, w1) for n in nics]
         events, n_events = loss_events(r, nics, w0, w1, origin, "tx_rdma_retx_pkts")
         gaps, n_gaps = loss_events(r, nics, w0, w1, origin, SEQ_GAP)
