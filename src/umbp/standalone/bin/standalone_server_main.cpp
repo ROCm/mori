@@ -334,8 +334,8 @@ int main(int argc, char** argv) {
   // then use none of the compute units with which these GPUs serve requests.
   if (std::getenv("UMBP_HBM_COPY_HSA") == nullptr && mori::umbp::HbmSdmaByDefault()) {
     MORI_UMBP_INFO(
-        "[StandaloneServer] copies between host memory and the GPUs run on the SDMA engines by "
-        "default on gfx1250: UMBP_HBM_COPY_HSA set to 1 (0 keeps the gather kernel)");
+        "[StandaloneServer] copies inside the node run on the SDMA engines by default on "
+        "gfx1250: UMBP_HBM_COPY_HSA set to 1 (0 keeps the gather kernel)");
     ::setenv("UMBP_HBM_COPY_HSA", "1", /*overwrite=*/0);
   }
   if (mori::umbp::FabricSdmaByDefault()) {
