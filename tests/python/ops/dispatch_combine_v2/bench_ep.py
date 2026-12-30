@@ -84,7 +84,11 @@ ITERS = int(os.environ.get("ITERS", 50))
 # SCALE_DIM env value overrides that default (SCALE_DIM=0 forces scales off).
 _SCALE_DIM_ENV = os.environ.get("SCALE_DIM")
 SCALE_TS = int(os.environ.get("SCALE_TS", 1))
-SWEEP = [int(x) for x in os.environ.get("SWEEP", "128,512,4096").split(",")]
+# Half of these are not powers of two: a branch that is fast only where the token count
+# divides the grid looks fine at 128 / 512 / 4096.
+SWEEP = [
+    int(x) for x in os.environ.get("SWEEP", "100,128,200,512,1000,4096").split(",")
+]
 # Comma-separated; MORI_V2_KERNEL_BACKEND still works for a single backend.
 BACKENDS = [
     b
@@ -209,6 +213,25 @@ _G = {
     k: (int(os.environ[k]) if os.environ.get(k) else None)
     for k in ("DBN", "DWPB", "CBN", "CWPB")
 }
+
+
+def slower_than_larger(rows, margin=1.05):
+    """(row, larger-m row) for every point whose pair takes longer than a point with
+    more tokens. A smaller call never has to: it runs a branch or a grid it should not.
+    """
+    timed = [r for r in rows if "pair_us" in r]
+    found = []
+    for r in timed:
+        larger = [
+            q
+            for q in timed
+            if q["m"] > r["m"]
+            and (q["backend"], q["mode"]) == (r["backend"], r["mode"])
+        ]
+        fastest = min(larger, key=lambda q: q["pair_us"], default=None)
+        if fastest and r["pair_us"] > margin * fastest["pair_us"]:
+            found.append((r, fastest))
+    return found
 
 
 def regrid(cfg, common, blocks, warp=None):
@@ -1295,6 +1318,11 @@ def main():
             f"# {'FAIL' if failures else 'PASS'}: {failures} failed, "
             f"{checked}/{points} points verified{why}"
         )
+        for r, q in slower_than_larger(rows):
+            print(
+                f"# SLOW: ct={r['m']} [{r['backend']}/{r['mode']}] pair {r['pair_us']} us, "
+                f"longer than ct={q['m']} at {q['pair_us']} us"
+            )
         if JSON:
             _report.print_json_table("mori ep dispatch_combine_v2 summary", rows)
     for op in ops.values():
