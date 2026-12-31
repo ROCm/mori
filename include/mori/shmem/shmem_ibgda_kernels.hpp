@@ -947,7 +947,6 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelImpl(
 
   GpuStates* globalGpuStates = GetGlobalGpuStatesPtr();
   CountRdmaTraffic(globalGpuStates, application::kRdmaTrafficPut, pe, bytes);
-  CountRdmaTraffic(globalGpuStates, application::kRdmaTrafficAtomic, pe, sizeof(uint64_t));
   ShmemRdmaEndpoint* ep = globalGpuStates->rdmaEndpoints;
   int epIndex = pe * globalGpuStates->numQpPerPe + (qpId % globalGpuStates->numQpPerPe);
   core::WorkQueueHandle* wq = &ep[epIndex].wqHandle;
@@ -1091,6 +1090,8 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelImpl(
         // TODO: not support masked atomic yet, use write inline for now
         bool should_signal = onlyOneSignal ? is_leader : true;
         if (should_signal) {
+          CountRdmaTraffic(globalGpuStates, application::kRdmaTrafficInline, pe,
+                           sizeof(signalValue));
           if constexpr (PrvdType == core::ProviderType::MLX5) {
             dbr_val = core::PostWriteInline<PrvdType>(
                 *wq, my_sq_counter + 1, my_sq_counter + 1, my_sq_counter + 1, is_leader, qpn,
@@ -1110,6 +1111,8 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelImpl(
         core::IbufHandle* ibuf = &ep[epIndex].atomicIbuf;
         bool should_signal = onlyOneSignal ? is_leader : true;
         if (should_signal) {
+          CountRdmaTraffic(globalGpuStates, application::kRdmaTrafficAtomic, pe,
+                           sizeof(signalValue));
           if constexpr (PrvdType == core::ProviderType::MLX5) {
             dbr_val = core::PostAtomic<PrvdType>(
                 *wq, my_sq_counter + 1, my_sq_counter + 1, my_sq_counter + 1, is_leader, qpn,
@@ -2017,7 +2020,6 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelAddrImpl(
 
   GpuStates* globalGpuStates = GetGlobalGpuStatesPtr();
   CountRdmaTraffic(globalGpuStates, application::kRdmaTrafficPut, pe, bytes);
-  CountRdmaTraffic(globalGpuStates, application::kRdmaTrafficAtomic, pe, sizeof(uint64_t));
   ShmemRdmaEndpoint* ep = globalGpuStates->rdmaEndpoints;
   int epIndex = pe * globalGpuStates->numQpPerPe + (qpId % globalGpuStates->numQpPerPe);
   core::WorkQueueHandle* wq = &ep[epIndex].wqHandle;
@@ -2176,6 +2178,8 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelAddrImpl(
         // TODO: not support masked atomic yet, use write inline for now
         bool should_signal = onlyOneSignal ? is_leader : true;
         if (should_signal) {
+          CountRdmaTraffic(globalGpuStates, application::kRdmaTrafficInline, pe,
+                           sizeof(signalValue));
           if constexpr (PrvdType == core::ProviderType::MLX5) {
             dbr_val = core::PostWriteInline<PrvdType>(
                 *wq, my_sq_counter + 1, my_sq_counter + 1, my_sq_counter + 1, is_leader, qpn,
@@ -2195,6 +2199,8 @@ inline __device__ void ShmemPutMemNbiSignalThreadKernelAddrImpl(
         core::IbufHandle* ibuf = &ep[epIndex].atomicIbuf;
         bool should_signal = onlyOneSignal ? is_leader : true;
         if (should_signal) {
+          CountRdmaTraffic(globalGpuStates, application::kRdmaTrafficAtomic, pe,
+                           sizeof(signalValue));
           if constexpr (PrvdType == core::ProviderType::MLX5) {
             dbr_val = core::PostAtomic<PrvdType>(
                 *wq, my_sq_counter + 1, my_sq_counter + 1, my_sq_counter + 1, is_leader, qpn,

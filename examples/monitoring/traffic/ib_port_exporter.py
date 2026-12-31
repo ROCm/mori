@@ -30,7 +30,7 @@ Reads the 64-bit counters with `perfquery -x` (infiniband-diags; root, or passwo
 --interval seconds, all ports at once (one read takes about 0.6 s). The 32-bit port_xmit_wait in
 sysfs and node_exporter saturates within seconds.
 
-    ib_port_exporter.py [--port 9390] [--addr 127.0.0.1] [--interval 1] [--ports FILE]
+    ib_port_exporter.py [--port 9391] [--addr 127.0.0.1] [--interval 1] [--ports FILE]
 
 Without --ports: the InfiniBand ports of this host. A port is read by its LID, so one exporter can
 read the ports of every host of the subnet (and switch ports); FILE has one port per line:
@@ -131,7 +131,7 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--port", type=int, default=9390)
+    ap.add_argument("--port", type=int, default=9391)
     ap.add_argument("--addr", default="127.0.0.1")
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between reads")
     ap.add_argument("--ports", help="file of ports to read; default: this host's")
@@ -162,12 +162,16 @@ def main():
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = collector.text.encode()
-            self.send_response(200)
+            # Not a MORI process: the sampling switch leaves a target that says so alone.
+            sampling = self.path.split("?")[0] == "/sampling"
+            body = b"no sampling here\n" if sampling else collector.text.encode()
+            self.send_response(404 if sampling else 200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        do_POST = do_GET
 
         def log_message(self, *a):
             pass

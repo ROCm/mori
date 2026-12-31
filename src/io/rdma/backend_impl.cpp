@@ -1567,7 +1567,8 @@ void ControlPlaneServer::BuildRdmaConn(EngineKey ekey, TopoKeyPair topo, int nic
 
   Protocol p(tcph);
   p.WriteMessageRegEndpoint({myEngKey, topo, devId, lep.handle, rank, devId,
-                             rdma->DeviceName(devId), rdma->DeviceNetdev(devId)});
+                             rdma->DeviceName(devId), rdma->DeviceNetdev(devId),
+                             mori::metrics::HostId()});
   MessageHeader hdr = p.ReadMessageHeader();
   if (hdr.type == MessageType::Fenced) {
     throw FencedByPeerError("BuildRdmaConn: engine " + ekey +
@@ -1782,8 +1783,9 @@ void ControlPlaneServer::HandleControlPlaneProtocol(int fd) {
 
       application::RdmaEndpoint lep = rdma->CreateEndpoint(devId);
       PendingEndpointGuard pendingEndpoint(rdma, devId, lep);
-      std::string remoteHostname;
-      {
+      // The peer may connect before it is registered here.
+      std::string remoteHostname = msg.metricsHost;
+      if (remoteHostname.empty()) {
         std::lock_guard<std::mutex> lock(mu);
         auto engineIt = engines.find(msg.ekey);
         if (engineIt != engines.end()) remoteHostname = engineIt->second.MetricsHost();
@@ -1800,9 +1802,9 @@ void ControlPlaneServer::HandleControlPlaneProtocol(int fd) {
       pendingEndpoint.Commit();
       auto ert = rdma->GetEndpointRuntime(eid);
       notif->RegisterEndpoint(ert);
-      p.WriteMessageRegEndpoint(MessageRegEndpoint{myEngKey, msg.topo, devId, lep.handle, 0, devId,
-                                                   rdma->DeviceName(devId),
-                                                   rdma->DeviceNetdev(devId)});
+      p.WriteMessageRegEndpoint(MessageRegEndpoint{
+          myEngKey, msg.topo, devId, lep.handle, 0, devId, rdma->DeviceName(devId),
+          rdma->DeviceNetdev(devId), mori::metrics::HostId()});
       break;
     }
     case MessageType::Unfenced: {

@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import torch
 
+from mori.metrics import note_uncounted
+
 from .._vendor.small_node import config as _cfg
 from ..weights import MegaMoeWeights
 from . import decode as _decode
@@ -192,6 +194,7 @@ class MegaMoeInternodeOp:
         experts (:func:`~mori.ops.mega_moe.preshuffle_weights`), read in place; ``None``: every call passes them. ``act``
         and its parameters: the network's (checked). ``shared_inter``, ``shared_hidden``: with the layer's shared expert,
         weights ``expert_weights.shared`` (:func:`~mori.ops.mega_moe.preshuffle_shared_weights`)."""
+        note_uncounted("MegaMoE", rail_comm.rank)
         self._closed = True
         self._decode = self._prefill = None
         self._nodes = []

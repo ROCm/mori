@@ -43,6 +43,11 @@ from tests.python.ops.test_dispatch_combine_intranode import _make_intranode_con
 from tests.python.ops.test_dispatch_combine_internode_v1 import (
     _make_internode_v1_config,
 )
+from tests.python.ops.test_dispatch_combine_routing_handle import (
+    _do_combine,
+    _do_dispatch,
+    _gen_layer_data,
+)
 
 ROUNDS = 3
 HIDDEN = 512
@@ -119,11 +124,12 @@ def stats_workers():
     manager.shutdown()
 
 
-def _run_intranode(rank, world_size):
+def _run_intranode(rank, world_size, kernel="IntraNode"):
     config = _make_intranode_config(
         rank, world_size, torch.bfloat16, HIDDEN, 128, 4, EXPERTS_PER_TOKEN
     )
     config.gpu_per_node = world_size
+    config.kernel_type = getattr(mori.ops.EpDispatchCombineKernelType, kernel)
     op = mori.ops.EpDispatchCombineOp(config)
     # A kernel that times itself has its time series from the start, before any launch.
     timed = {
@@ -226,10 +232,14 @@ def _collect(manager, world):
     return out
 
 
-def test_intranode_counts_are_consistent_across_ranks(stats_workers):
+# v1 kernel type -> its `kernel` label.
+@pytest.mark.parametrize(
+    "kernel, label", [("IntraNode", "intranode"), ("IntraNodeLL", "intranode_ll")]
+)
+def test_intranode_counts_are_consistent_across_ranks(stats_workers, kernel, label):
     manager, world = stats_workers
     for _ in range(world):
-        manager.task_queue.put((_run_intranode, (world,)))
+        manager.task_queue.put((_run_intranode, (world, kernel)))
     ranks = _collect(manager, world)
     stats = {r: ranks[r]["stats"] for r in range(world)}
 
@@ -315,7 +325,7 @@ def test_intranode_counts_are_consistent_across_ranks(stats_workers):
             assert value(
                 "mori_ep_kernel_seconds_total", op=op, impl="v1"
             ) == pytest.approx(stats[r][f"{op}_kernel_seconds"])
-        assert value("mori_ep_calls_total", op="combine", kernel="intranode") == ROUNDS
+        assert value("mori_ep_calls_total", op="combine", kernel=label) == ROUNDS
     assert len(gpus) == world, gpus
 
 
@@ -529,3 +539,67 @@ def test_internode_v1_two_nodes_on_one_box(stats_workers, kernel):
             for key in ("src_ibdev", "src_netdev", "dst_ibdev", "dst_netdev"):
                 assert s["labels"][key], (key, s["labels"])
     assert rdma_tokens > 0, "no token crossed the two nodes"
+
+
+def _run_replay(rank, world_size, kernel, gpu_per_node):
+    """What a dispatch + combine pair moves the counters by, then the same pair with the
+    dispatch replayed from the first one's routing handle."""
+    if kernel == "intranode":
+        config = _make_intranode_config(
+            rank, world_size, torch.bfloat16, HIDDEN, 128, 4, EXPERTS_PER_TOKEN
+        )
+        config.gpu_per_node = gpu_per_node
+    else:
+        config = _make_internode_v1_config(
+            rank,
+            world_size,
+            kernel,
+            torch.bfloat16,
+            HIDDEN,
+            128,
+            4,
+            EXPERTS_PER_TOKEN,
+            gpu_per_node,
+        )
+    op = mori.ops.EpDispatchCombineOp(config)
+    case = EpDispatchCombineTestCase(config)
+    data = _gen_layer_data(case, seed=99)
+    indices = data[1][rank]
+
+    def read():
+        stats = op.get_traffic_stats()
+        return {
+            k: v.tolist() for k, v in stats.items() if k.endswith(("_sent", "_recv"))
+        }
+
+    out, routing = _do_dispatch(op, data, return_routing=True)
+    case.sync()
+    received = routing.total_recv_token_num.clone()
+    want, _ = _do_combine(op, out, indices, routing=routing)
+    case.sync()
+    first = read()
+    replayed, _ = _do_dispatch(op, data, routing=routing)
+    case.sync()
+    # The count a replay's signal carries is for the statistics: the caller's total stays.
+    assert torch.equal(routing.total_recv_token_num, received)
+    got, _ = _do_combine(op, replayed, indices, routing=routing)
+    case.sync()
+    assert torch.equal(got, want)
+    return json.dumps({"first": first, "both": read()})
+
+
+@pytest.mark.parametrize(
+    "kernel, nodes", [("intranode", 1), ("internode_v1", 1), ("internode_v1", 2)]
+)
+def test_a_replayed_dispatch_counts_like_the_first(stats_workers, kernel, nodes):
+    manager, world = stats_workers
+    if world < 2 * nodes:
+        pytest.skip(f"needs at least {2 * nodes} ranks")
+    for _ in range(world):
+        manager.task_queue.put((_run_replay, (world, kernel, world // nodes)))
+    ranks = _collect(manager, world)
+    for r in range(world):
+        first, both = ranks[r]["first"], ranks[r]["both"]
+        assert sum(first["dispatch_sent"]) > 0, r
+        for key, value in first.items():
+            assert both[key] == [2 * v for v in value], (r, key)

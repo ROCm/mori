@@ -26,6 +26,7 @@ from mori.tensor_utils import from_gpu_ptr, dtype_to_int
 # dispatch/combine hot path, where a repeated `from ... import ...` is pure
 # interpreter overhead.
 from mori.jit.hip_driver import launch_multi
+from mori.metrics import note_uncounted
 from mori.ops.tuning_config import TuningConfigManager
 import logging
 import os
@@ -335,6 +336,9 @@ class EpDispatchCombineOp:
 
         self._handle = handle_class(self._cpp_config)
         self._traffic_stats_on = bool(mori_cpp.ep_stats_enabled(self._handle))
+        if not self._traffic_stats_on:
+            kernel = getattr(config.kernel_type, "name", "kernel")
+            note_uncounted(f"EP v1 {kernel}", config.rank)
         self._hip_module = _load_hip_modules(config.kernel_type)
         self._handle_info = mori_cpp.get_handle_info(self._handle)
         # MORI_EP_DISABLE_RDMA_ATOMICS: the InterNodeV1/V1LL dispatch and combine kernels are
@@ -702,7 +706,8 @@ class EpDispatchCombineOp:
 
     def get_traffic_stats(self):
         """Cumulative per-peer token counts (int64 tensors by peer rank), call counts
-        and kernel seconds as a dict; ``None`` unless metrics were on at creation."""
+        and kernel seconds as a dict; ``None`` unless metrics were on at creation, and for
+        the AsyncLL and InterNode kernels, which do not count."""
         raw = mori_cpp.ep_stats_read(self._handle)
         if raw is None:
             return None

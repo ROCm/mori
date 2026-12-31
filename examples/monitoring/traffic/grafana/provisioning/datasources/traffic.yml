@@ -6,7 +6,7 @@ datasources:
     uid: mori-traffic
     type: prometheus
     access: proxy
-    url: http://127.0.0.1:${TRAFFIC_PROM_PORT}
+    url: ${TRAFFIC_PROM_URL}
     isDefault: true
     editable: false
     jsonData:

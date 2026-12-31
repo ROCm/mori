@@ -759,6 +759,7 @@ MemoryDesc IOEngine::RegisterFabricMemory(void* data, size_t size, int device,
   memory.id = nextMemUid.fetch_add(1, std::memory_order_relaxed);
   memory.deviceId = device;
   memory.deviceBusId = QueryDeviceBusId(device);
+  memory.gpuIndex = mori::metrics::PhysicalGpuIndexForPciCached(memory.deviceBusId);
   memory.data = reinterpret_cast<uintptr_t>(data);
   memory.size = size;
   memory.loc = MemoryLocationType::GPU;

@@ -24,6 +24,7 @@
 #include <dirent.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -434,8 +435,10 @@ class Registry {
   const std::string& host() const { return options_.host; }
   uint64_t RejectedSamples();
 
-  // Send the points kept so far now, waiting at most `timeout_ms`.  A no-op without a push URL.
-  void FlushPush(int timeout_ms = 2000);
+  // Send the points kept so far now, waiting at most `timeout_ms`, plus the time to look up the
+  // URL's host name when it is not known yet.  Without `resolve` such points are dropped instead.
+  // A no-op without a push URL.
+  void FlushPush(int timeout_ms = 2000, bool resolve = true);
 
   struct PushStats {
     uint64_t sent = 0;      // points the database accepted
@@ -483,6 +486,8 @@ class Registry {
                                     const char* le = nullptr);
   void KeepLocked(Stored& stored, std::size_t slot, double value, int64_t ts_ms);
   void HeartbeatLocked(int64_t now_ms);
+  // The HTTP status, or -1 with *err set. `deadline` is on the steady clock, in ms.
+  int SendPush(const std::string& body, int64_t deadline, bool resolve, std::string* err);
 
   const Options options_;
   const pid_t owner_pid_;
@@ -494,7 +499,6 @@ class Registry {
   std::map<uint64_t, Source> sources_;
   std::map<std::string, Stored> series_;
   MetricPublisher publisher_;
-  std::unique_ptr<MetricsServer> server_;
   std::atomic<int> port_{-1};
   std::atomic<int> interval_ms_{0};
   std::unique_ptr<MetricSource> sampling_source_;
@@ -509,10 +513,15 @@ class Registry {
   std::vector<Point> pending_;
   std::unordered_set<std::string> push_heads_;  // one per series, kept when it goes and comes back
   int64_t heartbeat_ms_ = 0;
-  std::mutex push_mu_;
+  std::timed_mutex push_mu_;
+  std::vector<sockaddr_storage> push_addrs_;  // the URL's; under push_mu_, as is push_resolved_
+  bool push_resolved_ = false;                // looked up at least once
   std::atomic<uint64_t> push_sent_{0};
   std::atomic<uint64_t> push_dropped_{0};
   std::atomic<uint64_t> push_failures_{0};
+
+  // Last: destroyed first, which joins the thread whose scrapes use all of the above.
+  std::unique_ptr<MetricsServer> server_;
 };
 
 }  // namespace mori::metrics
@@ -581,6 +590,7 @@ class DeviceCounterBlock {
  private:
   size_t slots_;
   Placement placement_;
+  pid_t ownerPid_{getpid()};
   int device_{-1};
   // Host memory mapped into the device, or nullptr.
   uint64_t* MapHostPages(size_t bytes);

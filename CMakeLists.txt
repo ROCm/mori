@@ -66,7 +66,9 @@ option(BUILD_COLLECTIVE "Whether to build mori collective library" ON)
 option(BUILD_PYBINDS "Whether to build mori python bindings" ON)
 option(BUILD_XLA_FFI_OPS "Whether to build mori xla ffi python bindings" OFF)
 option(BUILD_UMBP "Whether to build UMBP (Unified Memory/Bandwidth Pool)" OFF)
-option(BUILD_METRICS "Whether to build the Prometheus metrics server module" ON)
+# OFF compiles no traffic metrics into MORI. UMBP serves its own metrics with the library, which is
+# then built for it alone.
+option(BUILD_METRICS "Whether to build the traffic metrics and their Prometheus server" ON)
 option(BUILD_NETMON "Build ainic-netmon, the AINIC counter collector (tools/netmon)" ON)
 option(BUILD_XGMI_NETMON "Build xgmi-netmon, the XGMI bandwidth recorder (tools/xgmi_netmon)" ON)
 # OFF builds RAS out: every RAS call in the subsystems compiles to a no-op, and nothing links
@@ -400,7 +402,7 @@ if(BUILD_UMBP)
   add_subdirectory(src/umbp)
 endif()
 
-if(BUILD_METRICS)
+if(BUILD_METRICS OR BUILD_UMBP)
   add_subdirectory(src/metrics)
 endif()
 
@@ -441,7 +443,7 @@ endif()
 if(BUILD_IO)
   install(TARGETS mori_io LIBRARY DESTINATION lib)
 endif()
-if(BUILD_METRICS)
+if(TARGET mori_metrics)
   install(TARGETS mori_metrics LIBRARY DESTINATION lib)
 endif()
 if(BUILD_RAS)

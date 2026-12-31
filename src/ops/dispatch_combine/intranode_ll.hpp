@@ -259,6 +259,8 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
   const size_t hiddenDim = config.HiddenDimSz();
   const int numTokens = args.curRankNumToken;
   const bool hasScales = args.scalesBuf && (config.scaleDim > 0) && (config.scaleTypeSize > 0);
+  EpStatsLaunch statsLaunch(args.trafficStats, numRanks, kEpStatsDispatch,
+                            blockIdx.x == 0 && warpId == 0, laneId, warpSize);
 
   // The generator groups slots by source file, so this file's slots live in
   // IntranodeLlSlot, not IntranodeSlot -- initializing the intranode context
@@ -434,6 +436,7 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
       index_t* signalSlot = args.recvTokenNumMemObj->template GetAs<index_t*>(pe) + warpRank;
       shmem::ShmemInt32WaitUntilEquals(signalSlot, 0);
       core::AtomicStoreRelaxedSystem(signalSlot, tokenSignal);
+      EpStatsDispatchSent(args.trafficStats, numRanks, pe, static_cast<uint64_t>(tokenSignal - 1));
     }
   }
 
@@ -445,6 +448,7 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
       index_t recvCount = shmem::ShmemInt32WaitUntilGreaterThan(signalSlot, 0) - 1;
       core::AtomicStoreRelaxedSystem(signalSlot, 0);
       atomicAdd(args.totalRecvTokenNum, recvCount);
+      EpStatsDispatchRecv(args.trafficStats, numRanks, pe, static_cast<uint64_t>(recvCount));
 
       args.destPeTokenCounter[pe] = 0;
     }

@@ -113,6 +113,13 @@ inline __device__ void WaitInterNodeBarrier(EpDispatchCombineArgs<T>& args,
 /*                                   EpDispatchInterNodeV1Kernel                                  */
 /* ---------------------------------------------------------------------------------------------- */
 namespace v1 {
+// Whether destPeTokenCounter counts. A replay's total comes from the caller's routing handle
+// (DispatchSync leaves it alone), so it counts for the traffic statistics only.
+template <typename T>
+inline __device__ bool CountsSameNodeTokens(const EpDispatchCombineArgs<T>& args) {
+  return !args.replayMode || args.trafficStats != nullptr;
+}
+
 template <typename T>
 inline __device__ void DispatchIntraNodeBlock(EpDispatchCombineArgs<T>& args, int tokenId,
                                               int expId, int destPe, int& localPeTokenCounter) {
@@ -138,8 +145,7 @@ inline __device__ void DispatchIntraNodeBlock(EpDispatchCombineArgs<T>& args, in
     index_t flat = args.dispDestTokIdMap[tokenExpertId];
     destTokId = LocalTokIdFromFlatTokenIndex(config, flat);
   }
-  // Skip per-PE counter in replay routing (caller's totalRecvTokenNum is already correct).
-  if (!args.replayMode && laneId == (destPe % config.gpuPerNode)) localPeTokenCounter++;
+  if (CountsSameNodeTokens(args) && laneId == (destPe % config.gpuPerNode)) localPeTokenCounter++;
   size_t srcTokOffset = tokenId * hiddenDim;
   size_t destTokOffset = destTokId * hiddenDim;
 
@@ -536,7 +542,8 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs<T>& args) {
           index_t flat = args.interNodeDispDestTokIdMap[tokIdx * config.numExpertPerToken + e];
           destTokId = LocalTokIdFromFlatTokenIndex(config, flat);
         }
-        if (!args.replayMode && (destPe % config.gpuPerNode) == laneId) localPeTokenCounter++;
+        if (CountsSameNodeTokens(args) && (destPe % config.gpuPerNode) == laneId)
+          localPeTokenCounter++;
         core::WarpCopy<uint8_t, 4>(
             args.interNodeV1TokBufs.dispatchOut->template GetAs<uint8_t*>(destPe) +
                 destTokId * hiddenBytes,
@@ -752,7 +759,7 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs<T>& args) {
          destPe += warpSize) {
       index_t* signal = recvTokenNums + destPe;
       index_t recvTokenNum = shmem::ShmemInt32WaitUntilGreaterThan(signal, 0) - 1;
-      atomicAdd(args.totalRecvTokenNum, recvTokenNum);
+      if (!args.replayMode) atomicAdd(args.totalRecvTokenNum, recvTokenNum);
       EpStatsDispatchRecv(args.trafficStats, npes, destPe, static_cast<uint64_t>(recvTokenNum));
       __threadfence_system();
       // reset local counter

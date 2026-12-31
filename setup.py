@@ -931,10 +931,10 @@ class CMakeBuild(build_ext):
             files_to_copy.append(
                 (collective_so, root_dir / "python/mori/libmori_collective.so")
             )
-        # Not built with BUILD_METRICS=OFF. Keyed on the flag, not the file: a reused build dir
-        # keeps a stale one.
+        # Not built with BUILD_METRICS=OFF, unless UMBP needs it. Keyed on the flags, not the file:
+        # a reused build dir keeps a stale one.
         metrics_dst = root_dir / "python/mori/libmori_metrics.so"
-        if _env_flag("BUILD_METRICS", "ON"):
+        if _env_flag("BUILD_METRICS", "ON") or build_umbp_enabled:
             files_to_copy.append(
                 (build_dir / "src/metrics/libmori_metrics.so", metrics_dst)
             )
@@ -1292,7 +1292,7 @@ mori_package_data = [
     "libmori_ops.so",
     "libmori_io.so",
     "libmori_application.so",
-    "libmori_metrics.so",  # optional: absent when BUILD_METRICS=OFF
+    "libmori_metrics.so",  # optional: absent when BUILD_METRICS=OFF and BUILD_UMBP=OFF
     "libmori_collective.so",  # optional: only present when BUILD_COLLECTIVE=ON
     "libmori_ras.so",  # optional: absent when BUILD_RAS=OFF
     "libmori_jit.so",  # JIT v2 C ABI + plan registry

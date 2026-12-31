@@ -44,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -287,7 +288,7 @@ void AppendNumber(std::string* out, double v) {
   if (v == std::floor(v) && std::fabs(v) < 9e15) {
     std::snprintf(buf, sizeof(buf), "%.0f", v);
   } else {
-    std::snprintf(buf, sizeof(buf), "%.9g", v);
+    std::snprintf(buf, sizeof(buf), "%.15g", v);
   }
   *out += buf;
 }
@@ -327,23 +328,37 @@ bool WaitFd(int fd, short events, int64_t deadline) {
   }
 }
 
-// Returns the HTTP status, or -1 with *err set.  `timeout_ms` bounds the whole request.
-int HttpPost(const PushUrl& url, const std::string& body, int timeout_ms, std::string* err) {
-  const int64_t deadline = SteadyMs() + timeout_ms;
+// The addresses of `url`; none, with *err set, on failure. Takes as long as the resolver does.
+std::vector<sockaddr_storage> Resolve(const PushUrl& url, std::string* err) {
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
   addrinfo* res = nullptr;
+  std::vector<sockaddr_storage> out;
   const int rc = ::getaddrinfo(url.host.c_str(), url.port.c_str(), &hints, &res);
   if (rc != 0) {
     *err = "resolve " + url.host + ": " + ::gai_strerror(rc);
-    return -1;
+    return out;
   }
-  int fd = -1;
   for (addrinfo* a = res; a != nullptr; a = a->ai_next) {
-    fd = ::socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
+    if (a->ai_addrlen > sizeof(sockaddr_storage)) continue;
+    std::memcpy(&out.emplace_back(), a->ai_addr, a->ai_addrlen);
+  }
+  ::freeaddrinfo(res);
+  return out;
+}
+
+// Returns the HTTP status, or -1 with *err set; *connected says how far it got.  Done by
+// `deadline` (SteadyMs()).
+int HttpPost(const PushUrl& url, const std::vector<sockaddr_storage>& addrs,
+             const std::string& body, int64_t deadline, bool* connected, std::string* err) {
+  *connected = false;
+  int fd = -1;
+  for (const sockaddr_storage& a : addrs) {
+    fd = ::socket(a.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) continue;
-    if (::connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
+    const socklen_t addrLen = a.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&a), addrLen) == 0) break;
     int so = errno;
     if (errno == EINPROGRESS) {
       so = ETIMEDOUT;
@@ -356,11 +371,11 @@ int HttpPost(const PushUrl& url, const std::string& body, int timeout_ms, std::s
     ::close(fd);
     fd = -1;
   }
-  ::freeaddrinfo(res);
   if (fd < 0) {
     if (err->empty()) *err = "connect " + url.host + ":" + url.port + " failed";
     return -1;
   }
+  *connected = true;
 
   std::string req =
       "POST " + url.path + " HTTP/1.0\r\nHost: " + url.host + ":" + url.port +
@@ -479,7 +494,7 @@ void Registry::FlushPushAtExit() {
   Registry* r = g_instance.load(std::memory_order_acquire);
   if (r == nullptr || r->owner_pid_ != getpid() || !r->pushing_) return;
   r->Tick();
-  r->FlushPush(1000);
+  r->FlushPush(1000, /*resolve=*/false);
 }
 
 uint32_t EpSamplePeriod() { return Periods().ep.load(std::memory_order_relaxed); }
@@ -715,6 +730,8 @@ void Registry::WriteTargetFileLocked() {
   }
   body += "}}]\n";
 
+  std::error_code ec;  // whatever is wrong shows when the file is opened
+  std::filesystem::create_directories(options_.port_dir, ec);
   const std::string final_path = options_.port_dir + "/" + FileNamePart(options_.host) + "-" +
                                  std::to_string(owner_pid_) + ".json";
   const std::string tmp_path = final_path + ".tmp";
@@ -926,8 +943,9 @@ void Registry::HeartbeatLocked(int64_t now_ms) {
   }
 }
 
-void Registry::FlushPush(int timeout_ms) {
+void Registry::FlushPush(int timeout_ms, bool resolve) {
   if (!pushing_) return;
+  const int64_t deadline = SteadyMs() + timeout_ms;
   std::vector<Point> points;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -959,9 +977,8 @@ void Registry::FlushPush(int timeout_ms) {
     i = j;
   }
 
-  std::lock_guard<std::mutex> send(push_mu_);
   std::string err;
-  const int status = HttpPost(ParsePushUrl(options_.push_url), body, timeout_ms, &err);
+  const int status = SendPush(body, deadline, resolve, &err);
   if (status >= 200 && status < 300) {
     push_sent_.fetch_add(points.size(), std::memory_order_relaxed);
     return;
@@ -975,6 +992,40 @@ void Registry::FlushPush(int timeout_ms) {
   }
 }
 
+int Registry::SendPush(const std::string& body, int64_t deadline, bool resolve, std::string* err) {
+  const PushUrl url = ParsePushUrl(options_.push_url);
+  std::unique_lock<std::timed_mutex> send(push_mu_, std::defer_lock);
+  // Without `resolve`: the push thread looks the name up first thing; wait for that, not longer.
+  do {
+    const auto left = std::chrono::milliseconds(std::max<int64_t>(deadline - SteadyMs(), 0));
+    if (!send.try_lock_for(left)) {
+      *err = "timeout";
+      return -1;
+    }
+    if (resolve || push_resolved_) break;
+    send.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  } while (SteadyMs() < deadline);
+  if (!send.owns_lock()) {
+    *err = "timeout";
+    return -1;
+  }
+  if (push_addrs_.empty()) {
+    if (!resolve) {
+      *err = "resolve " + url.host + ": no address";
+      return -1;
+    }
+    push_addrs_ = Resolve(url, err);
+    push_resolved_ = true;
+    if (push_addrs_.empty()) return -1;
+    deadline = std::max(deadline, SteadyMs() + 1000);  // the lookup's time is not the send's
+  }
+  bool connected = false;
+  const int status = HttpPost(url, push_addrs_, body, deadline, &connected, err);
+  if (!connected) push_addrs_.clear();  // it may have moved: look it up again next time
+  return status;
+}
+
 Registry::PushStats Registry::push_stats() const {
   PushStats s;
   s.sent = push_sent_.load(std::memory_order_relaxed);
@@ -984,6 +1035,13 @@ Registry::PushStats Registry::push_stats() const {
 }
 
 void Registry::PushLoop() {
+  {
+    // Before there is anything to send: the flush at exit does not look names up.
+    std::lock_guard<std::timed_mutex> send(push_mu_);
+    std::string err;  // the first send reports it
+    push_addrs_ = Resolve(ParsePushUrl(options_.push_url), &err);
+    push_resolved_ = true;
+  }
   for (;;) {
     {
       std::unique_lock<std::mutex> lock(mu_);
@@ -998,6 +1056,10 @@ void Registry::PushLoop() {
 
 }  // namespace mori::metrics
 
+// BUILD_METRICS=OFF: the library is built for UMBP's registry alone, and the header has the rest
+// empty.
+#ifdef MORI_ENABLE_METRICS
+
 /* ------------------------------------------------------------------------ */
 /*  3a. Device counter block                                                */
 /* ------------------------------------------------------------------------ */
@@ -1010,8 +1072,11 @@ namespace {
 // The handler is registered after HIP was initialised, so it runs before HIP's teardown.
 std::atomic<bool> g_exiting{false};
 std::mutex g_exitMu;  // held around the free: the handler waits one out
+pid_t g_exitOwner = -1;
 
 void MarkExiting() {
+  // A forked child may have inherited the lock held by a thread it does not have.
+  if (g_exitOwner != getpid()) return;
   std::lock_guard<std::mutex> lock(g_exitMu);
   g_exiting.store(true, std::memory_order_release);
 }
@@ -1168,10 +1233,14 @@ DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
   }
   devicePtr_ = static_cast<uint64_t*>(dev);
   static std::once_flag once;
-  std::call_once(once, [] { std::atexit(&MarkExiting); });
+  std::call_once(once, [] {
+    g_exitOwner = getpid();
+    std::atexit(&MarkExiting);
+  });
 }
 
 DeviceCounterBlock::~DeviceCounterBlock() {
+  if (ownerPid_ != getpid()) return;  // the parent's: HIP and the locks are not this process's
   std::lock_guard<std::mutex> lock(mu_);
   std::lock_guard<std::mutex> exitLock(g_exitMu);
   const bool exiting = g_exiting.load(std::memory_order_acquire);  // HIP goes with the process
@@ -1198,6 +1267,7 @@ void DeviceCounterBlock::CopyFromDevice() const {
 
 std::vector<uint64_t> DeviceCounterBlock::Read() const {
   std::vector<uint64_t> out(slots_, 0);
+  if (ownerPid_ != getpid()) return out;
   std::lock_guard<std::mutex> lock(mu_);
   if (host_ == nullptr || devicePtr_ == nullptr) return out;
   if (placement_ == Placement::kDeviceRead) {
@@ -1713,3 +1783,5 @@ void IoMetrics::EnsureRegistered() {
 }  // namespace internal
 }  // namespace io
 }  // namespace mori
+
+#endif  // MORI_ENABLE_METRICS

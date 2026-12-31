@@ -43,6 +43,7 @@ import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
 from mori.cco import cco as _cco
+from mori.metrics import note_uncounted
 from mori.tensor_utils import from_gpu_ptr
 
 from . import fused as _fused
@@ -373,6 +374,7 @@ class MegaMoeOp:
 
         Every rank must pass the same arguments. Ranks that differ in ``m_max``, ``small``, ``comb_rows``, ``send_slack`` or
         the shared expert get a ``ValueError`` here; a rank whose own arguments are refused raises alone."""
+        note_uncounted("MegaMoE", comm.rank)
         self.state = self._small = self.mem = self.win = None
         self._kernels: dict[tuple, object] = {}
         self._combines: dict[tuple, object] = {}

@@ -560,12 +560,14 @@ TEST(WireCompat, RegEndpointNicNamesGoBothWaysAcrossVersions) {
   now.railId = 3;
   now.ibdev = "ionic_3";
   now.netdev = "ens3f0np0";
+  now.metricsHost = "rack7-b";
   msgpack::sbuffer buf;
   msgpack::pack(buf, now);
   auto oh = msgpack::unpack(buf.data(), buf.size());
   MessageRegEndpoint same = oh.get().as<MessageRegEndpoint>();
   EXPECT_EQ(same.ibdev, "ionic_3");
   EXPECT_EQ(same.netdev, "ens3f0np0");
+  EXPECT_EQ(same.metricsHost, "rack7-b");
 
   // New sender, old receiver: the extra fields are ignored.
   OldMessageRegEndpoint older = oh.get().as<OldMessageRegEndpoint>();
@@ -586,6 +588,7 @@ TEST(WireCompat, RegEndpointNicNamesGoBothWaysAcrossVersions) {
   EXPECT_EQ(fromOld.railId, 2);
   EXPECT_TRUE(fromOld.ibdev.empty());
   EXPECT_TRUE(fromOld.netdev.empty());
+  EXPECT_TRUE(fromOld.metricsHost.empty());
 }
 
 // Sum of the registry series named `name` whose labels include `want`.
@@ -997,7 +1000,7 @@ struct RdmaPair {
   MemoryDesc memA;
   MemoryDesc memB;
 
-  RdmaPair() {
+  explicit RdmaPair(bool bKnowsA = true) {
     IOEngineConfig cfg;
     cfg.host = "127.0.0.1";
     cfg.port = 0;
@@ -1008,7 +1011,7 @@ struct RdmaPair {
     a->CreateBackend(BackendType::RDMA, rdmaCfg);
     b->CreateBackend(BackendType::RDMA, rdmaCfg);
     a->RegisterRemoteEngine(b->GetEngineDesc());
-    b->RegisterRemoteEngine(a->GetEngineDesc());
+    if (bKnowsA) b->RegisterRemoteEngine(a->GetEngineDesc());
     memA = a->RegisterMemory(bufA.data(), bufA.size(), -1, MemoryLocationType::CPU);
     memB = b->RegisterMemory(bufB.data(), bufB.size(), -1, MemoryLocationType::CPU);
   }
@@ -1076,6 +1079,26 @@ TEST(IoMetricsRdma, DataBytesAreAccountedToTheNicPairThatCarriedThem) {
   EXPECT_GE(Series("mori_io_completed_bytes_total", flow), 200000);
 }
 
+// A peer is met when it connects, maybe before it is registered here (UMBP registers one at its
+// first transfer to it). The connection it made then carries the way back too.
+TEST(IoMetricsRdma, APeerThatConnectedBeforeItWasRegisteredHasItsHost) {
+  if (!RdmaBackend::HasActiveDevices()) GTEST_SKIP() << "needs an active RDMA device";
+  const double unknownBefore = Series("mori_io_nic_bytes_total", {{"dst_host", "unknown"}}) +
+                               Series("mori_io_nic_bytes_total", {{"src_host", "unknown"}});
+  RdmaPair pair(/*bKnowsA=*/false);
+  TransferStatus there, back;
+  pair.a->Write(pair.memA, 0, pair.memB, 0, 4096, &there, pair.a->AllocateTransferUniqueId());
+  ASSERT_TRUE(WaitDone(&there));
+  ASSERT_TRUE(there.Succeeded()) << there.Message();
+  pair.b->RegisterRemoteEngine(pair.a->GetEngineDesc());
+  pair.b->Write(pair.memB, 0, pair.memA, 0, 4096, &back, pair.b->AllocateTransferUniqueId());
+  ASSERT_TRUE(WaitDone(&back));
+  ASSERT_TRUE(back.Succeeded()) << back.Message();
+  EXPECT_EQ(Series("mori_io_nic_bytes_total", {{"dst_host", "unknown"}}) +
+                Series("mori_io_nic_bytes_total", {{"src_host", "unknown"}}),
+            unknownBefore);
+}
+
 }  // namespace
 }  // namespace mori::io
 
@@ -1127,6 +1150,32 @@ TEST(RdmaTrafficCounters, BlockIsMappedAndSizedByTheWorld) {
   // The slots of different ops never overlap, whatever the peer.
   EXPECT_EQ(RdmaTrafficSlot(kRdmaTrafficPut, 4, 3) + 1, RdmaTrafficSlot(kRdmaTrafficInline, 4, 0));
   EXPECT_EQ(RdmaTrafficSlot(kRdmaTrafficGet, 4, 3) + 1, RdmaTrafficSlots(4));
+}
+
+// A child that ends with exit() runs the handlers it inherited, whatever the metrics thread of
+// the parent was doing at the fork.
+TEST(RdmaTrafficCounters, ForkedChildExitsWhileTheBlockIsRead) {
+  if (!HaveGpu()) GTEST_SKIP() << "needs a GPU";
+  RdmaTrafficCounters counters("test-fork", 1, World());
+  ASSERT_NE(counters.DevicePtr(), nullptr);
+  std::atomic<bool> stop{false};
+  std::thread reader([&] {
+    while (!stop) (void)counters.Block().Read();
+  });
+  int hung = 0;
+  for (int i = 0; i < 20 && hung == 0; ++i) {
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      alarm(20);
+      std::exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) ++hung;
+  }
+  stop = true;
+  reader.join();
+  EXPECT_EQ(hung, 0);
 }
 
 // A put sends this rank's bytes to the peer; a get brings the peer's bytes here.

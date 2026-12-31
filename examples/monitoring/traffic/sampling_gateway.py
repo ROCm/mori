@@ -56,6 +56,7 @@ SETTINGS = ("ep", "io", "interval_ms")
 SCRAPE_INTERVALS = ("1s", "2s", "5s", "10s")
 JOB = "mori_traffic"
 TIMEOUT_S = 10
+NO_SAMPLING = "no /sampling"  # ask(): the target is not a MORI process
 
 
 def active_targets(args):
@@ -85,6 +86,8 @@ def ask(target, query):
         ) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return NO_SAMPLING
         return "HTTP %d: %s" % (e.code, e.read().decode(errors="replace").strip()[:200])
     except Exception as e:  # refused, timed out, not JSON: the process did not take it
         return "%s: %s" % (type(e).__name__, e)
@@ -94,6 +97,9 @@ def fan_out(args, query):
     targets = active_targets(args)
     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
         answers = list(pool.map(lambda t: ask(t, query), targets))
+    # Scraped with the MORI processes, but none itself (ib_port_exporter.py).
+    asked = [(t, a) for t, a in zip(targets, answers) if a != NO_SAMPLING]
+    targets, answers = [t for t, _ in asked], [a for _, a in asked]
     ok = [a for a in answers if isinstance(a, dict)]
     out = {
         "processes": len(targets),

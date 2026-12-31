@@ -42,18 +42,18 @@
         "name": "hidepfx",
         "label": "Hide host-name prefix",
         "type": "textbox",
-        "query": "banff-ccs-aus-",
+        "query": "",
         "description": "Regex removed from the start of host names in legends and tables.",
         "current": {
           "selected": false,
-          "text": "banff-ccs-aus-",
-          "value": "banff-ccs-aus-"
+          "text": "",
+          "value": ""
         },
         "options": [
           {
             "selected": true,
-            "text": "banff-ccs-aus-",
-            "value": "banff-ccs-aus-"
+            "text": "",
+            "value": ""
           }
         ],
         "hide": 2
@@ -243,7 +243,7 @@
         "sort": 1,
         "multi": false,
         "includeAll": false,
-        "regex": "/h=\"(?<value>(?:banff-ccs-aus-)?(?<text>[^\".]+)[^\"]*)\"/"
+        "regex": "/h=\"(?<value>(?<text>[^\".]+)[^\"]*)\"/"
       },
       {
         "name": "rpair",

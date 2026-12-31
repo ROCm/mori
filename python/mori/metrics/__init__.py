@@ -21,9 +21,12 @@
 # SOFTWARE.
 """MORI's traffic metrics, read from Python.
 
-Off unless ``MORI_METRICS_ENABLE=1`` or ``MORI_METRICS_PORT`` is set before the
-first IO engine / EP op is created; with them off ``snapshot()`` is empty.
+Off unless ``MORI_METRICS_ENABLE=1``, ``MORI_METRICS_PORT`` or
+``MORI_METRICS_PUSH_URL`` is set before the first IO engine / EP op is created;
+with them off ``snapshot()`` is empty.
 """
+import logging
+
 from mori.cpp import (
     metrics_enabled,
     metrics_port,
@@ -60,6 +63,20 @@ def port():
 def enabled():
     """Whether the environment turned metrics on for this process."""
     return metrics_enabled()
+
+
+_uncounted = set()
+
+
+def note_uncounted(what, rank=0):
+    """With metrics on, say once, on rank 0, that `what` moves data they do not count:
+    a missing series would read as no traffic."""
+    if rank != 0 or what in _uncounted or not metrics_enabled():
+        return
+    _uncounted.add(what)
+    logging.getLogger(__name__).warning(
+        "traffic metrics: %s has no mori_ep_* series, its traffic is not counted", what
+    )
 
 
 def sampling():

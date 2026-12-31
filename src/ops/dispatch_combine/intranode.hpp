@@ -219,14 +219,17 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
   // no payload -> dispatchOut / grad_x stayed stale -> exploding grad norm while the forward (which
   // uses cache-routing dispatch + replay-routing combine) stayed correct. Recover (destPe,
   // destTokId) from the routing map written by the matching cache-routing dispatch -- exactly the
-  // pre-#532 else-branch -- and copy metadata + payload. destPeTokenCounter / dispTokOffset are
-  // left untouched: in replay mode the host takes total_recv from the routing handle, not the
-  // kernel's signal, and the completion handshake below is a pure ordering barrier.
+  // pre-#532 else-branch -- and copy metadata + payload. dispTokOffset is left untouched: in replay
+  // mode the host takes total_recv from the routing handle, not the kernel's signal, and the
+  // completion handshake below is an ordering barrier. destPeTokenCounter, and so the signal,
+  // carries the token counts only for the traffic statistics.
   if (args.tokenIndices && args.inpTokenBuf && args.replayMode) {
+    const bool counts = args.trafficStats != nullptr;
     for (int i = globalWarpId; i < Npair; i += globalWarpNum) {
       index_t flat = args.dispDestTokIdMap[i];
       index_t destPe = PeFromFlatTokenIndex(config, flat);
       if (destPe >= config.worldSize) continue;  // dropped/deduped by the cached dispatch
+      if (counts && laneId == 0) atomicAdd(&s_N[destPe], 1);
       index_t destTokId = LocalTokIdFromFlatTokenIndex(config, flat);
       index_t srcTokId = i / topk;
 
@@ -251,6 +254,15 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
       core::WarpCopy<T, 2>(
           args.intraNodeTokBufs.dispatchOut->template GetAs<T*>(destPe) + destTokOffset,
           args.inpTokenBuf + (size_t)srcTokId * hiddenDim, hiddenDim);
+    }
+    if (counts) {
+      __syncthreads();
+      for (int p = thdId; p < npes; p += blockDim.x) {
+        if (s_N[p] == 0) continue;
+        const int before = atomicAdd(args.destPeTokenCounter + p, s_N[p]);
+        // Performed before this block arrives on dispatchGridBarrier below.
+        asm volatile("" ::"v"(before) : "memory");
+      }
     }
   }
   __syncthreads();
@@ -290,7 +302,8 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
       index_t recvTokenNum = shmem::ShmemInt32WaitUntilGreaterThan(signal, 0) - 1;
       __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
       core::AtomicStoreRelaxedSystem(signal, 0);
-      atomicAdd(args.totalRecvTokenNum, recvTokenNum);
+      // A replay's total is the routing handle's; its signal counts for the statistics only.
+      if (!args.replayMode) atomicAdd(args.totalRecvTokenNum, recvTokenNum);
       EpStatsDispatchRecv(args.trafficStats, npes, destPe, static_cast<uint64_t>(recvTokenNum));
       args.destPeTokenCounter[destPe] = 0;
     }

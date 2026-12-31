@@ -74,7 +74,7 @@ up() {
   done
   for p in "${ports[@]}"; do
     if ss -Hltn "sport = :$p" 2>/dev/null | grep -q LISTEN; then
-      echo "error: port $p is in use: choose TRAFFIC_PROM_PORT / TRAFFIC_GRAFANA_PORT / TRAFFIC_VM_PORT" >&2
+      echo "error: port $p is in use: choose TRAFFIC_PROM_PORT / TRAFFIC_GRAFANA_PORT / TRAFFIC_VM_PORT / TRAFFIC_GATEWAY_PORT" >&2
       exit 1
     fi
   done
@@ -129,7 +129,7 @@ up() {
     -e GF_AUTH_DISABLE_LOGIN_FORM=true \
     -e GF_DASHBOARDS_MIN_REFRESH_INTERVAL=1s \
     -e GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/mori-traffic/mori_traffic_overview.json \
-    -e TRAFFIC_PROM_PORT="$prom_port" -e TRAFFIC_VM_URL="$vm_url" \
+    -e TRAFFIC_PROM_URL="http://$listen:$prom_port" -e TRAFFIC_VM_URL="$vm_url" \
     -v "$data/grafana:/var/lib/grafana" \
     -v "$data/conf/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro" \
     -v "$data/conf/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro" \

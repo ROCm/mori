@@ -70,6 +70,7 @@ from typing import NamedTuple
 
 import torch
 
+from mori.metrics import note_uncounted
 from mori.ops import utils as _gpu
 from mori.tensor_utils import from_gpu_ptr
 
@@ -817,6 +818,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self.arena.zero()
 
         if self._v2sdma:
+            note_uncounted("EP v2 v2_sdma", cfg.rank)
             self._dev_comm = self._v2sdma_dev_comm(cfg, comm)
             self._v2sdma_take_queue_offset(cfg)
             self._kernels = self._build_kernels(cfg, self.arena)
@@ -866,6 +868,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             self._make_traffic_stats(cfg, comm, "internode")
         elif not (cfg.async_ll or self._is1250):
             self._make_traffic_stats(cfg, comm, "intranode")
+        else:
+            note_uncounted(
+                "EP v2 async_ll" if cfg.async_ll else "EP v2 on one node on gfx125x",
+                cfg.rank,
+            )
         self._kernels = self._build_kernels(cfg, self.arena)
 
         if cfg.is_internode or cfg.async_ll:

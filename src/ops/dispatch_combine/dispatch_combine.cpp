@@ -222,6 +222,9 @@ void EpDispatchCombineHandle::InitializeTrafficStats() {
     case KernelType::IntraNode:
       statsConfig.kernel = "intranode";
       break;
+    case KernelType::IntraNodeLL:
+      statsConfig.kernel = "intranode_ll";
+      break;
     case KernelType::InterNodeV1:
       statsConfig.kernel = "internode_v1";
       break;

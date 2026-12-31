@@ -6,8 +6,9 @@ with the hardware's own counters. How to turn them on is in
 
 **In short**
 
-- **Metrics off** (the default): no cost. The kernels MORI compiles at run time are the ones a
-  `BUILD_METRICS=OFF` build compiles.
+- **Metrics off** (the default): no cost. The EP kernels MORI compiles at run time are the ones a
+  `BUILD_METRICS=OFF` build compiles. A FlyDSL or Triton kernel that sends RDMA itself (MegaMoE
+  across nodes) tests a null pointer for each request.
 - **Metrics on**: about 4–7 µs for each dispatch + combine pair on one node and 8–13 µs across
   nodes, whatever the number of tokens. That is 3–7 % at 128 tokens a rank and not measurable at
   4096.

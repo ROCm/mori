@@ -694,6 +694,50 @@ TEST(Registry, TakenPortMovesToTheNextOneAndWritesTheTargetFile) {
   ASSERT_EQ(std::system(("rm -rf " + dir).c_str()), 0);
 }
 
+// The jobs may start before whoever reads the directory has made it.
+TEST(Registry, TheTargetFilesDirectoryIsCreated) {
+  char tmpl[] = "/tmp/mori_registry_mkdir_XXXXXX";
+  ASSERT_NE(mkdtemp(tmpl), nullptr);
+  const std::string dir = tmpl;
+  Registry::Options o = Quiet();
+  o.bind_addr = "127.0.0.1";
+  MetricsServer probe(0, "127.0.0.1");
+  o.port = probe.port() + 1;
+  o.port_dir = dir + "/a/b";
+  {
+    Registry reg(o);
+    Component c;
+    uint64_t h = reg.Register("io", {}, &c);
+    EXPECT_EQ(access((o.port_dir + "/node-a-" + std::to_string(getpid()) + ".json").c_str(), F_OK),
+              0);
+    reg.Unregister(h);
+  }
+  ASSERT_EQ(std::system(("rm -rf " + dir).c_str()), 0);
+}
+
+TEST(Registry, IsDestroyedWhileItIsScraped) {
+  for (int round = 0; round < 50; ++round) {
+    MetricsServer probe(0, "127.0.0.1");
+    Registry::Options o = Quiet();
+    o.sampling_series = true;
+    o.bind_addr = "127.0.0.1";
+    o.port = probe.port() + 1;
+    auto reg = std::make_unique<Registry>(o);
+    Component c;
+    reg->Register("io", {}, &c);
+    const int port = reg->port();
+    ASSERT_GT(port, 0);
+    std::atomic<bool> stop{false};
+    std::thread scraper([&] {
+      while (!stop.load()) HttpRequest(port, "GET /metrics");
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    reg.reset();
+    stop.store(true);
+    scraper.join();
+  }
+}
+
 TEST(Registry, TargetIsTheHostnameNotTheHostLabel) {
   char tmpl[] = "/tmp/mori_registry_addr_XXXXXX";
   ASSERT_NE(mkdtemp(tmpl), nullptr);
@@ -1158,6 +1202,66 @@ TEST(RegistryPush, KeepsAPointForEverySampleThatMoved) {
 
   reg.Tick();
   reg.FlushPush();
+  EXPECT_EQ(sink.requests(), 1);
+  reg.Unregister(h);
+}
+
+// Kernel seconds: microseconds still show in a total of days.
+TEST(RegistryPush, AValueKeepsItsPrecision) {
+  struct Seconds : MetricSource {
+    std::atomic<uint64_t> ns{0};
+    std::vector<MetricSample> SampleMetrics() const override {
+      MetricSample s{"t_seconds_total", "seconds", {}, ns.load()};
+      s.scale = 1e-9;
+      return {s};
+    }
+  };
+  PushSink sink;
+  Registry reg(Pushing(sink));
+  Seconds c;
+  uint64_t h = reg.Register("ep", {}, &c);
+  c.ns = 200000000000000;  // 200000 s
+  reg.Tick();
+  c.ns += 41000;  // 41 us
+  reg.Tick();
+  reg.FlushPush();
+  const std::vector<double> v = PushSink::Numbers(sink.Line("t_seconds_total"), "values");
+  ASSERT_EQ(v.size(), 3u);
+  EXPECT_NEAR(v[2] - v[1], 41e-6, 1e-8);
+  reg.Unregister(h);
+}
+
+// At exit: a name that was never looked up is not looked up any more.
+TEST(RegistryPush, WithoutResolvingItGivesUpInTime) {
+  PushSink sink;
+  Registry reg(Pushing(sink));
+  Component c;
+  uint64_t h = reg.Register("io", {}, &c);
+  const auto start = std::chrono::steady_clock::now();
+  reg.FlushPush(200, /*resolve=*/false);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+  EXPECT_EQ(sink.requests(), 0);
+  EXPECT_EQ(reg.push_stats().failures, 1u);
+  c.bytes = 5;
+  reg.Tick();
+  reg.FlushPush();  // looks it up
+  EXPECT_EQ(sink.requests(), 1);
+  c.bytes = 6;
+  reg.Tick();
+  reg.FlushPush(1000, /*resolve=*/false);  // known by now
+  EXPECT_EQ(sink.requests(), 2);
+  reg.Unregister(h);
+}
+
+// Short-lived: the push thread's lookup is waited for, so the last points still go out.
+TEST(RegistryPush, AFlushRightAfterTheStartIsSent) {
+  PushSink sink;
+  Registry::Options o = Pushing(sink);
+  o.push_flush_ms = 3600000;
+  Registry reg(o);
+  Component c;
+  uint64_t h = reg.Register("io", {}, &c);
+  reg.FlushPush(1000, /*resolve=*/false);
   EXPECT_EQ(sink.requests(), 1);
   reg.Unregister(h);
 }

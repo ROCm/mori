@@ -8,9 +8,10 @@ take turns or overlap), per-GPU rates, the GPU links as the hardware counts them
 GPU-to-GPU (XGMI) and NIC-to-NIC (RDMA) mesh tables, EP bytes / time per call and IO bytes /
 time per transfer.
 
-**Metrics are off by default.** A process counts only when it is started with `MORI_METRICS_PORT` or
-`MORI_METRICS_ENABLE=1`; `MORI_METRICS_ENABLE=0` keeps them off whatever else is set. While they are
-off there is no counting code in the kernels compiled at run time, no thread and no port.
+**Metrics are off by default.** A process counts only when it is started with `MORI_METRICS_PORT`,
+`MORI_METRICS_PUSH_URL` or `MORI_METRICS_ENABLE=1`; `MORI_METRICS_ENABLE=0` keeps them off whatever
+else is set. While they are off there is no thread, no port, and no counting code in the EP kernels
+compiled at run time.
 
 ## Start
 
@@ -57,10 +58,11 @@ Read when a process creates its first IO engine or EP op.
 sampling with `POST /sampling`. On a shared network set `MORI_METRICS_ADDR` to an address only the
 monitoring host reaches.
 
-The kernels MORI compiles at run time carry the counting code only when metrics are on, so a run
+The EP kernels MORI compiles at run time carry the counting code only when metrics are on, so a run
 without these variables does not pay for it. They are cached separately: warm the cache
-(`MORI_PRECOMPILE=1`) with the same variables the job will have. Building with `BUILD_METRICS=OFF`
-removes the counting code entirely. Cost and accuracy are measured in
+(`MORI_PRECOMPILE=1`) with the same variables the job will have. FlyDSL and Triton kernels that send
+RDMA themselves test a null pointer for each request while metrics are off. A build with
+`BUILD_METRICS=OFF` counts nothing. Cost and accuracy are measured in
 [`docs/METRICS_PERF.md`](../../../docs/METRICS_PERF.md).
 
 ## Data sources
@@ -71,8 +73,8 @@ removes the counting code entirely. Cost and accuracy are measured in
 | `mori-traffic-ms` | 1 ms | processes push to VictoriaMetrics (`MORI_METRICS_PUSH_URL=http://<host>:8429`) |
 
 For millisecond data, pick `mori-traffic-ms` and zoom to a few seconds. Points arrive once a
-second, so end the time range a couple of seconds back. Pushing costs about 7–11 % of a core
-and 0.5–1 MB/s per process; put VictoriaMetrics close to the jobs.
+second, so end the time range a couple of seconds back. A process that samples every
+millisecond and pushes costs about 15 % of a core and 0.5–1 MB/s; put VictoriaMetrics close to the jobs.
 
 ## Switches
 
@@ -110,7 +112,7 @@ Open Grafana at the address it knows itself by (`localhost:<port>` by default, o
   table per host pair, NIC by NIC. Each cell is IO + EP.
 - An IO transfer is counted once, by the process that started it, with both ends in its labels.
 - EP inter-node counts a token once per hop (RDMA to the other node, then XGMI).
-- Not counted yet: EP AsyncLL, the gfx125x intra-node kernels, KIWI (only their RDMA bytes).
+- Not every op is counted: see [What is counted](#what-is-counted).
 
 ## GPU links: hardware counters (xgmi-netmon)
 
@@ -155,8 +157,8 @@ does not read itself; [`ib_port_exporter.py`](ib_port_exporter.py) serves it as 
 
 ```
 python3 ib_port_exporter.py --list                      # on each host: its ports, as lines for --ports
-python3 ib_port_exporter.py --addr 0.0.0.0 --ports ports.txt  # on one host with perfquery; port 9390
-TRAFFIC_TARGETS=...,node-a:9390 ./traffic.sh up
+python3 ib_port_exporter.py --addr 0.0.0.0 --ports ports.txt  # on one host with perfquery; port 9391
+TRAFFIC_TARGETS=...,node-a:9391 ./traffic.sh up
 ```
 
 - Needs `perfquery` (infiniband-diags) and root or passwordless sudo, on the one host that runs
@@ -175,6 +177,36 @@ Copy the `mori_traffic` job from [`prometheus.yml`](prometheus.yml) and import
 source's scrape interval to match Prometheus. The row of the hardware counters needs
 VictoriaMetrics as a data source with the uid `mori-traffic-ms`
 ([`traffic.yml`](grafana/provisioning/datasources/traffic.yml)).
+
+## What is counted
+
+| | `mori_ep_*` / `mori_io_*` | `mori_gpu_rdma_bytes_total` |
+| --- | --- | --- |
+| MORI IO, every backend | yes | – |
+| EP v1 `IntraNode`, `IntraNodeLL` | yes | – |
+| EP v1 `InterNodeV1`, `InterNodeV1LL` | yes | yes |
+| EP v1 `AsyncLL`, `InterNode` | no | yes |
+| EP v2 on one node: gather and scatter combine, bf16 / fp8 / fp4 | yes | – |
+| EP v2 on one node with the HIP backend on gfx125x | no | – |
+| EP v2 across nodes, `v2` and `v2_ll` | yes | yes |
+| EP v2 `async_ll` | no | yes |
+| EP v2 `v2_sdma` | no | – |
+| EP KIWI | no | no |
+| MegaMoE on one node | no | – |
+| MegaMoE across nodes | no | large calls only |
+| Fused GEMM ops, `ulysses_a2a`, `sdma_allgather`, CCL on one node | no | – |
+| CCL all-gather across nodes | no | yes |
+| Your own kernels, RDMA with `ccoGda` or shmem | – | yes, built with `MORI_ENABLE_METRICS` |
+| Anything sent through a host proxy (`ccoProxy`, `MORI_ENABLE_HOST_PROXY=1`) | – | no |
+
+- An EP v1 / v2 or MegaMoE op that is not counted logs a warning when metrics are on, and has no
+  series: no line in a chart is not the same as no traffic.
+- `mori_gpu_rdma_bytes_total` is all the RDMA the GPU sends through cco and shmem. The charts name
+  it EP; CCL, MegaMoE and your own kernels are in it too.
+- GPU to GPU traffic that is not counted still shows in the hardware counters of the
+  [GPU links](#gpu-links-hardware-counters-xgmi-netmon).
+- `mori_add_device_target()` defines `MORI_ENABLE_METRICS` for a CMake target; pass it yourself in
+  other builds.
 
 ## Known limits
 
