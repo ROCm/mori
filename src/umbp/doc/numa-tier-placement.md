@@ -79,12 +79,16 @@ A host buffer larger than `UMBP_DRAM_MAX_MR_BYTES` (default 512 GiB) is
 registered with the NIC as several memory regions of at most that size, in
 whole backing and allocator pages. AMD Pensando AINIC firmware before
 1.117.5-a-190 translates only the first 2^18 page entries of a memory region
-and silently aliases the rest, so the limit must not exceed 2^18 backing
-pages: 512 GiB with 2 MiB pages, 1 GiB with 4 KiB pages. On such a host the
-DRAM tier and the ranged scratch warn at startup about a region with more,
-counted from the pages that actually back it, since a hugepage request that
-fell back to 4 KiB pages has 512 times the entries; the warning names the
-firmware. `0` registers each buffer whole. Each region is its own buffer on
+and silently aliases the rest; 1.130.12-a-34 refuses a region with more. On a
+host with such a NIC a region has no more than that, whatever the setting:
+512 GiB with 2 MiB pages, 1 GiB with 4 KiB pages, counted from the pages that
+actually back the buffer, since a hugepage request that fell back to 4 KiB pages
+has 512 times the entries. An engine's buffer, whose pages UMBP does not know, is
+registered in pieces of 1 GiB there.
+The ranged scratch and the SSD staging arena are one region each, of which no more
+than that is used; hugepages lift it (`UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES`,
+`UMBP_DISTRIBUTED_SSD_STAGING_USE_HUGEPAGES`).
+`0` leaves only the NIC's limit. Each region is its own buffer on
 the same node; a node preference takes the first of that node's regions that
 holds the request.
 

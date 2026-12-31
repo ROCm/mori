@@ -33,14 +33,20 @@ namespace mori::umbp {
 // AMD Pensando AINIC firmware before 1.117.5-a-190 translates only this many
 // page entries of a memory region, and a remote access past them silently
 // lands that many pages lower: 1 GiB of 4 KiB pages, 512 GiB of 2 MiB ones.
+// 1.130.12-a-34 refuses a region with more.
 inline constexpr uint64_t kAinicRegionPages = uint64_t{1} << 18;
 
-// Warns, naming `what`, this host's AINIC firmware and `remedy`, when a region
-// of `bytes` on `page_size` pages has more entries than kAinicRegionPages and an
-// AINIC here runs firmware before the fix.  `page_size` is what actually backs
-// the region: a hugepage request that fell back to 4 KiB pages has 512 times
-// the entries.  0 skips the check.
-void WarnIfNicRegionExceedsAinicLimit(std::string_view what, uint64_t bytes, uint64_t page_size,
-                                      std::string_view remedy);
+// The most bytes that one region registered with this host's NICs may have.  Memory with
+// more goes in pieces.  `page_size` is what actually backs it: a hugepage request that fell
+// back to 4 KiB pages has 512 times the entries.
+uint64_t NicRegionLimitBytes(uint64_t page_size = 4096);
+// As if the NICs translated that many pages of a region; 0 for what they do.
+void SetNicRegionLimitForTest(uint64_t pages);
+
+// For a buffer that is used as one region: how much of its `bytes` may be.  Warns, naming
+// `what`, this host's AINIC firmware and `remedy`, if that is not all.  All of it if
+// `page_size` is 0, for memory that is not the host's.
+uint64_t UsableAsOneNicRegion(std::string_view what, uint64_t bytes, uint64_t page_size,
+                              std::string_view remedy);
 
 }  // namespace mori::umbp

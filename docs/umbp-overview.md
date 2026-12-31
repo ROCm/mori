@@ -116,7 +116,11 @@ unless those are already set.
     `/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms` counts that time;
   - a server is slow at first. It registers its DRAM pool with every GPU in the
     background, about 1 s per GiB with 8 GPUs, and copies wait for that.
-    `UMBP_DRAM_HOST_REGISTER_CHUNK_MB=64` lets them through in between.
+    `UMBP_DRAM_HOST_REGISTER_CHUNK_MB=64` lets them through in between;
+  - other nodes reach only a part of a large pool over an AINIC. With firmware
+    1.117.5-a-45 it registers about 2^20 pages in all, 4 GiB where they have 4 KiB,
+    and with 1.130.12-a-34 half of that.
+    What is used first gets in, and once that is full, reads into and from the rest fail.
 - **With AMD Pollara (AINIC) NICs, set `MORI_IO_QP_MAX_RD_ATOMIC=1` and
   `MORI_IO_CHUNK_BYTES=262144` for the server.** Without the first the NIC can
   report an RDMA READ complete without all of its data, and UMBP would keep the

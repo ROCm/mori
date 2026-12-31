@@ -142,6 +142,8 @@ class DistributedClient : public IUMBPClient {
   std::vector<HostBufferHandle> ranged_scratch_handles_;
   void AllocateRangedScratch(const UMBPDistributedConfig& dc);
   bool LayOutRangedScratchByNuma(size_t bytes, const HostBufferOptions& base);
+  // How much of an arena's `bytes` the NICs can reach.
+  size_t ScratchBytes(const HostBufferHandle& handle, size_t bytes) const;
   void FreeRangedScratch();
   // No master address => no routing => this node can never hold, fetch or
   // serve a remote key.  Set once at construction; read by SupportsRangedIO,

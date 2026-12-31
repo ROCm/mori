@@ -222,9 +222,11 @@ void PageBackend::BuildBufferRefs() {
 // size / backing_page_size NIC page entries; whole allocator pages, so no page
 // straddles two registrations.  A limit below one such unit still gets one.
 uint64_t PageBackend::RegionBytes(uint64_t backing_page_size) const {
-  if (max_mr_bytes_ == 0 || backing_page_size == 0) return 0;
+  if (backing_page_size == 0) return 0;
+  uint64_t limit = NicRegionLimitBytes(backing_page_size);
+  if (max_mr_bytes_ != 0) limit = std::min(limit, max_mr_bytes_);
   const uint64_t unit = std::lcm(backing_page_size, page_size_);
-  return std::max(unit, max_mr_bytes_ / unit * unit);
+  return std::max(unit, limit / unit * unit);
 }
 
 // ---------------------------------------------------------------------------
@@ -259,8 +261,8 @@ bool PageBackend::Init(MemoryRegistrar* registrar) {
   cfg.buffer_descs.reserve(buffers.size());
   cfg.buffer_bases.reserve(buffers.size());
 
-  // A buffer above max_mr_bytes_ is registered as several regions, each its
-  // own allocator buffer on the same NUMA node.
+  // A buffer above max_mr_bytes_, or above what a NIC of this host translates, is
+  // registered as several regions, each its own allocator buffer on the same NUMA node.
   std::vector<int> region_numa_nodes;
   for (size_t b = 0; b < buffers.size(); ++b) {
     const auto& buffer = buffers[b];
@@ -269,7 +271,7 @@ bool PageBackend::Init(MemoryRegistrar* registrar) {
     if (step < buffer.size) {
       MORI_UMBP_INFO(
           "[PageBackend] Init: buffer {} ({} bytes of {}-byte pages) registered as {} regions of "
-          "at most {} bytes (UMBP_DRAM_MAX_MR_BYTES={})",
+          "at most {} bytes (UMBP_DRAM_MAX_MR_BYTES={}, and what the NICs can translate)",
           b, buffer.size, buffer.backing_page_size, (buffer.size + step - 1) / step, step,
           max_mr_bytes_);
     }
@@ -285,12 +287,6 @@ bool PageBackend::Init(MemoryRegistrar* registrar) {
         TransferRef ref = registrar->RegisterMemory(base, size, loc, device);
         owned_refs_.push_back(ref);
         if (ref.HasMemoryDesc()) {
-          WarnIfNicRegionExceedsAinicLimit(
-              "DRAM buffer " + std::to_string(b) + " region at " + std::to_string(offset >> 20) +
-                  " MiB",
-              size, buffer.backing_page_size,
-              "Use UMBP_DRAM_USE_HUGEPAGES, or a UMBP_DRAM_MAX_MR_BYTES of at most 2^18 pages "
-              "(1 GiB of 4 KiB ones).");
           msgpack::sbuffer sbuf;
           msgpack::pack(sbuf, ref.mem);
           desc_bytes.assign(sbuf.data(), sbuf.data() + sbuf.size());

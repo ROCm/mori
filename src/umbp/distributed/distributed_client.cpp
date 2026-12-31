@@ -107,17 +107,6 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
     FreeRangedScratch();
     throw std::runtime_error("DistributedClient: ranged scratch registration failed");
   }
-  // An arena is a NIC memory region only where this node has an RDMA engine.
-  // Each is checked on its own: one arena's hugepages can fall back to 4 KiB
-  // pages after another's got them.
-  if (!dc.io_engine.host.empty()) {
-    for (const auto& handle : ranged_scratch_handles_) {
-      WarnIfNicRegionExceedsAinicLimit(
-          "Ranged scratch arena", handle.mapped_size, handle.actual_alignment,
-          "Use UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES or a smaller "
-          "UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES.");
-    }
-  }
 
   std::string tags_str;
   for (const auto& t : dc.master_config.tags) {
@@ -533,12 +522,20 @@ void DistributedClient::AllocateRangedScratch(const UMBPDistributedConfig& dc) {
       throw std::runtime_error("DistributedClient: memory allocation failed for ranged scratch");
     }
     ranged_scratch_handles_.push_back(handle);
-    arenas->push_back({handle.ptr, handle.mapped_size});
+    arenas->push_back({handle.ptr, ScratchBytes(handle, handle.mapped_size)});
   }
   // Hugepages fall back to 4 KiB silently, so log what was actually mapped.
   const HostBufferHandle& first = ranged_scratch_handles_.front();
   MORI_UMBP_INFO("[DistributedClient] ranged scratch: 2 arenas x {} MiB, {} KiB pages ({})",
                  first.mapped_size >> 20, first.actual_alignment >> 10, HostBackingName(first));
+}
+
+size_t DistributedClient::ScratchBytes(const HostBufferHandle& handle, size_t bytes) const {
+  // An arena is a NIC memory region only where this node has an RDMA engine.  One can have
+  // hugepages while they fell back to 4 KiB pages for another.
+  if (config_.distributed->io_engine.host.empty()) return bytes;
+  return UsableAsOneNicRegion("ranged scratch", bytes, handle.actual_alignment,
+                              "UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES lifts that.");
 }
 
 bool DistributedClient::LayOutRangedScratchByNuma(size_t bytes, const HostBufferOptions& base) {
@@ -583,7 +580,7 @@ bool DistributedClient::LayOutRangedScratchByNuma(size_t bytes, const HostBuffer
         FreeRangedScratch();
         return false;
       }
-      arenas->push_back({handle.ptr, part, node, shards});
+      arenas->push_back({handle.ptr, ScratchBytes(handle, part), node, shards});
       ranged_scratch_handles_.push_back(handle);
     }
     layout += (layout.empty() ? "node " : ", node ") + std::to_string(node) + ": " +

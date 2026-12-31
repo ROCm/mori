@@ -22,7 +22,9 @@
 #include "umbp/common/nic_limits.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -34,7 +36,8 @@
 namespace mori::umbp {
 namespace {
 
-constexpr application::IonicFwVersion kFixedFirmware{1, 117, 5, 190};
+// The firmware that takes a larger region: 1.117.5 from build 190 on.
+constexpr application::IonicFwVersion kUnlimitedFrom{1, 117, 5, 190}, kUnlimitedTo{1, 118, 0, 0};
 
 std::string FirmwareName(const std::optional<application::IonicFwVersion>& v) {
   if (!v) return "unknown";
@@ -60,29 +63,38 @@ const std::vector<std::optional<application::IonicFwVersion>>& AinicFirmware() {
   return versions;
 }
 
+// Whether an AINIC of this host has the limit, or may have.
+bool AinicLimitApplies() {
+  const auto& firmware = AinicFirmware();
+  return std::any_of(firmware.begin(), firmware.end(),
+                     [](const auto& v) { return !v || *v < kUnlimitedFrom || *v >= kUnlimitedTo; });
+}
+
+std::atomic<uint64_t> g_pages_for_test{0};
+
 }  // namespace
 
-void WarnIfNicRegionExceedsAinicLimit(std::string_view what, uint64_t bytes, uint64_t page_size,
-                                      std::string_view remedy) {
-  if (page_size == 0) return;
-  const uint64_t entries = (bytes + page_size - 1) / page_size;
-  if (entries <= kAinicRegionPages) return;
-  // Quiet with no AINIC here, or with every one at or past the fix.
-  const auto& firmware = AinicFirmware();
-  if (std::all_of(firmware.begin(), firmware.end(),
-                  [](const auto& v) { return v && *v >= kFixedFirmware; })) {
-    return;
-  }
+void SetNicRegionLimitForTest(uint64_t pages) { g_pages_for_test = pages; }
+
+uint64_t NicRegionLimitBytes(uint64_t page_size) {
+  static const bool applies = AinicLimitApplies();
+  if (const uint64_t pages = g_pages_for_test) return pages * page_size;
+  return applies ? kAinicRegionPages * page_size : std::numeric_limits<uint64_t>::max();
+}
+
+uint64_t UsableAsOneNicRegion(std::string_view what, uint64_t bytes, uint64_t page_size,
+                              std::string_view remedy) {
+  if (page_size == 0 || bytes <= NicRegionLimitBytes(page_size)) return bytes;
   std::set<std::string> names;
-  for (const auto& v : firmware) names.insert(FirmwareName(v));
+  for (const auto& v : AinicFirmware()) names.insert(FirmwareName(v));
   std::string versions;
   for (const auto& name : names) versions += (versions.empty() ? "" : ", ") + name;
   MORI_UMBP_WARN(
-      "[UMBP] {} of {} MiB on {} KiB pages is {} NIC page entries; AINIC firmware before {} "
-      "translates only the first {} of a memory region and silently aliases the rest "
-      "(this host's AINICs: {}). {}",
-      what, bytes >> 20, page_size >> 10, entries, FirmwareName(kFixedFirmware), kAinicRegionPages,
-      versions, remedy);
+      "[UMBP] only {} of {} MiB of the {} are used: an AINIC of this host (firmware {}) translates "
+      "no more than {} pages of a memory region, of {} KiB here. {}",
+      NicRegionLimitBytes(page_size) >> 20, bytes >> 20, what, versions, kAinicRegionPages,
+      page_size >> 10, remedy);
+  return NicRegionLimitBytes(page_size);
 }
 
 }  // namespace mori::umbp

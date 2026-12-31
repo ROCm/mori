@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <hip/hip_runtime_api.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -42,6 +43,7 @@
 #include "mori/utils/mori_log.hpp"
 #include "spdlog/sinks/base_sink.h"
 #include "spdlog/spdlog.h"
+#include "umbp/common/nic_limits.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_server.h"
 #include "umbp/distributed/pool_client.h"
@@ -159,15 +161,20 @@ class BatchPutWarnTest : public ::testing::Test {
     caller_ = std::make_unique<PoolClient>(std::move(cfg_caller));
     ASSERT_TRUE(caller_->Init());
 
+    StartTarget("node-target", kRemoteCap);
+  }
+
+  void StartTarget(const std::string& node_id, size_t capacity) {
     PoolClientConfig cfg_target;
-    cfg_target.master_config.node_id = "node-target";
+    cfg_target.master_config.node_id = node_id;
     cfg_target.master_config.node_address = "127.0.0.1";
-    cfg_target.master_config.master_address = master_addr;
+    cfg_target.master_config.master_address =
+        "localhost:" + std::to_string(master_->GetBoundPort());
     cfg_target.io_engine.host = "0.0.0.0";
     cfg_target.io_engine.port = 0;
     cfg_target.auto_peer_service_port = true;
     cfg_target.dram_page_size = kPageSize;
-    cfg_target.dram.buffer_sizes = {kRemoteCap};
+    cfg_target.dram.buffer_sizes = {capacity};
     target_ = std::make_unique<PoolClient>(std::move(cfg_target));
     ASSERT_TRUE(target_->Init());
   }
@@ -537,6 +544,104 @@ TEST_F(BatchPutWarnTest, UnregisteredDeviceSourceIsRejectedNotHostStaged) {
   for (size_t i = 0; i < exists.size(); ++i) {
     EXPECT_FALSE(exists[i]) << "key=" << keys[i] << " was published despite a failed put";
   }
+}
+
+// AINIC firmware before 1.117.5-a-190 translates 1 GiB of 4 KiB pages of a region. What
+// lies past that read as other bytes, or as zeros, and the transfer succeeded. With other
+// NICs only a limit of the test's own shows that nothing gets lost where memory is divided.
+class PastRegionLimitTest : public BatchPutWarnTest, public ::testing::WithParamInterface<size_t> {
+ protected:
+  void SetUp() override {
+    SetNicRegionLimitForTest(GetParam());
+    BatchPutWarnTest::SetUp();
+  }
+  void TearDown() override {
+    BatchPutWarnTest::TearDown();
+    SetNicRegionLimitForTest(0);
+  }
+  static size_t Limit() { return (GetParam() != 0 ? GetParam() : kAinicRegionPages) * 4096; }
+};
+INSTANTIATE_TEST_SUITE_P(, PastRegionLimitTest, ::testing::Values(256, 0), [](const auto& info) {
+  return std::string(info.param != 0 ? "OfTheTest" : "OfTheNic");
+});
+
+TEST_P(PastRegionLimitTest, ABufferArrivesWhole) {
+  const size_t kLimit = Limit(), kTotal = kLimit + kCallerBuf;
+  auto* pages = static_cast<char*>(mmap(nullptr, kTotal + kPageSize, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, /*fd=*/-1, /*offset=*/0));
+  ASSERT_NE(pages, MAP_FAILED);
+  madvise(pages, kTotal + kPageSize, MADV_NOHUGEPAGE);
+  auto* buffer = pages + 64;  // as malloc returns one
+  ASSERT_TRUE(caller_->RegisterMemory(buffer, kTotal));
+  EXPECT_TRUE(caller_->RegisterMemory(buffer, kTotal));  // again is no error
+  EXPECT_FALSE(caller_->RegisterMemory(buffer, kTotal + kPageSize));
+  const std::vector<size_t> offsets = {0, kLimit - kPerKey - 64, kLimit - kPerKey, kLimit - 64,
+                                       kTotal - kPerKey};
+  std::vector<std::string> keys;
+  std::vector<const void*> srcs;
+  std::vector<void*> dsts;
+  std::vector<std::vector<char>> read(offsets.size(), std::vector<char>(kPerKey));
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    for (size_t b = 0; b < kPerKey; ++b)
+      buffer[offsets[i] + b] = static_cast<char>((offsets[i] + b) * 31 >> 3);
+    keys.push_back("past-" + std::to_string(i));
+    srcs.push_back(buffer + offsets[i]);
+    dsts.push_back(read[i].data());
+  }
+  const std::vector<size_t> sizes(offsets.size(), kPerKey);
+  const std::vector<bool> all(offsets.size(), true);
+  EXPECT_EQ(caller_->BatchPut(keys, srcs, sizes), all);
+  ASSERT_EQ(target_->BatchGet(keys, dsts, sizes), all);  // which holds them
+  for (size_t i = 0; i < offsets.size(); ++i)
+    EXPECT_EQ(std::memcmp(read[i].data(), buffer + offsets[i], kPerKey), 0)
+        << "written from offset " << offsets[i];
+  // And into the buffer, once the master has heard of them with the other node's heartbeat.
+  for (int attempt = 0; attempt < 100 && caller_->BatchExists(keys) != all; ++attempt)
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    std::memset(buffer + offsets[i], 0, kPerKey);
+    ASSERT_TRUE(caller_->Get(keys[i], buffer + offsets[i], kPerKey));
+    EXPECT_EQ(std::memcmp(buffer + offsets[i], read[i].data(), kPerKey), 0)
+        << "read to offset " << offsets[i];
+  }
+  caller_->DeregisterMemory(buffer);
+  EXPECT_TRUE(caller_->RegisterMemory(buffer + kLimit, kCallerBuf));  // no piece is left
+  caller_->DeregisterMemory(buffer + kLimit);
+  munmap(pages, kTotal + kPageSize);
+}
+
+// The same of a node's own pool, in 4 KiB pages: what other nodes store past the limit.
+TEST_P(PastRegionLimitTest, APoolKeepsWhatArrives) {
+  const size_t kLimit = Limit();
+  target_->Shutdown();
+  StartTarget("node-large-target", kLimit + kRemoteCap);
+  auto* filler = static_cast<char*>(mmap(nullptr, kLimit, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, /*fd=*/-1, /*offset=*/0));
+  ASSERT_NE(filler, MAP_FAILED);
+  ASSERT_TRUE(target_->Put("filler", filler, kLimit));
+  munmap(filler, kLimit);
+
+  constexpr size_t kKeys = 4;
+  std::vector<char> values(kKeys * kPerKey), read(kKeys * kPerKey);
+  std::vector<std::string> keys;
+  std::vector<const void*> srcs;
+  std::vector<void*> dsts;
+  for (size_t b = 0; b < values.size(); ++b) values[b] = static_cast<char>(b * 31 >> 3);
+  for (size_t i = 0; i < kKeys; ++i) {
+    keys.push_back("beyond-" + std::to_string(i));
+    srcs.push_back(values.data() + i * kPerKey);
+    dsts.push_back(read.data() + i * kPerKey);
+  }
+  const std::vector<size_t> sizes(kKeys, kPerKey);
+  const std::vector<bool> all(kKeys, true);
+  ASSERT_EQ(caller_->BatchPut(keys, srcs, sizes), all);
+  ASSERT_EQ(target_->BatchGet(keys, dsts, sizes), all);
+  EXPECT_EQ(read, values) << "written by another node";
+  std::fill(read.begin(), read.end(), 0);
+  for (int attempt = 0; attempt < 100 && caller_->BatchExists(keys) != all; ++attempt)
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  ASSERT_EQ(caller_->BatchGet(keys, dsts, sizes), all);
+  EXPECT_EQ(read, values) << "read by another node";
 }
 
 }  // namespace

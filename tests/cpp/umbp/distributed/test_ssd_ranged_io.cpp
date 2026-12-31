@@ -245,6 +245,35 @@ TEST_F(SsdRangedIoTest, LocalRangedGetReadsASubsetFromSsd) {
   EXPECT_EQ(std::memcmp(middle.data(), object.data() + kObjectSize / 2, middle.size()), 0);
 }
 
+// AINIC firmware before 1.117.5-a-190 reaches 1 GiB of 4 KiB pages of a region, and what
+// another node read from past that in the staging arena was something else. More than 2 GiB
+// it refuses. The arena has 4 GiB unless told otherwise.
+TEST_F(SsdRangedIoTest, RemoteReadsThroughAStagingArenaPastTheNicsRegionLimitAreRight) {
+  constexpr size_t kLarge = size_t{16} << 20, kArena = size_t{4} << 30;
+  constexpr size_t kReads = (size_t{1} << 30) / kLarge + 6;
+  auto config = SsdConfig("ssd-large-arena");
+  config.ssd.capacity_bytes = (kReads + 4) * kLarge;
+  config.distributed->ssd_staging_buffer_slots = kArena / kPageSize;
+  auto* owner = Start(config);
+  auto* reader = Start(DramConfig("reader", kNoCapacity));
+  ASSERT_TRUE(owner != nullptr && reader != nullptr);
+  const std::vector<std::vector<char>> objects = {Pattern(kLarge, 0), Pattern(kLarge, 1),
+                                                  Pattern(kLarge, 2)};
+  std::vector<char> read(kLarge);
+  ASSERT_TRUE(reader->RegisterMemory(Addr(read.data()), kLarge));
+  // Each is staged behind the one before, so these go once through all that is used there.
+  for (size_t i = 0; i < kReads; ++i) {
+    const auto& object = objects[i % objects.size()];
+    const std::string key = "large-" + std::to_string(i);
+    ASSERT_TRUE(owner->Put(key, Addr(object.data()), kLarge)) << i;
+    ASSERT_TRUE(owner->Flush());
+    ASSERT_TRUE(WaitForExists(reader, key)) << i;
+    std::fill(read.begin(), read.end(), 0);
+    ASSERT_TRUE(reader->Get(key, Addr(read.data()), kLarge)) << i;
+    ASSERT_TRUE(read == object) << "read " << i;
+  }
+}
+
 TEST_F(SsdRangedIoTest, LocalBatchLargerThanTheStagingArenaIsServedInFull) {
   auto* node = Start(SsdConfig("ssd-local-oversized"));
   ASSERT_NE(node, nullptr);
