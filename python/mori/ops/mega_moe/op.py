@@ -819,9 +819,16 @@ class MegaMoeOp:
                 )
             dense = not fuse
         if route is not None and tokens > 0:
-            topk_ids = _rs.fast_eplb_route(
-                topk_ids, route, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
-            )
+            if route.eplb is not None and not route.post_step and route.eplb.has_pending_fused():
+                topk_ids = route.eplb.launch_fused_with_route(
+                    topk_ids, route, out=self._rs_ids_buf[:tokens], stream=st
+                )
+            else:
+                topk_ids = _rs.fast_eplb_route(
+                    topk_ids, route, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
+                )
+        elif route is not None and route.eplb is not None and route.eplb.has_pending_fused():
+            route.eplb.flush_pending_fused(st)
         num_passes = 1
         if small:
             self._call_small(x, topk_weights, topk_ids, w, out, st, fuse, second)
@@ -944,10 +951,14 @@ class MegaMoeOp:
             fx.Stream(st.cuda_stream),
         )
 
-    def warmup(self, *, expert_weights: MegaMoeWeights | None = None, use_route_state: bool = False, migrator=None) -> None:
+    def warmup(self, *, expert_weights: MegaMoeWeights | None = None, use_route_state: bool = False,
+               eplb=None, migrator=None) -> None:
         """Compile every kernel variant a call of this instance can use, so that no call compiles while serving or inside a
         CUDA graph capture. Collective: it makes one call per variant, with every id ``-1`` (nothing routed), so every rank
         calls it at the same point. Uses ``expert_weights`` or the bound weights."""
+        if eplb is not None and migrator is not None and eplb is not migrator:
+            raise ValueError("pass eplb= or migrator=, not both")
+        ctrl = eplb if eplb is not None else migrator
         if self.state is None:
             raise RuntimeError("this MegaMoeOp has been closed")
         w = self._weights if expert_weights is None else self._bind(expert_weights)
@@ -976,7 +987,7 @@ class MegaMoeOp:
         self._warned = warned
         if self._second is not None and self._small is not None:
             self._second.warmup(w.shared)
-        if use_route_state or migrator is not None:
+        if use_route_state or ctrl is not None:
             st_cur = torch.cuda.current_stream(self.device)
             n_phys = self.world_size * self.epr
             scratch_l2p = torch.arange(n_phys, dtype=torch.int32, device=self.device).unsqueeze(1)
@@ -1032,8 +1043,8 @@ class MegaMoeOp:
                     fx.Int32(1),
                     fx.Stream(st_cur.cuda_stream),
                 )
-                if migrator is not None:
-                    migrator._warmup_fused(
+                if ctrl is not None:
+                    ctrl._warmup_fused(
                         phys_cnt_stride=stride,
                         slot_direct=slot_direct,
                         p2p_phys_cnt_ptr=p2p_ptr,
@@ -1041,8 +1052,8 @@ class MegaMoeOp:
                         default_sbm=self.decode_sbm,
                         stream=st_cur,
                     )
-            if migrator is not None:
-                migrator.warmup_post_step(stream=st_cur)
+            if ctrl is not None:
+                ctrl.warmup_post_step(stream=st_cur)
         torch.cuda.synchronize(self.device)
 
     def stats(self, reset: bool = True) -> dict[str, int]:

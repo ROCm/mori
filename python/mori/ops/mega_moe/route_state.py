@@ -65,7 +65,7 @@ from ._vendor import comm_ops
 from ._vendor.tensor_shim import _run_compiled, ptr_buf_tensor
 
 if TYPE_CHECKING:
-    from .async_eplb import AsyncExpertMigrator
+    from .async_eplb import AsyncEplb
 
 ROUTE_STATE_HDR = 16
 ROUTE_LUT_SLOTS = 16
@@ -170,14 +170,18 @@ class RouteState:
         l2p_off: int,
         rcnt_off: int,
         ema_off: int,
-        migrator: "AsyncExpertMigrator | None" = None,
+        eplb: "AsyncEplb | None" = None,
+        migrator: "AsyncEplb | None" = None,
         layer_id: int | None = None,
         post_step: bool = False,
     ) -> None:
-        if (migrator is None) != (layer_id is None):
-            raise ValueError("migrator and layer_id must be provided together")
-        if post_step and migrator is None:
-            raise ValueError("post_step=True requires a migrator")
+        if eplb is not None and migrator is not None and eplb is not migrator:
+            raise ValueError("pass eplb= or migrator=, not both")
+        ctrl = eplb if eplb is not None else migrator
+        if (ctrl is None) != (layer_id is None):
+            raise ValueError("eplb and layer_id must be provided together")
+        if post_step and ctrl is None:
+            raise ValueError("post_step=True requires eplb")
         self.buf = buf
         self.num_logical_experts = int(num_logical_experts)
         self.num_physical_experts = int(num_physical_experts)
@@ -188,11 +192,15 @@ class RouteState:
         self.rcnt_off = int(rcnt_off)
         self.ema_off = int(ema_off)
         self.multi_off = self.ema_off + self.num_logical_experts
-        self.migrator = migrator
+        self.eplb = ctrl
         self.layer_id = None if layer_id is None else int(layer_id)
         self.post_step = bool(post_step)
-        if migrator is not None and self.layer_id is not None:
-            migrator._bind_route_state(self.layer_id, self)
+        if ctrl is not None and self.layer_id is not None:
+            ctrl._bind_route_state(self.layer_id, self)
+
+    @property
+    def migrator(self) -> "AsyncEplb | None":
+        return self.eplb
 
     @property
     def device(self) -> torch.device:
@@ -369,11 +377,15 @@ def make_route_state(
     world_size: int,
     num_physical_experts: int | None = None,
     policy: LplbPolicy = LplbPolicy(),
-    migrator: "AsyncExpertMigrator | None" = None,
+    eplb: "AsyncEplb | None" = None,
+    migrator: "AsyncEplb | None" = None,
     layer_id: int | None = None,
     post_step: bool = False,
 ) -> "RouteState":
     """Allocate a static per-layer :class:`RouteState` with embedded runtime policy."""
+    if eplb is not None and migrator is not None and eplb is not migrator:
+        raise ValueError("pass eplb= or migrator=, not both")
+    ctrl = eplb if eplb is not None else migrator
     if log2phy.ndim != 2:
         raise ValueError(
             f"log2phy must be 2D [E_log, max_rep], got {tuple(log2phy.shape)}"
@@ -391,8 +403,8 @@ def make_route_state(
     rc_i32 = replica_count.to(device=device, dtype=torch.int32).contiguous()
 
     if num_physical_experts is None:
-        if migrator is not None:
-            n_phy = int(migrator.world_size * migrator.epr)
+        if ctrl is not None:
+            n_phy = int(ctrl.world_size * ctrl.epr)
         else:
             max_pid = int(l2p_i32.max().item()) if l2p_i32.numel() > 0 else -1
             raw_phy = max(int(rc_i32.sum().item()), max_pid + 1)
@@ -450,7 +462,7 @@ def make_route_state(
         l2p_off=l2p_off,
         rcnt_off=rcnt_off,
         ema_off=ema_off,
-        migrator=migrator,
+        eplb=ctrl,
         layer_id=layer_id,
         post_step=post_step,
     )
@@ -463,7 +475,8 @@ def make_route_state_from_phy2log(
     world_size: int,
     max_replicas: int | None = None,
     policy: LplbPolicy = LplbPolicy(),
-    migrator: "AsyncExpertMigrator | None" = None,
+    eplb: "AsyncEplb | None" = None,
+    migrator: "AsyncEplb | None" = None,
     layer_id: int | None = None,
     post_step: bool = False,
 ) -> "RouteState":
@@ -506,6 +519,7 @@ def make_route_state_from_phy2log(
         world_size=world_size,
         num_physical_experts=int(phy2log.shape[0]),
         policy=policy,
+        eplb=eplb,
         migrator=migrator,
         layer_id=layer_id,
         post_step=post_step,
