@@ -63,8 +63,12 @@ unless those are already set.
   `docker run --restart=always`. UMBP does not start them again, and an engine set to
   start the server (`auto_start`) does so only once. Without the second setting systemd
   gives up on a service that ends five times in ten seconds, as a master does whose port
-  another one still has.
+  another one still has. Kubernetes does not give up, but lets a container that ends
+  again within ten minutes wait longer each time: 10 s, 20 s, up to 5 minutes.
   The engines attach to a restarted server on their own. Its cache starts empty.
+- **Let the supervisor notice a master that hangs.** The engines go on without it, but no
+  longer find what other nodes have stored since. In Kubernetes a liveness probe on its
+  metrics port does that: `httpGet: {path: /metrics, port: 9091}`.
 - **Give the master an address that stays**: an IP, or a name that resolves while the
   master is down as well, such as a Kubernetes Service with a cluster IP and not a
   headless one. gRPC waits longer and longer, up to two minutes, before it looks up a
@@ -84,7 +88,8 @@ unless those are already set.
   ends with the engine's container, and the cache with it. The engines and the
   server share the directory of its socket as a volume, `/run/umbp/standalone`
   unless its address names another. That directory has to outlive the server: an
-  engine whose container was given the old one never finds the next server. systemd
+  engine whose container was given the old one never finds the next server. In
+  Kubernetes a `hostPath` volume does, also when the server's pod is replaced. systemd
   removes a `RuntimeDirectory=` whenever the service ends, unless the unit has
   `RuntimeDirectoryPreserve=yes`.
 - **With vLLM, set `kv_load_failure_policy` to `recompute`.** By default vLLM fails
