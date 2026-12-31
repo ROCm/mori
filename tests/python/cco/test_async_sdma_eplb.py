@@ -60,6 +60,9 @@ from mori.ops.mega_moe.async_eplb import (
     MIG_IDLE,
 )
 from mori.ops.mega_moe.route_state import (
+    LPLB_ALGO_DECODE,
+    RS_HDR_LAST_ALGO,
+    compile_route_state_update,
     make_route_state,
     make_route_state_from_phy2log,
 )
@@ -515,6 +518,27 @@ def run_test_1_bit_exactness(
         assert int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_COPYING
         assert int(migrator.inflight_state[0].item()) == 1
 
+        # P2 regression: re-registering or binding a new RouteState during an in-flight move must raise.
+        for bad_fn, label in (
+            (lambda: migrator.register_layer(0, w0), "register_layer during in-flight"),
+            (
+                lambda: make_route_state(
+                    log2phy,
+                    rc,
+                    world_size=world_size,
+                    migrator=migrator,
+                    layer_id=0,
+                ),
+                "bind RouteState during in-flight",
+            ),
+        ):
+            raised = False
+            try:
+                bad_fn()
+            except RuntimeError:
+                raised = True
+            assert raised, f"{label} must raise RuntimeError"
+
         # P2 regression: drain() must publish the landed migration into rs_drain (zero lost slots).
         migrator.drain(layer_id=0)
         assert int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_IDLE
@@ -528,8 +552,17 @@ def run_test_1_bit_exactness(
         ), f"drain() lost a physical slot: sum(rc)={int(rc_after_drain.sum().item())}"
         assert all_ranks_equal(rs_drain, world_size)
 
-        # Calling rs_drain.update_placement(...) resets topology cleanly and drains if needed.
+        # P2 regression: update_placement(reset_ema=False) must preserve EMA history.
+        ema_before = rs_drain.ema().clone()
+        assert int(ema_before.sum().item()) > 0
+        rs_drain.update_placement(log2phy, rc, reset_ema=False)
+        assert torch.equal(
+            rs_drain.ema(), ema_before
+        ), "update_placement(reset_ema=False) must preserve EMA history"
+
+        # Calling rs_drain.update_placement(..., reset_ema=True) resets topology and EMA cleanly.
         rs_drain.update_placement(log2phy, rc, reset_ema=True)
+        assert int(rs_drain.ema().sum().item()) == 0
         assert int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_IDLE
         assert int(migrator.inflight_state[0].item()) == 0
 
@@ -712,6 +745,7 @@ def run_test_1b_two_region_weights(
             assert all_ranks_equal(rs, world_size)
         finally:
             ring.close()
+    assert mig2.weight_dev_comm is None, "close() must release weight_dev_comm"
     if rank == 0:
         print(
             f"[PASS] Test 1B: 2-region layer weights + auto expert_byte_sizes "
@@ -1131,6 +1165,139 @@ def run_test_2_election_consensus(
         _, rc_p2l, _ = rs_from_p2l.placement()
         _, rc_ref_t, _ = rs_ref.placement()
         assert torch.equal(rc_p2l, rc_ref_t)
+
+        # ---- 2G: P2 regression — step_layer() with algo="auto" uses last resolved decode solver ----
+        import flydsl.expr as fx
+        from mori.ops.mega_moe._vendor.tensor_shim import _run_compiled
+
+        rs_auto = make_route_state(
+            log2phy,
+            rc,
+            world_size=world_size,
+            policy=LplbPolicy(algo="auto", update_every=1, ema_shift=0, sbm=64),
+            migrator=migrator,
+            layer_id=0,
+            post_step=True,
+        )
+        _reset_migrator_state(migrator)
+        migrator.set_policy(
+            commit_delay=2,
+            min_skew_streak=1,
+            elect_interval=1,
+            cooldown_steps=0,
+            min_total_ema=16,
+            skew_num=5,
+            skew_den=4,
+            min_ratio_num=1,
+            min_ratio_den=1,
+        )
+        # Rank 0 has 4 small experts (4 * 10 = 40 raw tokens); ranks 1..7 each have 1 expert (40 raw tokens).
+        # Prefill sees equal 40 on every rank (skew=1.00x -> no move);
+        # Decode (sbm=64) sees rank 0 = 4*(64+10)=296 vs others = 1*(64+40)=104 (skew=2.31x -> starts move).
+        counts_2g = [0] * epr
+        if rank == 0:
+            for _, s_i in r0_singles[:4]:
+                counts_2g[s_i] = 10
+        else:
+            r_single_s = next(
+                int(l2p_cpu[e, 0].item()) % epr
+                for e in range(e_log)
+                if int(rc_cpu[e].item()) == 1
+                and int(l2p_cpu[e, 0].item()) // epr == rank
+            )
+            counts_2g[r_single_s] = 40
+        ring.set_epoch_counts(12, counts_2g)
+        ru_small = compile_route_state_update(
+            npes=world_size,
+            epr=epr,
+            phys_cnt_stride=ring.stride,
+            slot_direct=True,
+        )
+        _run_compiled(
+            ru_small,
+            fx.Int64(rs_auto.data_ptr()),
+            fx.Int64(ring.p2p.data_ptr()),
+            fx.Int64(ring.expected.data_ptr()),
+            fx.Int32(1),
+            fx.Stream(torch.cuda.current_stream(device).cuda_stream),
+        )
+        torch.cuda.synchronize()
+        assert (
+            int(rs_auto.buf[RS_HDR_LAST_ALGO].item()) == LPLB_ALGO_DECODE
+        ), "small-path auto update must record LPLB_ALGO_DECODE in RS_HDR_LAST_ALGO"
+        # Confirm prefill rule starts NO move on this balanced-token state, while "auto" does.
+        rs_auto.set_policy(
+            LplbPolicy(algo="prefill", update_every=1, ema_shift=0, sbm=64)
+        )
+        rs_auto.step_layer(allow_elect=True)
+        torch.cuda.synchronize()
+        assert (
+            int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_IDLE
+        ), "prefill rule must not elect on equal-token-per-rank state"
+        rs_auto.set_policy(LplbPolicy(algo="auto", update_every=1, ema_shift=0, sbm=64))
+        rs_auto.step_layer(allow_elect=True)
+        torch.cuda.synchronize()
+        assert (
+            int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_COPYING
+        ), "step_layer() with algo='auto' after small-path update must apply Decode HBM cost rule"
+        migrator.drain(layer_id=0)
+
+        # ---- 2H: Pass 2 hot candidate skips replica on max_r with 0 LUT slots on max_r ----
+        e_idle_max, s_idle0 = r0_singles[0]
+        e_real_hot, s_real0 = r0_singles[1]
+        l2p_2h = log2phy.clone()
+        rc_2h = rc.clone()
+        # Give e_idle_max a second replica on rank 1 (stealing rank 1's spare/replica slot).
+        r1_extra = next(
+            int(l2p_cpu[e, j].item())
+            for e in range(e_log)
+            if int(rc_cpu[e].item()) > 1
+            for j in range(int(rc_cpu[e].item()))
+            if int(l2p_cpu[e, j].item()) // epr == 1
+        )
+        # Keep placement valid via rs_2h with explicit LUT + EMA (post-step step_layer only).
+        l2p_2h[e_idle_max, 1] = r1_extra
+        rc_2h[e_idle_max] = 2
+        rs_2h = make_route_state(
+            l2p_2h,
+            rc_2h,
+            world_size=world_size,
+            policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0, sbm=64),
+            migrator=migrator,
+            layer_id=0,
+            post_step=True,
+        )
+        # Route ALL 16 LUT slots of e_idle_max to its rank-1 copy (0 slots on rank 0!).
+        rs_2h.lut()[e_idle_max].fill_(r1_extra)
+        rs_2h.ema().zero_()
+        rs_2h.ema()[e_idle_max] = 500 * 16  # huge EMA, but 0 rows routed to rank 0
+        rs_2h.ema()[e_real_hot] = 200 * 16  # real hot expert routed to rank 0
+        # Add load on rank 0 via other single experts so rank 0 is strictly max_r.
+        for e_pad, _ in r0_singles[2:6]:
+            rs_2h.ema()[e_pad] = 150 * 16
+        _reset_migrator_state(migrator)
+        migrator.set_policy(
+            commit_delay=2,
+            min_skew_streak=1,
+            elect_interval=1,
+            cooldown_steps=0,
+            min_total_ema=16,
+            skew_num=5,
+            skew_den=4,
+            min_ratio_num=1,
+            min_ratio_den=1,
+        )
+        rs_2h.step_layer(allow_elect=True)
+        torch.cuda.synchronize()
+        assert (
+            int(migrator.layer_mig_state[0, MIG_F_STATE].item()) == MIG_COPYING
+        ), "Test 2H expected election of e_real_hot"
+        elected_2h = int(migrator.layer_mig_state[0, MIG_F_HOT_LOGICAL].item())
+        assert elected_2h == e_real_hot, (
+            f"Test 2H: expected e_real_hot={e_real_hot}, got {elected_2h} "
+            f"(e_idle_max={e_idle_max} had 0 LUT slots on max_r)"
+        )
+        migrator.drain(layer_id=0)
         comm.barrier()
     finally:
         ring.close()

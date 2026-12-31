@@ -36,9 +36,10 @@ Device-resident ``int32`` layout inside :class:`RouteState`:
     [9]  update_mask  update_every - 1 (power-of-two mask)
     [10] cd_rounds    coordinate-descent rounds after round 0
     [11] ema_shift    EMA decay shift (0=none, 1=1/2, 2=1/4, 3=1/8)
-    [12] sbm_q4       decode HBM weight-load cost ridge in Q4 (sbm * 16)
+    [12] sbm_q4       decode HBM weight-load cost ridge in Q4 (sbm * 16, or -1 for layout default)
     [13] flags        bit 0: decode regime_reset on >4x batch jump
-    [14..15] reserved
+    [14] last_algo    last resolved solver (0=prefill, 1=decode) for post-step "auto"
+    [15] last_sbm_q4  last resolved sbm_q4 for post-step "auto"
 
   body:
     lut[e_log * 16]
@@ -68,6 +69,8 @@ if TYPE_CHECKING:
 
 ROUTE_STATE_HDR = 16
 ROUTE_LUT_SLOTS = 16
+RS_HDR_LAST_ALGO = 14
+RS_HDR_LAST_SBM_Q4 = 15
 
 LPLB_ALGO_PREFILL = 0
 LPLB_ALGO_DECODE = 1
@@ -82,8 +85,6 @@ _ALGO_TO_ID = {
 }
 _ID_TO_ALGO = {v: k for k, v in _ALGO_TO_ID.items()}
 
-_ROUTE_KERNEL_CACHE: dict = {}
-
 
 @dataclasses.dataclass(frozen=True)
 class LplbPolicy:
@@ -97,7 +98,9 @@ class LplbPolicy:
     update_every: int = 4  # power of two >= 1
     cd_rounds: int = 1  # coordinate-descent passes >= 0
     ema_shift: int = 2  # 0 (no EMA), 1 (1/2), 2 (1/4), 3 (1/8) .. 8
-    sbm: int = 64  # decode HBM weight-load cost ridge (tokens/expert)
+    sbm: int | None = (
+        None  # decode HBM weight-load cost ridge (None = layout decode_sbm)
+    )
     regime_reset: bool = True  # decode solver only: reset EMA on >4x batch jump
 
     def __post_init__(self) -> None:
@@ -116,8 +119,8 @@ class LplbPolicy:
             raise ValueError(f"cd_rounds must be >= 0, got {self.cd_rounds}")
         if self.ema_shift < 0 or self.ema_shift > 8:
             raise ValueError(f"ema_shift must be in [0, 8], got {self.ema_shift}")
-        if self.sbm < 0:
-            raise ValueError(f"sbm must be >= 0, got {self.sbm}")
+        if self.sbm is not None and self.sbm < 0:
+            raise ValueError(f"sbm must be >= 0 or None, got {self.sbm}")
 
     @property
     def algo_id(self) -> int:
@@ -129,7 +132,7 @@ class LplbPolicy:
             int(self.update_every) - 1,
             int(self.cd_rounds),
             int(self.ema_shift),
-            int(self.sbm) * 16,
+            -1 if self.sbm is None else int(self.sbm) * 16,
             1 if self.regime_reset else 0,
         ]
 
@@ -167,7 +170,6 @@ class RouteState:
         l2p_off: int,
         rcnt_off: int,
         ema_off: int,
-        policy: LplbPolicy,
         migrator: "AsyncExpertMigrator | None" = None,
         layer_id: int | None = None,
         post_step: bool = False,
@@ -186,7 +188,6 @@ class RouteState:
         self.rcnt_off = int(rcnt_off)
         self.ema_off = int(ema_off)
         self.multi_off = self.ema_off + self.num_logical_experts
-        self._policy = policy
         self.migrator = migrator
         self.layer_id = None if layer_id is None else int(layer_id)
         self.post_step = bool(post_step)
@@ -227,7 +228,7 @@ class RouteState:
             update_every=int(hdr[1]) + 1,
             cd_rounds=int(hdr[2]),
             ema_shift=int(hdr[3]),
-            sbm=int(hdr[4]) // 16,
+            sbm=None if int(hdr[4]) < 0 else int(hdr[4]) // 16,
             regime_reset=bool(int(hdr[5]) & 1),
         )
 
@@ -268,7 +269,6 @@ class RouteState:
                 _apply()
         else:
             _apply()
-        self._policy = policy
         return self
 
     def placement(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -335,7 +335,7 @@ class RouteState:
             self.buf[self.rcnt_off : self.ema_off].copy_(rc_i32)
             if reset_ema:
                 self.buf[self.ema_off : self.multi_off].zero_()
-            self.buf[self.ema_off : self.multi_off].zero_()
+            self.buf[self.multi_off : self.multi_off + self.num_logical_experts].zero_()
             if n_multi > 0:
                 self.buf[self.multi_off : self.multi_off + n_multi].copy_(
                     multi_ids.to(torch.int32)
@@ -415,6 +415,8 @@ def make_route_state(
     total_ints = multi_off + e_log
 
     buf = torch.zeros(total_ints, dtype=torch.int32, device=device)
+    init_last_algo = LPLB_ALGO_DECODE if policy.algo == "decode" else LPLB_ALGO_PREFILL
+    init_last_sbm_q4 = 64 * 16 if policy.sbm is None else int(policy.sbm) * 16
     hdr = torch.tensor(
         [
             e_log,
@@ -426,8 +428,8 @@ def make_route_state(
             n_multi,
             0,
             *policy.header_words(),
-            0,
-            0,
+            init_last_algo,
+            init_last_sbm_q4,
         ],
         dtype=torch.int32,
         device=device,
@@ -448,7 +450,6 @@ def make_route_state(
         l2p_off=l2p_off,
         rcnt_off=rcnt_off,
         ema_off=ema_off,
-        policy=policy,
         migrator=migrator,
         layer_id=layer_id,
         post_step=post_step,
@@ -1730,24 +1731,22 @@ def _emit_device_entry(
     phys_cnt_stride: int,
     pb: int = 256,
     slot_direct: bool = False,
-    arg_algo_override=None,
+    default_sbm: int = 64,
     arg_num_passes=None,
 ):
     """Traced device prologue reading policy from ``state[8..13]`` and dispatching solver."""
     TOTAL_PHY = int(npes * epr)
     PHYS_STRIDE = int(phys_cnt_stride)
+    DEFAULT_SBM_Q4 = int(default_sbm) * 16
 
     buf = ptr_buf_tensor(arg_state, fx.Int32)
-    if const_expr(arg_algo_override is not None):
-        algo = (arg_algo_override >= fx.Int32(0)).select(
-            arg_algo_override, buf[fx.Int32(8)]
-        )
-    else:
-        algo = buf[fx.Int32(8)]
+    algo_raw = buf[fx.Int32(8)]
     # Resolve "auto" stored in state[8] using the path that called us (slot_direct => decode)
-    algo = (algo == fx.Int32(LPLB_ALGO_AUTO)).select(
-        fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL), algo
+    algo = (algo_raw == fx.Int32(LPLB_ALGO_AUTO)).select(
+        fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL), algo_raw
     )
+    sbm_raw = buf[fx.Int32(12)]
+    sbm_q4 = (sbm_raw >= fx.Int32(0)).select(sbm_raw, fx.Int32(DEFAULT_SBM_Q4))
     umask = buf[fx.Int32(9)]
     step_cnt = buf[fx.Int32(7)]
 
@@ -1757,6 +1756,8 @@ def _emit_device_entry(
     fx.barrier()
     if not do_update:
         if is_active & (tid == fx.Int32(0)):
+            buf[fx.Int32(RS_HDR_LAST_ALGO)] = algo
+            buf[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4
             buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
     if do_update:
         rs_e_log = buf[fx.Int32(0)]
@@ -1768,7 +1769,6 @@ def _emit_device_entry(
         n_multi = buf[fx.Int32(6)]
         cd_rounds = buf[fx.Int32(10)]
         ema_shift = buf[fx.Int32(11)]
-        sbm_q4 = buf[fx.Int32(12)]
         flags = buf[fx.Int32(13)]
         rs_multi_off = rs_ema_off + rs_e_log
 
@@ -1882,6 +1882,8 @@ def _emit_device_entry(
             )
 
         if tid == fx.Int32(0):
+            buf[fx.Int32(RS_HDR_LAST_ALGO)] = algo
+            buf[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4
             buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
 
 
@@ -1902,7 +1904,7 @@ def fast_eplb_update_device(
     phys_cnt_stride: int,
     pb: int = 256,
     slot_direct: bool = False,
-    arg_algo_override=None,
+    default_sbm: int = 64,
     arg_num_passes=None,
 ):
     """Inline FlyDSL device entry reading policy from ``route_state[8..13]``."""
@@ -1917,7 +1919,7 @@ def fast_eplb_update_device(
         phys_cnt_stride=phys_cnt_stride,
         pb=pb,
         slot_direct=slot_direct,
-        arg_algo_override=arg_algo_override,
+        default_sbm=default_sbm,
         arg_num_passes=arg_num_passes,
     )
 
@@ -1929,6 +1931,7 @@ def compile_route_state_update(
     epr: int,
     phys_cnt_stride: int,
     slot_direct: bool = False,
+    default_sbm: int = 64,
 ):
     """Compile the single-CTA ``MegaMoeOp`` LPLB solver kernel."""
     pb = 256
@@ -1939,14 +1942,13 @@ def compile_route_state_update(
         mem: fx.Array[fx.Int32, lds_ints, 16]
 
     @flyc.kernel(
-        name=f"mega_moe_lplb_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_d{int(slot_direct)}",
+        name=f"mega_moe_lplb_w{npes}_e{epr}_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_s{int(default_sbm)}",
         known_block_size=[pb, 1, 1],
     )
     def _route_update(
         arg_state: fx.Int64,
         arg_p2p_phys: fx.Int64,
         arg_expected: fx.Int64,
-        arg_algo_override: fx.Int32,
         arg_num_passes: fx.Int32,
     ):
         lds_ = fx.SharedAllocator().allocate(RouteUpdateLds).peek()
@@ -1962,7 +1964,7 @@ def compile_route_state_update(
             phys_cnt_stride=phys_cnt_stride,
             pb=pb,
             slot_direct=slot_direct,
-            arg_algo_override=arg_algo_override,
+            default_sbm=default_sbm,
             arg_num_passes=arg_num_passes,
         )
 
@@ -1971,7 +1973,6 @@ def compile_route_state_update(
         arg_state: fx.Int64,
         arg_p2p_phys: fx.Int64,
         arg_expected: fx.Int64,
-        arg_algo_override: fx.Int32,
         arg_num_passes: fx.Int32,
         stream: fx.Stream,
     ):
@@ -1979,7 +1980,6 @@ def compile_route_state_update(
             arg_state,
             arg_p2p_phys,
             arg_expected,
-            arg_algo_override,
             arg_num_passes,
         ).launch(grid=(1, 1, 1), block=(pb, 1, 1), stream=stream)
 
@@ -2049,10 +2049,7 @@ def fast_eplb_route(
     n_total = tokens * topk
     if n_total == 0:
         return out
-    exe = _ROUTE_KERNEL_CACHE.get("route")
-    if exe is None:
-        exe = compile_fast_eplb_route_kernel()
-        _ROUTE_KERNEL_CACHE["route"] = exe
+    exe = compile_fast_eplb_route_kernel()
     st = torch.cuda.current_stream(logical_ids.device) if stream is None else stream
     grid_x = (n_total + 255) // 256
     _run_compiled(

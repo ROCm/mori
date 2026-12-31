@@ -391,8 +391,9 @@ dispatch windows.
    - `make_route_state(log2phy, replica_count, world_size=ep_size, policy=LplbPolicy(...))`
      returns a `RouteState` wrapping the device buffer, policy, and optional
      migrator/layer binding (`migrator=`, `layer_id=`, `post_step=`).
-   - `LplbPolicy(algo="auto", sbm=64, ...)` defaults `"auto"` to the decode
-     solver on the small path and the prefill solver on the big path. Call
+   - `LplbPolicy(algo="auto", sbm=None, ...)` defaults `"auto"` to the decode
+     solver on the small path (using the layout's `Tuning.decode_sbm` cost ridge
+     when `sbm=None`) and the prefill solver on the big path. Call
      `rs.set_policy(policy, stream=...)` collectively across all EP ranks to
      switch policy without recompilation, `rs.placement()` to read back
      `(log2phy, replica_count, phy2log)`, and `rs.update_placement(...)` to
@@ -414,8 +415,11 @@ dispatch windows.
      `rs.step_layer(stream=...)` (or `migrator.step_layer(rs, stream=...)`)
      outside the graph to commit, elect, and submit SDMA.
    - Call `migrator.set_policy(..., stream=...)` collectively to update
-     migration thresholds, and `migrator.drain(layer_id=..., stream=...)`
-     before re-registering weights, changing placement, or closing.
+     migration thresholds. When reloading weights on an existing layer, call in
+     order: `migrator.drain(layer_id=lid)` -> `rs.placement()` -> build weights
+     for that placement -> `migrator.register_layer(lid, weights)`. Calling
+     `register_layer()` or binding a new `RouteState` while a migration is in
+     flight raises `RuntimeError`.
 
 ## Files
 

@@ -70,6 +70,8 @@ from .route_state import (
     LPLB_ALGO_OFF,
     LPLB_ALGO_PREFILL,
     ROUTE_LUT_SLOTS,
+    RS_HDR_LAST_ALGO,
+    RS_HDR_LAST_SBM_Q4,
     LplbPolicy,
     RouteState,
     decode_cost_q4,
@@ -360,6 +362,7 @@ def _eplb_compute_rank_loads(
     is_decode,
     sbm_q4_64,
     lds_work_i32,
+    rwave_off: int,
     rload_off: int,
     hot_red_off: int,
     ws: int,
@@ -398,10 +401,10 @@ def _eplb_compute_rank_loads(
                     _lds_store_i64(addr, _lds_load_i64(addr) + c1)
             else:
                 lut_b = lut_off + e * fx.Int32(ROUTE_LUT_SLOTS)
-                if rc == fx.Int32(2):
-                    p0 = st[l2p_off + e * max_rep]
-                    p1 = st[l2p_off + e * max_rep + fx.Int32(1)]
-                    if is_decode:
+                if is_decode:
+                    if rc == fx.Int32(2):
+                        p0 = st[l2p_off + e * max_rep]
+                        p1 = st[l2p_off + e * max_rep + fx.Int32(1)]
                         k0 = fx.Int32(0)
                         for s in range_constexpr(ROUTE_LUT_SLOTS):
                             k0 = k0 + (st[lut_b + fx.Int32(s)] == p0).select(
@@ -430,21 +433,6 @@ def _eplb_compute_rank_loads(
                                 + decode_cost_q4(em1, sbm_q4_64, is_i64=True),
                             )
                     else:
-                        per_s = em64 >> fx.Int64(4)
-                        rem_s = em & fx.Int32(15)
-                        for s in range_constexpr(ROUTE_LUT_SLOTS):
-                            ps = st[lut_b + fx.Int32(s)]
-                            if ps >= fx.Int32(0):
-                                ow = ps // fx.Int32(epr)
-                                sh = per_s + (fx.Int32(s) < rem_s).select(
-                                    fx.Int64(1), fx.Int64(0)
-                                )
-                                a_s = lds_work_i32 + (
-                                    ow * fx.Int32(wg_size) + tid
-                                ) * fx.Int32(8)
-                                _lds_store_i64(a_s, _lds_load_i64(a_s) + sh)
-                else:
-                    if is_decode:
                         for j in range(fx.Int32(0), rc, fx.Int32(1)):
                             pj = st[l2p_off + e * max_rep + j]
                             if pj >= fx.Int32(0):
@@ -467,20 +455,20 @@ def _eplb_compute_rank_loads(
                                                 emj, sbm_q4_64, is_i64=True
                                             ),
                                         )
-                    else:
-                        per_s = em64 >> fx.Int64(4)
-                        rem_s = em & fx.Int32(15)
-                        for s in range_constexpr(ROUTE_LUT_SLOTS):
-                            ps = st[lut_b + fx.Int32(s)]
-                            if ps >= fx.Int32(0):
-                                ow = ps // fx.Int32(epr)
-                                sh = per_s + (fx.Int32(s) < rem_s).select(
-                                    fx.Int64(1), fx.Int64(0)
-                                )
-                                a_s = lds_work_i32 + (
-                                    ow * fx.Int32(wg_size) + tid
-                                ) * fx.Int32(8)
-                                _lds_store_i64(a_s, _lds_load_i64(a_s) + sh)
+                else:
+                    per_s = em64 >> fx.Int64(4)
+                    rem_s = em & fx.Int32(15)
+                    for s in range_constexpr(ROUTE_LUT_SLOTS):
+                        ps = st[lut_b + fx.Int32(s)]
+                        if ps >= fx.Int32(0):
+                            ow = ps // fx.Int32(epr)
+                            sh = per_s + (fx.Int32(s) < rem_s).select(
+                                fx.Int64(1), fx.Int64(0)
+                            )
+                            a_s = lds_work_i32 + (
+                                ow * fx.Int32(wg_size) + tid
+                            ) * fx.Int32(8)
+                            _lds_store_i64(a_s, _lds_load_i64(a_s) + sh)
         e = e + fx.Int32(wg_size)
 
     # Reduce total_raw_ema across all 256 threads via hot_red_off (8B per wave).
@@ -497,7 +485,7 @@ def _eplb_compute_rank_loads(
             lds_work_i32 + fx.Int32(hot_red_off + w * 8)
         )
 
-    # Reduce per-rank loads into lds[rload_off + r * 8].
+    # Reduce per-rank wave sums into dedicated rwave_off (disjoint from per-thread slots).
     for r in range_constexpr(ws):
         acc = _lds_load_i64(
             lds_work_i32 + (fx.Int32(r) * fx.Int32(wg_size) + tid) * fx.Int32(8)
@@ -507,7 +495,8 @@ def _eplb_compute_rank_loads(
         if lane == fx.Int32(0):
             _lds_store_i64(
                 lds_work_i32
-                + (fx.Int32(r) * fx.Int32(wg_size) + wave_id) * fx.Int32(8),
+                + fx.Int32(rwave_off)
+                + (fx.Int32(r) * fx.Int32(num_waves) + wave_id) * fx.Int32(8),
                 acc,
             )
     fx.barrier()
@@ -516,7 +505,9 @@ def _eplb_compute_rank_loads(
         s_r = fx.Int64(0)
         for w in range_constexpr(num_waves):
             s_r = s_r + _lds_load_i64(
-                lds_work_i32 + (tid * fx.Int32(wg_size) + fx.Int32(w)) * fx.Int32(8)
+                lds_work_i32
+                + fx.Int32(rwave_off)
+                + (tid * fx.Int32(num_waves) + fx.Int32(w)) * fx.Int32(8)
             )
         _lds_store_i64(lds_work_i32 + fx.Int32(rload_off) + tid * fx.Int32(8), s_r)
     fx.barrier()
@@ -567,7 +558,7 @@ def _eplb_elect_direct(
     num_waves: int,
 ):
     """Pass 2 & 3: elect hottest expert on ``max_r`` and best cold-rank victim slot."""
-    # Pass 2: hottest expert on max_r with rc < max_rep.
+    # Pass 2: hottest expert actively routed onto max_r with rc < max_rep.
     best_e = fx.Int32(-1)
     best_sc = fx.Int32(-1)
     best_em = fx.Int32(0)
@@ -577,15 +568,24 @@ def _eplb_elect_direct(
         rc = st[rcnt_off + e]
         em = st[ema_off + e]
         if (em > fx.Int32(0)) & (rc >= fx.Int32(1)) & (rc < max_rep):
-            on_max = fx.Int32(0)
-            for j in range(fx.Int32(0), rc, fx.Int32(1)):
-                pid = st[l2p_off + e * max_rep + j]
+            s_max = fx.Int32(0)
+            if rc == fx.Int32(1):
+                pid = st[l2p_off + e * max_rep]
                 if (pid >= fx.Int32(0)) & ((pid // fx.Int32(epr)) == max_r):
-                    on_max = fx.Int32(1)
-            if on_max != fx.Int32(0):
+                    s_max = fx.Int32(ROUTE_LUT_SLOTS)
+            else:
+                lut_b = lut_off + e * fx.Int32(ROUTE_LUT_SLOTS)
+                for s in range_constexpr(ROUTE_LUT_SLOTS):
+                    ps = st[lut_b + fx.Int32(s)]
+                    s_max = s_max + (
+                        (ps >= fx.Int32(0)) & ((ps // fx.Int32(epr)) == max_r)
+                    ).select(fx.Int32(1), fx.Int32(0))
+            if s_max > fx.Int32(0):
+                sh_max = fx.Int32((fx.Int64(em) * fx.Int64(s_max)) >> fx.Int64(4))
+                sh_max = (sh_max > fx.Int32(0)).select(sh_max, fx.Int32(1))
                 sc = is_decode.select(
-                    fx.Int32(decode_cost_q4(fx.Int64(em), sbm_q4_64, is_i64=True)),
-                    em // rc,
+                    fx.Int32(decode_cost_q4(fx.Int64(sh_max), sbm_q4_64, is_i64=True)),
+                    sh_max,
                 )
                 if (sc > best_sc) | ((sc == best_sc) & (e < best_e)):
                     best_e = e
@@ -749,7 +749,9 @@ def _eplb_elect_direct(
                                 )
                                 if rlj < best_rem_rl:
                                     best_rem_rl = rlj
-                    if (best_rem_rl + vic_cost_d) >= max_rl:
+                    if (vic_cost_d > fx.Int64(0)) & (
+                        (best_rem_rl + vic_cost_d) >= max_rl
+                    ):
                         ok_flag = fx.Int32(0)
                 vic_denom = (vic_sc > fx.Int32(0)).select(fx.Int64(vic_sc), fx.Int64(1))
                 if fx.Int64(hot_score) * fx.Int64(
@@ -807,8 +809,9 @@ def _eplb_elect_recycle_swap(
     min_ratio_num,
     min_ratio_den,
     lds_work_i32,
-    hot_red_off: int,
-    vic_red_off: int,
+    vm_red_off: int,
+    cold_red_off: int,
+    r1_red_off: int,
     epr: int,
     wg_size: int,
     num_waves: int,
@@ -895,7 +898,7 @@ def _eplb_elect_recycle_swap(
         _better_vm,
         lane=lane,
         wave_id=wave_id,
-        lds_scratch_i32=lds_work_i32 + fx.Int32(vic_red_off),
+        lds_scratch_i32=lds_work_i32 + fx.Int32(vm_red_off),
         num_waves=num_waves,
     )
 
@@ -909,16 +912,16 @@ def _eplb_elect_recycle_swap(
         _better_cold,
         lane=lane,
         wave_id=wave_id,
-        lds_scratch_i32=lds_work_i32 + fx.Int32(hot_red_off),
+        lds_scratch_i32=lds_work_i32 + fx.Int32(cold_red_off),
         num_waves=num_waves,
     )
-    # Reduce max single-replica EMA on max_r across the workgroup.
+    # Reduce max single-replica EMA on max_r across the workgroup (disjoint scratch).
     best_r1_em = _wg_reduce_best(
         (best_r1_em,),
         lambda c, o: c[0] > o[0],
         lane=lane,
         wave_id=wave_id,
-        lds_scratch_i32=lds_work_i32 + fx.Int32(hot_red_off),
+        lds_scratch_i32=lds_work_i32 + fx.Int32(r1_red_off),
         num_waves=num_waves,
     )[0]
 
@@ -1161,6 +1164,7 @@ def _build_fused_lplb_eplb_direct_kernel(
     region_sizes: tuple[int, ...],
     phys_cnt_stride: int,
     slot_direct: bool,
+    default_sbm: int = 64,
 ):
     """Single 1-WG fused LPLB + zero-staging direct HIP IPC Async SDMA EPLB kernel.
 
@@ -1173,12 +1177,18 @@ def _build_fused_lplb_eplb_direct_kernel(
     n_reg = len(region_sizes)
     wg_size = 256
     num_waves = wg_size // 64
+    default_sbm_q4 = int(default_sbm) * 16
 
     # LDS layout shared sequentially between Phase 1 (LPLB) and Phase 3 (election).
-    rload_off = ws * wg_size * 8
+    # Every reduction has its own scratch slice so adjacent waves never race.
+    rwave_off = ws * wg_size * 8
+    rload_off = rwave_off + ws * num_waves * 8
     hot_red_off = rload_off + ws * 8
     vic_red_off = hot_red_off + num_waves * 32
-    multi_cnt_off = vic_red_off + num_waves * 24
+    vm_red_off = vic_red_off + num_waves * 24
+    cold_red_off = vm_red_off + num_waves * 24
+    r1_red_off = cold_red_off + num_waves * 16
+    multi_cnt_off = r1_red_off + num_waves * 8
     streak_off = multi_cnt_off + num_waves * 4
     eplb_lds_bytes = ((streak_off + 16 + 15) // 16) * 16
     lplb_lds_bytes = (
@@ -1195,7 +1205,7 @@ def _build_fused_lplb_eplb_direct_kernel(
     @flyc.kernel(
         name=(
             f"mega_moe_fused_direct_lplb_eplb_r{rank}_w{ws}_e{int(epr)}_q{queue_id}"
-            f"_nr{n_reg}_ps{int(phys_cnt_stride)}_d{int(slot_direct)}"
+            f"_nr{n_reg}_ps{int(phys_cnt_stride)}_d{int(slot_direct)}_s{int(default_sbm)}"
         ),
         known_block_size=[wg_size, 1, 1],
     )
@@ -1216,7 +1226,6 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_p2p_drain_ack: fx.Int64,
         arg_telemetry: fx.Int64,
         layer_id: fx.Int32,
-        arg_algo_override: fx.Int32,
         arg_num_passes: fx.Int32,
     ):
         tid = fx.Int32(fx.thread_idx.x)
@@ -1234,16 +1243,27 @@ def _build_fused_lplb_eplb_direct_kernel(
         lms_off = layer_id * fx.Int32(MIG_STATE_WORDS)
         tel = ptr_buf_tensor(arg_telemetry, fx.Int64)
 
-        algo_raw = (arg_algo_override >= fx.Int32(0)).select(
-            arg_algo_override, st[fx.Int32(8)]
+        is_post_step = arg_num_passes <= fx.Int32(0)
+        post_allow_elect = arg_num_passes == fx.Int32(0)
+        algo_raw = st[fx.Int32(8)]
+        auto_resolved = is_post_step.select(
+            st[fx.Int32(RS_HDR_LAST_ALGO)],
+            fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL),
         )
         algo_pre = (algo_raw == fx.Int32(LPLB_ALGO_AUTO)).select(
-            fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL), algo_raw
+            auto_resolved, algo_raw
+        )
+        sbm_raw = st[fx.Int32(12)]
+        last_sbm = st[fx.Int32(RS_HDR_LAST_SBM_Q4)]
+        post_sbm_default = (last_sbm > fx.Int32(0)).select(
+            last_sbm, fx.Int32(default_sbm_q4)
+        )
+        sbm_q4_i32 = (sbm_raw >= fx.Int32(0)).select(
+            sbm_raw,
+            is_post_step.select(post_sbm_default, fx.Int32(default_sbm_q4)),
         )
         umask_pre = st[fx.Int32(9)]
         step_before = st[fx.Int32(7)]
-        is_post_step = arg_num_passes <= fx.Int32(0)
-        post_allow_elect = arg_num_passes == fx.Int32(0)
         is_active = algo_pre != fx.Int32(LPLB_ALGO_OFF)
         did_lplb_update = (
             (not is_post_step) & is_active & ((step_before & umask_pre) == fx.Int32(0))
@@ -1258,6 +1278,8 @@ def _build_fused_lplb_eplb_direct_kernel(
             & (l_state_pre == fx.Int32(MIG_IDLE))
         ):
             if (not is_post_step) & is_active & (tid == fx.Int32(0)):
+                st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
+                st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
                 st[fx.Int32(7)] = step_before + fx.Int32(1)
         else:
             # Phase 1: LPLB route_state_update (skipped in post-step mode).
@@ -1274,12 +1296,16 @@ def _build_fused_lplb_eplb_direct_kernel(
                         phys_cnt_stride=phys_cnt_stride,
                         pb=wg_size,
                         slot_direct=slot_direct,
-                        arg_algo_override=arg_algo_override,
+                        default_sbm=default_sbm,
                         arg_num_passes=arg_num_passes,
                     )
                 elif (not is_post_step) & is_active & (tid == fx.Int32(0)):
+                    st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
+                    st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
                     st[fx.Int32(7)] = step_before + fx.Int32(1)
             elif (not is_post_step) & is_active & (tid == fx.Int32(0)):
+                st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
+                st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
                 st[fx.Int32(7)] = step_before + fx.Int32(1)
             fx.barrier()
 
@@ -1349,7 +1375,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                         ema_off = st[fx.Int32(5)]
                         multi_off = ema_off + e_log
                         is_decode = algo_pre == fx.Int32(LPLB_ALGO_DECODE)
-                        sbm_q4_64 = fx.Int64(st[fx.Int32(12)])
+                        sbm_q4_64 = fx.Int64(sbm_q4_i32)
 
                         (
                             max_r,
@@ -1372,6 +1398,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                             is_decode=is_decode,
                             sbm_q4_64=sbm_q4_64,
                             lds_work_i32=lds_work_i32,
+                            rwave_off=rwave_off,
                             rload_off=rload_off,
                             hot_red_off=hot_red_off,
                             ws=ws,
@@ -1472,8 +1499,9 @@ def _build_fused_lplb_eplb_direct_kernel(
                                     min_ratio_num=min_ratio_num,
                                     min_ratio_den=min_ratio_den,
                                     lds_work_i32=lds_work_i32,
-                                    hot_red_off=hot_red_off,
-                                    vic_red_off=vic_red_off,
+                                    vm_red_off=vm_red_off,
+                                    cold_red_off=cold_red_off,
+                                    r1_red_off=r1_red_off,
                                     epr=epr,
                                     wg_size=wg_size,
                                     num_waves=num_waves,
@@ -1563,7 +1591,6 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_p2p_drain_ack: fx.Int64,
         arg_telemetry: fx.Int64,
         layer_id: fx.Int32,
-        arg_algo_override: fx.Int32,
         arg_num_passes: fx.Int32,
         stream: fx.Stream,
     ):
@@ -1584,7 +1611,6 @@ def _build_fused_lplb_eplb_direct_kernel(
             arg_p2p_drain_ack,
             arg_telemetry,
             layer_id,
-            arg_algo_override,
             arg_num_passes,
         ).launch(grid=(1, 1, 1), block=(wg_size, 1, 1), stream=stream)
 
@@ -1697,9 +1723,20 @@ class AsyncExpertMigrator:
         reqs.sdma_queue_count = max(3, self.queue_id + 1)
         reqs.gda_connection_type = GDA_CONNECTION_NONE
         self.weight_dev_comm = comm.create_dev_comm(reqs)
-        if self.weight_dev_comm.sdma_num_queue <= self.queue_id:
+        if self.weight_dev_comm.lsa_size != self.world_size:
+            got_lsa = self.weight_dev_comm.lsa_size
+            self.weight_dev_comm.close()
+            self.weight_dev_comm = None
             raise RuntimeError(
-                f"Communicator only has {self.weight_dev_comm.sdma_num_queue} SDMA queues "
+                f"AsyncExpertMigrator requires all {self.world_size} ranks in one LSA domain, "
+                f"got lsa_size={got_lsa}"
+            )
+        if self.weight_dev_comm.sdma_num_queue <= self.queue_id:
+            got_q = self.weight_dev_comm.sdma_num_queue
+            self.weight_dev_comm.close()
+            self.weight_dev_comm = None
+            raise RuntimeError(
+                f"Communicator only has {got_q} SDMA queues "
                 f"(need > {self.queue_id}). Create AsyncExpertMigrator BEFORE MegaMoeOp."
             )
 
@@ -1779,10 +1816,21 @@ class AsyncExpertMigrator:
             device=self.device,
         )
 
+    def _has_inflight(self, lid: int, stream: torch.cuda.Stream | None = None) -> bool:
+        st = self._stream(stream)
+        st.synchronize()
+        return int(self.layer_mig_state[lid, MIG_F_STATE].item()) != MIG_IDLE
+
     def _bind_route_state(self, layer_id: int, rs: RouteState) -> None:
+        self._check_open()
         lid = int(layer_id)
         if lid < 0 or lid >= self.num_layers:
             raise ValueError(f"layer_id {lid} out of range [0, {self.num_layers})")
+        if lid in self._registered_layers and self._has_inflight(lid):
+            raise RuntimeError(
+                f"layer_id={lid} has an in-flight migration; call drain(layer_id={lid}) "
+                f"before binding a new RouteState"
+            )
         self._route_states[lid] = rs
 
     def set_policy(
@@ -1936,15 +1984,22 @@ class AsyncExpertMigrator:
         """Register local weights (``MegaMoeWeights`` or tensor sequence) and exchange HIP IPC handles.
 
         Collective across all EP ranks. Computes ``expert_byte_sizes`` automatically on first
-        call if omitted at construction. Drains any in-flight migration if re-registering.
+        call if omitted at construction.
+
+        Raises :class:`RuntimeError` if a migration is in flight on ``layer_id``. When reloading
+        weights on an existing layer, call in order: ``drain(layer_id=lid)`` -> ``rs.placement()``
+        -> build weights for that placement -> ``register_layer(lid, weights)``.
         """
         self._check_open()
         lid = int(layer_id)
         if lid < 0 or lid >= self.num_layers:
             raise ValueError(f"layer_id {lid} out of range [0, {self.num_layers})")
 
-        if lid in self._registered_layers:
-            self.drain(layer_id=lid, stream=stream)
+        if lid in self._registered_layers and self._has_inflight(lid, stream=stream):
+            raise RuntimeError(
+                f"layer_id={lid} has an in-flight migration; call drain(layer_id={lid}), "
+                f"read placement(), build the new weights, then call register_layer({lid}, weights)"
+            )
 
         reg_tensors = _extract_weight_tensors(weights)
         if not reg_tensors:
@@ -2030,10 +2085,12 @@ class AsyncExpertMigrator:
         self._registered_ptrs[lid] = tuple(ptrs)
         self._registered_tensors[lid] = reg_tensors
 
-    def _get_fused_kernel(self, phys_cnt_stride: int, slot_direct: bool):
+    def _get_fused_kernel(
+        self, phys_cnt_stride: int, slot_direct: bool, default_sbm: int = 64
+    ):
         if self.expert_byte_sizes is None:
             raise RuntimeError("Call register_layer() before compiling EPLB kernels")
-        key = (int(phys_cnt_stride), bool(slot_direct))
+        key = (int(phys_cnt_stride), bool(slot_direct), int(default_sbm))
         exe = self._fused_kernels.get(key)
         if exe is None:
             exe = _build_fused_lplb_eplb_direct_kernel(
@@ -2044,6 +2101,7 @@ class AsyncExpertMigrator:
                 self.expert_byte_sizes,
                 int(phys_cnt_stride),
                 bool(slot_direct),
+                int(default_sbm),
             )
             self._fused_kernels[key] = exe
         return exe
@@ -2055,6 +2113,7 @@ class AsyncExpertMigrator:
         slot_direct: bool,
         p2p_phys_cnt_ptr: int,
         expected_ptr: int,
+        default_sbm: int = 64,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Compile and dry-run the fused kernel as a side-effect-free no-op."""
@@ -2086,7 +2145,7 @@ class AsyncExpertMigrator:
             (self.num_layers, 2), dtype=torch.int32, device=self.device
         )
         scratch_tel = torch.zeros((TEL_WORDS,), dtype=torch.int64, device=self.device)
-        exe = self._get_fused_kernel(phys_cnt_stride, slot_direct)
+        exe = self._get_fused_kernel(phys_cnt_stride, slot_direct, default_sbm)
         _run_compiled(
             exe,
             fx.Int64(self.weight_dev_comm.ptr),
@@ -2105,7 +2164,6 @@ class AsyncExpertMigrator:
             fx.Int64(self._drain_ack_peers.data_ptr()),
             fx.Int64(scratch_tel.data_ptr()),
             fx.Int32(0),
-            fx.Int32(-1),
             fx.Int32(1),
             fx.Stream(st.cuda_stream),
         )
@@ -2136,7 +2194,8 @@ class AsyncExpertMigrator:
         if route_state.layer_id is None:
             raise ValueError("route_state must have a bound layer_id")
         lid = self._validate_layer_id(route_state.layer_id)
-        self._route_states[lid] = route_state
+        if self._route_states.get(lid) is None:
+            self._route_states[lid] = route_state
         self._launch_fused_raw(
             route_state,
             layer_id=lid,
@@ -2144,7 +2203,7 @@ class AsyncExpertMigrator:
             expected_ptr=0,
             phys_cnt_stride=0,
             slot_direct=False,
-            algo_override=-1,
+            default_sbm=64,
             num_passes=0 if allow_elect else -1,
             stream=stream,
         )
@@ -2158,7 +2217,7 @@ class AsyncExpertMigrator:
         expected_ptr: int,
         phys_cnt_stride: int,
         slot_direct: bool,
-        algo_override: int = -1,
+        default_sbm: int = 64,
         num_passes: int = 1,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
@@ -2168,7 +2227,8 @@ class AsyncExpertMigrator:
         if raw_lid is None:
             raise ValueError("route_state must have a bound layer_id")
         lid = self._validate_layer_id(raw_lid)
-        self._route_states[lid] = route_state
+        if self._route_states.get(lid) is None:
+            self._route_states[lid] = route_state
         self._launch_fused_raw(
             route_state,
             layer_id=lid,
@@ -2176,7 +2236,7 @@ class AsyncExpertMigrator:
             expected_ptr=expected_ptr,
             phys_cnt_stride=phys_cnt_stride,
             slot_direct=slot_direct,
-            algo_override=int(algo_override),
+            default_sbm=int(default_sbm),
             num_passes=int(num_passes),
             stream=stream,
         )
@@ -2190,13 +2250,13 @@ class AsyncExpertMigrator:
         expected_ptr: int,
         phys_cnt_stride: int,
         slot_direct: bool,
-        algo_override: int,
+        default_sbm: int,
         num_passes: int,
         stream: torch.cuda.Stream | None,
     ) -> None:
         assert self.peer_layer_ptrs is not None and self.peer_layer_strides is not None
         st = self._stream(stream)
-        exe = self._get_fused_kernel(phys_cnt_stride, slot_direct)
+        exe = self._get_fused_kernel(phys_cnt_stride, slot_direct, default_sbm)
         _run_compiled(
             exe,
             fx.Int64(self.weight_dev_comm.ptr),
@@ -2215,7 +2275,6 @@ class AsyncExpertMigrator:
             fx.Int64(self._drain_ack_peers.data_ptr()),
             fx.Int64(self.telemetry.data_ptr()),
             fx.Int32(layer_id),
-            fx.Int32(int(algo_override)),
             fx.Int32(int(num_passes)),
             fx.Stream(st.cuda_stream),
         )
@@ -2254,13 +2313,11 @@ class AsyncExpertMigrator:
         }
 
     def close(self) -> None:
-        """Drain in-flight SDMA transfers and release HIP IPC handles and CCO windows."""
+        """Drain in-flight SDMA transfers and release HIP IPC handles and CCO resources."""
         if self._closed:
             return
-        try:
-            self.drain()
-        except Exception:
-            pass
+        # Do not unmap peer IPC handles if drain() fails while a copy may still be running.
+        self.drain()
         self._closed = True
         for base_va in self._ipc_opened.values():
             try:
@@ -2278,6 +2335,9 @@ class AsyncExpertMigrator:
         if self._ipc_meta_mem is not None:
             self._ipc_meta_mem.close()
             self._ipc_meta_mem = None
+        if self.weight_dev_comm is not None:
+            self.weight_dev_comm.close()
+            self.weight_dev_comm = None
 
     def __enter__(self) -> "AsyncExpertMigrator":
         return self

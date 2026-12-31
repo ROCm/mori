@@ -919,6 +919,7 @@ class MegaMoeOp:
                 expected_ptr=exp_ptr,
                 phys_cnt_stride=stride,
                 slot_direct=small,
+                default_sbm=self.decode_sbm,
                 num_passes=n_passes,
                 stream=st,
             )
@@ -931,6 +932,7 @@ class MegaMoeOp:
                 epr=self.epr,
                 phys_cnt_stride=stride,
                 slot_direct=small,
+                default_sbm=self.decode_sbm,
             )
             self._route_update[key] = ru
         _run_compiled(
@@ -938,7 +940,6 @@ class MegaMoeOp:
             fx.Int64(route.data_ptr()),
             fx.Int64(p2p_ptr),
             fx.Int64(exp_ptr),
-            fx.Int32(-1),
             fx.Int32(n_passes),
             fx.Stream(st.cuda_stream),
         )
@@ -1020,6 +1021,7 @@ class MegaMoeOp:
                         epr=self.epr,
                         phys_cnt_stride=stride,
                         slot_direct=slot_direct,
+                        default_sbm=self.decode_sbm,
                     )
                     self._route_update[key] = ru
                 _run_compiled(
@@ -1027,7 +1029,6 @@ class MegaMoeOp:
                     fx.Int64(scratch_rs.data_ptr()),
                     fx.Int64(p2p_ptr),
                     fx.Int64(exp_ptr),
-                    fx.Int32(-1),
                     fx.Int32(1),
                     fx.Stream(st_cur.cuda_stream),
                 )
@@ -1037,6 +1038,7 @@ class MegaMoeOp:
                         slot_direct=slot_direct,
                         p2p_phys_cnt_ptr=p2p_ptr,
                         expected_ptr=exp_ptr,
+                        default_sbm=self.decode_sbm,
                         stream=st_cur,
                     )
             if migrator is not None:
