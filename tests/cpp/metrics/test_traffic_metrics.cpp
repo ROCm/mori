@@ -841,6 +841,7 @@ TEST(IoMetricsEngine, ForkedChildCountsFromZeroInItsOwnRegistry) {
   const Labels flow = {{"dst_host", "node-fork"}, {"op", "write"}};
   ASSERT_EQ(Series("mori_io_completed_bytes_total", flow), 123);
   mori::metrics::Registry* parent = &mori::metrics::Registry::Instance();
+  IoMetrics* parentTable = IoMetrics::Get();
 
   pid_t pid = fork();
   ASSERT_GE(pid, 0);
@@ -850,12 +851,11 @@ TEST(IoMetricsEngine, ForkedChildCountsFromZeroInItsOwnRegistry) {
     if (&mori::metrics::Registry::Instance() == parent) rc |= 1;
     // Nothing is published in the child until something registers again.
     if (Count("mori_io_completed_bytes_total", flow) != 0) rc |= 2;
+    if (IoMetrics::Get() == parentTable) rc |= 4;
     IoMetrics::Get()->EnsureRegistered();  // what creating an engine does
-    if (Count("mori_io_completed_bytes_total", flow) != 1) rc |= 4;
-    if (Series("mori_io_completed_bytes_total", flow) != 0) rc |= 8;
-    if (Series("mori_io_submitted_total", flow) != 0) rc |= 16;
     IoMetrics::Get()->Flow({"rdma", "0", "node-fork", "1"})->Submit(IoOp::kWrite, 9);
-    if (Series("mori_io_submitted_bytes_total", flow) != 9) rc |= 32;
+    if (Series("mori_io_completed_bytes_total", flow) != 0) rc |= 8;
+    if (Series("mori_io_submitted_bytes_total", flow) != 9) rc |= 16;
     _exit(rc);
   }
   int status = 0;
@@ -864,6 +864,33 @@ TEST(IoMetricsEngine, ForkedChildCountsFromZeroInItsOwnRegistry) {
   EXPECT_EQ(WEXITSTATUS(status), 0) << "child failure bits";
   EXPECT_EQ(&mori::metrics::Registry::Instance(), parent);
   EXPECT_EQ(Series("mori_io_completed_bytes_total", flow), 123);
+}
+
+// The metrics thread may hold the table's lock at the fork; the child must not need it.
+TEST(IoMetricsEngine, ForkWhileTheTableIsBeingRead) {
+  IoMetrics* table = IoMetrics::Get();
+  // Enough flows that reading them takes most of the time under the lock.
+  for (int i = 0; i < 2000; ++i) table->Flow({"rdma", "0", "busy", std::to_string(i)});
+  std::atomic<bool> stop{false};
+  std::thread reader([&] {
+    while (!stop) (void)table->SampleMetrics();
+  });
+  int bad = 0;
+  for (int i = 0; i < 20 && bad == 0; ++i) {
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      alarm(20);
+      IoMetrics::Get()->EnsureRegistered();
+      IoMetrics::Get()->Flow({"rdma", "0", "node-child", "1"})->Submit(IoOp::kWrite, 1);
+      _exit(Series("mori_io_submitted_total", {{"dst_host", "node-child"}, {"op", "write"}}) != 1);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) ++bad;
+  }
+  stop = true;
+  reader.join();
+  EXPECT_EQ(bad, 0) << "a child hung or counted wrong";
 }
 
 int GpuCount() {

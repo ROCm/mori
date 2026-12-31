@@ -809,6 +809,17 @@ class EpDispatchCombineConfig:
         )
         return tokens + self.num_experts_per_token * 4
 
+    def combine_moved_nbytes(self, weights):
+        """Bytes a token costs combine on the links: its elements in the format they travel in,
+        their scales, and the expert weights when they are folded too."""
+        if self.is_scatter and self.quant_element:
+            elements = self.hidden_dim // (2 if self.quant_element == "fp4" else 1)
+            # an E8M0 byte for 32 elements, or an f32 for 128
+            row = elements + self.hidden_dim // 32
+        else:
+            row = self.combine_token_nbytes
+        return row + (self.num_experts_per_token * 4 if weights else 0)
+
     @property
     def wire_elem_size(self):
         """comb_inp transport element size: 1 byte for fp8_blockwise, else elem_size."""
@@ -1432,8 +1443,9 @@ class EpDispatchCombineOp:
 
     # -- shared: traffic statistics -----------------------------------------
 
-    def _make_traffic_stats(self, cfg, comm, kernel):
-        """The counter block this op's kernels add to; None when metrics are off."""
+    def _make_traffic_stats(self, cfg, comm, kernel, folds_weights=False):
+        """The counter block this op's kernels add to; None when metrics are off.
+        `folds_weights`: every combine of this backend moves the expert weights."""
         self._traffic_stats = None
         from mori import cpp as mori_cpp
 
@@ -1455,9 +1467,17 @@ class EpDispatchCombineOp:
         scale = cfg.scale_dim * cfg.scale_type_size
         # dispatch: the token, its expert ids, its weights, its source slot, its scales
         stats.set_bytes_per_token(0, cfg.token_nbytes + topk * 4 + topk * 4 + 4 + scale)
-        stats.set_bytes_per_token(1, cfg.combine_token_nbytes + cfg.combine_scale_bytes)
         self._traffic_stats = stats
+        self._stats_folds_weights = None
+        self._note_combine_weights(folds_weights)
         return stats
+
+    def _note_combine_weights(self, folds):
+        """Tells the statistics whether the combine being launched moves the weights."""
+        if self._traffic_stats is None or folds == self._stats_folds_weights:
+            return
+        self._stats_folds_weights = folds
+        self._traffic_stats.set_bytes_per_token(1, self.cfg.combine_moved_nbytes(folds))
 
     def get_traffic_stats(self):
         """Cumulative per-peer token counts (int64 tensors by peer rank), call counts
@@ -1708,6 +1728,14 @@ class EpDispatchCombineOp:
                 "recv counts and slot map are per round), so a routing handle is "
                 "only ever used by that combine"
             )
+        if snapshot and getattr(self, "_traffic_stats", None) is not None:
+            if not getattr(self, "_stats_snapshot_warned", False):
+                self._stats_snapshot_warned = True
+                logger.warning(
+                    "traffic metrics: a combine is counted with the op's latest dispatch, "
+                    "so combine traffic is wrong when several dispatches are open "
+                    "(snapshot=True); dispatch traffic is right"
+                )
         if self.cfg.enable_std_moe and weights is None:
             raise ValueError(
                 "enable_std_moe: dispatch needs weights, convert_combine_input folds "

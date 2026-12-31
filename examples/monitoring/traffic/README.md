@@ -8,6 +8,10 @@ take turns or overlap), per-GPU rates, the GPU links as the hardware counts them
 GPU-to-GPU (XGMI) and NIC-to-NIC (RDMA) mesh tables, EP bytes / time per call and IO bytes /
 time per transfer.
 
+**Metrics are off by default.** A process counts only when it is started with `MORI_METRICS_PORT` or
+`MORI_METRICS_ENABLE=1`; `MORI_METRICS_ENABLE=0` keeps them off whatever else is set. While they are
+off there is no counting code in the kernels compiled at run time, no thread and no port.
+
 ## Start
 
 1. Run the jobs with metrics on:
@@ -177,6 +181,9 @@ VictoriaMetrics as a data source with the uid `mori-traffic-ms`
 - A v1 EP op used with several hidden sizes or dtypes: tokens are exact, but its bytes are counted
   at the size of the last Python call. Replaying a captured graph makes no such call. Give each
   size its own op.
+- A combine is counted with the latest dispatch of its op. With several dispatches open at once
+  (dispatch A, dispatch B, combine A, combine B; `snapshot=True` in v2, routing handles in v1) the
+  combine traffic is wrong; the dispatch traffic is right.
 - Bytes a GPU puts on RDMA itself (`mori_gpu_rdma_bytes_total`) show once the kernel that put them
   has ended.
 - A process killed by a signal leaves its target file; that target shows down until it is deleted.

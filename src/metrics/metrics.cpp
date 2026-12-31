@@ -191,10 +191,12 @@ void MetricPublisher::Publish(const std::string& source_id, const MetricLabels& 
         const double sum_delta =
             s.value > last.sum ? static_cast<double>(s.value - last.sum) * s.scale : 0.0;
         sink.histogram(s.name, s.help, merged, *s.bounds, delta, count_delta, sum_delta);
+        // Only now: the source adds to the sum before the count, and a sum seen in between has to
+        // go out with its observation.
+        last.buckets = s.buckets;
+        last.count = s.count;
+        last.sum = s.value;
       }
-      last.buckets = s.buckets;
-      last.count = s.count;
-      last.sum = s.value;
       continue;
     }
 
@@ -1037,7 +1039,8 @@ struct DeviceCounterBlock::DeviceReader {
   hsa_agent_t gpu{0}, cpu{0};
   void* dst{nullptr};  // host_, as the device addresses it
   hsa_signal_t done{0};
-  bool pending{false};  // a copy was started and not seen to finish
+  bool pending{false};         // a copy was started and not seen to end
+  std::vector<uint64_t> last;  // what the last copy that succeeded read
 
   // False when ROCr does not know the memory; the block is then not usable.
   bool Init(void* device, void* mappedHost) {
@@ -1063,15 +1066,23 @@ struct DeviceCounterBlock::DeviceReader {
            hsa_signal_create(1, 0, nullptr, &done) == HSA_STATUS_SUCCESS;
   }
 
-  // Waits until the copy in flight is done, at most kWaitMs. True when none is.
-  bool Settle() {
+  // Waits for the copy in flight, at most kWaitMs, and takes what it read. True when none is in
+  // flight any more. ROCr leaves 0 in the signal of a copy that succeeded and a negative value in
+  // that of one that failed.
+  bool Settle(const uint64_t* host) {
     constexpr int64_t kWaitMs = 100;
     const int64_t deadline = mori::metrics::SteadyMs() + kWaitMs;
     while (pending) {
       // The hint is in ticks of a clock of 100 MHz or more: 10 ms or less a round.
-      if (hsa_signal_wait_scacquire(done, HSA_SIGNAL_CONDITION_LT, 1, 1000000,
-                                    HSA_WAIT_STATE_BLOCKED) < 1) {
+      const hsa_signal_value_t left = hsa_signal_wait_scacquire(done, HSA_SIGNAL_CONDITION_LT, 1,
+                                                                1000000, HSA_WAIT_STATE_BLOCKED);
+      if (left < 1) {
         pending = false;
+        if (left == 0) {
+          std::copy(host, host + last.size(), last.begin());
+        } else {
+          WarnFailed(left);
+        }
       } else if (mori::metrics::SteadyMs() >= deadline) {
         return false;
       }
@@ -1079,12 +1090,25 @@ struct DeviceCounterBlock::DeviceReader {
     return true;
   }
 
-  void Copy(const void* src, size_t bytes) {
-    if (!Settle()) return;
+  // Leaves in `last` what `src` holds, or what it held at the last copy that succeeded.
+  void Copy(const void* src, const uint64_t* host) {
+    if (!Settle(host)) return;
     hsa_signal_store_relaxed(done, 1);
-    pending = hsa_amd_memory_async_copy(dst, cpu, src, gpu, bytes, 0, nullptr, done) ==
-              HSA_STATUS_SUCCESS;
-    (void)Settle();
+    const hsa_status_t status = hsa_amd_memory_async_copy(
+        dst, cpu, src, gpu, last.size() * sizeof(uint64_t), 0, nullptr, done);
+    pending = status == HSA_STATUS_SUCCESS;
+    if (!pending) WarnFailed(status);
+    (void)Settle(host);
+  }
+
+  static void WarnFailed(long code) {
+    static std::once_flag once;
+    std::call_once(once, [code] {
+      MORI_METRICS_ERROR(
+          "traffic counters: a copy out of device memory failed ({}); the counters "
+          "keep their last value until one succeeds",
+          code);
+    });
   }
 };
 
@@ -1135,6 +1159,7 @@ DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
   if (placement_ == Placement::kDeviceRead) {
     uint64_t* mapped = MapHostPages(bytes);
     reader_ = std::make_unique<DeviceReader>();
+    reader_->last.assign(slots_, 0);
     if (mapped == nullptr || !reader_->Init(dev, mapped)) {
       MORI_METRICS_ERROR("traffic counters: cannot set up the copy out of a device block");
       (void)hipFree(dev);
@@ -1152,7 +1177,7 @@ DeviceCounterBlock::~DeviceCounterBlock() {
   const bool exiting = g_exiting.load(std::memory_order_acquire);  // HIP goes with the process
   if (reader_ != nullptr) {
     // A copy that is still in flight keeps both ends of it.
-    if (exiting || !reader_->Settle()) return;
+    if (exiting || !reader_->Settle(host_)) return;
     if (reader_->done.handle != 0) (void)hsa_signal_destroy(reader_->done);
   }
   if (host_ != nullptr) {
@@ -1168,14 +1193,17 @@ void DeviceCounterBlock::CopyFromDevice() const {
   // Not past the start of the exit: ROCr is torn down with HIP.
   std::lock_guard<std::mutex> exitLock(g_exitMu);
   if (g_exiting.load(std::memory_order_acquire)) return;
-  reader_->Copy(devicePtr_, slots_ * sizeof(uint64_t));
+  reader_->Copy(devicePtr_, host_);
 }
 
 std::vector<uint64_t> DeviceCounterBlock::Read() const {
   std::vector<uint64_t> out(slots_, 0);
   std::lock_guard<std::mutex> lock(mu_);
   if (host_ == nullptr || devicePtr_ == nullptr) return out;
-  if (placement_ == Placement::kDeviceRead) CopyFromDevice();
+  if (placement_ == Placement::kDeviceRead) {
+    CopyFromDevice();
+    return reader_->last;
+  }
   // An aligned 8-byte load is one value or the next; volatile keeps each a real load.
   const volatile uint64_t* p = host_;
   for (size_t i = 0; i < slots_; ++i) out[i] = p[i];
@@ -1619,7 +1647,7 @@ std::vector<MetricSample> IoMetrics::SampleMetrics() const {
   return out;
 }
 
-IoMetrics::IoMetrics() : host_(mori::metrics::HostId()) {
+IoMetrics::IoMetrics() : ownerPid_(getpid()), host_(mori::metrics::HostId()) {
   char buf[256] = {0};
   if (gethostname(buf, sizeof(buf) - 1) == 0) rawHostname_ = buf;
 }
@@ -1630,9 +1658,24 @@ std::string IoMetrics::HostLabel(const std::string& hostname) const {
   return hostname;
 }
 
+namespace {
+std::atomic<IoMetrics*> g_ioMetrics{nullptr};
+}  // namespace
+
+// As Registry::Instance(): a forked child gets a new table and abandons the inherited one, whose
+// lock a thread lost at the fork may hold.
 IoMetrics* IoMetrics::Get() {
-  static IoMetrics* table = mori::metrics::Enabled() ? new IoMetrics() : nullptr;
-  return table;
+  if (!mori::metrics::Enabled()) return nullptr;
+  const pid_t pid = getpid();
+  IoMetrics* current = g_ioMetrics.load(std::memory_order_acquire);
+  while (current == nullptr || current->ownerPid_ != pid) {
+    auto* fresh = new IoMetrics();
+    if (g_ioMetrics.compare_exchange_strong(current, fresh, std::memory_order_acq_rel)) {
+      return fresh;
+    }
+    delete fresh;  // lost the race
+  }
+  return current;
 }
 
 // A block's identity is written under the table's lock, before its pointer leaves the function,
@@ -1661,35 +1704,8 @@ NicFlowCounters* IoMetrics::NicFlow(NicFlowIdentity id) {
   return block;
 }
 
-void IoMetrics::ZeroAll() {
-  auto zero = [](std::atomic<uint64_t>& a) { a.store(0, std::memory_order_relaxed); };
-  for (IoFlowCounters& f : flowBlocks_) {
-    for (IoOpCounters& c : f.op) {
-      zero(c.submitted);
-      zero(c.submittedBytes);
-      zero(c.completedOk);
-      zero(c.completedFailed);
-      zero(c.completedUnobserved);
-      zero(c.completedBytes);
-      zero(c.latencyNs);
-      for (auto& b : c.latencyBuckets) zero(b);
-    }
-  }
-  for (NicFlowCounters& n : nicFlowBlocks_) {
-    for (auto& a : n.bytes) zero(a);
-  }
-}
-
 void IoMetrics::EnsureRegistered() {
-  const void* before = registeredWith_.load(std::memory_order_acquire);
-  const void* now = &mori::metrics::Registry::Instance();
-  if (now == before) return;
-  if (!registeredWith_.compare_exchange_strong(before, now, std::memory_order_acq_rel)) return;
-  if (before != nullptr) {
-    // A forked child: the counters hold the parent's traffic.  Zeroed before the new registry's
-    // first sample, without the table's lock: one held at the fork would never be released.
-    ZeroAll();
-  }
+  if (registered_.exchange(true, std::memory_order_acq_rel)) return;
   // Never unregistered: the table is never torn down.
   mori::metrics::Registry::Instance().Register("mori_io", {}, this);
 }

@@ -2788,18 +2788,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 weights_ptr = 0
             held_indices = getattr(self, "_internode_indices", None)
             indices_ptr = 0 if held_indices is None else held_indices.data_ptr()
-            # A combine that folds weights carries them with every token.
-            if phase == "combine" and self._traffic_stats is not None:
-                folded = bool(weights_ptr)
-                if folded != getattr(self, "_stats_combine_folds", False):
-                    self._stats_combine_folds = folded
-                    cfg = self.cfg
-                    self._traffic_stats.set_bytes_per_token(
-                        1,
-                        cfg.combine_token_nbytes
-                        + cfg.combine_scale_bytes
-                        + (cfg.num_experts_per_token * 4 if folded else 0),
-                    )
+            if phase == "combine":
+                self._note_combine_weights(bool(weights_ptr))
 
             # Static pointers, rdmaBlockNum and replayMode are already bound.
             args = dict(
@@ -3962,6 +3952,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             own = total_recv is self._recv or total_recv is self._ll_recv
             if clears and not own:
                 total_recv = total_recv.clone()
+            # A scatter row always has the weights in it.
+            self._note_combine_weights(want_weights or self.cfg.is_scatter)
             plan.launch(
                 stream=torch.cuda.current_stream().cuda_stream,
                 inp_token_buf=input,

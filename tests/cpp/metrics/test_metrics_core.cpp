@@ -369,6 +369,20 @@ TEST(MetricPublisher, HistogramShipsBucketDeltas) {
   EXPECT_NEAR(rec.hists[2].sum, 0.1, 1e-9);
 }
 
+// The source adds an observation to the sum before it counts it; a tick may fall in between.
+TEST(MetricPublisher, HistogramSumGoesOutWithItsObservation) {
+  MetricPublisher pub;
+  Recorder rec;
+  FakeSource src;
+  for (const auto& [count, ns] : {std::pair<uint64_t, uint64_t>{0, 0}, {0, 100}, {1, 100}}) {
+    src.samples = {Histogram({count, count, count}, count, ns)};
+    pub.Publish("s", {}, src, rec.Sink());
+  }
+  ASSERT_EQ(rec.hists.size(), 2u);
+  EXPECT_EQ(rec.hists[1].count, 1u);
+  EXPECT_DOUBLE_EQ(rec.hists[1].sum, 100e-9);
+}
+
 TEST(MetricPublisher, HistogramRebasesWhenTheSourceWasRebuilt) {
   MetricPublisher pub;
   Recorder rec;

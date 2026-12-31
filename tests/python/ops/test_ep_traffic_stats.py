@@ -27,6 +27,8 @@ Metrics are decided once per process, so this file starts its own workers with
 """
 import json
 import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -52,6 +54,47 @@ DISPATCH_BYTES_PER_TOKEN = (
 )
 # hidden + weights.
 COMBINE_BYTES_PER_TOKEN = HIDDEN * 2 + EXPERTS_PER_TOKEN * 4
+
+
+# Run in a process of its own: what is on is decided once per process.
+_SWITCH = """
+import os
+import mori.metrics
+from mori.jit.core import _tunable_defines
+threads = len(os.listdir("/proc/self/task"))
+mori.metrics.series()
+print(
+    mori.metrics.enabled(),
+    "-DMORI_ENABLE_METRICS" in _tunable_defines(),
+    mori.metrics.port() != -1,
+    len(os.listdir("/proc/self/task")) != threads,
+)
+"""
+
+
+@pytest.mark.parametrize(
+    "env, on",
+    [
+        ({}, False),
+        ({"MORI_METRICS_ENABLE": "0", "MORI_METRICS_PORT": "9400"}, False),
+        ({"MORI_METRICS_ENABLE": "1"}, True),
+    ],
+)
+def test_metrics_are_a_switch_that_is_off_by_default(env, on):
+    """Without a MORI_METRICS_* variable nothing counts: no counting code in the kernels
+    compiled at run time, no port and no thread."""
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("MORI_METRICS_")}
+    out = subprocess.run(
+        [sys.executable, "-c", _SWITCH],
+        env={**clean, **env},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.returncode == 0, out.stderr
+    enabled, compiled_in, port, threads = out.stdout.split()[-4:]
+    assert (enabled, compiled_in) == (str(on), str(on))
+    assert (port, threads) == ("False", "False")
 
 
 def _world_size():

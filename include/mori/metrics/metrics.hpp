@@ -568,8 +568,8 @@ class DeviceCounterBlock {
   // What device code is given.
   uint64_t* DevicePtr() const { return devicePtr_; }
 
-  // Thread-safe. Zeros for a kDevice block. A kDeviceRead block whose copy does not finish in
-  // time (a hung device) reads as it last did.
+  // Thread-safe. Zeros for a kDevice block. A kDeviceRead block whose copy fails, or does not
+  // finish in time (a hung device), reads as it last did.
   std::vector<uint64_t> Read() const;
 
   // Set one slot while kernels may be running. kHostMapped only.
@@ -587,7 +587,7 @@ class DeviceCounterBlock {
   void CopyFromDevice() const;
 
   uint64_t* devicePtr_{nullptr};
-  uint64_t* host_{nullptr};  // kHostMapped: the block itself. kDeviceRead: what was last read
+  uint64_t* host_{nullptr};  // kHostMapped: the block itself. kDeviceRead: where copies land
   // kDeviceRead: the copy from devicePtr_ into host_.
   struct DeviceReader;
   std::unique_ptr<DeviceReader> reader_;
@@ -711,7 +711,7 @@ class IoMetrics : public mori::metrics::MetricSource {
   IoFlowCounters* Flow(IoFlowIdentity id);
   NicFlowCounters* NicFlow(NicFlowIdentity id);
 
-  // Register with this process's metric registry; again after a fork, when it is a new one.
+  // Register with this process's metric registry, once.
   void EnsureRegistered();
 
   // The host label of this process: the local end of every flow.
@@ -726,8 +726,7 @@ class IoMetrics : public mori::metrics::MetricSource {
   IoMetrics();
 
  private:
-  void ZeroAll();
-
+  const pid_t ownerPid_;
   std::string host_;
   std::string rawHostname_;  // gethostname(), which is what a peer advertises
 
@@ -739,8 +738,7 @@ class IoMetrics : public mori::metrics::MetricSource {
   std::map<NicFlowIdentity, NicFlowCounters*> nicFlows_;
   mutable std::map<std::string, uint64_t> linkSpeed_;  // by ibdev; the sampling thread's
 
-  // The registry this table is registered with (compared by address only).
-  std::atomic<const void*> registeredWith_{nullptr};
+  std::atomic<bool> registered_{false};
 };
 
 }  // namespace internal

@@ -656,6 +656,43 @@ def _reroute_rounds(d, comm, op, inp, wts, sc_in, ct, ct_point, num_experts, cap
         )
 
 
+def _stats_bytes_ok(stats, rank):
+    """The XGMI bytes published for each op are its tokens times what one costs: worked out
+    here from the wire formats, not asked of the op."""
+    import mori.metrics
+
+    bits = {torch.float32: 32, torch.bfloat16: 16}.get(DTYPE, 4 if _IS_FP4 else 8)
+    row = {"dispatch": HIDDEN * bits // 8 + 8 * K + 4 + SCALE_DIM}
+    # Combine sums, so it travels in the token's dtype unless a scatter quantizes it.
+    row["combine"] = HIDDEN * bits // 8
+    if QUANT != "none":
+        elements = HIDDEN if QUANT.startswith("fp8") else HIDDEN // 2
+        row["combine"] = (
+            elements + HIDDEN // 32
+        )  # an E8M0 byte for 32, or an f32 for 128
+    row["combine"] += 0 if NOWTS else 4 * K
+    ok = True
+    for name, per_token in row.items():
+        for key, direction in (("sent", "tx"), ("recv", "rx")):
+            counts = stats[f"{name}_{key}"]
+            tokens = int(counts.sum()) - int(counts[rank])
+            got = sum(
+                s["value"]
+                for s in mori.metrics.series()
+                if s["name"] == "mori_ep_xgmi_bytes_total"
+                and s["labels"]["op"] == name
+                and s["labels"]["direction"] == direction
+            )
+            if got != tokens * per_token:
+                ok = False
+                print(
+                    f"# rank {rank} {name} {direction}: {got} bytes published, "
+                    f"{tokens} tokens of {per_token}",
+                    flush=True,
+                )
+    return ok
+
+
 def _check_traffic_stats(op, d, rank, npes):
     """With metrics on (MORI_METRICS_ENABLE=1), check the per-peer token counts
     across ranks. Prints nothing when the op has no statistics."""
@@ -723,6 +760,7 @@ def _check_traffic_stats(op, d, rank, npes):
         "timed": stats["dispatch_kernel_seconds"] > 0
         and stats["combine_kernel_seconds"] > 0,
     }
+    checks["bytes"] = d.allreduce_sum(0 if _stats_bytes_ok(stats, rank) else 1) == 0
     if rank == 0:
         bad = [k for k, ok in checks.items() if not ok]
         print(

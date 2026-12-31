@@ -190,7 +190,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
         self.arena = SymmArena(comm, regions)
         self.arena.zero()
         # Before the kernels: whether they count at all is a compile-time switch.
-        stats = self._make_traffic_stats(cfg, comm, "intranode")
+        stats = self._make_traffic_stats(cfg, comm, "intranode", folds_weights=True)
         self._stats_addr = stats.device_ptr if stats is not None else 0
 
         self.token_dest_map = torch.full(
