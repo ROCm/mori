@@ -88,16 +88,19 @@ def test_an_unlisted_shape_has_a_schedule(gfx1250, world, quant, hidden, topk):
 
 
 @pytest.mark.parametrize("quant", (*QUANTS, "fp4_blockwise_1x128"))
-def test_ep4_reads_no_topk(gfx1250, quant):
-    # A row for one topk leaves the ones next to it behind: EP4 has none.
+@pytest.mark.parametrize("world", [4, 8])
+def test_the_grid_reads_no_topk(gfx1250, world, quant):
+    # A row for one topk leaves the ones next to it behind: a whole card has none.
+    if world == 8 and tc.split_card():
+        pytest.skip("a 96 CU part has EP8 rows of its own")
     for hidden in range(1024, 8193, 256):
         for dtype in ("bf16", "fp8", "fp4"):
             for profile in tc.PROFILES:
                 kw = dict(dtype=dtype, quant_type=quant, profile=profile)
-                want = tc.lookup(4, hidden, 1, **kw)
+                want = tc.lookup(world, hidden, 1, **kw)
                 for topk in range(2, 17):
                     for epr in (None, 32, 64, 96):
-                        got = tc.lookup(4, hidden, topk, experts_per_rank=epr, **kw)
+                        got = tc.lookup(world, hidden, topk, experts_per_rank=epr, **kw)
                         assert got == want, (hidden, topk, epr, dtype, profile)
 
 

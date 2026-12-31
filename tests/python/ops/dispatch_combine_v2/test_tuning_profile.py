@@ -120,29 +120,35 @@ def test_capped_runs_the_general_rows_for_a_wide_row(gfx1250, monkeypatch, caplo
 
 
 @pytest.mark.parametrize("cus, wide", [(0, True), (256, True), (96, False)])
-def test_peak_has_wide_general_rows_on_a_whole_card(gfx1250, monkeypatch, cus, wide):
+@pytest.mark.parametrize("world", [4, 8])
+def test_peak_has_wide_general_rows_on_a_whole_card(
+    gfx1250, monkeypatch, world, cus, wide
+):
     monkeypatch.setattr(tc._gpu, "cu_count", lambda: cus)
     for hidden in (1024, 3584, 7168, 8192):
         for dtype in DTYPES:
             for quant in QUANTS:
-                t = tc.lookup(4, hidden, 7, dtype=dtype, quant_type=quant)
+                t = tc.lookup(world, hidden, 7, dtype=dtype, quant_type=quant)
                 _, disp, _, comb, _ = tc.pick_bucket(t["schedule"], 4096)
-                assert (disp > tc._CAPPED_BLOCKS) is wide, (hidden, dtype, quant)
-                assert (comb > tc._CAPPED_BLOCKS) is wide, (hidden, dtype, quant)
+                # EP8 keeps bf16 on 64 blocks, both ways.
+                wide_disp = wide and (world, dtype) != (8, "bf16")
+                wide_comb = wide and (world, quant) != (8, "none")
+                assert (disp > tc._CAPPED_BLOCKS) is wide_disp, (hidden, dtype, quant)
+                assert (comb > tc._CAPPED_BLOCKS) is wide_comb, (hidden, dtype, quant)
 
 
 def test_capped_without_rows_keeps_the_buckets_that_fit_and_warns(gfx1250, caplog):
     tc._warn_no_capped_rows.cache_clear()
-    peak = tc.lookup(8, 7168, 6, dtype="fp4", profile="peak")
-    capped = tc.lookup(8, 7168, 6, dtype="fp4", profile="capped")
+    peak = tc.lookup(16, 7168, 6, dtype="fp4", profile="peak")
+    capped = tc.lookup(16, 7168, 6, dtype="fp4", profile="capped")
 
     def dispatch_at(t, ct):
         return tc.pick_bucket(t["schedule"], ct)[1:3]
 
-    assert dispatch_at(peak, 1536) == dispatch_at(capped, 1536) == (64, 24)
+    assert dispatch_at(peak, 512) == dispatch_at(capped, 512) == (64, 16)
     assert dispatch_at(peak, 8192)[0] > tc._CAPPED_BLOCKS
     assert dispatch_at(capped, 8192) == (64, 16)
-    assert "no capped dispatch rows for EP8 hidden 7168 topk 6" in caplog.text
+    assert "no capped dispatch rows for EP16 hidden 7168 topk 6" in caplog.text
 
 
 def test_capped_keeps_a_fitting_bucket_after_a_wide_one(gfx1250, monkeypatch):
