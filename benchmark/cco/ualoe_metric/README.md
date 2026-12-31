@@ -405,7 +405,8 @@ flag leaves only after the data is acknowledged, so it costs a round trip more.
 - **`one GPU`** is the same exchange between two blocks of one GPU, so the difference is the link:
   160 ns here. On the same machine a round trip over the link takes 300 ns (`store+sysfence` in
   `ualoe_latency`, remote minus local).
-- **`TORN`** after a row means that a separate flag was seen before all of the data was there.
+- A line with **`TORN`** names a pair and a round in which a separate flag was seen before all of the
+  data was there. That round is left out of the results.
 - Messages take turns over 16 pages, because the latency depends on where in memory they land. The
   tool also runs for 3 s before it measures, because a GPU that was idle is slower at first.
 

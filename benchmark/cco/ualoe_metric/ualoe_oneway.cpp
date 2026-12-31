@@ -90,6 +90,7 @@ constexpr int kMaxPart = 32;  // a thread's words are 1, 2 or this many
 constexpr int kExchanges = 3000;
 constexpr int kSkipped = 200;  // the first ones: the two kernels do not start together
 constexpr int kRounds = 3;
+constexpr int kWarming = -1;         // instead of a round
 constexpr double kWarmUp = 3;        // seconds: a GPU that was idle is slower at first
 constexpr Ticks kPause = 500;        // 5 us at 100 MHz, in which the other side prepares its answer
 constexpr Ticks kGiveUp = 50000000;  // 0.5 s at 100 MHz, so that no kernel can hang
@@ -225,7 +226,7 @@ class Side {
   bool torn_{false};
 };
 
-enum Outcome { kGaveUp, kArrived, kTorn };
+enum Outcome { kGaveUp, kTorn, kArrived };  // the worst first
 
 // Side 0 starts every exchange and times it. As two blocks on one GPU: both sides.
 __global__ void ExchangeKernel(Mode mode, int side, Box* mine, Box* peer, Ticks* took,
@@ -303,28 +304,31 @@ class Link {
   int fd_{-1};
 };
 
+using Pairs = std::vector<std::pair<int, int>>;  // of GPUs; {g, g} is within one GPU
+
 // Boxes that this process's GPUs can reach.
 struct Memory {
-  std::vector<Box*> own;                // by GPU
+  std::vector<Box*> own;                // by GPU, null if it takes no part
   std::vector<std::vector<Box*>> away;  // the other host's GPU, as mapped for one of this host
 };
 
 constexpr size_t kBytes = 2 * kBoxes * sizeof(Box);  // the second half for a GPU's second block
 
 // Uncached, so that a poll reads memory.
-Memory OneHost(int gpus) {
+Memory OneHost(int gpus, const Pairs& pairs) {
+  for (auto [a, b] : pairs) {
+    if (a == b) continue;
+    HC(hipSetDevice(a));
+    HC(hipDeviceEnablePeerAccess(b, 0));
+    HC(hipSetDevice(b));
+    HC(hipDeviceEnablePeerAccess(a, 0));
+  }
   Memory m;
-  for (int g = 0; g < gpus; ++g) {
-    HC(hipSetDevice(g));
-    for (int p = 0; p < gpus; ++p) {
-      int can = 0;
-      if (p != g && hipDeviceCanAccessPeer(&can, g, p) == hipSuccess && can) {
-        HC(hipDeviceEnablePeerAccess(p, 0));
-      }
-    }
-    Box* box = nullptr;
-    HC(hipExtMallocWithFlags(reinterpret_cast<void**>(&box), kBytes, hipDeviceMallocUncached));
-    m.own.push_back(box);
+  m.own.resize(gpus);
+  for (auto [a, b] : pairs) {
+    if (a != b) continue;
+    HC(hipSetDevice(a));
+    HC(hipExtMallocWithFlags(reinterpret_cast<void**>(&m.own[a]), kBytes, hipDeviceMallocUncached));
   }
   return m;
 }
@@ -410,19 +414,21 @@ using Results = std::map<std::pair<int, int>, std::vector<double>>;
 
 class Bench {
  public:
-  Bench(int gpus, Memory memory) : memory_(std::move(memory)) {
-    for (int g = 0; g < gpus; ++g) {
+  explicit Bench(Memory memory)
+      : memory_(std::move(memory)),
+        took_(memory_.own.size()),
+        outcome_(memory_.own.size()),
+        ns_per_tick_(memory_.own.size()),
+        tdm_(memory_.own.size()) {
+    for (size_t g = 0; g < memory_.own.size(); ++g) {
+      if (!memory_.own[g]) continue;
       HC(hipSetDevice(g));
-      Ticks* took = nullptr;
-      int* outcome = nullptr;
-      HC(hipMalloc(&took, sizeof(Ticks) * (kExchanges + 1)));
-      HC(hipMalloc(&outcome, 2 * sizeof(int)));
-      took_.push_back(took);
-      outcome_.push_back(outcome);
-      ns_per_tick_.push_back(NsPerTick(took));
+      HC(hipMalloc(&took_[g], sizeof(Ticks) * (kExchanges + 1)));
+      HC(hipMalloc(&outcome_[g], 2 * sizeof(int)));
+      ns_per_tick_[g] = NsPerTick(took_[g]);
       hipDeviceProp_t prop;
       HC(hipGetDeviceProperties(&prop, g));
-      tdm_.push_back(strncmp(prop.gcnArchName, "gfx1250", 7) == 0);
+      tdm_[g] = strncmp(prop.gcnArchName, "gfx1250", 7) == 0;
     }
   }
 
@@ -435,38 +441,52 @@ class Bench {
   }
 
   // Both sides on this host; a == b: as two blocks.
-  void Here(int mode, int a, int b, Results* results) {
+  void Here(int mode, int a, int b, int round, Results* results) {
     Reset(a);
-    bool good;
+    Outcome outcome = kGaveUp;
     if (a == b) {
-      good = Start(mode, 0, a, memory_.own[a], memory_.own[a] + kBoxes, 2) && Finish(mode, a, 2);
+      if (Start(mode, 0, a, memory_.own[a], memory_.own[a] + kBoxes, 2)) {
+        outcome = Finish(mode, a, 2);
+      }
     } else {
       Reset(b);
-      good = Start(mode, 1, b, memory_.own[b], memory_.own[a], 1) &&
-             Start(mode, 0, a, memory_.own[a], memory_.own[b], 1);
-      good = good && Finish(mode, a, 1) && Finish(mode, b, 1);
+      if (Start(mode, 1, b, memory_.own[b], memory_.own[a], 1) &&
+          Start(mode, 0, a, memory_.own[a], memory_.own[b], 1)) {
+        outcome = std::min(Finish(mode, a, 1), Finish(mode, b, 1));
+      }
     }
-    if (!good) exit(1);
-    if (results) (*results)[{a, b}].push_back(Half(a));
+    Record(outcome, mode, a, b, "", round, results);
   }
 
   // One side on this host: GPU a of the listening one, which starts, or GPU b of the other.
-  void Across(int mode, int a, int b, Link& link, bool starts, Results* results) {
+  void Across(int mode, int a, int b, Link& link, bool starts, int round, Results* results) {
     const int gpu = starts ? a : b;
     Reset(gpu);
     link.Both(true);
-    const bool good =
-        Start(mode, starts ? 0 : 1, gpu, memory_.own[gpu], memory_.away[gpu][starts ? b : a], 1) &&
-        Finish(mode, gpu, 1);
+    Outcome outcome = kGaveUp;
+    if (Start(mode, starts ? 0 : 1, gpu, memory_.own[gpu], memory_.away[gpu][starts ? b : a], 1)) {
+      outcome = Finish(mode, gpu, 1);
+    }
     // Neither may leave while the other can still store to its memory, not even after a failure.
-    if (!link.Both(good)) exit(1);
-    torn_[mode] = link.Swap(torn_[mode]) || torn_[mode];
-    if (results && starts) (*results)[{a, b}].push_back(Half(gpu));
+    outcome = std::min(link.Swap(outcome), outcome);
+    if (outcome == kGaveUp) exit(1);
+    if (starts) Record(outcome, mode, a, b, "the other host's ", round, results);
   }
 
-  bool torn(int mode) const { return torn_[mode]; }
-
  private:
+  // GPU a has the times. A torn run is no result, and neither is the warm-up.
+  void Record(Outcome outcome, int mode, int a, int b, const char* whose, int round,
+              Results* results) {
+    if (outcome == kGaveUp) exit(1);
+    if (outcome == kTorn) {
+      const std::string when = round == kWarming ? "warm-up" : "round " + std::to_string(round + 1);
+      printf("# TORN, left out: %s, GPU%d and %sGPU%d, %s: a flag came before all of its data\n",
+             kModes[mode].name, a, whose, b, when.c_str());
+    } else if (round != kWarming) {
+      results[mode][{a, b}].push_back(Half(a));
+    }
+  }
+
   template <typename K, typename... Args>
   static bool Launch(K kernel, int blocks, int threads, Args... args) {
     hipLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), 0, 0, args...);
@@ -502,19 +522,17 @@ class Bench {
                   took_[gpu], outcome_[gpu]);
   }
 
-  bool Finish(int mode, int gpu, int blocks) {
+  Outcome Finish(int mode, int gpu, int blocks) {
     int outcome[2];
     if (!OK(hipSetDevice(gpu)) || !OK(hipDeviceSynchronize()) ||
         !OK(hipMemcpy(outcome, outcome_[gpu], sizeof(outcome), hipMemcpyDeviceToHost))) {
-      return false;
+      return kGaveUp;
     }
-    bool all = true;
-    for (int b = 0; b < blocks; ++b) {
-      all = all && outcome[b] != kGaveUp;
-      torn_[mode] = torn_[mode] || outcome[b] == kTorn;
+    const int worst = blocks == 1 ? outcome[0] : std::min(outcome[0], outcome[1]);
+    if (worst == kGaveUp) {
+      printf("%s: a message to GPU%d did not arrive\n", kModes[mode].name, gpu);
     }
-    if (!all) printf("%s: a message to GPU%d did not arrive\n", kModes[mode].name, gpu);
-    return all;
+    return static_cast<Outcome>(worst);
   }
 
   double Half(int gpu) {
@@ -532,7 +550,6 @@ class Bench {
   std::vector<int*> outcome_;
   std::vector<double> ns_per_tick_;
   std::vector<bool> tdm_;
-  bool torn_[kNumModes]{};
 };
 
 // Median over the pairs, and the range.
@@ -595,7 +612,7 @@ int main(int argc, char** argv) {
 
   int gpus = 0;
   HC(hipGetDeviceCount(&gpus));
-  std::vector<std::pair<int, int>> pairs;  // on this host; {g, g} is within one GPU
+  Pairs pairs;  // on this host
   auto add = [&](int a, int b) {
     int ab = 0, ba = 0;
     if (hipDeviceCanAccessPeer(&ab, a, b) != hipSuccess || !ab) return;
@@ -626,19 +643,21 @@ int main(int argc, char** argv) {
     printf("no two GPUs with peer access\n");
     return 1;
   }
-  Bench bench(gpus, link ? TwoHosts(gpus, *link) : OneHost(gpus));
+  Bench bench(link ? TwoHosts(gpus, *link) : OneHost(gpus, pairs));
 
   Results one[kNumModes], two[kNumModes], across[kNumModes];
-  auto round = [&](bool keep) {
+  bool ran[kNumModes]{};
+  auto run = [&](int round) {
     for (int m = 0; m < kNumModes; ++m) {
       for (auto [a, b] : pairs) {
         if (connects || !bench.Runs(m, a) || !bench.Runs(m, b)) continue;
-        bench.Here(m, a, b, keep ? (a == b ? one : two) + m : nullptr);
+        bench.Here(m, a, b, round, a == b ? one : two);
+        ran[m] = true;
       }
       if (!link || !link->Both(bench.AllRun(m))) continue;
       for (int a = 0; a < gpus; ++a) {
         for (int b = 0; b < gpus; ++b) {
-          bench.Across(m, a, b, *link, listens, keep ? across + m : nullptr);
+          bench.Across(m, a, b, *link, listens, round, across);
         }
       }
     }
@@ -646,8 +665,8 @@ int main(int argc, char** argv) {
   using Clock = std::chrono::steady_clock;
   const auto start = Clock::now();
   auto cold = [&] { return std::chrono::duration<double>(Clock::now() - start).count() < kWarmUp; };
-  while (link ? link->Both(cold()) : cold()) round(false);
-  for (int i = 0; i < kRounds; ++i) round(true);
+  while (link ? link->Both(cold()) : cold()) run(kWarming);
+  for (int i = 0; i < kRounds; ++i) run(i);
   if (connects) return 0;
 
   printf(
@@ -658,12 +677,12 @@ int main(int argc, char** argv) {
   if (link) printf("%22s", "two hosts");
   printf("\n");
   for (int m = 0; m < kNumModes; ++m) {
-    if (one[m].empty()) continue;
+    if (!ran[m]) continue;
     printf("%-32s", kModes[m].name);
     PrintCell(one[m]);
     PrintCell(two[m]);
     if (link) PrintCell(across[m]);
-    printf("%s\n", bench.torn(m) ? "  TORN: the flag came before all of its data" : "");
+    printf("\n");
   }
   if (two[0].size() > 1) PrintPairs("two GPUs", two[0], gpus, true);
   if (link) PrintPairs("this host's GPUs by row, the other's by column", across[0], gpus, false);
