@@ -46,6 +46,8 @@ EP_KINDS = {
     "hip": {"kernel_backend": "hip"},
     "flydsl": {"kernel_backend": "flydsl"},
     "async_ll": {"kernel_backend": "hip", "async_ll": True},
+    # without early notification, gfx942's default
+    "async_ll_late": {"kernel_backend": "hip", "async_ll": True},
     "v2_sdma": {"kernel_backend": "hip", "v2_sdma": True},
     "nodes_v2": {"kernel_backend": "hip", "internode_kernel": "v2"},
     "nodes_v2_ll": {"kernel_backend": "hip", "internode_kernel": "v2_ll"},
@@ -321,9 +323,14 @@ def case_old_routing(t):
 
 
 def run_faulty(case, kind):
-    t = FaultyGroup(kind)
-    with t.group:
-        return case(t)
+    if kind == "async_ll_late":
+        os.environ["MORI_ASYNCLL_EARLY_NOTIFY"] = "0"
+    try:
+        t = FaultyGroup(kind)
+        with t.group:
+            return case(t)
+    finally:
+        os.environ.pop("MORI_ASYNCLL_EARLY_NOTIFY", None)
 
 
 def main():

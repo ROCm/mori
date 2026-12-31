@@ -86,7 +86,8 @@ def test_twin_process_groups_share_a_group(results):
 
 # A wait limit in the worker; rank 3 is the late one.
 LATE, LIMIT = 3, 1.0
-faults = pytest.mark.parametrize("kind", ["hip", "flydsl", "async_ll", "v2_sdma"])
+KINDS = ["hip", "flydsl", "async_ll", "async_ll_late", "v2_sdma"]
+faults = pytest.mark.parametrize("kind", KINDS)
 
 
 @faults

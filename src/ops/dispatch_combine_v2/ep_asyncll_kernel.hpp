@@ -1140,15 +1140,15 @@ __device__ __forceinline__ void ReserveFinalize(const EpDispatchCombineArgs& arg
   const uint32_t epoch = __hip_atomic_load(reinterpret_cast<uint32_t*>(args.crossDeviceBarrierFlag),
                                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   uint64_t n = 0;
+  bool ok = true;
   if (lane < npes) {
     const uint64_t mode = core::AtomicLoadRelaxedSystem(
         reinterpret_cast<uint64_t*>(words + SegStrideSlot(config, lane)));
     uint64_t base = mode & (kReserveModeBit - 1);
     // Biased by one; 0 (no count) reads as an empty range.
     n = announced ? announced - 1 : 0;
-    const bool ok = static_cast<uint32_t>(mode >> 32) == epoch + 1u &&
-                    (mode & kReserveModeBit) != 0 &&
-                    base + n <= static_cast<uint64_t>(config.MaxNumTokensToRecv());
+    ok = static_cast<uint32_t>(mode >> 32) == epoch + 1u && (mode & kReserveModeBit) != 0 &&
+         base + n <= static_cast<uint64_t>(config.MaxNumTokensToRecv());
     if (!ok) {
       SegCountError(args, config, SegErrMismatch);
       n = 0;
@@ -1162,8 +1162,10 @@ __device__ __forceinline__ void ReserveFinalize(const EpDispatchCombineArgs& arg
   }
   uint64_t total = n;
   for (int off = warpSize / 2; off > 0; off >>= 1) total += __shfl_xor(total, off);
+  // Without every source's rows there are holes, and nothing counts as received.
+  const bool whole = __ballot(lane < npes && (!ok || announced == 0)) == 0;
   if (lane == 0) {
-    args.totalRecvTokenNum[0] = static_cast<index_t>(total);
+    args.totalRecvTokenNum[0] = whole ? static_cast<index_t>(total) : 0;
     __hip_atomic_store(reinterpret_cast<uint32_t*>(words + ReserveCounterSlot(config)), 0u,
                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     args.dispatchGridBarrier[0] = 0;
@@ -2252,12 +2254,13 @@ __device__ void EpDispatchAsyncLLRecvCopy_body(EpDispatchCombineArgs args) {
 
   const uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<const uint8_t*>();
 
-  uint64_t myPeTokens = 0;
-  if (laneId < npes) {
-    const uint64_t announced =
-        *reinterpret_cast<const uint64_t*>(recvCounts + asyncll::RecvCountSlot(laneId));
-    myPeTokens = announced == 0 ? 0 : announced - 1;  // 0: the wait for this source gave up
-  }
+  // Once a wait has given up there are no rows: a count may be an earlier step's, and its rows half
+  // overwritten by a late peer.
+  const uint64_t loaded = EpInterNodeLoadLive(args);
+  uint64_t announced = 0;
+  if (laneId < npes)
+    announced = *reinterpret_cast<const uint64_t*>(recvCounts + asyncll::RecvCountSlot(laneId));
+  const uint64_t myPeTokens = EpInterNodeLive(loaded) && announced != 0 ? announced - 1 : 0;
 
   uint64_t inclusive = myPeTokens;
   for (int offset = 1; offset < npes; offset <<= 1) {
