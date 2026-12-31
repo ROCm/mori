@@ -2545,7 +2545,7 @@ __device__ __forceinline__ LsaShare LsaShareFor(int globalWarpId, int globalWarp
   const size_t perWarp =
       ((totalBytes + warpsPerPe - 1) / warpsPerPe + 15) & ~static_cast<size_t>(15);
   share.offset = static_cast<size_t>(chunkId) * perWarp;
-  share.bytes = (share.offset < totalBytes) ? min(perWarp, totalBytes - share.offset) : 0;
+  share.bytes = core::ShareSize(share.offset, perWarp, totalBytes);
   return share;
 }
 

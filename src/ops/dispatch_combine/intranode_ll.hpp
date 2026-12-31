@@ -390,9 +390,7 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
                                           ? kBaseElemsPerWarp
                                           : ((hiddenDim + numCopyWarps - 1) / numCopyWarps);
           const size_t warpElemOffset = (size_t)copyWarpRank * elemsPerWarp;
-          const size_t warpElemCount = (warpElemOffset < hiddenDim)
-                                           ? min(elemsPerWarp, hiddenDim - warpElemOffset)
-                                           : size_t{0};
+          const size_t warpElemCount = core::ShareSize(warpElemOffset, elemsPerWarp, hiddenDim);
 
           if (warpElemCount > 0) {
             const T* srcChunk =

@@ -229,6 +229,22 @@ def test_dispatch_combine(
     assert_worker_results(torch_dist_process_manager, world_size)
 
 
+@pytest.mark.parametrize("world_size", (8,))
+@pytest.mark.parametrize("hidden_dim", (512,))
+def test_ll_dispatch_leaves_a_copy_warp_idle(
+    torch_dist_process_manager, world_size, hidden_dim
+):
+    """A row that fewer warps than the block has can copy: the others must not write.
+
+    clang 24 (ROCm 10.1) dropped the test that kept them idle, and they wrote the rows of
+    other tokens.
+    """
+    args = [world_size, torch.bfloat16, hidden_dim, 128, 32, 8, True, 0, 1, "none"]
+    for _ in range(world_size):
+        torch_dist_process_manager.task_queue.put((_test_dispatch_combine_ll, args))
+    assert_worker_results(torch_dist_process_manager, world_size)
+
+
 def _test_dispatch_combine_cross_dtype(
     rank,
     world_size,

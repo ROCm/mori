@@ -196,6 +196,14 @@ __forceinline__ __device__ T VecElem(const V& v, int j) {
 /* ---------------------------------------------------------------------------------------------- */
 /*                                              Copy                                              */
 /* ---------------------------------------------------------------------------------------------- */
+// How much of `total` the share that starts at `offset` and takes up to `share` has: 0 past the
+// end. Not `offset < total ? min(share, total - offset) : 0`: clang 24 (ROCm 10.1) runs the min
+// before the test, takes the subtraction for one that never wraps, and drops the test.
+inline __device__ size_t ShareSize(size_t offset, size_t share, size_t total) {
+  const size_t end = min(offset + share, total);
+  return end > offset ? end - offset : size_t{0};
+}
+
 template <typename T>
 inline __device__ void ThreadCopy(T* dst, T* src, size_t nelems) {
   constexpr int vecSize = 16 / sizeof(T);
