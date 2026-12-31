@@ -326,6 +326,18 @@ jobs:
             cd /tmp && \
             timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_sdma_allgather_op.py"
 
+      - name: Run Group tests (shared communicator, bounded waits, killed ranks, 8 GPUs)
+        if: contains(fromJSON(inputs.groups), 'cco') || contains(fromJSON(inputs.groups), 'epv2')
+        run: |
+          $CT exec $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 1500 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/group \
+              $GITHUB_WORKSPACE/tests/python/cco/test_group_ops.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_elastic_ops.py && \
+            MORI_ENABLE_SDMA=1 timeout 300 torchrun --standalone --nproc_per_node=8 \
+              $GITHUB_WORKSPACE/examples/cco/python/14_group/main.py"
+
       - name: Run CCO FlyDSL buffer cache-policy and pinned-launch checks
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |

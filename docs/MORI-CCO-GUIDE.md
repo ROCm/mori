@@ -125,6 +125,74 @@ comm.destroy()   # or use `with Communicator.init(...) as comm:`
 The rendezvous network interface is selected via `MORI_SOCKET_IFNAME`
 (see [Environment Variables](#9-environment-variables)).
 
+### Several ops over the same ranks
+
+`mori.group.Group` gives every op over one set of ranks the same communicator, so
+they bootstrap once and open the NICs once. It takes the ranks from a
+`torch.distributed` process group; process groups over the same ranks share it.
+
+```python
+from mori.group import Group
+
+group = Group.from_torch(pg)                         # creates nothing yet
+ep = group.build("ep", lambda comm: EpDispatchCombineOp(cfg, comm))
+ar = group.build("gemm_ar", lambda comm: GemmAllReduceOp(comm, n=n, k=k, m_max=m))
+ep.op.dispatch(...)
+group.close()                                        # ops newest first, then the comm
+```
+
+Every rank builds the same names in the same order. If one does not, every rank
+raises. `per_rank_vmm` defaults to the GPU's memory size, which is address space
+only, so the ops need no sizing.
+
+### Members that leave and join
+
+`mori.group.ElasticGroup` keeps working when a process dies, and takes in a new one.
+Each process has a *seat* that outlives it. One `Coordinator` thread decides which
+seats are in the group; they talk through a `torch.distributed` store.
+
+```python
+from mori.group import Coordinator, ElasticGroup
+
+if is_launcher:                                      # or any one process that stays
+    Coordinator(store, seats=8, dead_after=10).start()
+
+group = ElasticGroup(store, seat)
+ep = group.build("ep", lambda comm: EpDispatchCombineOp(cfg(comm.nranks, comm.rank), comm))
+group.join(hand_over)            # waits for all seats, then builds the ops
+while step < last:
+    run(step, ep.op)
+    if group.settle():           # True: the step counts, on every member
+        step += 1
+    if group.changed:            # someone left or joined, or a fault has to be cleared
+        group.join(hand_over)
+```
+
+| What happens | What the others see |
+|---|---|
+| A process dies | Its heartbeat stops. The step in flight ends and does not count; the ops are built again for the remaining seats; the step runs again |
+| A rank is late beyond `wait_timeout` | The step does not count and runs again, with the same ops if `reset_keeps_ops` |
+| A new process takes a free seat | The step in flight counts, then the ops are built again with it |
+
+- `settle()` gives every member the same answer, so all run the same step next.
+- `hand_over(group)` runs on every member after the ops are built. The framework uses it
+  to bring a new member up to date, with `group.exchange(obj)` or the ops themselves.
+- Building again changes the ops' addresses, so graphs that captured them must be
+  captured again: watch `group.view.gen`.
+- Across nodes pass `keep=whole_columns(gpus_per_node)`: a lost GPU then takes the same
+  position out on every node, because cco needs equal nodes. The live ranks it leaves
+  out wait in `join()`.
+- `ElasticGroup(..., skip_lost=True)` keeps the ops after a loss instead: the others keep
+  their rank, nobody sends to the lost one or waits for it, and recorded graphs stay valid.
+  Tokens for its experts are dropped, so the framework has to route around `group.skipped`.
+  Routing handles from before the loss are refused.
+  A process that takes the seat again starts a new generation. EP v2 on one node can do this
+  with the HIP and FlyDSL kernels (`op.can_skip_ranks`); a group with another op is built again.
+- The remaining ranks must be able to hold every expert, so plan redundant slots.
+- A process that hangs but still beats is not removed: end it with a watchdog.
+- Every op used in a step needs [bounded waits](#bounded-waits). An op without them hangs
+  when a peer dies.
+
 ## 3. Memory and Windows
 
 ```python
@@ -165,7 +233,7 @@ every rank calls it, in the same order. Common fields:
 | `gda_signal_count` | # of GDA signal slots (completion signalling) |
 | `gda_counter_count` | # of GDA counter slots |
 | `lsa_barrier_count` | # of intra-node (LSA) barriers |
-| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count; every rank must ask for the same count, or no rank gets queues. On gfx1250 the queues come from one pool per GPU that serves every LSA peer, on this host or across the fabric; peers share queues only when a team needs more than the pool holds. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link's odd SDMA engine, see [§9](#9-environment-variables) |
+| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. A communicator keeps the largest count asked for so far, so a later device communicator can ask for more. Every rank must ask for the same count, or no queue is added. On gfx1250 the queues come from one pool per GPU that serves every LSA peer, on this host or across the fabric; peers share queues only when a team needs more than the pool holds. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link's odd SDMA engine, see [§9](#9-environment-variables) |
 
 The NICs are opened only when a peer needs RDMA. That happens at communicator
 creation when some peers are outside the LSA team, or at the first device
@@ -186,7 +254,45 @@ dc = comm.create_dev_comm(reqs)
 
 ```python
 comm.barrier()   # collective across all ranks in the communicator
+all_objs = comm.exchange(obj)   # every rank's Python object, in rank order
 ```
+
+### Bounded waits
+
+A kernel that waits for a peer waits forever by default, so one dead or stuck rank
+hangs every other GPU. With a limit the wait gives up instead:
+
+```python
+group.set_wait_timeout(10)      # seconds, for each single wait; None = no limit
+out = ep.op.dispatch(...)
+torch.cuda.synchronize()
+if group.fault:                 # e.g. "wait 'ep.count' for rank 3 ended by timeout"
+    ...                         # the step is void on every rank; when all know,
+    group.reset()               # collective: the same ranks can run again
+```
+
+`reset()` keeps the ops if it can (`group.reset_keeps_ops`). Ops that move bytes by NIC or
+copy engine are built again, because what they had queued may never complete.
+
+- Results count only if no rank has a fault, so the ranks have to tell each other
+  before they use them (`ElasticGroup.settle()` does). After a wait gives up, this
+  rank's later waits on the communicator give up at once and its kernels write to no
+  peer, so most peers give up as well. One that was only late may not: it can still
+  find what it waited for, next to buffers that this rank has used again since.
+- `group.fault` names the first wait that gave up and the rank it waited for. That rank
+  may only be late: a timeout alone does not prove that it is dead.
+- `group.abort()` ends the waits from another thread, with or without a limit.
+- The limit is for waits for a peer. A wait for this GPU's own copy engine to free
+  ring space has none.
+- Without a `Group`, the same calls are on the communicator: `comm.set_wait_timeout`,
+  `comm.fault`, `comm.abort`, and `comm.clear_fault` after resetting the ops.
+
+Ops with bounded waits: EP v2 (`mori.ops.dispatch_combine_v2`), all kernel families, off
+gfx1250. So are `ccoGda`'s waits, `ccoSdma::quiet` / `waitSignal` and the cco barriers. A
+kernel of your own uses `ccoWaitUntil` (C++) or `Window.wait_*` (FlyDSL).
+
+`set_wait_timeout` also turns a failed NIC operation, such as a write to a peer that is gone,
+into a fault (`"network"`). Without it the kernel stops the program, as before.
 
 ## 6. Device-Side Programming
 
@@ -402,6 +508,7 @@ Runnable examples live in [`examples/cco/`](https://github.com/ROCm/mori/blob/ma
 | `python/04_flydsl_lsa_put` | py | FlyDSL LSA direct peer-pointer store |
 | `python/05_flydsl_lsa_allreduce` | py | FlyDSL LSA custom all-reduce |
 | `python/06_flydsl_gda_modes` | py | FlyDSL GDA (thread_mode, coop) × signal matrix, DEFERRED / CALLER_ORDERED handles, narrow `put_value`, counters and team queries |
+| `python/14_group` | py | one `Group` for EP v2, a fused GEMM + all-reduce and an all-gather |
 | `cpp/01_lsa_put.cpp` | c++ | intra-node LSA put (includes only `cco.hpp`) |
 | `cpp/02_gda_put.cpp` | c++ | GPU-initiated RDMA put + signal/wait (`cco_scale_out.hpp`) |
 | `cpp/03_proxy_put.cpp` | c++ | ccoProxy put + SignalSet/wait on a proxy-only DevComm, with timeouts |
@@ -457,13 +564,15 @@ live pointer returned by `ccoMemAlloc`, `ccoMemAllocEx`, or `ccoMemImport` on
 |---|---|
 | `CCO_UNCACHED_WINDOW` | Default cacheability of symmetric memory. Unset or a non-zero integer: uncached (cached on ROCm < 7.14, which cannot provide uncached VMM memory). `0`: L2-cached pinned memory. Non-numeric values such as `true` or an empty string are read as `0`. Read once per process; must be the same on all ranks |
 | `MORI_SOCKET_IFNAME` | Network interface for the unique-id socket rendezvous |
+| `MORI_BOOTSTRAP_TIMEOUT` | Seconds a rank tries to reach its peers when a communicator is created. Default: 300 |
+| `MORI_BOOTSTRAP_IO_TIMEOUT` | Seconds a host collective (window creation, `barrier`) waits for a silent peer before it raises. Default: 1800. After that the communicator has no further host collectives: build it again |
 | `MORI_RDMA_DEVICES` | Comma-separated RDMA devices to use (GDA) |
 | `MORI_RDMA_TC` | RDMA traffic class (GDA) |
 | `MORI_RDMA_SL` | RDMA service level (GDA) |
 | `MORI_IGNORE_CPU_AFFINITY` | `1` skips the CPU bind done at communicator creation, leaving placement to an outer `numactl`/`torchrun` |
 | `MORI_CPU_AFFINITY_NO_SPLIT` | `1` binds to the whole NUMA node instead of this rank's own slice of it |
 | `MORI_CCO_DISABLE_PROXY`, `MORI_CCO_PROXY_CPUS` | ccoProxy; see [§10](#10-ccoproxy-host-proxy-rdma) |
-| `MORI_FLUSH_L2_ON_UNCACHED_FREE` | `1` writes back and invalidates the owning GPU's L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before a communicator frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. Off by default. See known issue 6 in `.claude/skills/known-issues` |
+| `MORI_FLUSH_L2_ON_UNCACHED_FREE` | `1` writes back and invalidates the owning GPU's L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before a communicator frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. Off by default; `mori.group.Group` turns it on when it frees its communicator, unless it is set. See known issue 6 in `.claude/skills/known-issues` |
 | `MORI_SDMA_ALIGN_DEVICE_DOORBELL` | `1` lets a peer link use the odd SDMA engine on an amdgpu driver without `ee1379e6d7da`, on gfx942/gfx950. There a kernel cannot ring the first four queues of an odd engine; with `1`, MORI holds those queues while the link is built so the link gets one that works. Unset, the link stays on the even engine. A driver with the fix needs no variable. See the SDMA note below |
 
 **SDMA and the odd engines (gfx942/gfx950).** On a bare-metal 8-GPU node a peer link has one
