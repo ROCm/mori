@@ -5553,32 +5553,49 @@ TEST(PeerPoolQueueGauges, QueuedBytesAddUpOnlyTheJobsStillWaiting) {
 // times what the key itself is charged, so the queued job must not size itself
 // by it.  The watermark scan already asks the source (ChargedBytesLocked).
 TEST(PeerPoolQueueGauges, AQueuedDemotionTakesItsSizeFromTheSourceNotTheOfferedCredit) {
-  StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
-  CommitKey(t.pool.get(), "held");
-  CommitKey(t.pool.get(), "amid_dead_records");
-  // The first demotion parks in the gate, so the second one stays on the queue
-  // where the gauge can be read off it.
-  ASSERT_EQ(t.Send("held", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
-  ASSERT_TRUE(t.engine.WaitForHeld(1));
+  // Once with the copies landing and once with every copy failing: a demotion
+  // that fails is retried and then dropped, and neither path may leave the
+  // gauge holding the credit it was asked to free.
+  for (const bool copies_fail : {false, true}) {
+    SCOPED_TRACE(copies_fail ? "every copy fails" : "the copies land");
+    StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
+    t.pool->SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds(50));
+    t.engine.fail = copies_fail;
+    CommitKey(t.pool.get(), "held");
+    CommitKey(t.pool.get(), "amid_dead_records");
+    // The first demotion parks in the gate, so the second one stays on the
+    // queue where the gauge can be read off it.
+    ASSERT_EQ(t.Send("held", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+    ASSERT_TRUE(t.engine.WaitForHeld(1));
 
-  // What a file SSD member offers for a one-page key in a quarter-live segment.
-  constexpr uint64_t kCredit = 4 * kHostPage;
-  ASSERT_EQ(t.hot->GetHolding("amid_dead_records").charged_bytes, kHostPage)
-      << "the medium charges the key one page, whatever it offers to free by taking it";
-  const auto sent = t.pool->Evict({{"amid_dead_records", TierType::DRAM, t.hot_id, kCredit}},
-                                  PoolEvictMode::kReclaim);
-  ASSERT_EQ(sent.size(), 1u);
-  ASSERT_EQ(sent.front().outcome, PoolEvictOutcome::kDemotionQueued);
+    // What a file SSD member offers for a one-page key in a quarter-live segment.
+    constexpr uint64_t kCredit = 4 * kHostPage;
+    ASSERT_EQ(t.hot->GetHolding("amid_dead_records").charged_bytes, kHostPage)
+        << "the medium charges the key one page, whatever it offers to free by taking it";
+    const auto sent = t.pool->Evict({{"amid_dead_records", TierType::DRAM, t.hot_id, kCredit}},
+                                    PoolEvictMode::kReclaim);
+    ASSERT_EQ(sent.size(), 1u);
+    ASSERT_EQ(sent.front().outcome, PoolEvictOutcome::kDemotionQueued);
 
-  const auto snap = t.pool->TransitionSnapshot();
-  ASSERT_EQ(snap.live.queued, 1u) << "the second demotion is no longer waiting";
-  EXPECT_EQ(snap.live.queued_bytes, kHostPage)
-      << "the job sized itself by the offered credit (" << kCredit
-      << ") instead of by what its source charges for the key";
+    const auto snap = t.pool->TransitionSnapshot();
+    ASSERT_EQ(snap.live.queued, 1u) << "the second demotion is no longer waiting";
+    EXPECT_EQ(snap.live.queued_bytes, kHostPage)
+        << "the job sized itself by the offered credit (" << kCredit
+        << ") instead of by what its source charges for the key";
 
-  t.engine.Release();
-  EXPECT_TRUE(t.Idle());
-  EXPECT_EQ(t.pool->TransitionSnapshot().live.queued_bytes, 0u);
+    t.engine.Release();
+    EXPECT_TRUE(t.Idle());
+    const auto drained = t.pool->TransitionSnapshot();
+    EXPECT_EQ(drained.live.queued_bytes, 0u);
+    EXPECT_EQ(drained.live.queued, 0u);
+    if (copies_fail) {
+      EXPECT_GT(drained.totals.failed, 0u) << "the injected copy failure never fired";
+      EXPECT_EQ(drained.totals.succeeded, 0u);
+    } else {
+      EXPECT_EQ(drained.totals.failed, 0u);
+      EXPECT_EQ(drained.totals.succeeded, 2u);
+    }
+  }
 }
 
 // A put's commit publishes the object on its medium and places it afterwards.  A read in
