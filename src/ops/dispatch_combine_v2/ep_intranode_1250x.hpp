@@ -1429,6 +1429,10 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                           __HIP_MEMORY_SCOPE_AGENT);
   };
   constexpr bool kCntX = npes <= 8 && !kDPin;
+  // Every rank also waits for the counts of the ranks above it, which it does not add up: a rank
+  // that counts has left its combine, so no payload goes out while a peer still pulls. Past the 4
+  // cards of a tray only; with cardDedup the combine aligns the ranks (Cfg.combineExitBarrier).
+  constexpr bool kCntAll = kCntX && npes > 4 && !kCfg.cardDedup;
   static_assert(npes <= WS, "one lane per destination");
   static_assert(kCfg.maxTokPerRank < (1 << 20), "a destination's total is kept in 20 bits");
   static_assert(!kCntX || kEpCntOff + 4ull * npes * npes <= kEpStageOff,
@@ -1457,9 +1461,11 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
       const bool sends = last || (dest && nHold == 0u && blockIdx.x == 0);
       if (sends) {
         const unsigned v = (unsigned)(loc + n) + 1u;
-        for (int q = myPe + 1; q < npes; ++q)
-          __hip_atomic_store(EpPeer<unsigned>(win, q, args.offTokOff + kEpCntOff) + myPe * npes + p,
-                             v, R, __HIP_MEMORY_SCOPE_SYSTEM);
+        for (int q = kCntAll ? 0 : myPe + 1; q < npes; ++q)
+          if (q != myPe)
+            __hip_atomic_store(
+                EpPeer<unsigned>(win, q, args.offTokOff + kEpCntOff) + myPe * npes + p, v, R,
+                __HIP_MEMORY_SCOPE_SYSTEM);
         if (last) __hip_atomic_store(cnt, 0u, R, A);
       }
       if (n > 0 || sends) {
@@ -1468,7 +1474,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
 #pragma unroll
         for (int s = 0; s < npes; ++s) {
           const unsigned x = __hip_atomic_load(tbl + s * npes, R, __HIP_MEMORY_SCOPE_SYSTEM);
-          w[s] = (s < myPe) ? x : 1u;
+          w[s] = (s < myPe || (kCntAll && s != myPe)) ? x : 1u;
         }
 #pragma unroll
         for (int s = 0; s < npes; ++s) {
@@ -1476,7 +1482,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
             __builtin_amdgcn_s_sleep(1);
             w[s] = __hip_atomic_load(tbl + s * npes, R, __HIP_MEMORY_SCOPE_SYSTEM);
           }
-          base += (index_t)(w[s] - 1u);
+          if (s < myPe) base += (index_t)(w[s] - 1u);
         }
       }
       if (last) {
@@ -3226,7 +3232,7 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
     }
     if constexpr (kCntX) {
       unsigned* const tbl = EpLocal<unsigned>(win, args.offTokOff + kEpCntOff);
-      for (int i = laneId; i < myPe * npes; i += WS)
+      for (int i = laneId; i < (kCntAll ? npes : myPe) * npes; i += WS)
         __hip_atomic_store(tbl + i, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
     __hip_atomic_store(args.gridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
