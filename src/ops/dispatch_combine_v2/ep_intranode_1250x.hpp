@@ -1091,6 +1091,21 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
   constexpr bool kDPin = kFp4Pack4 && kMetaSlabBytes == 0 && npes == 16 &&
                          kCfg.warpPerBlock == npes && kCfg.blockNum == 128 && kEpScaleBytes > 0 &&
                          kEpScaleBytes % 8 == 0 && kEpScaleStride == 8 * WS;
+  // Cfg.waitPeersOut: no payload goes out while a peer is still in its last combine. Up to 8 ranks
+  // the counts the ranks exchange (kCntX) say that a rank is out; past that each rank sets a word
+  // at every peer, first thing, so that it travels while the rank counts its rows.
+  constexpr bool kCntX = npes <= 8 && !kDPin;
+  constexpr bool kCntAll = kCntX && kCfg.waitPeersOut;
+  constexpr bool kOutX = !kCntX && kCfg.waitPeersOut;
+  if constexpr (kOutX) {
+    static_assert(npes <= WS, "one lane a rank");
+    static_assert(kEpCntOff + 4ull * npes <= kEpStageOff, "the words sit below the LL128 stage");
+    static_assert(kEpCntOff + 4ull * npes <= EpRegionTokOff1250xBytes(kCfg),
+                  "the words fit in the region the dispatch plan reports");
+    if (blockIdx.x == 0 && thdId < npes)
+      __hip_atomic_store(EpPeer<unsigned>(win, thdId, args.offTokOff + kEpCntOff) + myPe, 1u,
+                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
   // The payload pass splits each destination's run across warp units instead of
   // walking the token map.
   // kUnitW: the same split at a warp a rank, warp w carrying rank w's run, its metadata and its
@@ -1428,11 +1443,6 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
     __hip_atomic_exchange(&args.destPeTokenCounter[npes + p], base, __ATOMIC_RELAXED,
                           __HIP_MEMORY_SCOPE_AGENT);
   };
-  constexpr bool kCntX = npes <= 8 && !kDPin;
-  // Every rank also waits for the counts of the ranks above it, which it does not add up: a rank
-  // that counts has left its combine, so no payload goes out while a peer still pulls. Past the 4
-  // cards of a tray only; with cardDedup the combine aligns the ranks (Cfg.combineExitBarrier).
-  constexpr bool kCntAll = kCntX && npes > 4 && !kCfg.cardDedup;
   static_assert(npes <= WS, "one lane per destination");
   static_assert(kCfg.maxTokPerRank < (1 << 20), "a destination's total is kept in 20 bits");
   static_assert(!kCntX || kEpCntOff + 4ull * npes * npes <= kEpStageOff,
@@ -1509,6 +1519,11 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
         w = __hip_atomic_load(pub, R, A);
       }
       base = (index_t)(unsigned)w;
+    }
+    if constexpr (kOutX) {
+      const unsigned* const out = EpLocal<unsigned>(win, args.offTokOff + kEpCntOff) + p;
+      while (dest && __hip_atomic_load(out, R, __HIP_MEMORY_SCOPE_SYSTEM) == 0u)
+        __builtin_amdgcn_s_sleep(1);
     }
     if (_ls && n > 0) s_base[p] = loc;
     if (!_ls && n > 0) {
@@ -3221,6 +3236,12 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
       const index_t v = __shfl_up(below, off, WS);
       if (laneId >= off) below += v;
     }
+    // Before the signal, which lets a peer go on to the call that sets these again.
+    if constexpr (kCntX || kOutX) {
+      unsigned* const tbl = EpLocal<unsigned>(win, args.offTokOff + kEpCntOff);
+      for (int i = laneId; i < (kOutX ? 1 : kCntAll ? npes : myPe) * npes; i += WS)
+        __hip_atomic_store(tbl + i, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     if (p < npes) {
       const index_t dl = below - n - base;
       unsigned long long* signal = EpPeer<unsigned long long>(win, p, args.offRecvNum) + myPe;
@@ -3229,11 +3250,6 @@ __attribute__((always_inline)) __device__ void EpDispatch1250xBody(EpArgs args) 
                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
       args.destPeTokenCounter[npes + p] = dl;
       args.destPeTokenCounter[p] = 0;
-    }
-    if constexpr (kCntX) {
-      unsigned* const tbl = EpLocal<unsigned>(win, args.offTokOff + kEpCntOff);
-      for (int i = laneId; i < (kCntAll ? npes : myPe) * npes; i += WS)
-        __hip_atomic_store(tbl + i, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
     __hip_atomic_store(args.gridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     if (laneId == 0) *EpResSeq<npes>() = resSeq;
@@ -5350,19 +5366,6 @@ __device__ __forceinline__ void EpFp4OvlHelp(const EpArgs& args, const unsigned 
   }
 }
 
-// Cfg.combineExitBarrier: every rank leaves the combine together, so none starts its next dispatch
-// while a peer is still inside. For the pull combine and the bf16 push that stands in for it; the
-// quantized push and the card fold do without.
-template <EpCfg kCfg>
-__device__ __forceinline__ constexpr bool EpCombineExits() {
-  return kCfg.combineExitBarrier && !EpCombinePush(kCfg) &&
-         !(kCfg.combineBf16Push && kCfg.cardCombine);
-}
-template <EpCfg kCfg>
-__device__ __forceinline__ void EpCombineExit1250x(const EpArgs& args) {
-  if constexpr (EpCombineExits<kCfg>()) EpCrossDeviceBarrier1250x<kCfg>(args, true);
-}
-
 template <EpCfg kCfg>
 __device__ __forceinline__ void EpFp4OvlArrive(const EpArgs& args, const unsigned long long phase,
                                                const int nSendW) {
@@ -5381,9 +5384,6 @@ __device__ __forceinline__ void EpFp4OvlArrive(const EpArgs& args, const unsigne
   if (arrived == static_cast<unsigned>(gridDim.x) - 1) {
     if (laneId == 0)
       __hip_atomic_store(args.gridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    // The exit barrier counts on gridBarrier again as soon as the signals below are in.
-    if constexpr (EpCombineExits<kCfg>())
-      __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     if (laneId < npes)
       __hip_atomic_store(EpPeer<unsigned long long>(args.window, laneId, args.offXdb) + args.rank,
                          phase, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -6310,7 +6310,6 @@ __device__ void EpCombine1250xBody(EpArgs args) {
   }
   if constexpr (kCfg.combineBf16Push && !EpFp4Ovl<kCfg>()) {
     EpCombineBf16Push1250x<kCfg, T>(args);
-    EpCombineExit1250x<kCfg>(args);
     return;
   }
   using TokT = T;
@@ -6385,7 +6384,6 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     }
     EpFp4OvlWait<kCfg>(args, phase);
     __builtin_amdgcn_s_wait_tensorcnt(0);
-    EpCombineExit1250x<kCfg>(args);
     return;
   }
   if constexpr (!UseP2PRead) {
@@ -6435,10 +6433,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     EpFp4CombineReduce<kCfg, T>(args, rFirst);
     return;
   }
-  if (args.numTokens == 0) {
-    EpCombineExit1250x<kCfg>(args);
-    return;
-  }
+  if (args.numTokens == 0) return;
 
   extern __shared__ char sharedMem[];
   TokT** srcPtrs = reinterpret_cast<TokT**>(sharedMem) + warpId * topk;
@@ -7057,7 +7052,6 @@ __device__ void EpCombine1250xBody(EpArgs args) {
         }
       }
     }
-  EpCombineExit1250x<kCfg>(args);
 }
 
 }  // namespace v2

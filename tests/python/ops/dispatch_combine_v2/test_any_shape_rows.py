@@ -260,9 +260,11 @@ def test_strict_parts_do_not_borrow_the_row(strict):
         assert all(key[2] is not None for key in table.get("gfx1250-strict", {}))
 
 
+@pytest.mark.parametrize("quant", ["none", "fp4_blockwise_1x32"])
 @pytest.mark.parametrize("world", [4, 8, 16])
-def test_where_the_combine_has_the_exit_barrier(gfx1250, world):
-    # Whole cards: past the 8 ranks the dispatch's count exchange aligns. Half cards: always.
+def test_where_the_dispatch_waits_for_the_peers(gfx1250, world, quant):
+    # Whole cards: past the 4 ranks of a tray. Half cards: always. Past 8 ranks only for a combine
+    # that can pull.
     hb = pytest.importorskip("mori.ops.dispatch_combine_v2.hip_backend")
     cfg = EpDispatchCombineConfig(
         rank=0,
@@ -272,9 +274,12 @@ def test_where_the_combine_has_the_exit_barrier(gfx1250, world):
         num_experts_per_rank=32,
         num_experts_per_token=6,
         data_type=torch.bfloat16,
+        quant_type=quant,
     )
     op = types.SimpleNamespace(
         _is1250=True, _card=None, _ll128_geom=None, _scale_i32=lambda cfg: 0
     )
-    _, comb = hb.EpDispatchCombineOpHip._plan_requests(op, cfg)
-    assert comb.get("combine_exit_barrier", False) == (world > 8 or tc.split_card())
+    disp, comb = hb.EpDispatchCombineOpHip._plan_requests(op, cfg)
+    waits = (world > 4 or tc.split_card()) and (world <= 8 or quant == "none")
+    assert disp.get("wait_peers_out", False) == waits
+    assert "wait_peers_out" not in comb

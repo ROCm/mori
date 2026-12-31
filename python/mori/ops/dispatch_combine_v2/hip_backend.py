@@ -1460,6 +1460,15 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             disp["card_combine"] = True
             if self._card["pull_blocks"]:
                 disp["card_pull_blocks"] = self._card["pull_blocks"]
+        # A tray of whole cards, up to 4 ranks, does without. Past 8 ranks the wait is a round of
+        # signals of its own, and a quantized push combine, which reads no peer, is spared it.
+        pulls = cfg.quant_type not in _PUSH_QUANT_TYPES
+        if (
+            self._is1250
+            and (cfg.world_size > 4 or tuning.split_card())
+            and (cfg.world_size <= 8 or pulls)
+        ):
+            disp["wait_peers_out"] = True
         comb = dict(common, hidden_dim=cfg.hidden_dim, dtype=cfg.combine_dtype)
         if self._is1250:
             for field, on in _PUSH_REQUEST.get(cfg.quant_type, ()):
@@ -1472,9 +1481,6 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             comb["combine_scatter_plain"] = True
         if self._card is not None and cfg.quant_type in _CARD_QUANT_TYPES:
             comb["card_combine"] = True
-        # Whole cards align in the dispatch's count exchange (kCntAll), which ends at 8 ranks.
-        if tuning.split_card() or (self._is1250 and cfg.world_size > 8):
-            comb["combine_exit_barrier"] = True
         geom = self._ll128_geom
         if geom is not None and "dispatch" in geom:
             disp.update(
