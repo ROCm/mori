@@ -86,3 +86,14 @@ def columns(raw, n, topk, samples, ticks_per_second):
         out["experts"][out["experts"] == 0xFFFF] = -1
         out["experts"][out["op"] != 0] = -1
     return out
+
+
+def layer_columns(raw, experts, topk, samples, ticks_per_second):
+    """The same for an op that runs a whole MoE layer (MegaMoeOp): ``rows``, what each of this
+    rank's ``experts`` experts computed, in place of the counts by peer."""
+    all_ = columns(raw, (experts + 1) // 2, topk, samples, ticks_per_second)
+    out = {k: all_[k] for k in ("seq", "layer", "tokens", "start_us", "us")}
+    out["rows"] = np.concatenate([all_["sent"], all_["recv"]], 1)[:, :experts]
+    if samples > 0:
+        out["experts"] = all_["experts"]
+    return out

@@ -83,7 +83,7 @@ enum EpCallHeader : int {
   kCallRingMask = 9,
   kCallRecWords = 10,
   kCallGap = 11,    // a call this soon after the last end is timed from that end
-  kCallOpen = 12,   // the routing handle of the last call
+  kCallOpen = 12,   // the routing handle of the last call; MegaMoE: the address of its counts
   kCallBegan = 13,  // when an earlier launch of this call started, 0 if none did
   kCallOver = 14,   // when every count of the last dispatch was in
   kCallHeaderWords = 15,

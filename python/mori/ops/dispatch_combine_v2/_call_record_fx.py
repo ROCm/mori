@@ -104,8 +104,8 @@ def report(
 
     A dispatch calls it before its block arrives on the grid barrier, or later with what
     `before_counts` loaded, `early`. `t0`: P.realtime() at the start of the kernel. `counts`:
-    where the last call left its counts, (address, how many), 8 bytes each with the count in the
-    low half; None: in the block."""
+    where this call leaves its counts, (address, how many), 8 bytes each with the count in the
+    low half, for the next report; None: in the block."""
     b = create_buffer_resource_from_addr(addr)
     two, row = 2 * npes, R.row(npes)
     zero = fx.Int64(0)
@@ -121,12 +121,16 @@ def report(
         for o in range(2)
     ]
     rows = range(0, two, WAVE)
+    open_word = wide(handle)
     if const_expr(early is not None):
         opened = [wide(early[0])]
     elif const_expr(counts is None):
         opened = [_load64(b, mine + (lane + r)) for r in rows]
     else:
-        c = create_buffer_resource_from_addr(counts[0])
+        open_word = fx.Int64(counts[0])
+        # another kernel of the op may have run the last call, with counts of its own
+        left = _lane64(h, R.OPEN)
+        c = create_buffer_resource_from_addr(arith.select(left != 0, left, counts[0]))
         opened = [
             arith.select(
                 (lane + r) < counts[1], wide(_load32(c, (lane + r) * 2)), fx.Int64(0)
@@ -258,7 +262,7 @@ def report(
         )
         buffer_store(v64, b, lane)
     if lane == R.OPEN:
-        buffer_store(wide(handle), b, lane)
+        buffer_store(open_word, b, lane)
     if const_expr(samples > 0):
         # Two ids a word. Every (tokens / samples)-th token from a start that moves with the
         # clock; 0xffff past the last.

@@ -9,7 +9,7 @@ with the hardware's own counters. How to turn them on is in
 - **Metrics off** (the default): no cost. The EP kernels MORI compiles at run time are the ones a
   `BUILD_METRICS=OFF` build compiles. A FlyDSL or Triton kernel that sends RDMA itself (MegaMoE
   across nodes) tests a null pointer for each request.
-- **Metrics on**: 0–2.5 µs for each dispatch + combine pair on one node, whatever the number of
+- **Metrics on**: 0–2 µs for each dispatch + combine pair on one node, whatever the number of
   tokens: 1–4 % at 16 tokens a rank, about 1 % at 128, nothing from 512 on. Across two nodes about
   2–6 µs, 1–3 %.
 - **CPU**: about 0.07 % of a core per process with the defaults.
@@ -49,12 +49,15 @@ A pair with metrics off, and what metrics add to it.
 |  | 128 | 82.2 µs | +0.5 µs | 80.5 µs | +0.6 µs |
 |  | 512 | 286.5 µs | +0.8 µs | 266.1 µs | −1.4 µs |
 |  | 4096 | 2051 µs | +0.8 µs | 1846 µs | −29 µs |
-| V2 `async_ll` | 16 | 66.3 µs | +2.2 µs | 55.3 µs | +2.3 µs |
-|  | 128 | 131.4 µs | +0.9 µs | 95.5 µs | +2.5 µs |
-|  | 1024 | 651.5 µs | −1.6 µs | 416.3 µs | +1.5 µs |
+| V2 `async_ll` | 16 | 65.7 µs | +0.8 µs | 55.7 µs | +1.9 µs |
+|  | 128 | 131.0 µs | +0.1 µs | 96.8 µs | +0.9 µs |
+|  | 1024 | 651.0 µs | −1.9 µs | 417.3 µs | +1.3 µs |
 | V2 `v2_sdma` | 16 | 33.3 µs | +0.2 µs | 33.4 µs | +0.6 µs |
 |  | 128 | 81.8 µs | +1.2 µs | 73.9 µs | 0.0 µs |
 |  | 1024 | 490.1 µs | −0.9 µs | 398.5 µs | +1.3 µs |
+
+For a MegaMoE layer (`MegaMoeOp`, MiniMax M3, MI355X), from 49 µs at 1 token to 1.8 ms at 4096, the
+difference is −3 to +2 µs; two ops with metrics off differ by up to 4 µs there.
 
 Across two nodes of 8 MI300X the difference is close to what the test resolves:
 

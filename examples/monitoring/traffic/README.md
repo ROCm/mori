@@ -194,7 +194,7 @@ VictoriaMetrics as a data source with the uid `mori-traffic-ms`
 | EP v2 `async_ll` | yes | yes |
 | EP v2 `v2_sdma` | yes | – |
 | EP KIWI | no | no |
-| MegaMoE on one node | no | – |
+| MegaMoE on one node | calls, time and the rows a rank computes; not the bytes | – |
 | MegaMoE across nodes | no | large calls only |
 | Fused GEMM ops, `ulysses_a2a`, `sdma_allgather`, CCL on one node | no | – |
 | CCL all-gather across nodes | no | yes |
@@ -205,6 +205,9 @@ VictoriaMetrics as a data source with the uid `mori-traffic-ms`
   series: no line in a chart is not the same as no traffic.
 - `mori_gpu_rdma_bytes_total` is all the RDMA the GPU sends through cco and shmem. The charts name
   it EP; CCL, MegaMoE and your own kernels are in it too.
+- MegaMoE runs a whole MoE layer in one launch. Its series are `mori_ep_calls_total`,
+  `mori_ep_kernel_seconds_total` and `mori_ep_expert_rows_total`, with `op="mega_moe"`. The other
+  ranks wait for the one with the most rows.
 - GPU to GPU traffic that is not counted still shows in the hardware counters of the
   [GPU links](#gpu-links-hardware-counters-xgmi-netmon).
 - `mori_add_device_target()` defines `MORI_ENABLE_METRICS` for a CMake target; pass it yourself in
@@ -226,6 +229,8 @@ combines.
 
 - It reads host memory only, so any thread may call it at any time, next to a replaying CUDA graph
   too. A call is there once the next one has started. In a graph, `layer` is the one of the capture.
+- `MegaMoeOp.call_records()` has a row for each layer call: `seq`, `layer`, `tokens`, `start_us`,
+  `us`, `experts`, and `rows`, the token rows each expert of this rank computed.
 - **For expert balancing (EPLB)**: `experts` says which experts tokens use together, `sent` and
   `recv` what each link carried. A few thousand tokens of a layer are enough to plan a placement:
   32 dispatches of 8 ranks at N = 16 are 4096.

@@ -563,6 +563,14 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
 
 
 @requires_world
+def test_call_records():
+    """With the traffic metrics on: a record of every call of both paths, and the series."""
+    on = {"MORI_METRICS_ENABLE": "1", "MORI_METRICS_EP_TOKENS": "4"}
+    for r in _run_cases("--case", "records", "--net", "m3", env=on)["records"]:
+        assert r["ok"] and r["samples"] == 4, r
+
+
+@requires_world
 def test_constructor_refuses_a_communicator_without_sdma():
     """With SDMA off every put is a no-op and every wait would hang."""
     recs = _run_cases("--case", "reject", env={"MORI_ENABLE_SDMA": "0"})

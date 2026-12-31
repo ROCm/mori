@@ -45,6 +45,7 @@ from flydsl.expr.typing import T
 
 from mori.tensor_utils import from_gpu_ptr
 
+from ..dispatch_combine_v2 import _call_record_fx as CR
 from ._vendor import comm_ops
 from ._vendor.gemm_util import GatedAct, wait_lds_barrier
 from ._vendor.tensor_shim import ptr_buf_tensor
@@ -159,7 +160,7 @@ def build(arena: Arena, b: Build, *, rank, inter, num_cu, act: GatedAct, row_til
     def phase(*, lds, out, window, w, scale_w, out_scale, rowmap, nvm,
               arg_dev_comm, arg_win, arg_sig_base, arg_expected, arg_win_handle, arg_cnt, arg_hist, arg_cursor,
               arg_lbar, arg_srcmap, arg_wts, arg_eids, arg_nv, arg_ete, arg_sched, p_ids, p_x,
-              p_rowpos, p_hist, p_cursor, p_bar, p_wts, p_done, p_qdone, p_tokens, front=None):
+              p_rowpos, p_hist, p_cursor, p_bar, p_wts, p_done, p_qdone, p_tokens, front=None, record=None):
     # fmt: on
         import mori.cco.device.flydsl as cco
 
@@ -245,6 +246,15 @@ def build(arena: Arena, b: Build, *, rank, inter, num_cu, act: GatedAct, row_til
             if const_expr(front is not None):
                 front(bid)
             table = fx.Int64(fx.ptrtoint(lds.row_tiles.ptr))
+            if const_expr(record is not None):
+                # the last call, from the counts it left in its window, by a wave that waits for wave 0 here
+                (at, world, samples), t0, layer = record
+                if (bid == fx.Int32(num_cu - 1)) & (tid >= fx.Int32(448)):
+                    epoch = fx.Int32(ptr_buf_tensor(arg_expected, fx.Int32)[fx.Int32(npes)]) // fx.Int32(epr)
+                    slot = epoch & fx.Int32(15)
+                    counts_at = fx.Int64(arg_win) + fx.Int64(arena.off_phys_cnt) + fx.Int64(slot * fx.Int32(arena.phys_cnt_stride))
+                    CR.report(fx.Int64(at), world, 0, p_tokens, layer, fx.Int32(0), tid & fx.Int32(63), t0, samples, arena.topk,
+                              p_ids, (counts_at, epr))
             if tid < fx.Int32(64):
                 store_table(arg_ete, fx.Int32(tid), table, **c.tile_of)
             if tid == fx.Int32(0):
@@ -714,7 +724,7 @@ class State:
                 part.close()
 
 
-def launch_args(s: State, tables, window, w, x, ids, wts) -> list:
+def launch_args(s: State, tables, window, w, x, ids, wts, tag: int = 0) -> list:
     """The kernel arguments of ``build``'s phase, in the kernel's order. ``tables``: ``op._ReceiveTables``; ``window``: ``S``
     and ``R`` as fp8 rows; ``w``: the call's ``MegaMoeWeights``."""
     t = tables
@@ -727,5 +737,5 @@ def launch_args(s: State, tables, window, w, x, ids, wts) -> list:
         window, w.w1, w.w1_scale, t.out_scale,
         s.rowmap, fx.Int32(t.nvm), fx.Int64(s.dev_comm.ptr), fx.Int64(s.mem.ptr), fx.Int64(s.sig_base.data_ptr()),
         fx.Int64(s.expected.data_ptr()), fx.Int64(s.win.handle), fx.Int64(s.cnt.data_ptr()),
-        *(fx.Int64(p.data_ptr()) for p in pointers), fx.Int32(int(x.shape[0])),
+        *(fx.Int64(p.data_ptr()) for p in pointers), fx.Int32(int(x.shape[0]) | tag << 16),
     ]  # fmt: skip

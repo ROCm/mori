@@ -129,6 +129,10 @@ inline constexpr const char* kEpKernelSecondsHelp =
     "wall time say how much EP moves; bytes over this say how fast the "
     "links carry it while a kernel runs, which is the bandwidth an EP benchmark reports";
 
+inline constexpr const char* kEpExpertRows = "mori_ep_expert_rows_total";
+inline constexpr const char* kEpExpertRowsHelp =
+    "Token rows the experts of a rank computed in MegaMoE: a token counts once for each of its "
+    "experts there. The rank with the most rows sets the time of the layer for all";
 inline constexpr const char* kEpPeerWaitSeconds = "mori_ep_peer_wait_seconds_total";
 inline constexpr const char* kEpPeerWaitSecondsHelp =
     "Time a rank whose own part of a dispatch or combine was done waited for a peer's. The waits "

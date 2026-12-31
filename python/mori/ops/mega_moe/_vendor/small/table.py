@@ -59,6 +59,7 @@ class DispatchSlot(IntEnum):
     SH_SYNC = 39  # the shared expert's words (SH_*) or the second output's (SIDE_*); plan records
     SH_ACT = 40  # the shared expert's activation and scales
     SH_ACT_SCALE = 41
+    CALL_RECORD = 42  # the block of the call records, 0: none
 
 
 #: word p of these: rank p's window base

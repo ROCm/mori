@@ -43,7 +43,6 @@ import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
 from mori.cco import cco as _cco
-from mori.metrics import note_uncounted
 from mori.tensor_utils import from_gpu_ptr
 
 from . import fused as _fused
@@ -374,9 +373,9 @@ class MegaMoeOp:
 
         Every rank must pass the same arguments. Ranks that differ in ``m_max``, ``small``, ``comb_rows``, ``send_slack`` or
         the shared expert get a ``ValueError`` here; a rank whose own arguments are refused raises alone."""
-        note_uncounted("MegaMoE", comm.rank)
         self.state = self._small = self.mem = self.win = None
         self._kernels: dict[tuple, object] = {}
+        self.record = self._stats = None  # _keep_records
         self._combines: dict[tuple, object] = {}
         self._warned = False  # that a rank fuses rows in another order than the dense kernels
         self.comm, self.rank, self.world_size = comm, comm.rank, comm.nranks
@@ -588,6 +587,7 @@ class MegaMoeOp:
                 shape, act=self.act, swiglu_limit=self.swiglu_limit, swiglu_alpha=self.swiglu_alpha,
                 max_tok=self.max_tok, num_cu=self.num_cu, device=self.device,
             )  # fmt: skip
+        self._keep_records()
         if self._small_cap:
             try:
                 self._small = SmallPath(self, self._small_cap)
@@ -656,6 +656,39 @@ class MegaMoeOp:
         same communicator."""
         return MegaMoeOp.window_bytes_for(world_size, **size) + _VMM_EXTRA
 
+    # --- call records -------------------------------------------------------------------------
+
+    def _keep_records(self) -> None:
+        """With the traffic metrics on, a record of every call (``mori/metrics/call_record.hpp``). ``record``: the block's
+        address, its layout's world size, the sampled tokens; the kernels are built for it."""
+        from mori import cpp
+
+        if not cpp.metrics_enabled():
+            return
+        raw = getattr(self.comm, "_raw", None)
+        stats = cpp.EpTrafficStats(
+            rank=self.rank, world_size=self.world_size, gpu_per_node=self.world_size, impl="mega_moe", kernel="mega_moe",
+            peers=raw.pe_identities() if hasattr(raw, "pe_identities") else [], topk=self.topk,
+            sampled_tokens=cpp.metrics_ep_tokens(), experts=self.epr,
+        )  # fmt: skip
+        if stats.device_ptr:
+            self._stats = stats
+            self.record = (stats.device_ptr, (self.epr + 1) // 2, cpp.metrics_ep_tokens())
+
+    def call_records(self, since: int = 0) -> dict | None:
+        """The latest finished calls (big path: passes), oldest first, as numpy columns; ``None`` unless the traffic metrics
+        are on (``MORI_METRICS_ENABLE=1``). ``since``: only calls after this ``seq``. A row a call: ``seq``, ``layer`` (the
+        call's ``layer_id``), ``tokens`` of this rank, ``start_us`` and ``us``, ``rows`` (token rows of each of this rank's
+        experts) and, with ``MORI_METRICS_EP_TOKENS=n``, ``experts``: the expert ids of n of its tokens. Reads host memory
+        only; a call is there once the next one has started."""
+        if self._stats is None:
+            return None
+        from ..dispatch_combine_v2._call_record import layer_columns
+
+        return layer_columns(
+            self._stats.records(since), self.epr, self.topk, self.record[2], self._stats.ticks_per_second
+        )
+
     # --- builds -------------------------------------------------------------------------------
 
     def _combine(self, active_only: bool, loads_first: bool):
@@ -707,6 +740,7 @@ class MegaMoeOp:
         shared = self._mx.phase(fp4) if self._mx else self._second.phase(second) if second else None
         launch = _fused.compile_fused(
             gemm1, gemm2, combine, num_cu=self.num_cu, rank=self.rank, row_tiles=row_tiles, shared=shared,
+            record=self.record,
         )  # fmt: skip
         self._kernels[key] = launch
         return launch
@@ -732,7 +766,7 @@ class MegaMoeOp:
                  expert_weights: MegaMoeWeights | None = None, max_tokens: int | None = None,
                  out: torch.Tensor | None = None, shared_dense=None, shared_x: torch.Tensor | None = None,
                  shared_out: torch.Tensor | None = None, route: _rs.RouteState | None = None,
-                 stream: torch.cuda.Stream | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
+                 stream: torch.cuda.Stream | None = None, layer_id: int = 0) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """One layer call. Collective: every rank calls, in the same order, with the same layer.
 
         ``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
@@ -769,6 +803,8 @@ class MegaMoeOp:
         When ``route.migrator`` is set and ``route.post_step`` is false, the fused LPLB + EPLB kernel runs
         after the layer; when ``route.post_step`` is true, only LPLB runs here and the caller invokes
         ``route.step_layer()`` outside the graph.
+
+        ``layer_id``: a number below 32768 for the call's record (:meth:`call_records`).
 
         The first call in a range of T compiles a kernel variant: call :meth:`warmup` first, at load time and before
         capturing a CUDA graph. Then any T and ``out`` can be captured."""
@@ -825,6 +861,7 @@ class MegaMoeOp:
                 topk_ids, route, rank=self.rank, out=self._rs_ids_buf[:tokens], stream=st
             )
         num_passes = 1
+        self._layer_id = int(layer_id) & 0x7FFF if self.record is not None else 0
         if small:
             self._call_small(x, topk_weights, topk_ids, w, out, st, fuse, second)
         else:
@@ -853,7 +890,8 @@ class MegaMoeOp:
                 with torch.cuda.stream(st):
                     sh.gemm1(second[0], s)
         routed_only = bool(self.shared_inter) and not fuse
-        self._small(x, wts, ids, tokens, w, out.data_ptr(), st, routed_only=routed_only, side=side)
+        self._small(x, wts, ids, tokens, w, out.data_ptr(), st, routed_only=routed_only, side=side,
+                    layer_id=self._layer_id)
 
     def _call_big(self, x, wts, ids, w, out, st, max_tokens: int | None, fuse: bool, second) -> int:
         """The big path, in ``n = ceil(bound / max_tok)`` passes of ``ceil(bound / n)`` rows (``bound``: ``max_tokens``, else
@@ -887,7 +925,7 @@ class MegaMoeOp:
             shared_w = tuple(t.data_ptr() for t in w.shared[:4])
         launch = self._kernel(b, self._mx is not None and w.shared.fmt == "mxfp4", phase)
         window = self.window.view(torch.float8_e4m3fn)
-        args = _gemm1.launch_args(self.state, self.tables, window, w, x, ids, wts)
+        args = _gemm1.launch_args(self.state, self.tables, window, w, x, ids, wts, self._layer_id)
         # (an empty tensor has no address)
         out_ptr = out.data_ptr() or self.out.data_ptr()
         _run_compiled(
@@ -1176,6 +1214,7 @@ class MegaMoeOp:
             if part is not None:
                 part.close()
         self._small = self.state = self.win = self.mem = None
+        self._stats = self.record = None
 
     def __enter__(self) -> MegaMoeOp:
         return self

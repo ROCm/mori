@@ -54,6 +54,8 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ....dispatch_combine_v2 import _call_record_fx as CR
+from ....dispatch_combine_v2 import flydsl_prims as P
 from ...shared_small import (
     make_shared_gemm1,
     make_shared_gemm2,
@@ -202,6 +204,8 @@ def compile_small_kernel(
     sh_touch: bool, sh_rec: bool = False,
     # a second output
     side=None, side_take: tuple | None = None,
+    # call records: (the world size of their layout, sampled tokens), mori.ops.dispatch_combine_v2._call_record_fx
+    record: tuple | None = None,
 ):
     """The kernel's launcher for one layout, capacity (``max_tok`` tokens a rank) and token bucket (at most ``most_tok``
     on this rank).
@@ -316,6 +320,10 @@ def compile_small_kernel(
         # scales, gate_up and its scales, down and its scales) or the second output's (x, W1, activation, W2,
         # output, partial sums).
         tid = fx.thread_idx.x
+        if const_expr(record is not None):
+            rec_t0 = P.realtime()
+            layer = i32_rank >> fx.Int32(8)  # the caller's tag rides on the rank
+            i32_rank = i32_rank & fx.Int32(0xFF)
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         disp_t = ptr_buf_tensor(addr_disp, fx.Int64)
         parity_t = ptr_buf_tensor(addr_parity, fx.Int32)
@@ -998,6 +1006,15 @@ def compile_small_kernel(
                     fx.ptr_store(w2_sgprs[i], _w2_word(i))
             if tid >= fx.Int32(64):
                 _touch_w2_scales(w2_sgprs[1])
+        if const_expr(record is not None):
+            # A wave of the last workgroup, while its first one waits for the sources: the last call, from the counts it left
+            # in its window.
+            if (cta == fx.Int32(grid - 1)) & (tid >= fx.Int32(64)) & (tid < fx.Int32(128)):
+                rec_at = _disp_ptr(DispatchSlot.CALL_RECORD)
+                pc_at = fx.Int64(disp_t[fx.Int32(PEER_BASE_SLOTS[0]) + i32_rank]) + fx.Int64(peer_off["phys_cnt"])
+                pc_at = pc_at + fx.Int64((launch_epoch & fx.Int32(15)) * fx.Int32(((epr * 8 + 127) // 128) * 128))
+                CR.report(rec_at, record[0], 0, i32_cur_tok, layer, fx.Int32(0), tid & fx.Int32(63), rec_t0,
+                    record[1], topk, addr_in_idx, (pc_at, epr))
         if tid < fx.Int32(64):
             wave_plan = _local_plan(first_local)
             if tid == fx.Int32(0):
@@ -1509,6 +1526,11 @@ def compile_small_kernel(
             _sd_gemm1(0)
             _sd_gemm2()
             _sd_leave()
+        if const_expr(record is not None):
+            if cta % fx.Int32(8) == fx.Int32(0):
+                fx.barrier()
+                if tid == fx.Int32(0):
+                    CR.over(_disp_ptr(DispatchSlot.CALL_RECORD), record[0], (cta // fx.Int32(8)) & fx.Int32(127))
 
     value_attrs = {
         "rocdl.waves_per_eu": grid_mult,

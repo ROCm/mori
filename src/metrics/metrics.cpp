@@ -1432,6 +1432,7 @@ std::vector<MetricSample> EpTrafficStats::SampleMetrics() const {
     lastCalls_[op] = std::max(lastCalls_[op], snap.calls[op]);
     lastTicks_[op] = std::max(lastTicks_[op], snap.ticks[op]);
   }
+  if (cfg.experts > 0) return SampleLayers(snap);
   const bool known = static_cast<int>(cfg.peers.size()) == n;
   const std::string ibdev = known ? cfg.peers[cfg.rank].ibdev : "";
   const std::string netdev = known ? cfg.peers[cfg.rank].netdev : "";
@@ -1522,15 +1523,33 @@ std::vector<MetricSample> EpTrafficStats::SampleMetrics() const {
   return out;
 }
 
+std::vector<MetricSample> EpTrafficStats::SampleLayers(const Snapshot& snap) const {
+  std::vector<MetricSample> out;
+  const MetricLabels labels = {
+      {"op", "mega_moe"}, {"kernel", config_.kernel}, {"impl", config_.impl}};
+  uint64_t rows = 0;
+  for (int i = 0; i < n_; ++i) rows += snap.sent[0][i] + snap.recv[0][i];
+  uint64_t& last = lastTokens_[0][0][0];
+  last = std::max(last, rows);
+  out.push_back(MetricSample{names::kEpExpertRows, names::kEpExpertRowsHelp, labels, last});
+  out.push_back(MetricSample{names::kEpCalls, names::kEpCallsHelp, labels, lastCalls_[0]});
+  if (ticksPerSecond_ > 0) {
+    MetricSample seconds{names::kEpKernelSeconds, names::kEpKernelSecondsHelp, labels,
+                         lastTicks_[0]};
+    seconds.scale = 1.0 / ticksPerSecond_;
+    out.push_back(std::move(seconds));
+  }
+  return out;
+}
+
 EpTrafficStats::EpTrafficStats(EpTrafficStatsConfig config)
     : config_(std::move(config)),
-      recordWords_(
-          EpCallRecordWords(config_.worldSize, std::max(config_.topk, 0), config_.sampledTokens)),
-      block_(EpCallWords(config_.worldSize),
-             application::DeviceCounterBlock::Placement::kDeviceRead),
-      host_(EpCallMirrorWords(config_.worldSize) + config_.records * recordWords_ / 2,
+      n_(config_.experts > 0 ? (config_.experts + 1) / 2 : config_.worldSize),
+      recordWords_(EpCallRecordWords(n_, std::max(config_.topk, 0), config_.sampledTokens)),
+      block_(EpCallWords(n_), application::DeviceCounterBlock::Placement::kDeviceRead),
+      host_(EpCallMirrorWords(n_) + config_.records * recordWords_ / 2,
             application::DeviceCounterBlock::Placement::kHostMapped) {
-  const int n = config_.worldSize;
+  const int n = n_;
   if (block_.DevicePtr() == nullptr || host_.DevicePtr() == nullptr) {
     MORI_METRICS_ERROR(
         "EP traffic statistics are off for this op: their block could not be set up");
@@ -1593,7 +1612,7 @@ uint64_t EpTrafficStats::SeqAfterStores() const {
 
 EpTrafficStats::Snapshot EpTrafficStats::ReadMirror(uint64_t* seq) const {
   Snapshot snap;
-  const int n = config_.worldSize;
+  const int n = n_;
   const std::vector<uint64_t> m = host_.Read(0, EpCallMirrorWords(n));
   *seq = m[kCallSeq];
   for (int op = 0; op < kEpStatsOpCount; ++op) {
@@ -1610,12 +1629,13 @@ EpTrafficStats::Snapshot EpTrafficStats::ReadMirror(uint64_t* seq) const {
 
 EpTrafficStats::LastCall EpTrafficStats::ReadLastCall() const {
   LastCall call;
-  const int n = config_.worldSize;
+  const int n = n_;
   const std::vector<uint64_t> h = block_.Read(0, kCallHeaderWords);
   if (h[kCallSeq] == 0) return call;
   call.op = static_cast<int>(h[kCallOp]) & 1;
-  call.counts = block_.Read(
-      call.op != 0 ? EpCallBack(n) : EpCallOpen(static_cast<int>(h[kCallOpen]), n), 2 * n);
+  // The rows of a whole-layer op are elsewhere: they come with the next call's report.
+  const int handle = config_.experts > 0 ? 0 : static_cast<int>(h[kCallOpen]);
+  call.counts = block_.Read(call.op != 0 ? EpCallBack(n) : EpCallOpen(handle, n), 2 * n);
   const std::vector<uint64_t> ends = block_.Read(EpCallEndAt(call.op, n), kCallEndSlots);
   const std::vector<uint64_t> at = block_.Read(EpCallSeenAt(call.op, n) / 2, n / 2 + 1);
   // A call that starts in between leaves its mark.
@@ -1666,7 +1686,7 @@ EpTrafficStats::Snapshot EpTrafficStats::Read() const {
 std::vector<uint32_t> EpTrafficStats::Records(uint64_t since) const {
   std::vector<uint32_t> out;
   const uint64_t ring = config_.records, words = recordWords_;
-  const size_t at = EpCallMirrorWords(config_.worldSize);
+  const size_t at = EpCallMirrorWords(n_);
   // Number `seq` has begun; the one before it is the last whose record is complete. The slot
   // after it may be written at any time.
   const uint64_t seq = host_.Read(kCallSeq, 1)[0];

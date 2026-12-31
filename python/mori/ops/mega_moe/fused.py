@@ -49,6 +49,8 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr
 from flydsl.expr.typing import T
 
+from ..dispatch_combine_v2 import _call_record_fx as CR
+from ..dispatch_combine_v2 import flydsl_prims as P
 from ._vendor.kernels_common import set_slp_vectorize_once_used
 from ._vendor.mxfp4_gemm_common import global_typed_ptr
 from ._vendor.tensor_shim import ptr_buf_tensor
@@ -80,7 +82,9 @@ def hbar_words(num_cu):
     return (bar_groups(num_cu) + 1) * BAR_STRIDE
 
 
-def compile_fused(g1, g2, combine, *, num_cu, rank, row_tiles, shared=None):
+def compile_fused(
+    g1, g2, combine, *, num_cu, rank, row_tiles, shared=None, record=None
+):
     """The launcher of one build. ``g1``, ``g2``, ``combine``: ``gemm1.build``'s, ``gemm2.build``'s and
     ``combine.build_combine``'s, their ``phase`` and its LDS struct ``storage``. ``row_tiles``: (address, row tiles at most) of
     the row tiles' state, zeroed behind the grid barrier.
@@ -120,6 +124,11 @@ def compile_fused(g1, g2, combine, *, num_cu, rank, row_tiles, shared=None):
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
+        rec = None
+        if const_expr(record is not None):
+            # the caller's tag rides on the token count
+            rec = (record, P.realtime(), p_tokens >> fx.Int32(16))
+            p_tokens = p_tokens & fx.Int32(0xFFFF)
         alloc = fx.SharedAllocator()
         lds = alloc.allocate(FusedLds)
         row_tables = alloc.allocate(g2.row_tables)
@@ -138,7 +147,7 @@ def compile_fused(g1, g2, combine, *, num_cu, rank, row_tiles, shared=None):
                  arg_lbar=arg_lbar, arg_srcmap=arg_srcmap, arg_wts=arg_wts, arg_eids=arg_eids,
                  arg_nv=arg_nv, arg_ete=arg_ete, arg_sched=arg_sched, p_ids=p_ids, p_x=p_x, p_rowpos=p_rowpos,
                  p_hist=p_hist, p_cursor=p_cursor, p_bar=p_bar, p_wts=p_wts, p_done=p_done, p_qdone=p_qdone,
-                 p_tokens=p_tokens, front=front)
+                 p_tokens=p_tokens, front=front, record=rec)
         fx.barrier()  # this workgroup's own LDS only: GEMM2 items wait for their row tiles
         tab = ptr_buf_tensor(g2_tab, fx.Int64)
 
@@ -179,6 +188,11 @@ def compile_fused(g1, g2, combine, *, num_cu, rank, row_tiles, shared=None):
         combine.phase(lds=None if combine.storage is None else lds.cb.peek(), tid=vtid, bid=vbid, dev_comm=tv("dev_comm"),
                       win=tv("win"), arg_inv=tv("c_inv"), arg_out=tv("c_out"), arg_comb_inp=tv("c_comb_inp"),
                       arg_fin=tv("c_fin"), i32_tokens=fx.Int32(tv("c_tokens")))
+        if const_expr(record is not None):
+            if bid % fx.Int32(8) == fx.Int32(0):
+                fx.barrier()
+                if tid == fx.Int32(0):
+                    CR.over(fx.Int64(record[0]), record[1], (bid // fx.Int32(8)) & fx.Int32(127))
 
     @flyc.jit
     def launch(

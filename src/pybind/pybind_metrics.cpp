@@ -76,7 +76,7 @@ py::array_t<uint32_t> EpStatsRecords(const mori::moe::EpTrafficStats& stats, uin
 // For the v2 ops. `peers` is the communicator's identity table (Comm.pe_identities()).
 std::shared_ptr<mori::moe::EpTrafficStats> MakeEpTrafficStats(
     int rank, int worldSize, int gpuPerNode, const std::string& impl, const std::string& kernel,
-    const py::list& peers, int topk, int sampledTokens) {
+    const py::list& peers, int topk, int sampledTokens, int experts) {
   mori::moe::EpTrafficStatsConfig cfg;
   cfg.rank = rank;
   cfg.worldSize = worldSize;
@@ -85,6 +85,7 @@ std::shared_ptr<mori::moe::EpTrafficStats> MakeEpTrafficStats(
   cfg.kernel = kernel;
   cfg.topk = topk;
   cfg.sampledTokens = sampledTokens;
+  cfg.experts = experts;
   for (const py::handle& item : peers) {
     const py::dict d = py::reinterpret_borrow<py::dict>(item);
     mori::metrics::PeIdentity id;
@@ -105,7 +106,8 @@ void RegisterEpTrafficStats(py::module_& m) {
   py::class_<EpTrafficStats, std::shared_ptr<EpTrafficStats>>(m, "EpTrafficStats")
       .def(py::init(&MakeEpTrafficStats), py::arg("rank"), py::arg("world_size"),
            py::arg("gpu_per_node"), py::arg("impl"), py::arg("kernel"),
-           py::arg("peers") = py::list(), py::arg("topk") = 0, py::arg("sampled_tokens") = 0)
+           py::arg("peers") = py::list(), py::arg("topk") = 0, py::arg("sampled_tokens") = 0,
+           py::arg("experts") = 0)
       // Address a kernel is given; 0 when the block could not be set up.
       .def_property_readonly(
           "device_ptr",

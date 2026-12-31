@@ -670,6 +670,9 @@ struct EpTrafficStatsConfig {
   // to be built for the same number.
   int topk{0};
   int sampledTokens{0};
+  // > 0: an op that runs a whole MoE layer in one launch (MegaMoE). A record then has, in place of
+  // the counts by peer, the rows each of this rank's `experts` experts computed.
+  int experts{0};
   // Records kept for Records(), a power of two.
   uint32_t records{1024};
 };
@@ -735,7 +738,12 @@ class EpTrafficStats : public metrics::MetricSource {
   LastCall ReadLastCall() const;
   Snapshot ReadMirror(uint64_t* seq) const;
 
+  // The calls, time and rows of a whole-layer op.
+  std::vector<metrics::MetricSample> SampleLayers(const Snapshot& snap) const;
+
   EpTrafficStatsConfig config_;
+  // What the block's layout takes for the world size: half the counts of a call.
+  int n_{0};
   size_t recordWords_{0};
   application::DeviceCounterBlock block_;
   // The mirror, then the ring of records.
