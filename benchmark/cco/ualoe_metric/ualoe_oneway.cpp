@@ -22,8 +22,8 @@
 // One-way latency between two GPUs: from a store on one to the moment the other has the data.
 //
 // ualoe_latency times a store until it is acknowledged, which is a round trip. Here the receiver
-// polls its own memory and answers with the same message, so half of the exchange is one way. That
-// contains the poll that finds the message and, where a flag announces it, the load of the data.
+// polls its own memory and answers with the same message, so half of the exchange is one way. A way
+// ends when the receiver has loaded the whole message.
 //
 // Usage:
 //   ualoe_oneway [gpu gpu]                 two GPUs of this host; without arguments every pair
@@ -42,7 +42,9 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,13 +53,15 @@
 #include <utility>
 #include <vector>
 
-#define HC(x)                                                                          \
-  do {                                                                                 \
-    hipError_t e = (x);                                                                \
-    if (e != hipSuccess && e != hipErrorPeerAccessAlreadyEnabled) {                    \
-      printf("HIP FAIL %s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e)); \
-      exit(1);                                                                         \
-    }                                                                                  \
+bool Ok(hipError_t e, const char* what, int line) {
+  if (e == hipSuccess || e == hipErrorPeerAccessAlreadyEnabled) return true;
+  printf("HIP FAIL line %d %s: %s\n", line, what, hipGetErrorString(e));
+  return false;
+}
+#define OK(x) Ok((x), #x, __LINE__)
+#define HC(x)            \
+  do {                   \
+    if (!OK(x)) exit(1); \
   } while (0)
 
 using Ticks = unsigned long long;
@@ -69,18 +73,19 @@ struct Mode {
   int threads;
   int words;
   bool tdm;   // sent by the tensor DMA from LDS, gfx1250 only
-  bool flag;  // a flag follows when the data is out; otherwise the last word of a part is its flag
+  bool flag;  // a flag follows when the data is out; otherwise the data itself tells
 };
 constexpr Mode kModes[] = {
     {"CU 4 B, the datum is the flag", 1, 1, false, false},
     {"CU 8 B, datum and flag (LL)", 1, 2, false, false},
     {"CU 8 B, fence, flag", 1, 2, false, true},
-    {"CU 4 KB, a flag in every 128 B", 32, 1024, false, false},
+    {"CU 4 KB, every word is a flag", 32, 1024, false, false},
     {"TDM 128 B, every word is a flag", 32, 32, true, false},
-    {"TDM 4 KB, a flag in every 128 B", 32, 1024, true, false},
+    {"TDM 4 KB, every word is a flag", 32, 1024, true, false},
     {"TDM 4 KB, wait, flag", 32, 1024, true, true},
 };
 constexpr int kNumModes = sizeof(kModes) / sizeof(kModes[0]);
+constexpr int kMaxPart = 32;  // a thread's words are 1, 2 or this many
 
 constexpr int kExchanges = 3000;
 constexpr int kSkipped = 200;  // the first ones: the two kernels do not start together
@@ -108,7 +113,8 @@ __device__ __forceinline__ void Store(T* to, T value) {
   __hip_atomic_store(to, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-__device__ __forceinline__ unsigned Load(unsigned* from) {
+template <typename T>
+__device__ __forceinline__ T Load(T* from) {
   return __hip_atomic_load(from, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
@@ -162,10 +168,10 @@ class Side {
     } else if (part_ == 1) {
       Store(to->data + first_, i);
     } else if (part_ == 2) {
-      Store(reinterpret_cast<Ticks*>(to->data + first_), (static_cast<Ticks>(i) << 32) | i);
+      Store(reinterpret_cast<Ticks*>(to->data + first_), Twice(i));
     } else {
       uint4* at = reinterpret_cast<uint4*>(to->data + first_);  // the widest store there is
-      for (int k = 0; k < part_ / 4; ++k) at[k] = make_uint4(i, i, i, i);
+      for (int k = 0; k < kMaxPart / 4; ++k) at[k] = make_uint4(i, i, i, i);
       asm volatile("" : : : "memory");
     }
     if (!mode_.flag) return;
@@ -177,34 +183,41 @@ class Side {
     if (threadIdx.x == 0) Store(to->flag, i);
   }
 
-  // Until every thread has the last word of its part; false if that takes too long.
+  // Until the whole message is loaded; false if that takes too long.
   __device__ bool Await(unsigned i) {
     Box* from = mine_ + i % kBoxes;
-    unsigned* last = from->data + first_ + part_ - 1;
     const Ticks start = Now();
-    while (!__all(Load(mode_.flag ? from->flag : last) == i)) {
+    while (!(mode_.flag ? __all(Load(from->flag) == i) : Loaded(from->data, i))) {
       if (Now() - start > kGiveUp) return false;
     }
     if (mode_.flag) {
       __atomic_thread_fence(__ATOMIC_ACQUIRE);
-      const unsigned datum = Load(last);
-      asm volatile("" : : "v"(datum) : "memory");  // here, not where Whole() looks at it
-      if (datum != i) torn_ = true;
+      const int whole = Loaded(from->data, i);
+      asm volatile("" : : "v"(whole) : "memory");  // before the caller takes the time
+      if (!whole) torn_ = true;
     }
     return true;
   }
 
-  // The words that Await() did not look at.
-  __device__ void Whole(unsigned i) {
-    Box* from = mine_ + i % kBoxes;
-    bool whole = true;
-    for (int k = 0; k < part_; ++k) whole &= Load(from->data + first_ + k) == i;
-    if (!whole) torn_ = true;
-  }
-
-  __device__ bool Torn() const { return !__all(!torn_); }
+  __device__ bool Torn() const { return torn_; }
 
  private:
+  // Loads every thread's part; whether all of it is message i.
+  __device__ __forceinline__ bool Loaded(unsigned* data, unsigned i) const {
+    if (part_ == 1) return __all(Load(data + first_) == i);
+    Ticks* from = reinterpret_cast<Ticks*>(data + first_);
+    if (part_ == 2) return __all(Load(from) == Twice(i));
+    Ticks loaded[kMaxPart / 2];  // all on their way before the first one is looked at
+#pragma unroll
+    for (int k = 0; k < kMaxPart / 2; ++k) loaded[k] = Load(from + k);
+    bool whole = true;
+#pragma unroll
+    for (int k = 0; k < kMaxPart / 2; ++k) whole &= loaded[k] == Twice(i);
+    return __all(whole);
+  }
+
+  __device__ static Ticks Twice(unsigned i) { return (static_cast<Ticks>(i) << 32) | i; }
+
   Mode mode_;
   Box *mine_, *peer_;
   unsigned* lds_;
@@ -231,17 +244,14 @@ __global__ void ExchangeKernel(Mode mode, int side, Box* mine, Box* peer, Ticks*
       if (!self.Await(i)) return;
       const Ticks end = Now();
       if (threadIdx.x == 0) took[i] = end - start;
-      self.Whole(i);
       self.Prepare(i + 1);
     } else {
       if (!self.Await(i)) return;
       self.Send(i);
       self.Prepare(i + 1);
-      self.Whole(i);
     }
   }
-  const bool torn = self.Torn();
-  if (threadIdx.x == 0) outcome[blockIdx.x] = torn ? kTorn : kArrived;
+  if (threadIdx.x == 0) outcome[blockIdx.x] = self.Torn() ? kTorn : kArrived;
 }
 
 __global__ void SpinKernel(Ticks* took, Ticks ticks) {
@@ -339,12 +349,16 @@ Box* Map(hipMemGenericAllocationHandle_t handle, size_t bytes, int first, int la
   return static_cast<Box*>(va);
 }
 
+struct Export {
+  hipMemFabricHandle_t handle;
+  uint64_t bytes;
+};
+
 // Peer access ends at the host. Another host's memory comes as a fabric handle, and an import
 // belongs to the GPU that is current, so every GPU imports for itself.
 Memory TwoHosts(int gpus, Link& link) {
   Memory m;
-  size_t bytes = 0;
-  std::vector<hipMemFabricHandle_t> theirs;
+  std::vector<Export> theirs;
   for (int g = 0; g < gpus; ++g) {
     int fabric = 0;
     HC(hipDeviceGetAttribute(&fabric, hipDeviceAttributeHandleTypeFabricSupported, g));
@@ -360,21 +374,21 @@ Memory TwoHosts(int gpus, Link& link) {
     prop.location.id = g;
     size_t unit = 0;
     HC(hipMemGetAllocationGranularity(&unit, &prop, hipMemAllocationGranularityRecommended));
-    bytes = (kBytes + unit - 1) / unit * unit;
+    Export mine;
+    mine.bytes = (kBytes + unit - 1) / unit * unit;
     hipMemGenericAllocationHandle_t handle;
-    HC(hipMemCreate(&handle, bytes, &prop, 0));
-    m.own.push_back(Map(handle, bytes, 0, gpus - 1));
-    hipMemFabricHandle_t mine;
-    HC(hipMemExportToShareableHandle(&mine, handle, hipMemHandleTypeFabric, 0));
+    HC(hipMemCreate(&handle, mine.bytes, &prop, 0));
+    m.own.push_back(Map(handle, mine.bytes, 0, gpus - 1));
+    HC(hipMemExportToShareableHandle(&mine.handle, handle, hipMemHandleTypeFabric, 0));
     theirs.push_back(link.Swap(mine));
   }
   for (int g = 0; g < gpus; ++g) {
     HC(hipSetDevice(g));
     m.away.emplace_back();
-    for (hipMemFabricHandle_t& their : theirs) {
+    for (Export& their : theirs) {
       hipMemGenericAllocationHandle_t handle;
-      HC(hipMemImportFromShareableHandle(&handle, &their, hipMemHandleTypeFabric));
-      m.away[g].push_back(Map(handle, bytes, g, g));
+      HC(hipMemImportFromShareableHandle(&handle, &their.handle, hipMemHandleTypeFabric));
+      m.away[g].push_back(Map(handle, their.bytes, g, g));
     }
   }
   return m;
@@ -405,33 +419,34 @@ class Bench {
       HC(hipMalloc(&outcome, 2 * sizeof(int)));
       took_.push_back(took);
       outcome_.push_back(outcome);
+      ns_per_tick_.push_back(NsPerTick(took));
+      hipDeviceProp_t prop;
+      HC(hipGetDeviceProperties(&prop, g));
+      tdm_.push_back(strncmp(prop.gcnArchName, "gfx1250", 7) == 0);
     }
-    // The constant clock against the host: its rate attribute can be 0.
-    using Clock = std::chrono::steady_clock;
-    HC(hipSetDevice(0));
-    Launch(SpinKernel, 1, 1, took_[0], Ticks{1000});  // loads the code
-    HC(hipDeviceSynchronize());
-    const auto start = Clock::now();
-    Launch(SpinKernel, 1, 1, took_[0], Ticks{30000000});
-    HC(hipDeviceSynchronize());
-    const double ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
-    Ticks ticks = 0;
-    HC(hipMemcpy(&ticks, took_[0], sizeof(ticks), hipMemcpyDeviceToHost));
-    ns_per_tick_ = ns / ticks;
+  }
+
+  bool Runs(int mode, int gpu) const { return tdm_[gpu] || !kModes[mode].tdm; }
+  bool AllRun(int mode) const {
+    for (size_t g = 0; g < tdm_.size(); ++g) {
+      if (!Runs(mode, g)) return false;
+    }
+    return true;
   }
 
   // Both sides on this host; a == b: as two blocks.
   void Here(int mode, int a, int b, Results* results) {
     Reset(a);
+    bool good;
     if (a == b) {
-      Start(mode, 0, a, memory_.own[a], memory_.own[a] + kBoxes, 2);
+      good = Start(mode, 0, a, memory_.own[a], memory_.own[a] + kBoxes, 2) && Finish(mode, a, 2);
     } else {
       Reset(b);
-      Start(mode, 1, b, memory_.own[b], memory_.own[a], 1);
-      Start(mode, 0, a, memory_.own[a], memory_.own[b], 1);
+      good = Start(mode, 1, b, memory_.own[b], memory_.own[a], 1) &&
+             Start(mode, 0, a, memory_.own[a], memory_.own[b], 1);
+      good = good && Finish(mode, a, 1) && Finish(mode, b, 1);
     }
-    const bool first = Finish(mode, a, a == b ? 2 : 1), second = a == b || Finish(mode, b, 1);
-    if (!first || !second) exit(1);
+    if (!good) exit(1);
     if (results) (*results)[{a, b}].push_back(Half(a));
   }
 
@@ -440,9 +455,11 @@ class Bench {
     const int gpu = starts ? a : b;
     Reset(gpu);
     link.Both(true);
-    Start(mode, starts ? 0 : 1, gpu, memory_.own[gpu], memory_.away[gpu][starts ? b : a], 1);
-    // Neither may leave while the other can still store to its memory.
-    if (!link.Both(Finish(mode, gpu, 1))) exit(1);
+    const bool good =
+        Start(mode, starts ? 0 : 1, gpu, memory_.own[gpu], memory_.away[gpu][starts ? b : a], 1) &&
+        Finish(mode, gpu, 1);
+    // Neither may leave while the other can still store to its memory, not even after a failure.
+    if (!link.Both(good)) exit(1);
     torn_[mode] = link.Swap(torn_[mode]) || torn_[mode];
     if (results && starts) (*results)[{a, b}].push_back(Half(gpu));
   }
@@ -451,9 +468,24 @@ class Bench {
 
  private:
   template <typename K, typename... Args>
-  static void Launch(K kernel, int blocks, int threads, Args... args) {
+  static bool Launch(K kernel, int blocks, int threads, Args... args) {
     hipLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), 0, 0, args...);
-    HC(hipGetLastError());
+    return OK(hipGetLastError());
+  }
+
+  // Of the current GPU's constant clock, against the host: its rate attribute can be 0.
+  static double NsPerTick(Ticks* took) {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start;
+    for (Ticks ticks : {1000, 10000000}) {  // the first one loads the code
+      start = Clock::now();
+      if (!Launch(SpinKernel, 1, 1, took, ticks)) exit(1);
+      HC(hipDeviceSynchronize());
+    }
+    const double ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
+    Ticks ticks = 0;
+    HC(hipMemcpy(&ticks, took, sizeof(ticks), hipMemcpyDeviceToHost));
+    return ns / ticks;
   }
 
   void Reset(int gpu) {
@@ -464,17 +496,18 @@ class Bench {
     HC(hipDeviceSynchronize());
   }
 
-  void Start(int mode, int side, int gpu, Box* mine, Box* peer, int blocks) {
-    HC(hipSetDevice(gpu));
-    Launch(ExchangeKernel, blocks, kModes[mode].threads, kModes[mode], side, mine, peer, took_[gpu],
-           outcome_[gpu]);
+  bool Start(int mode, int side, int gpu, Box* mine, Box* peer, int blocks) {
+    return OK(hipSetDevice(gpu)) &&
+           Launch(ExchangeKernel, blocks, kModes[mode].threads, kModes[mode], side, mine, peer,
+                  took_[gpu], outcome_[gpu]);
   }
 
   bool Finish(int mode, int gpu, int blocks) {
-    HC(hipSetDevice(gpu));
-    HC(hipDeviceSynchronize());
     int outcome[2];
-    HC(hipMemcpy(outcome, outcome_[gpu], sizeof(outcome), hipMemcpyDeviceToHost));
+    if (!OK(hipSetDevice(gpu)) || !OK(hipDeviceSynchronize()) ||
+        !OK(hipMemcpy(outcome, outcome_[gpu], sizeof(outcome), hipMemcpyDeviceToHost))) {
+      return false;
+    }
     bool all = true;
     for (int b = 0; b < blocks; ++b) {
       all = all && outcome[b] != kGaveUp;
@@ -489,14 +522,16 @@ class Bench {
     HC(hipSetDevice(gpu));
     HC(hipMemcpy(took.data(), took_[gpu], took.size() * sizeof(Ticks), hipMemcpyDeviceToHost));
     std::vector<double> half;
-    for (int i = kSkipped + 1; i <= kExchanges; ++i) half.push_back(took[i] * ns_per_tick_ / 2);
+    for (int i = kSkipped + 1; i <= kExchanges; ++i)
+      half.push_back(took[i] * ns_per_tick_[gpu] / 2);
     return Median(half);
   }
 
   Memory memory_;
   std::vector<Ticks*> took_;
   std::vector<int*> outcome_;
-  double ns_per_tick_{0};
+  std::vector<double> ns_per_tick_;
+  std::vector<bool> tdm_;
   bool torn_[kNumModes]{};
 };
 
@@ -533,6 +568,12 @@ void PrintPairs(const char* title, const Results& results, int gpus, bool symmet
   printf("\n");
 }
 
+bool Parse(const std::string& text, int least, int most, int* value) {
+  const char* end = text.data() + text.size();
+  const auto [rest, error] = std::from_chars(text.data(), end, *value);
+  return error == std::errc() && rest == end && *value >= least && *value <= most;
+}
+
 int Usage() {
   printf(
       "usage: ualoe_oneway [gpu gpu]\n"
@@ -545,7 +586,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
   int port = 55553;
   if (!args.empty() && args.back().rfind("-port=", 0) == 0) {
-    port = atoi(args.back().c_str() + 6);
+    if (!Parse(args.back().substr(6), 1, 65535, &port)) return Usage();
     args.pop_back();
   }
   const bool listens = args.size() == 1 && args[0] == "listen";
@@ -562,8 +603,10 @@ int main(int argc, char** argv) {
     pairs.push_back({a, b});
   };
   if (args.size() == 2 && !connects) {
-    const int a = atoi(args[0].c_str()), b = atoi(args[1].c_str());
-    if (a < 0 || b < 0 || a >= gpus || b >= gpus || a == b) return Usage();
+    int a = 0, b = 0;
+    if (!Parse(args[0], 0, gpus - 1, &a) || !Parse(args[1], 0, gpus - 1, &b) || a == b) {
+      return Usage();
+    }
     pairs = {{a, a}, {b, b}};
     add(a, b);
   } else {
@@ -585,18 +628,14 @@ int main(int argc, char** argv) {
   }
   Bench bench(gpus, link ? TwoHosts(gpus, *link) : OneHost(gpus));
 
-  hipDeviceProp_t prop;
-  HC(hipGetDeviceProperties(&prop, 0));
-  const int modes = strncmp(prop.gcnArchName, "gfx1250", 7) == 0 ? kNumModes : 4;  // TDM is last
-
   Results one[kNumModes], two[kNumModes], across[kNumModes];
   auto round = [&](bool keep) {
-    for (int m = 0; m < modes; ++m) {
-      if (!connects) {
-        for (auto [a, b] : pairs) bench.Here(m, a, b, keep ? (a == b ? one : two) + m : nullptr);
+    for (int m = 0; m < kNumModes; ++m) {
+      for (auto [a, b] : pairs) {
+        if (connects || !bench.Runs(m, a) || !bench.Runs(m, b)) continue;
+        bench.Here(m, a, b, keep ? (a == b ? one : two) + m : nullptr);
       }
-      if (!link) continue;
-      link->Both(true);
+      if (!link || !link->Both(bench.AllRun(m))) continue;
       for (int a = 0; a < gpus; ++a) {
         for (int b = 0; b < gpus; ++b) {
           bench.Across(m, a, b, *link, listens, keep ? across + m : nullptr);
@@ -618,7 +657,8 @@ int main(int argc, char** argv) {
   printf("%-32s%22s%22s", "", "one GPU", "two GPUs");
   if (link) printf("%22s", "two hosts");
   printf("\n");
-  for (int m = 0; m < modes; ++m) {
+  for (int m = 0; m < kNumModes; ++m) {
+    if (one[m].empty()) continue;
     printf("%-32s", kModes[m].name);
     PrintCell(one[m]);
     PrintCell(two[m]);

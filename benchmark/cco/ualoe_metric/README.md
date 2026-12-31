@@ -383,9 +383,9 @@ one way.
 | CU 4 B, the datum is the flag | it waits for the value itself |
 | CU 8 B, datum and flag (LL) | one store carries both |
 | CU 8 B, fence, flag | the datum, a system-scope release, then a flag |
-| CU 4 KB, a flag in every 128 B | 32 threads, each waits for the end of its own 128 B |
-| TDM 128 B, every word is a flag | as above, sent as one tensor store |
-| TDM 4 KB, a flag in every 128 B | as above, sent as one tensor store |
+| CU 4 KB, every word is a flag | 32 threads, each loads its 128 B until all of them are new |
+| TDM 128 B, every word is a flag | the same with 4 B per thread, sent as one tensor store |
+| TDM 4 KB, every word is a flag | as CU 4 KB, sent as one tensor store |
 | TDM 4 KB, wait, flag | a tensor store, `s_wait_tensorcnt 0`, then a flag |
 
 The TDM messages run on gfx1250 only. A message without a separate flag costs one way. With one, the
@@ -395,17 +395,17 @@ flag leaves only after the data is acknowledged, so it costs a round trip more.
 
 | | one GPU | two GPUs |
 |---|---:|---:|
-| CU 4 B, the datum is the flag | 660 (620-720) | 840 (740-860) |
-| CU 8 B, datum and flag (LL) | 660 (600-680) | 840 (720-840) |
-| CU 8 B, fence, flag | 1500 (1320-1520) | 1840 (1600-1880) |
-| CU 4 KB, a flag in every 128 B | 1040 (1000-1100) | 1580 (1300-1600) |
+| CU 4 B, the datum is the flag | 720 (680-760) | 880 (760-900) |
+| CU 8 B, datum and flag (LL) | 760 (680-800) | 920 (800-940) |
+| CU 8 B, fence, flag | 1560 (1420-1600) | 1920 (1660-1960) |
+| CU 4 KB, every word is a flag | 1260 (1240-1260) | 1860 (1540-1920) |
 
-- **A way ends when the receiver has the data**, so it contains the poll that finds the message and,
-  after a separate flag, the load of the data.
+- **A way ends when the receiver has loaded the whole message**, so it contains the poll that finds
+  the message and, after a separate flag, the load of the data.
 - **`one GPU`** is the same exchange between two blocks of one GPU, so the difference is the link:
-  180 ns here. On the same machine a round trip over the link takes 300 ns (`store+sysfence` in
+  160 ns here. On the same machine a round trip over the link takes 300 ns (`store+sysfence` in
   `ualoe_latency`, remote minus local).
-- **`TORN`** after a row means that a flag was seen before all of its data.
+- **`TORN`** after a row means that a separate flag was seen before all of the data was there.
 - Messages take turns over 16 pages, because the latency depends on where in memory they land. The
   tool also runs for 3 s before it measures, because a GPU that was idle is slower at first.
 
@@ -415,12 +415,12 @@ Peer access ends at the host, so the two modes set up their memory differently:
 
 - **One host:** `hipExtMallocWithFlags(hipDeviceMallocUncached)` and `hipDeviceEnablePeerAccess`.
 - **Two hosts:** each GPU's memory is a `hipMemCreate` allocation of type
-  `hipMemAllocationTypeUncached`, exported with `hipMemHandleTypeFabric`; the 64-byte handles go over
-  TCP. An imported allocation belongs to the GPU that is current at the import, so every GPU imports
-  each handle for itself and maps it for itself only.
+  `hipMemAllocationTypeUncached`, exported with `hipMemHandleTypeFabric`; the handle and the size of
+  each allocation go over TCP. An imported allocation belongs to the GPU that is current at the
+  import, so every GPU imports each handle for itself and maps it for itself only.
 - If two GPUs cannot connect over the fabric, `hipMemSetAccess` on the other host's memory fails with
   `invalid argument`; the kernel logs of the two hosts say more.
-- Neither host leaves a run before both kernels have ended: memory that goes away while the other
-  host still stores to it is a memory fault over there.
+- Neither host leaves a run before both kernels have ended, not even when its own failed: memory that
+  goes away while the other host still stores to it is a memory fault over there.
 
 Fabric handles need ROCm 7.14 or later. Without them, `listen` and `connect` say so and exit.
