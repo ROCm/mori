@@ -1472,7 +1472,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             comb["combine_scatter_plain"] = True
         if self._card is not None and cfg.quant_type in _CARD_QUANT_TYPES:
             comb["card_combine"] = True
-        if tuning.split_card():
+        # Whole cards align in the dispatch's count exchange (kCntAll), which ends at 8 ranks.
+        if tuning.split_card() or (self._is1250 and cfg.world_size > 8):
             comb["combine_exit_barrier"] = True
         geom = self._ll128_geom
         if geom is not None and "dispatch" in geom:
