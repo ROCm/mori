@@ -661,6 +661,7 @@ std::map<TierType, uint64_t> MasterClient::OwnedKeyCountsByTier() const {
 bool MasterClient::ClearFullSync() {
   std::lock_guard send_lock(hb_send_mutex_);
   if (!registered_) return false;
+  external_kv_cleared_ = true;  // what is reported from here on would be revoked below
 
   ::umbp::HeartbeatRequest req;
   FillHeartbeatLocked(/*is_full_sync=*/true, &req);
@@ -677,7 +678,7 @@ bool MasterClient::ClearFullSync() {
     MORI_UMBP_WARN("[Client] Clear full-sync RPC failed: {}", status.error_message());
     // The first heartbeat to get through carries all this node holds, and so
     // tells the master of the clear as well.
-    heartbeat_failed_ = external_kv_cleared_ = full_sync_pending_ = true;
+    heartbeat_failed_ = full_sync_pending_ = true;
   }
   // Either way no key stored from here on can go missing at the master, so
   // writes do not wait for one that may stay away.

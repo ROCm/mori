@@ -284,6 +284,8 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   grpc::Status Heartbeat(grpc::ServerContext* ctx, const ::umbp::HeartbeatRequest* req,
                          ::umbp::HeartbeatResponse* resp) override {
     WhileStuck(ctx);
+    while (req->is_full_sync() && hold_full_syncs && !ctx->IsCancelled())
+      std::this_thread::sleep_for(5ms);
     std::lock_guard<std::mutex> lock(mu);
     if (away) return Away();
     ++heartbeats;
@@ -365,6 +367,7 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   }
 
   std::atomic<bool> stuck{false};  // takes calls, answers none
+  std::atomic<bool> hold_full_syncs{false};
   std::mutex mu;
   bool known = false;
   bool away = false;  // answers nothing but UNAVAILABLE
@@ -647,6 +650,19 @@ TEST_F(HeartbeatRecoveryTest, NothingIsReportedBeforeTheMasterHasDroppedWhatWasC
   master_.Set(&master_.refuse_revocations, false);
   EXPECT_TRUE(WaitFor(report, 5s));
   EXPECT_EQ(master_.external_revocations, 1);
+}
+
+TEST_F(HeartbeatRecoveryTest, NothingIsReportedWhileTheNodeClears) {
+  const auto report = [&] {
+    return node_.client->ReportExternalKvBlocks("node", {"hash"}, TierType::HBM).ok();
+  };
+  EXPECT_TRUE(report());
+  master_.hold_full_syncs = true;
+  auto cleared = std::async(std::launch::async, [&] { return node_.client->ClearFullSync(); });
+  EXPECT_TRUE(WaitFor([&] { return !report(); }, 2s));
+  master_.hold_full_syncs = false;
+  EXPECT_TRUE(cleared.get());
+  EXPECT_TRUE(report());
 }
 
 // Runs `call` a number of times against a stuck master: what an engine that looks
