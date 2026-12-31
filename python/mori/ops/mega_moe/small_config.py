@@ -38,6 +38,7 @@ from .tuning import (
     V4_PRO_EP8,
     V41_FLASH_EP4,
     V41_FLASH_EP8,
+    base_layout,
 )
 
 #: token capacities a rank
@@ -335,10 +336,11 @@ def kernel_kwargs(
     """The layer and bucket arguments of ``compile_small_kernel``. ``ksplit`` 0: the routed experts alone; 1, 2 or
     4: with the shared expert at that GEMM1 K split, ``fp4``: from MXFP4 weights."""
     shared = ksplit > 0
-    kw = dict((SHARED if shared else ROUTED)[layout][bucket])
+    base = base_layout(layout)
+    kw = dict((SHARED if shared else ROUTED)[base][bucket])
     tile = dict(sh_tile=(32, 64, 128), sh_ring=(), sh_group=32, sh_turns=0)
     if shared:
-        tile = _shared_tile(layout, bucket, ksplit, fp4)
+        tile = _shared_tile(base, bucket, ksplit, fp4)
     world, epr, hidden, inter, topk = layout
     return dict(
         npes=world,

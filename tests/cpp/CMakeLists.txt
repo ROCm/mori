@@ -111,6 +111,12 @@ add_executable(test_bootstrap_timeout application/test_bootstrap_timeout.cpp)
 target_link_libraries(test_bootstrap_timeout PRIVATE mori_application gtest)
 add_test(NAME bootstrap_timeout COMMAND test_bootstrap_timeout)
 
+# Collectives of the socket bootstrap between processes of this host; needs no hardware.
+add_executable(test_socket_bootstrap application/test_socket_bootstrap.cpp)
+target_include_directories(test_socket_bootstrap PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_socket_bootstrap PRIVATE mori_application gtest_main)
+add_test(NAME socket_bootstrap COMMAND test_socket_bootstrap)
+
 add_executable(test_transport_tcp application/test_transport_tcp.cpp)
 
 target_include_directories(test_transport_tcp

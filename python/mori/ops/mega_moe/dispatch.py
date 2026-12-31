@@ -196,8 +196,16 @@ class Arena:
         return self.off_vbase + align(self.npes * 4, 128)
 
     @property
-    def total_bytes(self):
+    def phys_cnt_stride(self):
+        return align(self.experts_per_rank * 8, 128)
+
+    @property
+    def off_phys_cnt(self):
         return self.off_pad + 128
+
+    @property
+    def total_bytes(self):
+        return self.off_phys_cnt + 16 * self.phys_cnt_stride
 
     @property
     def margin_rows(self):
