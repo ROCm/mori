@@ -670,8 +670,8 @@ int main(int argc, char** argv) {
   if (connects) return 0;
 
   printf(
-      "# one way in ns, medians of %d rounds of %d exchanges; with several pairs: the median pair "
-      "(least-most)\n",
+      "# one way in ns, medians of up to %d valid rounds of %d exchanges; with several pairs: the "
+      "median pair (least-most)\n",
       kRounds, kExchanges - kSkipped);
   printf("%-32s%22s%22s", "", "one GPU", "two GPUs");
   if (link) printf("%22s", "two hosts");
