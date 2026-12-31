@@ -80,7 +80,10 @@ unless those are already set.
 - **Give the server a container of its own.** A server that an engine started
   ends with the engine's container, and the cache with it. The engines and the
   server share the directory of its socket as a volume, `/run/umbp/standalone`
-  unless its address names another.
+  unless its address names another. That directory has to outlive the server: an
+  engine whose container was given the old one never finds the next server. systemd
+  removes a `RuntimeDirectory=` whenever the service ends, unless the unit has
+  `RuntimeDirectoryPreserve=yes`.
 - **With vLLM, set `kv_load_failure_policy` to `recompute`.** By default vLLM fails
   a request whose cached blocks turn out not to be there, as happens when the
   server is killed while it loads them. SGLang aborts such a request (503).
