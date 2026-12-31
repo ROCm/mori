@@ -19,12 +19,13 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// Two-GPU one-way latency for a single operation, measured inside the kernel.
+// Two-GPU round trip of a single operation, issue to acknowledgement, measured inside the kernel.
+// ualoe_oneway.cpp measures one way.
 //
 // One thread, one outstanding operation at a time: every op is followed by the wait that matches
 // it, so an iteration is issue -> ack rather than an issue rate. That is the whole point -- the
-// bandwidth sweeps next door say how fast a saturated link runs, and this says what one crossing
-// costs.
+// bandwidth sweeps next door say how fast a saturated link runs, and this says what one round
+// trip costs.
 //
 // The local baseline runs the identical loop against the issuing GPU's own memory, so remote minus
 // local isolates the link and cancels the cost of the instruction itself.
@@ -318,17 +319,18 @@ int main(int argc, char** argv) {
   printf("# constant clock %.2f MHz measured against the host (attribute reports %d kHz)\n",
          wall_mhz, wall_attr);
 
+  // From the medians, like the rows below: a single repetition can be off by orders of magnitude.
   double sum_cyc = 0, sum_tick = 0;
   for (int m = 0; m < kNumModes; m++) {
-    sum_cyc += per_cyc[m][0];
-    sum_tick += per_tick[m][0];
+    std::sort(per_cyc[m].begin(), per_cyc[m].end());
+    std::sort(per_tick[m].begin(), per_tick[m].end());
+    sum_cyc += per_cyc[m][per_cyc[m].size() / 2];
+    sum_tick += per_tick[m][per_tick[m].size() / 2];
   }
   printf("# shader clock implied by the two counters: %.3f GHz\n",
          sum_tick > 0 ? sum_cyc / sum_tick * wall_mhz / 1e3 : 0.0);
   printf("%-20s %12s %12s %10s\n", "op", "cycles/op", "ticks/op", "us/op");
   for (int m = 0; m < kNumModes; m++) {
-    std::sort(per_cyc[m].begin(), per_cyc[m].end());
-    std::sort(per_tick[m].begin(), per_tick[m].end());
     double c = per_cyc[m][per_cyc[m].size() / 2];
     double t = per_tick[m][per_tick[m].size() / 2];
     printf("%-20s %12.1f %12.1f %10.3f\n", kModeNames[m], c, t, t / wall_mhz);

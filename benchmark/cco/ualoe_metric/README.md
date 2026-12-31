@@ -1,14 +1,15 @@
 # Link metrics between two GPUs
 
-Two questions about the link, answered by the two tools here:
+Three questions about the link, one tool for each:
 
 | tool | question |
 |---|---|
 | `ualoe_bw.cpp` | how much of a GPU it costs to *saturate* the link, and at what transfer size that is worth paying |
-| `ualoe_latency.cpp` | what *one* crossing costs, with nothing else in flight |
+| `ualoe_latency.cpp` | how long *one* operation takes until it is acknowledged (a round trip), with nothing else in flight |
+| `ualoe_oneway.cpp` | how long it takes until the *other* GPU sees one store |
 
-Most of this document is about the first; the second is at the end under
-[One-operation latency](#one-operation-latency).
+Most of this document is about the first; the other two are at the end under
+[One-operation latency](#one-operation-latency) and [One-way latency](#one-way-latency).
 
 ## Copy bandwidth: TDM vs CU
 
@@ -317,8 +318,9 @@ to subtract rows across suffixes.
 ## One-operation latency
 
 `ualoe_latency.cpp` answers the other half: not how fast a saturated link runs, but what a single
-crossing costs. One thread, one outstanding operation, each op followed by the wait that matches it,
-so an iteration is issue -> ack rather than an issue rate.
+operation costs. One thread, one outstanding operation, each op followed by the wait that matches it,
+so an iteration is issue -> ack rather than an issue rate. That is a **round trip**: a store is
+acknowledged only after it has reached the peer. For one way use [`ualoe_oneway`](#one-way-latency).
 
 ```bash
 ./ualoe_latency 0 -1        # local baseline: GPU 0 writing its own memory
@@ -334,17 +336,17 @@ Eight modes, because no single one is valid on every architecture:
 | mode | what it measures |
 |---|---|
 | `global_store_b128` / `_b32`, `flat_store`, `buffer_store` | a bare store followed by the store wait |
-| `atomic_add(ret)` | a genuine round trip: the value cannot come back before the peer has answered |
+| `atomic_add(ret)` | a round trip by definition: the value cannot come back before the peer has answered |
 | `atomic_add(noret)` | the same without the return value |
 | `store+sysfence` | store plus a system-scope release |
-| `store+readback` | two crossings, as a check on the others |
+| `store+readback` | two round trips, as a check on the others |
 
 **The bare-store modes are only valid on gfx12.** There `s_wait_storecnt 0` is a real store counter
 and retires on acknowledgement. On gfx9 the equivalent is `s_waitcnt vmcnt(0)`, which retires when
 the store leaves the CU -- so those four rows read the same locally and remotely and their delta is
 meaningless. Use `store+sysfence` or `atomic_add` there; they agree with each other within about 1%,
-and `store+readback` lands at roughly twice their delta, which is the check that they are measuring a
-crossing at all.
+and `store+readback` lands at roughly twice their delta, which is the check that they are measuring
+the link at all.
 
 ### Two clocks
 
@@ -360,3 +362,43 @@ it is assumed to, which is the point of reporting both.
 The constant clock's rate is measured against the host once per run rather than read from
 `hipDeviceAttributeWallClockRate`: that attribute reports 100000 kHz on gfx950 but **0 on gfx1250,
 returning `hipSuccess` either way**, so dividing by it silently yields infinity.
+
+## One-way latency
+
+`ualoe_oneway.cpp` measures from a store on one GPU to the moment the other GPU sees it. The receiver
+polls its own uncached memory and answers with the same store, so half of the exchange is one way.
+
+```bash
+./ualoe_oneway          # every pair, then a table by pair
+./ualoe_oneway 0 1      # GPU 0 <-> GPU 1
+```
+
+Three ways for the receiver to learn that the data is there:
+
+| mode | what is sent |
+|---|---|
+| 4 B, the datum is the flag | one store; the receiver waits for the value itself |
+| 8 B, datum and flag (LL) | one store that carries the datum and its flag |
+| 8 B, fence, flag | the datum, a system-scope release, then a flag |
+
+The first two cost one way. The third also waits for the datum's acknowledgement before the flag
+leaves, so it costs a round trip more.
+
+8x MI355X, ROCm 7.1.1, medians over all 56 ordered pairs, in ns:
+
+| | exchange/2 | there | back | local | crossing |
+|---|---:|---:|---:|---:|---:|
+| 4 B, the datum is the flag | 720 | 733 | 682 | 560 | 160 |
+| 8 B, datum and flag (LL) | 700 | 747 | 656 | 540 | 160 |
+| 8 B, fence, flag | 1280 | 1260 | 1194 | 860 | 420 |
+
+- **`exchange/2` is the result.** It ends when the receiver can use the data, so it contains the poll
+  that finds it.
+- **`local`** is the same exchange between two blocks of one GPU, and **`crossing`** is the
+  difference, i.e. the link. On the same machine `store+sysfence` in `ualoe_latency` takes 0.36 us
+  locally and 0.66 us remotely, a round trip of 0.30 us over the link, which agrees.
+- **`there` and `back`** time each way by itself, with the two GPUs' constant clocks aligned through
+  the CPU's. The alignment can be off by a few tenths of a microsecond for a pair, so they are only a
+  check that both ways are alike. They need KFD's clock ioctl and are `-` without it.
+- Each round uses other pages, because the result depends on where in memory the flag lies. The tool
+  also runs for 3 s before it measures, because a GPU that was idle is slower at first.

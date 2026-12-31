@@ -132,8 +132,8 @@ endif()
 # Self-contained HIP TUs: they open their own socket and talk to the HIP runtime
 # directly, so they link no mori library.
 #
-# ualoe_latency is one thread issuing one operation at a time, so it builds
-# everywhere; ualoe_bw calls the gfx125x tensor-DMA builtins
+# ualoe_latency and ualoe_oneway are one thread issuing one operation at a time,
+# so they build everywhere; ualoe_bw calls the gfx125x tensor-DMA builtins
 # (__builtin_amdgcn_tensor_load_to_lds and friends), which do not exist on other
 # targets, hence the arch filter on that one.
 #
@@ -144,13 +144,15 @@ endif()
 # target produces stop matching the recorded tables in
 # cco/ualoe_metric/results/.
 if(DEFINED GPU_TARGETS)
-  add_executable(ualoe_latency cco/ualoe_metric/ualoe_latency.cpp)
-  set_source_files_properties(cco/ualoe_metric/ualoe_latency.cpp PROPERTIES LANGUAGE HIP)
-  target_link_libraries(ualoe_latency PRIVATE hip::host hip::device)
-  # -O3 for the same reason as ualoe_bw: the timed loops are a handful of
-  # instructions and -O2 does not schedule them the same way.
-  target_compile_options(ualoe_latency PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3>)
-  set_target_properties(ualoe_latency PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
+  foreach(_probe ualoe_latency ualoe_oneway)
+    add_executable(${_probe} cco/ualoe_metric/${_probe}.cpp)
+    set_source_files_properties(cco/ualoe_metric/${_probe}.cpp PROPERTIES LANGUAGE HIP)
+    target_link_libraries(${_probe} PRIVATE hip::host hip::device)
+    # -O3 for the same reason as ualoe_bw: the timed loops are a handful of
+    # instructions and -O2 does not schedule them the same way.
+    target_compile_options(${_probe} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3>)
+    set_target_properties(${_probe} PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
+  endforeach()
 
   set(_ualoe_archs "")
   foreach(_arch IN LISTS GPU_TARGETS)
