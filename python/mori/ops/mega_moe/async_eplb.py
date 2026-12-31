@@ -1260,6 +1260,8 @@ def _build_fused_lplb_eplb_direct_kernel(
             lms_off = layer_id * fx.Int32(MIG_STATE_WORDS)
             tel = ptr_buf_tensor(arg_telemetry, fx.Int64)
 
+            cfg_pre = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
+            max_inflight_pre = cfg_pre[fx.Int32(CFG_MAX_INFLIGHT)]
             is_post_step = arg_num_passes <= fx.Int32(0)
             post_allow_elect = arg_num_passes == fx.Int32(0)
             algo_raw = st[fx.Int32(8)]
@@ -1281,7 +1283,11 @@ def _build_fused_lplb_eplb_direct_kernel(
             )
             umask_pre = st[fx.Int32(9)]
             step_before = st[fx.Int32(7)]
-            is_active = algo_pre != fx.Int32(LPLB_ALGO_OFF)
+            lplb_on = algo_pre != fx.Int32(LPLB_ALGO_OFF)
+            eplb_on = max_inflight_pre > fx.Int32(0)
+            is_active = lplb_on | eplb_on
+            ema_only_flag = ((not lplb_on) & eplb_on).select(fx.Int32(1), fx.Int32(0))
+            eff_regime = lplb_on.select(algo_pre, auto_resolved)
             did_lplb_update = (
                 (not is_post_step)
                 & is_active
@@ -1293,15 +1299,15 @@ def _build_fused_lplb_eplb_direct_kernel(
             # Fast-path early exit when neither LPLB update nor EPLB work is due.
             if (
                 (not did_lplb_update)
-                & (not post_allow_elect)
+                & (not (post_allow_elect & eplb_on))
                 & (l_state_pre == fx.Int32(MIG_IDLE))
             ):
                 if (not is_post_step) & is_active & (tid == fx.Int32(0)):
-                    st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
+                    st[fx.Int32(RS_HDR_LAST_ALGO)] = eff_regime
                     st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
                     st[fx.Int32(7)] = step_before + fx.Int32(1)
             else:
-                # Phase 1: LPLB route_state_update (skipped in post-step mode).
+                # Phase 1: LPLB route_state_update / EMA-only update (skipped in post-step mode).
                 if const_expr(phys_cnt_stride > 0):
                     if did_lplb_update:
                         fast_eplb_update_device(
@@ -1316,14 +1322,23 @@ def _build_fused_lplb_eplb_direct_kernel(
                             pb=wg_size,
                             slot_direct=slot_direct,
                             default_sbm=default_sbm,
+                            arg_ema_only=ema_only_flag,
                             arg_num_passes=arg_num_passes,
                         )
-                    elif (not is_post_step) & is_active & (tid == fx.Int32(0)):
-                        st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
+                    elif (
+                        (not is_post_step)
+                        & (is_active | (l_state_pre != fx.Int32(MIG_IDLE)))
+                        & (tid == fx.Int32(0))
+                    ):
+                        st[fx.Int32(RS_HDR_LAST_ALGO)] = eff_regime
                         st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
                         st[fx.Int32(7)] = step_before + fx.Int32(1)
-                elif (not is_post_step) & is_active & (tid == fx.Int32(0)):
-                    st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
+                elif (
+                    (not is_post_step)
+                    & (is_active | (l_state_pre != fx.Int32(MIG_IDLE)))
+                    & (tid == fx.Int32(0))
+                ):
+                    st[fx.Int32(RS_HDR_LAST_ALGO)] = eff_regime
                     st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
                     st[fx.Int32(7)] = step_before + fx.Int32(1)
                 fx.barrier()
@@ -1393,7 +1408,7 @@ def _build_fused_lplb_eplb_direct_kernel(
                             rcnt_off = st[fx.Int32(4)]
                             ema_off = st[fx.Int32(5)]
                             multi_off = ema_off + e_log
-                            is_decode = algo_pre == fx.Int32(LPLB_ALGO_DECODE)
+                            is_decode = eff_regime == fx.Int32(LPLB_ALGO_DECODE)
                             sbm_q4_64 = fx.Int64(sbm_q4_i32)
 
                             (
@@ -1719,6 +1734,7 @@ class AsyncEplb:
         cooldown_steps: int = 64,
         elect_interval: int = 1,
         max_inflight: int = 8,
+        enabled: bool = True,
     ) -> None:
         if world_size < 2:
             raise ValueError(
@@ -1820,6 +1836,7 @@ class AsyncEplb:
         self._max_registered_lid: int = -1
         self._defer_to_next_route: bool = False
         self._pending_fused: dict | None = None
+        self._enabled_max_inflight: int = max(1, int(max_inflight))
         self.set_policy(
             min_ratio_num=min_ratio_num,
             min_ratio_den=min_ratio_den,
@@ -1831,6 +1848,7 @@ class AsyncEplb:
             cooldown_steps=cooldown_steps,
             elect_interval=elect_interval,
             max_inflight=max_inflight,
+            enabled=enabled,
         )
 
     def _init_regions(self, sizes: tuple[int, ...]) -> None:
@@ -1882,9 +1900,13 @@ class AsyncEplb:
         cooldown_steps: int | None = None,
         elect_interval: int | None = None,
         max_inflight: int | None = None,
+        enabled: bool | None = None,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Hot-swap GPU-side EPLB policy parameters without kernel recompilation.
+
+        Pass ``enabled=False`` (or ``max_inflight=0``) to disable new EPLB migrations
+        orthogonally from LPLB while allowing any in-flight migrations to commit gracefully.
 
         Collective across all EP ranks on the forward ``stream``.
         """
@@ -1904,6 +1926,12 @@ class AsyncEplb:
         ):
             if val is not None:
                 cfg[idx] = int(val)
+        if cfg[CFG_MAX_INFLIGHT] < 0:
+            raise ValueError(f"max_inflight must be >= 0, got {cfg[CFG_MAX_INFLIGHT]}")
+        if cfg[CFG_MAX_INFLIGHT] > 0:
+            self._enabled_max_inflight = cfg[CFG_MAX_INFLIGHT]
+        if enabled is not None:
+            cfg[CFG_MAX_INFLIGHT] = self._enabled_max_inflight if enabled else 0
         if cfg[CFG_MIN_RATIO_DEN] <= 0 or cfg[CFG_SKEW_DEN] <= 0:
             raise ValueError("min_ratio_den and skew_den must be > 0")
         if cfg[CFG_COMMIT_DELAY] < 1:
@@ -1912,8 +1940,6 @@ class AsyncEplb:
             raise ValueError(
                 f"elect_interval must be >= 1, got {cfg[CFG_ELECT_INTERVAL]}"
             )
-        if cfg[CFG_MAX_INFLIGHT] < 1:
-            raise ValueError(f"max_inflight must be >= 1, got {cfg[CFG_MAX_INFLIGHT]}")
         self._policy_cfg_host = cfg
         st = self._stream(stream)
         self.flush_pending_fused(st)
@@ -2243,6 +2269,7 @@ class AsyncEplb:
             (self.num_layers, 2), dtype=torch.int32, device=self.device
         )
         scratch_tel = torch.zeros((TEL_WORDS,), dtype=torch.int64, device=self.device)
+        scratch_cfg = torch.zeros((CFG_WORDS,), dtype=torch.int32, device=self.device)
         exe = self._get_fused_kernel(phys_cnt_stride, slot_direct, default_sbm)
         _run_compiled(
             exe,
@@ -2256,7 +2283,7 @@ class AsyncEplb:
             fx.Int64(scratch_infl.data_ptr()),
             fx.Int64(scratch_sig.data_ptr()),
             fx.Int64(scratch_lg.data_ptr()),
-            fx.Int64(self.policy_cfg.data_ptr()),
+            fx.Int64(scratch_cfg.data_ptr()),
             fx.Int64(self.peer_layer_ptrs.data_ptr()),
             fx.Int64(self.peer_layer_strides.data_ptr()),
             fx.Int64(self._drain_ack_peers.data_ptr()),
