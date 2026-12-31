@@ -328,10 +328,12 @@ static void run_rank(int rank, int nranks, const mori::cco::ccoUniqueId& uid,
     goto cleanup;
   }
   // lsaBarrier handle populated and resource window allocated.
-  if (devComm.lsaBarrier.nBarriers != reqs.lsaBarrierCount || devComm.resourceWindow == nullptr) {
+  if (devComm.lsaBarrier.nBarriers != reqs.lsaBarrierCount ||
+      devComm.resourceWindow_inlined.winBase == nullptr) {
     snprintf(result->detail, sizeof(result->detail),
-             "lsaBarrier handle bad: nBarriers=%d (want %d) resourceWindow=%p",
-             devComm.lsaBarrier.nBarriers, reqs.lsaBarrierCount, devComm.resourceWindow);
+             "lsaBarrier handle bad: nBarriers=%d (want %d) resourceWindow base=%p",
+             devComm.lsaBarrier.nBarriers, reqs.lsaBarrierCount,
+             devComm.resourceWindow_inlined.winBase);
     goto cleanup;
   }
   // hybridLsaBarrier handle populated.

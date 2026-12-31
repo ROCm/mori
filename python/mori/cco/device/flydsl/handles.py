@@ -65,6 +65,7 @@ from mori.cco.device.ops import (
     gda_flags,
     sdma_flags,
     sdma_signals,
+    wait_tag,
 )
 
 from . import _bindings as raw
@@ -145,6 +146,36 @@ class Window:
     def lsa_ptr(self, peer_lsa_rank, offset=0):
         """Peer's LSA-accessible VA inside this window (uint64), for direct load/store."""
         return raw.cco_lsa_ptr(self.handle, peer_lsa_rank, offset)
+
+    # Bounded waits (C++ ccoWaitUntil) on a 4- or 8-byte word at ``addr``. Each returns the
+    # last value it read; one that does not satisfy the condition means the wait gave up, and
+    # the kernel must then finish without writing to a peer. ``where`` names the wait (at most
+    # 8 characters), ``peer`` the rank waited for; both reach ``Communicator.fault``.
+
+    def wait_eq_i32(self, addr, value, where, peer=-1):
+        """Until the int32 equals ``value``."""
+        return raw.cco_wait_i32(self.handle, addr, 0, value, wait_tag(where), peer)
+
+    def wait_gt_i32(self, addr, value, where, peer=-1):
+        """Until the int32 is above ``value``."""
+        return raw.cco_wait_i32(self.handle, addr, 1, value, wait_tag(where), peer)
+
+    def wait_eq_i64(self, addr, value, where, peer=-1):
+        """Until the int64 equals ``value``."""
+        return raw.cco_wait_i64(self.handle, addr, 0, value, wait_tag(where), peer)
+
+    def wait_ge_i64(self, addr, value, where, peer=-1):
+        """Until the int64 is at least ``value``."""
+        return raw.cco_wait_i64(self.handle, addr, 1, value, wait_tag(where), peer)
+
+    def tripped(self):
+        """int32, 1 once a wait of this rank has given up: do not write to a peer."""
+        return raw.cco_comm_tripped(self.handle)
+
+    def skipped(self):
+        """int64, bit r set: neither write to rank r nor wait for it (C++ ccoCommSkipped). All
+        bits are set once a wait of this rank has given up."""
+        return raw.cco_comm_skipped(self.handle)
 
 
 class CachedWindow:

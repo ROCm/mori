@@ -68,5 +68,6 @@ from .communicator import (
     RegisteredWindow,
     ImportedWindow,
     DevCommHandle,
+    CommFault,
     communicator_of_window,
 )

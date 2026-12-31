@@ -385,13 +385,57 @@ __device__ inline void checkGdaCoop() {
                 "from the active lanes");
 }
 
+constexpr uint64_t kQpWait = ccoWaitTag("nic");
+
+// One check of a wait for a QP. Out of line: posts are inlined many times, and never get here in
+// normal running. By value, so it needs no stack.
+struct QpCheck {
+  WaitLimit limit;
+  bool over;
+};
+__device__ __attribute__((noinline)) inline QpCheck checkQp(const core::RdmaEndpointDevice* ep,
+                                                            WaitLimit limit) {
+  auto* ctl = static_cast<ccoCommCtl*>(ep->waitCtl);
+  const bool over = ctl != nullptr && limit.giveUp(ctl, kQpWait, ep->peer);
+  return {limit, over};
+}
+
+// Bounds a loop that waits for a QP (see ccoWaitUntil): call over() once a turn, and leave the
+// loop when it returns true. A QP without a communicator (unit tests) has no bound.
+struct QpWait {
+  WaitLimit limit;
+  int turns = 0;
+  __device__ inline bool over(const core::RdmaEndpointDevice* ep) {
+    if (++turns < WaitLimit::kSpins) return false;
+    turns = 0;
+    const QpCheck check = checkQp(ep, limit);
+    limit = check.limit;
+    return check.over;
+  }
+};
+
+// The NIC reported a failed operation: a fault if the host looks at faults, else the end.
+__device__ __attribute__((noinline)) inline void qpFailed(const core::RdmaEndpointDevice* ep) {
+  auto* ctl = static_cast<ccoCommCtl*>(ep->waitCtl);
+  if (ctl != nullptr &&
+      __hip_atomic_load(global(&ctl->handled), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != 0) {
+    trip(ctl, 3 /* CCO_COMM_NETWORK */, kQpWait, ep->peer);
+    return;
+  }
+  assert(false);
+}
+
 // Poll the CQ until wq.doneIdx reaches targetIdx. Collapsed-CQ model:
 // reconstruct the completed WQE count directly from the CQE counter (no
 // outstandingWqe[] table); exits at the caller's targetIdx.
+// False: it gave up first. The QP is then unfit for more, since what is still
+// outstanding on it is unknown.
 template <core::ProviderType PrvdType>
-__device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t targetIdx) {
+__device__ inline static bool quietUntil(core::RdmaEndpointDevice* ep, uint32_t targetIdx) {
   core::WorkQueueHandle* wq = &ep->wqHandle;
   core::CompletionQueueHandle* cq = &ep->cqHandle;
+  QpWait wait;
+  bool gaveUp = false;
 
   if constexpr (PrvdType == core::ProviderType::PSD) {
     constexpr uint32_t PENDING_WORK_MASK = 0x800000;
@@ -400,6 +444,15 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
       // CCQE: cqeNum==1, NIC overwrites CQE[0] with latest MSN.
       volatile ionic_v1_cqe* cqe = reinterpret_cast<volatile ionic_v1_cqe*>(cq->cqAddr);
       while ((wq->doneIdx - targetIdx) & PENDING_WORK_MASK) {
+        // An error CQE never moves the MSN on, so look for one only now and then.
+        const bool look = wait.turns == WaitLimit::kSpins - 1;
+        const bool error = look && (BE32TOH(*(volatile uint32_t*)(&cqe->qid_type_flags)) &
+                                    IONIC_V1_CQE_ERROR) != 0;
+        if (error) qpFailed(ep);
+        if (error || wait.over(ep)) {
+          gaveUp = true;
+          break;
+        }
         uint32_t msn = BE32TOH(*(volatile uint32_t*)(&cqe->send.msg_msn));
         asm volatile("" ::: "memory");
         if (!((msn - targetIdx) & PENDING_WORK_MASK)) {
@@ -455,10 +508,12 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
           if (static_cast<int32_t>(t - target) > 0) target = t;
         }
 
-        while ((wq->doneIdx - target) & PENDING_WORK_MASK) {
+        while (!gaveUp && ((wq->doneIdx - target) & PENDING_WORK_MASK)) {
+          gaveUp = __ballot(wait.over(ep)) != 0;  // the lanes of a group leave together
           if (!core::spin_lock_try_acquire_shared(&cq->pollCqLock, activeMask)) continue;
           uint32_t greedRemaining = MAX_GREED;
-          while ((wq->doneIdx - target) & PENDING_WORK_MASK) {
+          while (!gaveUp && ((wq->doneIdx - target) & PENDING_WORK_MASK)) {
+            gaveUp = __ballot(wait.over(ep)) != 0;
             const uint64_t oldDoneIdx = wq->doneIdx;
             const uint32_t curConsIdx = cq->cq_consumer;
             uint32_t myCqPos = curConsIdx + myLogicalLaneId;
@@ -466,7 +521,11 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
                                                                      &myCqPos, &wqeCounter);
             if (opcode > 0) {
               MORI_PRINTF("quietUntil[PSD]: poll err %d\n", opcode);
-              assert(false);
+              qpFailed(ep);
+            }
+            if (__ballot(opcode > 0) != 0) {
+              gaveUp = true;
+              break;
             }
             asm volatile("" ::: "memory");
             const uint64_t successMask = __ballot(opcode == 0);
@@ -517,6 +576,10 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
     volatile core::Mlx5Cqe64* cqe = reinterpret_cast<volatile core::Mlx5Cqe64*>(cq->cqAddr);
     __threadfence();
     while (!done()) {
+      if (wait.over(ep)) {
+        gaveUp = true;
+        break;
+      }
       uint32_t cons = __hip_atomic_load(&wq->doneIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       uint16_t wqeCounter = BE16TOH(cqe->wqe_counter);
       uint8_t opcode =
@@ -524,7 +587,8 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
       if (opcode == core::MORI_MLX5_CQE_REQ_ERR || opcode == core::MORI_MLX5_CQE_RESP_ERR) {
         auto error = core::Mlx5HandleErrorCqe(reinterpret_cast<core::Mlx5ErrCqe*>(cq->cqAddr));
         MORI_PRINTF("quietUntil[MLX5]: CQE error %s\n", core::WcStatusString(error));
-        assert(false);
+        qpFailed(ep);
+        gaveUp = true;
         break;
       }
       // Rebuild the 32-bit completion from the 16-bit wqe_counter via the forward
@@ -554,10 +618,12 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
       return (int32_t)(__hip_atomic_load(&wq->doneIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) -
                        targetIdx) >= 0;
     };
-    while (!done()) {
+    while (!gaveUp && !done()) {
+      gaveUp = wait.over(ep);
       if (!core::AcquireLockOnce(&cq->pollCqLock)) continue;
       __threadfence();
-      while (!done()) {
+      while (!gaveUp && !done()) {
+        gaveUp = wait.over(ep);
         uint32_t consIdxIgnored = 0;  // cqeNum==1 always reads CQE[0]
         uint32_t wqeCounter = 0;
         int opcode = core::PollCqOnce<core::ProviderType::BNXT>(cq->cqAddr, cq->cqeNum,
@@ -565,7 +631,8 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
         if (opcode < 0) continue;  // no new completion yet
         if (opcode != BNXT_RE_REQ_ST_OK) {
           MORI_PRINTF("quietUntil[BNXT]: CQE error opcode=%d\n", opcode);
-          assert(false);
+          qpFailed(ep);
+          gaveUp = true;
           break;
         }
         // con_indx is the consumed count mod sqWqeNum: rebuild the serial as a
@@ -593,6 +660,7 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
       core::ReleaseLock(&cq->pollCqLock);
     }
   }
+  return !gaveUp;
 }
 
 // BNXT: exclusive prefix-sum of psnCnt over active lanes. Returns this lane's
@@ -822,6 +890,19 @@ __device__ inline static uint32_t scanReady(core::WorkQueueHandle* wq, uint32_t 
   }
 }
 
+// Takes the doorbell lock for good: nobody rings this QP again. For a post that gave up after it
+// had reserved its slots; a CallerOrdered flush, which reads no marks, would ring over them.
+__device__ __attribute__((noinline)) inline void closeDoorbell(core::WorkQueueHandle* wq) {
+  constexpr uint32_t kClosed = 2;
+  uint32_t seen;
+  do {
+    seen = 0;
+  } while (!__hip_atomic_compare_exchange_strong(&wq->postSendLock, &seen, kClosed,
+                                                 __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                                 __HIP_MEMORY_SCOPE_AGENT) &&
+           seen != kClosed);
+}
+
 // If the post at dbTouchIdx is ready and the doorbell lock is free, ring for the
 // contiguous ready run and publish dbTouchIdx. Returns without waiting otherwise:
 // either the lock holder will cover the run, or the post at dbTouchIdx is still
@@ -855,10 +936,12 @@ __device__ inline static void ringReady(core::RdmaEndpointDevice* ep) {
 template <core::ProviderType PrvdType>
 __device__ inline static void ringUntil(core::RdmaEndpointDevice* ep, uint32_t target) {
   core::WorkQueueHandle* wq = &ep->wqHandle;
+  QpWait wait;
   while (static_cast<int32_t>(
              __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) -
              target) < 0) {
     ringReady<PrvdType>(ep);
+    if (wait.over(ep)) break;
   }
 }
 
@@ -905,9 +988,11 @@ __device__ inline static void submitWqes(core::RdmaEndpointDevice* ep, uint32_t 
 // Wait until the SQ has room for the WQEs up to `end`. Each pass first rings for
 // whatever is ready, then drains to dbTouchIdx: waiting on a reservation instead
 // could wait on WQEs nobody will ring -- a deferred post's, or our own.
+// False: it gave up, and the caller must not write its WQEs, whose slots are in use.
 template <core::ProviderType PrvdType>
-__device__ inline static void waitSqSpaceUntil(core::RdmaEndpointDevice* ep, uint32_t end) {
+__device__ inline static bool waitSqSpaceUntil(core::RdmaEndpointDevice* ep, uint32_t end) {
   core::WorkQueueHandle* wq = &ep->wqHandle;
+  QpWait wait;
   while (true) {
     // All uint32_t: widening to uint64_t leaves `end` wrapping in 32 bits while
     // dbTouched does not, so the difference underflows and this loop spins forever
@@ -918,20 +1003,25 @@ __device__ inline static void waitSqSpaceUntil(core::RdmaEndpointDevice* ep, uin
     uint32_t numActiveSqEntries = dbTouched - dbDone;
     uint32_t numFreeEntries = wq->sqWqeNum - numActiveSqEntries;
     uint32_t entriesUntilEnd = end - dbTouched;
-    if (numFreeEntries > entriesUntilEnd) break;
+    if (numFreeEntries > entriesUntilEnd) return true;
     ringReady<PrvdType>(ep);
-    quietUntil<PrvdType>(
-        ep, __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+    const uint32_t told =
+        __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (!quietUntil<PrvdType>(ep, told) || wait.over(ep)) break;
   }
+  closeDoorbell(wq);
+  return false;
 }
 
 // Reserve numWqesNeeded SQ slots (per-lane) and wait for SQ space. BNXT also
 // reserves lanePsnCnt packet PSNs on wq->msnPack and returns the base via
 // outPsnBase (advances by PACKET count); lanePsnCnt/outPsnBase ignored elsewhere.
+// *outOk: waitSqSpaceUntil's answer.
 template <core::ProviderType PrvdType>
 __device__ inline static uint32_t reserveWqeSlots(core::RdmaEndpointDevice* ep,
                                                   uint32_t numWqesNeeded, uint32_t lanePsnCnt = 0,
-                                                  uint32_t* outPsnBase = nullptr) {
+                                                  uint32_t* outPsnBase = nullptr,
+                                                  bool* outOk = nullptr) {
   core::WorkQueueHandle* wq = &ep->wqHandle;
 
   uint32_t curPostIdx = atomicAdd(&wq->postIdx, numWqesNeeded);
@@ -942,15 +1032,18 @@ __device__ inline static uint32_t reserveWqeSlots(core::RdmaEndpointDevice* ep,
                                         &psnBase);
     if (outPsnBase) *outPsnBase = psnBase;
   }
-  waitSqSpaceUntil<PrvdType>(ep, curPostIdx + numWqesNeeded);
+  const bool ok = waitSqSpaceUntil<PrvdType>(ep, curPostIdx + numWqesNeeded);
+  if (outOk) *outOk = ok;
   return curPostIdx;
 }
 
 // Warp-aggregate flow control: wait until the SQ has room for [base, base+totalWqes).
+// False on every active lane if any gave up: a post of only some lanes would send stale WQEs.
 template <core::ProviderType PrvdType>
-__device__ inline static void waitSqSpace(core::RdmaEndpointDevice* ep, uint32_t base,
+__device__ inline static bool waitSqSpace(core::RdmaEndpointDevice* ep, uint32_t base,
                                           uint32_t totalWqes) {
-  waitSqSpaceUntil<PrvdType>(ep, base + totalWqes);
+  const bool ok = waitSqSpaceUntil<PrvdType>(ep, base + totalWqes);
+  return __ballot(!ok) == 0;
 }
 
 template <core::ProviderType PrvdType>
@@ -1006,7 +1099,7 @@ __device__ inline static void putImpl(
     uint32_t sigPsn = 0;
     uint32_t dataPsn = warpAggregateBnxtPsn(wq, dataPsnCnt, hasSignal, totalWqes, activemask,
                                             leaderLane, isLeader, &sigPsn);
-    waitSqSpace<PrvdType>(ep, base, totalWqes);
+    if (!waitSqSpace<PrvdType>(ep, base, totalWqes)) return;
     uint64_t dbrVal =
         core::PostWrite<PrvdType>(*wq, mySlot, mySlot, dataPsn, true /*cqeSignal*/, qpn, localAddr,
                                   localKey, remoteAddr, remoteKey, bytes);
@@ -1021,7 +1114,7 @@ __device__ inline static void putImpl(
     }
   } else {
     // MLX5/PSD: the WQE slot index doubles as the PSN.
-    waitSqSpace<PrvdType>(ep, base, totalWqes);
+    if (!waitSqSpace<PrvdType>(ep, base, totalWqes)) return;
     uint64_t dbrVal =
         core::PostWrite<PrvdType>(*wq, mySlot, mySlot, mySlot, true /*cqeSignal*/, qpn, localAddr,
                                   localKey, remoteAddr, remoteKey, bytes);
@@ -1073,7 +1166,7 @@ __device__ inline static void putValueImpl(core::RdmaEndpointDevice* ep, uint32_
     uint32_t sigPsn = 0;
     uint32_t dataPsn = warpAggregateBnxtPsn(wq, /*dataPsnCnt=*/1, hasSignal, totalWqes, activemask,
                                             leaderLane, isLeader, &sigPsn);
-    waitSqSpace<PrvdType>(ep, base, totalWqes);
+    if (!waitSqSpace<PrvdType>(ep, base, totalWqes)) return;
     uint64_t dbrVal =
         core::PostWriteInline<PrvdType>(*wq, mySlot, mySlot, dataPsn, true /*cqeSignal*/, qpn,
                                         &value, remoteAddr, remoteKey, bytes);
@@ -1088,7 +1181,7 @@ __device__ inline static void putValueImpl(core::RdmaEndpointDevice* ep, uint32_
     }
   } else {
     // MLX5/PSD: the WQE slot index doubles as the PSN.
-    waitSqSpace<PrvdType>(ep, base, totalWqes);
+    if (!waitSqSpace<PrvdType>(ep, base, totalWqes)) return;
     uint64_t dbrVal = core::PostWriteInline<PrvdType>(
         *wq, mySlot, mySlot, mySlot, true /*cqeSignal*/, qpn, &value, remoteAddr, remoteKey, bytes);
     fenceAfterWqes<PrvdType, false>();
@@ -1129,7 +1222,7 @@ __device__ inline static void getImpl(core::RdmaEndpointDevice* ep, uint32_t qpn
     uint32_t dataPsn = warpAggregateBnxtPsn(wq, dataPsnCnt, /*hasSignalPacket=*/false, totalWqes,
                                             activemask, leaderLane, isLeader,
                                             /*outSignalPsn=*/nullptr);
-    waitSqSpace<PrvdType>(ep, base, totalWqes);
+    if (!waitSqSpace<PrvdType>(ep, base, totalWqes)) return;
     uint64_t dbrVal =
         core::PostRead<PrvdType>(*wq, mySlot, mySlot, dataPsn, true /*cqeSignal*/, qpn, localAddr,
                                  localKey, remoteAddr, remoteKey, bytes);
@@ -1137,7 +1230,7 @@ __device__ inline static void getImpl(core::RdmaEndpointDevice* ep, uint32_t qpn
     if (isLeader) submitWqes<PrvdType, DeferDoorbell, CallerOrdered>(ep, base, totalWqes, dbrVal);
   } else {
     // MLX5/PSD: the WQE slot index doubles as the PSN.
-    waitSqSpace<PrvdType>(ep, base, totalWqes);
+    if (!waitSqSpace<PrvdType>(ep, base, totalWqes)) return;
     uint64_t dbrVal = core::PostRead<PrvdType>(*wq, mySlot, mySlot, mySlot, true /*cqeSignal*/, qpn,
                                                localAddr, localKey, remoteAddr, remoteKey, bytes);
     __threadfence();
@@ -1198,9 +1291,11 @@ __device__ inline static void flushAsyncOrderedImpl(core::RdmaEndpointDevice* ep
   uint32_t postIdx = __hip_atomic_load(&wq->postIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   *outPostIdx = postIdx;
   __threadfence_system();  // our prior writes, before the doorbell; each post waited for its WQEs
+  QpWait wait;
   while (static_cast<int32_t>(
              __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) -
              postIdx) < 0) {
+    if (wait.over(ep)) break;
     if (!tryLockDoorbell(wq)) continue;
     uint32_t from = __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     if (static_cast<int32_t>(postIdx - from) > 0) {
@@ -1238,14 +1333,18 @@ __device__ inline static void signalImpl(core::RdmaEndpointDevice* ep, uint32_t 
   if constexpr (PrvdType == core::ProviderType::BNXT) {
     // Reserve a WQE slot + 1 packet PSN; post the atomic with the packet PSN.
     uint32_t psnBase = 0;
-    uint32_t curPostIdx = reserveWqeSlots<PrvdType>(ep, 1, /*lanePsnCnt=*/1, &psnBase);
+    bool ok = true;
+    uint32_t curPostIdx = reserveWqeSlots<PrvdType>(ep, 1, /*lanePsnCnt=*/1, &psnBase, &ok);
+    if (!ok) return;
     uint64_t dbrVal = core::PostAtomic<PrvdType, uint64_t>(
         *wq, curPostIdx, curPostIdx, psnBase, true /*cqeSignal*/, qpn, atomicLaddr, atomicLkey,
         signalRemoteAddr, signalRemoteKey, addValue, 0 /*compare*/, core::AMO_FETCH_ADD);
     submitWqes<PrvdType, /*DeferDoorbell=*/false>(ep, curPostIdx, 1, dbrVal);
   } else {
     // MLX5/PSD: the WQE slot index doubles as the PSN.
-    uint32_t curPostIdx = reserveWqeSlots<PrvdType>(ep, 1);
+    bool ok = true;
+    uint32_t curPostIdx = reserveWqeSlots<PrvdType>(ep, 1, 0, nullptr, &ok);
+    if (!ok) return;
     uint64_t dbrVal = core::PostAtomic<PrvdType, uint64_t>(
         *wq, curPostIdx, curPostIdx, curPostIdx, true /*cqeSignal*/, qpn, atomicLaddr, atomicLkey,
         signalRemoteAddr, signalRemoteKey, addValue, 0 /*compare*/, core::AMO_FETCH_ADD);
@@ -1265,23 +1364,19 @@ __device__ inline static uint64_t readSignalImpl(volatile uint64_t* signalBuf,
 }
 
 template <core::ProviderType PrvdType>
-__device__ inline static void waitSignalImpl(volatile uint64_t* signalBuf,
+__device__ inline static void waitSignalImpl(ccoCommCtl* ctl, volatile uint64_t* signalBuf,
                                              volatile uint64_t* signalShadows,
                                              ccoGdaSignal_t signalId, uint64_t least, int bits) {
   uint64_t mask = (bits >= 64) ? UINT64_MAX : ((1ULL << bits) - 1);
   uint64_t shadow = signalShadows[signalId];
 
-  while (true) {
+  const bool arrived = ccoWaitUntil(ctl, ccoWaitTag("signal"), -1, [&] {
+    asm volatile("" ::: "memory");
     uint64_t val =
         __hip_atomic_load(&signalBuf[signalId], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    uint64_t delta = (val - shadow) & mask;
-    if (delta >= least) {
-      // Update shadow to consume
-      signalShadows[signalId] = (shadow + least) & mask;
-      break;
-    }
-    asm volatile("" ::: "memory");
-  }
+    return ((val - shadow) & mask) >= least;
+  });
+  if (arrived) signalShadows[signalId] = (shadow + least) & mask;  // consume
 }
 
 template <core::ProviderType PrvdType>
@@ -1302,18 +1397,16 @@ __device__ inline static uint64_t readCounterImpl(volatile uint64_t* counterBuf,
 }
 
 template <core::ProviderType PrvdType>
-__device__ inline static void waitCounterImpl(volatile uint64_t* counterBuf,
+__device__ inline static void waitCounterImpl(ccoCommCtl* ctl, volatile uint64_t* counterBuf,
                                               ccoGdaCounter_t counterId, uint64_t least, int bits) {
   uint64_t mask = (bits >= 64) ? UINT64_MAX : ((1ULL << bits) - 1);
 
-  while (true) {
+  ccoWaitUntil(ctl, ccoWaitTag("counter"), -1, [&] {
+    asm volatile("" ::: "memory");
     uint64_t val =
         __hip_atomic_load(&counterBuf[counterId], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    if ((val & mask) >= least) {
-      break;
-    }
-    asm volatile("" ::: "memory");
-  }
+    return (val & mask) >= least;
+  });
 }
 
 template <core::ProviderType PrvdType>
@@ -1819,7 +1912,8 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::waitSignal(ccoGdaSignal_t sig
   coop.sync();
   if (coop.thread_rank() == 0) {
     ccoIbgdaContext* ibgda = reinterpret_cast<ccoIbgdaContext*>(_gdaHandle);
-    impl::waitSignalImpl<PrvdType>(ibgda->signalBuf, ibgda->signalShadows, signalId, least, bits);
+    impl::waitSignalImpl<PrvdType>(comm.resourceWindow_inlined.ctl, ibgda->signalBuf,
+                                   ibgda->signalShadows, signalId, least, bits);
   }
   coop.sync();
 }
@@ -1849,7 +1943,8 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::waitCounter(ccoGdaCounter_t c
   coop.sync();
   if (coop.thread_rank() == 0) {
     ccoIbgdaContext* ibgda = reinterpret_cast<ccoIbgdaContext*>(_gdaHandle);
-    impl::waitCounterImpl<PrvdType>(ibgda->counterBuf, counterId, least, bits);
+    impl::waitCounterImpl<PrvdType>(comm.resourceWindow_inlined.ctl, ibgda->counterBuf, counterId,
+                                    least, bits);
   }
   coop.sync();
 }
@@ -1912,7 +2007,8 @@ __device__ inline void ccoGdaBarrierSession<PrvdType, Coop>::sync(Coop) {
     if (peer >= nRanks) peer -= nRanks;
 
     ccoGdaSignal_t slotId = signalBase + peer;
-    impl::waitSignalImpl<PrvdType>(ibgda->signalBuf, ibgda->signalShadows, slotId, 1, 64);
+    impl::waitSignalImpl<PrvdType>(gda.comm.resourceWindow_inlined.ctl, ibgda->signalBuf,
+                                   ibgda->signalShadows, slotId, 1, 64);
   }
 
   this->coop.sync();

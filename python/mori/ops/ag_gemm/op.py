@@ -158,9 +158,7 @@ class AgGemmOp:
                 raise RuntimeError(
                     f"AgGemmOp needs {sdma_queues} SDMA queue(s) per peer but the "
                     f"communicator has {self.dev_comm.sdma_num_queue}: build mori "
-                    f"with BUILD_CCO_SDMA=ON, set MORI_ENABLE_SDMA=1, and make sure "
-                    f"the first dev-comm on this communicator that asked for SDMA "
-                    f"queues asked for at least that many"
+                    f"with BUILD_CCO_SDMA=ON and set MORI_ENABLE_SDMA=1"
                 )
             if self.dev_comm.lsa_size != self.world_size:
                 raise RuntimeError(

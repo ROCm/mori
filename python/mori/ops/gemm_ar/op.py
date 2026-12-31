@@ -1156,8 +1156,7 @@ class GemmAllReduceOp:
         # The dev-comm is deliberately left to the communicator, which is also
         # what EpDispatchCombineOp does. Destroying it here and then letting the
         # communicator tear down aborts the process (exit 255, after this op's
-        # own work has finished) -- its SDMA queues are comm-scoped, and the
-        # queue count is fixed by the first ccoDevCommCreate on a comm anyway.
+        # own work has finished) -- its SDMA queues are comm-scoped.
         # The window is what this exists to release: ~700 MiB at the model shape,
         # against a handful of queues.
         for handle in (self.win, self.mem):

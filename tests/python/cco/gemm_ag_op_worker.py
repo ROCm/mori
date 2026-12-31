@@ -25,10 +25,6 @@ SDMA queues of a finished process group take seconds to come back, and a launch
 per case is what loses that race; gemm_ar's and gemm_a2a's op workers are one
 spawn for the same reason. Prints one ``RESULT_JSON`` line per case from rank 0,
 each carrying the worst value over all ranks.
-
-The communicator's SDMA queue count is fixed by its first dev-comm, so the
-first op built here is a fused one (``max_chunks`` queues per peer); every later
-op asks for at most that many.
 """
 
 from __future__ import annotations
@@ -174,7 +170,7 @@ def case_self_test(comm, rank, world):
     import flydsl.expr as fx
     from mori.tensor_utils import from_gpu_ptr
 
-    with op_for(comm, "fp8-ptpc") as op:  # fused: fixes the queue count first
+    with op_for(comm, "fp8-ptpc") as op:
         op.self_test()
         # The teeth: the same check with the drain, which pushes nothing.
         cfg = op._cfg(op.m_max)

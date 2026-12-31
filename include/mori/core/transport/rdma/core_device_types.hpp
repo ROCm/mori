@@ -181,6 +181,9 @@ struct RdmaEndpointDevice {
   WorkQueueHandle wqHandle;
   CompletionQueueHandle cqHandle;
   IbufHandle atomicIbuf;
+  // For a cco QP: the communicator's ccoCommCtl, which bounds the waits on it, and the peer.
+  void* waitCtl{nullptr};
+  int32_t peer{-1};
 
   __device__ __host__ ProviderType GetProviderType() const {
     switch (vendorId) {

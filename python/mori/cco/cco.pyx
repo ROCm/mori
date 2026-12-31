@@ -19,7 +19,7 @@ from .cco cimport (
     ccoMemAlloc, ccoMemAllocEx, ccoMemIsUncached, ccoMemImport, ccoMemFree, ccoWindowUncached,
     ccoWindowDeregister, ccoDevCommCreate, ccoDevCommDestroy,
     ccoDevCommCopyToDevice, ccoDevCommFreeDeviceCopy,
-    ccoBarrierAll, ccoWindowRegister,
+    ccoAllgather, ccoBarrierAll, ccoWindowRegister,
 )
 
 
@@ -31,6 +31,10 @@ GDA_CONNECTION_NONE      = CCO_GDA_CONNECTION_NONE
 GDA_CONNECTION_FULL      = CCO_GDA_CONNECTION_FULL
 GDA_CONNECTION_CROSSNODE = CCO_GDA_CONNECTION_CROSSNODE
 GDA_CONNECTION_RAIL      = CCO_GDA_CONNECTION_RAIL
+
+COMM_TIMEOUT = CCO_COMM_TIMEOUT
+COMM_ABORTED = CCO_COMM_ABORTED
+COMM_NETWORK = CCO_COMM_NETWORK
 
 
 ###############################################################################
@@ -299,11 +303,12 @@ def comm_lsa_size(Comm comm):
 def comm_destroy(Comm comm):
     """Destroy and release the communicator (also called by Comm.__dealloc__)."""
     cdef int ret
-    if comm._ptr == NULL:
+    cdef ccoComm* ptr = comm._ptr
+    if ptr == NULL:
         return
-    with nogil:
-        ret = ccoCommDestroy(comm._ptr)
     comm._ptr = NULL
+    with nogil:
+        ret = ccoCommDestroy(ptr)
     if ret != 0:
         raise RuntimeError(f"ccoCommDestroy failed: {ret}")
 
@@ -483,6 +488,52 @@ def dev_comm_destroy(Comm comm, DevComm dev_comm):
         raise RuntimeError(f"ccoDevCommDestroy failed: {ret}")
 
 
+def comm_set_wait_timeout(Comm comm not None, double seconds):
+    """Limit each bounded wait of this rank's kernels on comm; 0 = no limit. Not collective."""
+    cdef int ret
+    with nogil:
+        ret = ccoCommSetWaitTimeout(comm._ptr, seconds)
+    if ret != 0:
+        raise ValueError(f"wait timeout {seconds!r}: want a finite number of seconds >= 0")
+
+
+def comm_abort(Comm comm not None):
+    """End this rank's bounded waits on comm. No HIP call."""
+    ccoCommAbort(comm._ptr)
+
+
+def comm_get_fault(Comm comm not None):
+    """(code, peer, where) of the first wait of this rank that gave up, or None. No HIP call."""
+    cdef ccoCommFault fault
+    if ccoCommGetFault(comm._ptr, &fault) != 1:
+        return None
+    return fault.code, fault.peer, (<bytes>fault.where).decode("ascii", "replace")
+
+
+def comm_skip_ranks(Comm comm not None, ranks):
+    """Go on without these ranks (all of them, not only new ones). Not collective."""
+    cdef uint64_t mask[2]
+    cdef int ret
+    mask[0] = mask[1] = 0
+    for r in ranks:
+        if not 0 <= r < 128:
+            raise ValueError(f"cannot skip rank {r}: want 0..127")
+        mask[r // 64] |= (<uint64_t>1) << (r % 64)
+    with nogil:
+        ret = ccoCommSkipRanks(comm._ptr, mask)
+    if ret != 0:
+        raise ValueError(f"cannot skip ranks {sorted(ranks)}")
+
+
+def comm_clear_fault(Comm comm not None):
+    """Forget a fault or an abort. None of this rank's kernels on comm may be in flight."""
+    cdef int ret
+    with nogil:
+        ret = ccoCommClearFault(comm._ptr)
+    if ret != 0:
+        raise RuntimeError("ccoCommClearFault failed")
+
+
 def barrier_all(Comm comm):
     """CPU-side collective barrier across all ranks."""
     cdef int ret
@@ -490,3 +541,17 @@ def barrier_all(Comm comm):
         ret = ccoBarrierAll(comm._ptr)
     if ret != 0:
         raise RuntimeError(f"ccoBarrierAll failed: {ret}")
+
+
+def all_gather(Comm comm not None, bytes mine, int n_ranks):
+    """Every rank's bytes, joined in rank order; all ranks pass the same length. On the host."""
+    cdef size_t size = len(mine)
+    cdef const char* src = mine
+    cdef bytearray out = bytearray(size * n_ranks)
+    cdef char* dst = out
+    cdef int ret
+    with nogil:
+        ret = ccoAllgather(comm._ptr, src, dst, size)
+    if ret != 0:
+        raise RuntimeError(f"ccoAllgather failed: {ret}")
+    return bytes(out)

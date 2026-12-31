@@ -130,6 +130,45 @@ CCO_DEV uint64_t cco_lsa_stride(uint64_t window) {
   return static_cast<uint64_t>(AsWindowGlobal(window)->stride4G) << 32;
 }
 
+// ── Bounded waits (ccoWaitUntil) ──────────────────────────────────────────────
+// `window` is any window of the communicator; `where` a ccoWaitTag.
+
+static __device__ __attribute__((always_inline)) ccoCommCtl* WindowCtl(uint64_t window) {
+  return AsWindowGlobal(window)->ctl;
+}
+
+// They return the last value read: one that does not satisfy the condition means it gave up.
+
+// Until *addr == value, or > value if `greater`.
+CCO_DEV int cco_wait_i32(uint64_t window, uint64_t addr, int greater, int value, uint64_t where,
+                         int peer) {
+  auto* p = reinterpret_cast<__attribute__((address_space(1))) int32_t*>(addr);
+  int32_t seen = 0;
+  ccoWaitUntil(WindowCtl(window), where, peer, [&] {
+    seen = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return greater ? seen > value : seen == value;
+  });
+  return seen;
+}
+
+// Until *addr == value, or >= value if `atLeast`.
+CCO_DEV int64_t cco_wait_i64(uint64_t window, uint64_t addr, int atLeast, int64_t value,
+                             uint64_t where, int peer) {
+  auto* p = reinterpret_cast<__attribute__((address_space(1))) int64_t*>(addr);
+  int64_t seen = 0;
+  ccoWaitUntil(WindowCtl(window), where, peer, [&] {
+    seen = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return atLeast ? seen >= value : seen == value;
+  });
+  return seen;
+}
+
+// ccoCommTripped: 1 once a wait of this rank has given up.
+CCO_DEV int cco_comm_tripped(uint64_t window) { return ccoCommTripped(WindowCtl(window)); }
+
+// ccoCommSkipped: bit r of the ranks not to write to or wait for; all bits once a wait gave up.
+CCO_DEV uint64_t cco_comm_skipped(uint64_t window) { return ccoCommSkipped(WindowCtl(window)); }
+
 // System-scope publication fence used by direct LSA benchmark/store paths.
 // Latency kernels fence from block lane 0; bandwidth kernels fence every lane.
 // This primitive is NOT a barrier: callers must synchronize participating

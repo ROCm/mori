@@ -298,6 +298,33 @@ _add("lsa_win_base", "cco_lsa_win_base", [_U64], _U64, pure=True, family="lsa")
 _add("lsa_stride", "cco_lsa_stride", [_U64], _U64, pure=True, family="lsa")
 _add("local_ptr", "cco_local_ptr", [_U64, _U64], _U64, pure=True, family="lsa")
 
+# Bounded waits: (window, addr, greater / at_least, value, where, peer) -> last value read.
+_add(
+    "wait_i32",
+    "cco_wait_i32",
+    [_U64, _U64, _I32, _I32, _U64, _I32],
+    _I32,
+    family="wait",
+)
+_add(
+    "wait_i64",
+    "cco_wait_i64",
+    [_U64, _U64, _I32, _U64, _U64, _I32],
+    _U64,
+    family="wait",
+)
+_add("comm_tripped", "cco_comm_tripped", [_U64], _I32, family="wait")
+_add("comm_skipped", "cco_comm_skipped", [_U64], _U64, family="wait")
+
+
+def wait_tag(name: str) -> int:
+    """C++ ``ccoWaitTag``: up to 8 ASCII characters that name a wait in ``CommFault.where``."""
+    raw = name.encode("ascii")
+    if len(raw) > 8:
+        raise ValueError(f"wait name {name!r} is longer than 8 characters")
+    return int.from_bytes(raw, "little")
+
+
 # Benchmark-only publication primitive. It is not a cooperative barrier:
 # leaderOnly=1 fences thread 0 only, so producers must synchronize first and
 # must not use it as a substitute for a per-lane release fence.
