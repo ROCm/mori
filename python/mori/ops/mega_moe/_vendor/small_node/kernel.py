@@ -448,13 +448,19 @@ def _load_token(s, inp, slot, offset=0):
 
     expert = _node_expert(_landed(rl, load_id), relayed, inp["lo"])
     rs_ptr = table[fx.Int32(int(S.ROUTE_STATE))]
-    if rs_ptr != fx.Int64(0):
-        rs_buf = ptr_buf_tensor(rs_ptr, fx.Int32)
-        in_rs = (expert >= fx.Int32(0)) & (expert < rs_buf[fx.Int32(0)])
-        mapped = fast_eplb_resolve_id(
-            rs_buf, in_rs.select(expert, fx.Int32(-1)), tok, rank=inp["rank"]
-        )
-        expert = in_rs.select(mapped, expert)
+
+    @comm_ops.traced
+    def _remap_expert(ex):
+        if rs_ptr != fx.Int64(0):
+            rs_buf = ptr_buf_tensor(rs_ptr, fx.Int32)
+            in_rs = (ex >= fx.Int32(0)) & (ex < rs_buf[fx.Int32(0)])
+            mapped = fast_eplb_resolve_id(
+                rs_buf, in_rs.select(ex, fx.Int32(-1)), tok, rank=inp["rank"]
+            )
+            ex = in_rs.select(mapped, ex)
+        return ex
+
+    expert = _remap_expert(expert)
     valid = mine & (relayed | (tok == own)) & (expert >= fx.Int32(0)) & (expert < fx.Int32(WORLD * s["experts"]))
     dest = valid.select(expert, fx.Int32(0)) // fx.Int32(s["experts"])
     names = dict(row=S.P2P_TOKEN, scale=S.P2P_SCALE, weight=S.P2P_WEIGHT, srcmap=S.P2P_SRCMAP, running=S.P2P_RUNNING)
@@ -828,6 +834,7 @@ def build(*, hidden: int, inter: int, experts: int, topk: int, cap: int, act: st
 
         pc_stride = ((experts * 8 + 127) // 128) * 128
 
+        @comm_ops.traced
         def publish_phys_cnt(total_rows):
             if (cta == z) & (lane < fx.Int32(experts)):
                 pc_slot = epoch & fx.Int32(15)
