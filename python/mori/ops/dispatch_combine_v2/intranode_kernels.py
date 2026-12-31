@@ -43,6 +43,12 @@ Recurring conventions used throughout:
   * "xdb" = cross-device barrier: a monotonically bumped i64 flag each rank
     writes into every peer's xdb_mem slot, then spins until its own slot matches
     — an all-ranks handshake that publishes peers' writes before the next stage.
+  * waits for a peer are bounded (``window.wait_*``). After one gives up
+    (``window.tripped()``) the rank writes to no peer and reports zero received
+    tokens, as in the HIP kernels; waits for blocks of this grid stay plain.
+  * "skip" = ``window.skipped()``, the ranks to leave alone: those the host has skipped
+    (Communicator.skip_ranks), or all of them once a wait has given up. A slot routed to
+    one is dropped; nobody signals it or waits for it.
 """
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -86,6 +92,17 @@ _LANE_STRIDE_I32 = WAVE * 4  # one wave of lanes, vec4 (16B) each
 # for memory-level parallelism; gfx9 (WAVE=64) stays at 2.
 _DISP_NSTREAMS = 4 if WAVE == 32 else 2
 _MAIN_STRIDE_I32 = _DISP_NSTREAMS * _LANE_STRIDE_I32
+
+
+def _gone(skip, pe):
+    """Whether bit ``pe`` of the skip mask is set."""
+    return ((skip >> fx.Int64(pe)) & fx.Int64(1)) != fx.Int64(0)
+
+
+def _here(skip, pe):
+    """The opposite of :func:`_gone`."""
+    return ((skip >> fx.Int64(pe)) & fx.Int64(1)) == fx.Int64(0)
+
 
 # ── dispatch ──────────────────────────────────────────────────────────────
 
@@ -151,6 +168,7 @@ def make_dispatch(
         work_limit = inp_cur_tok * experts_per_token
 
         window = cco.Window(arena)
+        skip = fx.Int64(window.skipped())
         rsrc_inp_idx = create_buffer_resource_from_addr(addr_inp_idx)
         rsrc_inp_wts = create_buffer_resource_from_addr(addr_inp_wts)
         rsrc_tok_map = create_buffer_resource_from_addr(addr_tok_map)
@@ -174,6 +192,9 @@ def make_dispatch(
                 dest_pe = arith.select(
                     do_publish, cached // max_recv, arith.constant(0)
                 )
+                gone, here = _gone(skip, dest_pe), _here(skip, dest_pe)
+                is_dup_or_overflow = arith.select(gone, gone, is_dup_or_overflow)
+                do_publish = arith.select(here, do_publish, here)
                 dest_tok_id = cached - dest_pe * max_recv
             else:
                 dest_expert = buffer_load(
@@ -200,6 +221,10 @@ def make_dispatch(
                 dest_pe = arith.select(
                     invalid, arith.constant(0), dest_expert // experts_per_rank
                 )
+                # A slot routed to a skipped rank is not sent either.
+                gone, here = _gone(skip, dest_pe), _here(skip, dest_pe)
+                invalid = arith.select(gone, gone, invalid)
+                valid = arith.select(here, valid, here)
                 lane_dest_pe = lane_expert // experts_per_rank
                 lane_ok = arith.cmpi(arith.CmpIPredicate.ult, lane_expert, n_exp)
                 lane_dups = arith.select(lane_ok, lane_dest_pe == dest_pe, lane_ok)
@@ -369,25 +394,40 @@ def make_dispatch(
                     )
                     peer_recv_num = fx.Int64(window.lsa_ptr(dest_pe, off_recv_num))
                     recv_num_remote_addr = peer_recv_num + fx.Int64(rank) * fx.Int64(4)
-                    P.spin_until_eq_i32(recv_num_remote_addr, 0)
-                    P.store_i32_system(
-                        recv_num_remote_addr, arith.constant(0), signal_value
-                    )
+                    if _here(skip, dest_pe):
+                        window.wait_eq_i32(recv_num_remote_addr, 0, "ep.drain", dest_pe)
+                    if _here(fx.Int64(window.skipped()), dest_pe):
+                        P.store_i32_system(
+                            recv_num_remote_addr, arith.constant(0), signal_value
+                        )
 
             # ── Phase 3: collect per-source counts into total_recv ──
             for src_pe in range(lane, npes, WAVE):
                 if global_warp_id == 0:
                     recv_num_src_addr = local_recv_num + fx.Int64(src_pe) * fx.Int64(4)
-                    signal_value = P.spin_until_gt_i32(recv_num_src_addr, 0)
-                    peer_recv_count = signal_value - 1
-                    P.store_i32_system(
-                        recv_num_src_addr, arith.constant(0), arith.constant(0)
-                    )
-                    P.atomic_add_global(fx.Int64(addr_total_recv), peer_recv_count)
+                    signal_value = arith.constant(0)
+                    if _here(skip, src_pe):
+                        signal_value = window.wait_gt_i32(
+                            recv_num_src_addr, 0, "ep.count", src_pe
+                        )
+                    if signal_value > 0:
+                        P.store_i32_system(
+                            recv_num_src_addr, arith.constant(0), arith.constant(0)
+                        )
+                        P.atomic_add_global(fx.Int64(addr_total_recv), signal_value - 1)
                     buffer_store(arith.constant(0), rsrc_dest_ctr, src_pe)
 
             if global_warp_id == 0:
+                # A wait that gave up: no token of this call counts.
+                P.waitcnt_all()
+                dead = ballot(_BALLOT_INT(), window.tripped() != 0)
                 if lane == 0:
+                    if dead != 0:
+                        buffer_store(
+                            arith.constant(0),
+                            create_buffer_resource_from_addr(addr_total_recv),
+                            0,
+                        )
                     local_tok_off = fx.Int64(window.lsa_ptr(my_lsa_rank, off_tok_off))
                     P.store_i32_system(
                         local_tok_off, arith.constant(0), arith.constant(0)
@@ -654,12 +694,14 @@ def make_combine(
         phase = fx.Int64(buffer_load(rsrc_xdb_flag, bid, vec_width=1, dtype=T.i64()))
         # Wave0 strided push: npes > WAVE would split across sibling waves
         # with no forward-progress guarantee, deadlocking the barrier.
+        skip = fx.Int64(window.skipped())
         if global_warp_id == 0:
             for p in range(lane, npes, WAVE):
-                xdb_remote = fx.Int64(window.lsa_ptr(p, off_xdb_mem)) + fx.Int64(
-                    rank
-                ) * fx.Int64(8)
-                P.store_i64_system(xdb_remote, arith.constant(0), phase)
+                if _here(skip, p):
+                    xdb_remote = fx.Int64(window.lsa_ptr(p, off_xdb_mem)) + fx.Int64(
+                        rank
+                    ) * fx.Int64(8)
+                    P.store_i64_system(xdb_remote, arith.constant(0), phase)
         # advance this block's private counter for the next call (single writer)
         if tid == 0:
             buffer_store(phase + arith.constant(1, type=T.i64()), rsrc_xdb_flag, bid)
@@ -692,7 +734,8 @@ def make_combine(
                 xdb_peer_slot = fx.Int64(
                     window.lsa_ptr(my_lsa_rank, off_xdb_mem)
                 ) + fx.Int64(p) * fx.Int64(8)
-                P.spin_until_ge_i64(xdb_peer_slot, phase)
+                if _here(skip, p):
+                    window.wait_ge_i64(xdb_peer_slot, phase, "ep.comb", p)
         fx.barrier()
         # No acquire fence needed here: the gather reads peer out_tok via
         # non-temporal loads (cache-bypassing, always fresh from HBM), and the
@@ -1063,6 +1106,7 @@ def make_combine_scatter(
         rsrc_out = create_buffer_resource_from_addr(addr_out)
         rsrc_out_wts = create_buffer_resource_from_addr(addr_out_wts)
         xdb_cur_flag = P.load_i64_acquire(fx.Int64(addr_xdb_flag))
+        skip = fx.Int64(window.skipped())
         total_recv = buffer_load(rsrc_total_recv, 0, vec_width=1, dtype=T.i32())
 
         # ── Stage 1: scatter post-expert tokens back to origin's comb_inp ──
@@ -1188,7 +1232,8 @@ def make_combine_scatter(
             xdb_remote = fx.Int64(
                 window.lsa_ptr(grid_thread_id, off_xdb_mem)
             ) + fx.Int64(rank) * fx.Int64(8)
-            P.store_i64_system(xdb_remote, arith.constant(0), xdb_cur_flag)
+            if _here(skip, grid_thread_id):
+                P.store_i64_system(xdb_remote, arith.constant(0), xdb_cur_flag)
         if grid_thread_id == 0:
             P.atomic_add_global(
                 fx.Int64(addr_xdb_flag), arith.constant(1, type=T.i64())
@@ -1197,7 +1242,8 @@ def make_combine_scatter(
             xdb_slot = fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb_mem)) + fx.Int64(
                 grid_thread_id
             ) * fx.Int64(8)
-            P.spin_until_eq_i64(xdb_slot, xdb_cur_flag)
+            if _here(skip, grid_thread_id):
+                window.wait_eq_i64(xdb_slot, xdb_cur_flag, "ep.comb", grid_thread_id)
         if bid == 0:
             fx.barrier()
             if tid == 0:

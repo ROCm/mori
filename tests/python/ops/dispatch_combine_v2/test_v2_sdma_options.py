@@ -72,12 +72,16 @@ def _cfg(**overrides):
     return _base(**{"v2_sdma": True, **overrides})
 
 
+_COMM = SimpleNamespace(rank=0, exchange=lambda mine: [mine] * 8, barrier=lambda: None)
+
+
 def _op(arch="gfx950", mp=256, device=0):
     op = object.__new__(EpDispatchCombineOpHip)
     op._arch = arch
     op._v2sdma = True
     op._multi_processor_count = mp
     op._device_index = device
+    op.comm = _COMM
     return op
 
 
@@ -201,22 +205,14 @@ def _build(env=None, mp=256, arch="gfx950", **overrides):
 
 @contextlib.contextmanager
 def _dist(peers, seen=None):
-    """Fake 8-rank torch.distributed as rank 0; ranks 1-7 send `peers` (None: mine)."""
-    import torch.distributed as dist
+    """Rank 0 of 8, where ranks 1-7 exchange `peers` (None: mine)."""
 
-    def gather(out, mine):
+    def exchange(mine):
         if seen is not None:
             seen.append(mine)
-        out[:] = [mine] + [mine if p is None else p for p in peers]
+        return [mine] + [mine if p is None else p for p in peers]
 
-    with patch.multiple(
-        dist,
-        is_available=lambda: True,
-        is_initialized=lambda: True,
-        get_world_size=lambda: 8,
-        get_rank=lambda: 0,
-        all_gather_object=gather,
-    ):
+    with patch.object(_COMM, "exchange", exchange):
         yield
 
 

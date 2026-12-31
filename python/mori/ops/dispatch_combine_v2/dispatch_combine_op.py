@@ -357,8 +357,7 @@ class EpDispatchCombineConfig:
     # v2_sdma: this op's own SDMA queues per peer, e.g. for two ops on one stream.
     v2_sdma_own_queue: bool = False
     # v2_sdma: SDMA queues per peer to ask cco for, 1..8. None =
-    # MORI_SDMA_NUM_CHANNELS, else 2 (4 with v2_sdma_own_queue). The first device
-    # communicator on a communicator that asks fixes the count for all of them.
+    # MORI_SDMA_NUM_CHANNELS, else 2 (4 with v2_sdma_own_queue).
     v2_sdma_queue_count: int | None = None
     low_latency: bool | None = None
 
@@ -1247,6 +1246,15 @@ class EpDispatchCombineOp:
         """Refuse, before the launch, a handle this op cannot replay; only on what
         every rank shares, as a rank that alone raises leaves its peers waiting."""
 
+    def _check_skip_epoch(self, routing):
+        """A handle names the slots its tokens got on every rank. Once a rank is skipped, those on
+        it hold stale rows, which a combine would add without any fault."""
+        if getattr(routing, "skip_epoch", 0) != getattr(self.comm, "skip_epoch", 0):
+            raise ValueError(
+                "this routing handle is from before Communicator.skip_ranks() (or was made by "
+                "from_tensors): dispatch again with return_routing=True"
+            )
+
     def _tag_routing_handle(self, handle):
         """Mark a handle dispatch(return_routing=True) returns, for
         _check_replay_handle."""
@@ -1695,6 +1703,7 @@ class EpDispatchCombineOp:
         if peak is None:
             self._check_no_peak(snapshot)
         if routing is not None:
+            self._check_skip_epoch(routing)
             self._check_replay_handle(routing)
         disp_spec, _ = self._pick(n, snapshot, peak)
 
@@ -1773,6 +1782,7 @@ class EpDispatchCombineOp:
             recv_maps=recv_maps,
             max_num_inp_token_across_ranks=peak,
         )
+        handle.skip_epoch = getattr(self.comm, "skip_epoch", 0)
         self._tag_routing_handle(handle)
         return base + (handle,)
 
@@ -1868,6 +1878,7 @@ class EpDispatchCombineOp:
     ):
         """The body of combine(), parameterised by which kernel table runs. See
         _dispatch_impl."""
+        self._check_skip_epoch(routing)
         ct = routing.cur_rank_num_token
         snapshot = routing.total_recv_token_num is not self.total_recv
         peak = self._routing_peak(routing, snapshot)
@@ -2134,7 +2145,24 @@ class EpDispatchCombineOp:
                 want_weights=want_weights,
             )
 
-    def reset(self):
+    @property
+    def reset_clears_faults(self) -> bool:
+        """Whether :meth:`reset` is enough after a bounded wait has given up
+        (:meth:`mori.group.Group.reset`). Not when bytes move by NIC or copy engine: what was
+        queued there may never complete, so the op has to be built again."""
+        return not (self.cfg.is_internode or self.cfg.async_ll or self.cfg.v2_sdma)
+
+    @property
+    def can_skip_ranks(self) -> bool:
+        """Whether the op can go on without some ranks (Communicator.skip_ranks): tokens for
+        their experts are dropped, and nobody waits for them. The other ranks keep their numbers,
+        so recorded graphs stay valid. Needs what :attr:`reset_clears_faults` needs, off gfx125x.
+        """
+        return (
+            self.reset_clears_faults and self.cfg.world_size <= 64 and not is_gfx125x()
+        )
+
+    def reset(self, barrier=None):
         """Zero the arena staging + per-rank counters (mori LaunchReset). The
         kernels self-reset their counters already; this forces a clean slate.
 
@@ -2168,10 +2196,13 @@ class EpDispatchCombineOp:
             if counter is not None:
                 counter.zero_()
         # A peer's next call writes into the state zeroed above, so, as when the op
-        # is built, every rank finishes its zeroes before any rank goes on.
+        # is built, every rank finishes its zeroes before any rank goes on. `barrier`:
+        # a host barrier over the ranks that are left, when some are skipped.
         torch.cuda.synchronize()
         comm = getattr(self, "comm", None)
-        if comm is not None:
+        if barrier is not None:
+            barrier()
+        elif comm is not None:
             comm.barrier()
 
     def __repr__(self):

@@ -96,29 +96,21 @@ from .v2_sdma_regions import (
 logger = logging.getLogger(__name__)
 
 
-def _check_ranks_agree(cfg, remedy=None, **settings):
+def _check_ranks_agree(comm, remedy=None, **settings):
     """Raise when ranks disagree on op-wide settings their kernels must share.
 
     Every rank must agree on MORI_EP_DISABLE_RDMA_ATOMICS, and atomic-free ops
     also on the drained QP count, which their dispatch pieces and combine
     barrier slots follow; a rank that differs reads a piece before it lands or
-    waits on the wrong slot. Checked through torch.distributed when its default
-    group is exactly this op's ranks; skipped otherwise.
+    waits on the wrong slot. Over the op's own communicator: torch.distributed's
+    default group may have other members, or ones that are gone (mori.group).
     """
-    import torch.distributed as dist
-
-    if not (dist.is_available() and dist.is_initialized()):
-        return
-    if dist.get_world_size() != cfg.world_size:
-        return
     mine = tuple(sorted(settings.items()))
-    gathered = [None] * cfg.world_size
-    dist.all_gather_object(gathered, mine)
-    differ = {rank: dict(g) for rank, g in enumerate(gathered) if g != mine}
+    differ = {r: dict(g) for r, g in enumerate(comm.exchange(mine)) if g != mine}
     if differ:
         raise ValueError(
             f"mori ep v2: ranks disagree on {dict(mine)} (this rank "
-            f"{dist.get_rank()}); differing ranks: {differ}. "
+            f"{comm.rank}); differing ranks: {differ}. "
             + (
                 remedy
                 or "Set MORI_EP_DISABLE_RDMA_ATOMICS, the tuning table, "
@@ -2604,7 +2596,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         shared = {"no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False))}
         if shared["no_rdma_atomics"]:
             shared["num_qp_to_drain"] = num_qp_to_drain
-        _check_ranks_agree(cfg, **shared)
+        _check_ranks_agree(self.comm, **shared)
         plans = {}
         kernels = {"dispatch": {}, "combine": {}}
         for phase, dtype in (
@@ -2943,7 +2935,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             MORI_JIT_EXTRA_FLAGS=extra,
         )
         _check_ranks_agree(
-            cfg,
+            self.comm,
             remedy=f"Set {', '.join(shared)} the same on every rank, and every "
             "MORI_V2_SDMA_* variable to a valid value.",
             refused=tuple(refused),
@@ -3002,9 +2994,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             if n != asked:
                 logger.warning(
                     "v2_sdma asked for %d SDMA queues per peer, but this "
-                    "communicator has %d: the first device communicator on it that "
-                    "asked for queues fixed the count for every later one. Build "
-                    "this op first or on its own communicator to get its count.",
+                    "communicator has %d. Build this op on its own communicator to "
+                    "get its count.",
                     asked,
                     n,
                 )
@@ -3162,10 +3153,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         step = 2 if n % 2 == 0 else 1
         if cfg.v2_sdma_own_queue and n // step < 2 and cfg.rank == 0:
             logger.warning(
-                "v2_sdma_own_queue: this communicator has %d SDMA queue(s) per peer "
-                "(fixed by its first device communicator that asked for queues), so the "
-                "op shares its queues with the communicator's other ops. Build it "
-                "first, give it its own communicator, or set v2_sdma_queue_count.",
+                "v2_sdma_own_queue: this communicator has %d SDMA queue(s) per peer, so "
+                "the op shares its queues with the communicator's other ops. Set "
+                "v2_sdma_queue_count or give it its own communicator.",
                 n,
             )
         if cfg.v2_sdma_own_queue and n > 1:
@@ -3600,8 +3590,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         )
         return kernels
 
-    def reset(self):
-        super().reset()
+    def reset(self, barrier=None):
+        super().reset(barrier)
         self._recv.zero_()
         if self._ll_recv is not None:
             self._ll_recv.zero_()
