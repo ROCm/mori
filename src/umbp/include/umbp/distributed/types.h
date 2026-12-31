@@ -141,7 +141,7 @@ struct TierTransitionMetrics {
 };
 
 // How much tier-transition work this pool is holding right now, as read at the
-// instant of the sample.  Gauges, every one of them: they fall back to zero
+// instant the snapshot is taken.  Gauges, every one of them: they fall back to zero
 // when the queue drains, which is the opposite of what TierTransitionMetrics
 // above does, and reading them with rate() would be meaningless.
 struct TierQueueGauges {
@@ -166,13 +166,20 @@ struct TierQueueGauges {
   // UnbindTransitionLocked, which ends its job's binding.  So for every job
   // that can still run this is exact.  A job whose placement went stale counts
   // the charge it was queued with: it is an entry the worker has yet to pop,
-  // and it will move no bytes at all.  There is no `running_bytes` beside it
-  // because migrating_keys_ is a set of keys, with no size to add up.
+  // and it will move no bytes at all.  The `running` jobs are not in it, and a
+  // medium that reports no charge at all contributes 0: the gauge undercounts
+  // rather than guessing.  There is no `running_bytes` beside it because
+  // migrating_keys_ is a set of keys, with no size to add up.
   uint64_t queued_bytes = 0;
   // How long the longest-waiting job on the queue has been there.  Milliseconds
-  // because the metric is published with a scale; computed at the sample, never
-  // stored, so it keeps growing while a stuck queue does not move.  Zero when
-  // the queue is empty.
+  // because the metric is published with a scale.  Never stored: worked out
+  // against the clock every time a snapshot is taken, so it keeps growing while
+  // a stuck queue does not move.  That is once per metrics report, not once per
+  // scrape -- the tick that publishes it runs every
+  // UMBP_METRICS_REPORT_INTERVAL_MS (1 s by default) and the master serves what
+  // that tick last reported, so what a scrape reads is at most one publish
+  // interval old.  Zero when the queue is empty.  A retry re-enters the queue,
+  // so its wait starts again from the re-queue.
   uint64_t queue_oldest_ms = 0;
 };
 
