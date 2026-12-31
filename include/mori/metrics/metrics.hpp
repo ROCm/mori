@@ -557,8 +557,11 @@ inline bool TrafficEnabled() {
 //                pokes it with plain loads and stores, no HIP call. An add crosses PCIe.
 //   kDevice      device memory, cheaper to add to. The host does not read it: a HIP read from
 //                the metrics thread would invalidate a graph capture on another stream.
-//   kDeviceRead  device memory that Read() copies out through ROCr, which a graph capture does
-//                not see. What a kernel adds shows once the kernel ends.
+//   kDeviceRead  device memory that Read() loads from directly, about 1 us a slot, where the
+//                CPU can reach it (large BAR), and else copies out through ROCr. A graph capture
+//                sees neither. What a kernel adds shows once the kernel ends.
+//                Not a copy where it can be helped: ROCr's first one takes an SDMA queue for good,
+//                and MORI may then fail to create its own on that engine.
 
 namespace application {
 
@@ -577,9 +580,11 @@ class DeviceCounterBlock {
   // What device code is given.
   uint64_t* DevicePtr() const { return devicePtr_; }
 
-  // Thread-safe. Zeros for a kDevice block. A kDeviceRead block whose copy fails, or does not
-  // finish in time (a hung device), reads as it last did.
+  // Thread-safe. Zeros for a kDevice block, and for a kDeviceRead block whose device does not
+  // answer. One that has to be copied reads as it last did when the copy fails.
   std::vector<uint64_t> Read() const;
+  // `count` slots from `first`.
+  std::vector<uint64_t> Read(size_t first, size_t count) const;
 
   // Set one slot while kernels may be running. kHostMapped only.
   void Poke(size_t slot, uint64_t value) const;
@@ -595,6 +600,7 @@ class DeviceCounterBlock {
   // Host memory mapped into the device, or nullptr.
   uint64_t* MapHostPages(size_t bytes);
   void CopyFromDevice() const;
+  bool direct_{false};  // kDeviceRead: the CPU loads from devicePtr_
 
   uint64_t* devicePtr_{nullptr};
   uint64_t* host_{nullptr};  // kHostMapped: the block itself. kDeviceRead: where copies land

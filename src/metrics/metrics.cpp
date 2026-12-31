@@ -1221,7 +1221,10 @@ DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
     if (dev != nullptr) (void)hipFree(dev);
     return;
   }
-  if (placement_ == Placement::kDeviceRead) {
+  hipDeviceProp_t prop = {};
+  direct_ = placement_ == Placement::kDeviceRead && device_ >= 0 &&
+            hipGetDeviceProperties(&prop, device_) == hipSuccess && prop.isLargeBar != 0;
+  if (placement_ == Placement::kDeviceRead && !direct_) {
     uint64_t* mapped = MapHostPages(bytes);
     reader_ = std::make_unique<DeviceReader>();
     reader_->last.assign(slots_, 0);
@@ -1265,18 +1268,33 @@ void DeviceCounterBlock::CopyFromDevice() const {
   reader_->Copy(devicePtr_, host_);
 }
 
-std::vector<uint64_t> DeviceCounterBlock::Read() const {
-  std::vector<uint64_t> out(slots_, 0);
-  if (ownerPid_ != getpid()) return out;
+std::vector<uint64_t> DeviceCounterBlock::Read() const { return Read(0, slots_); }
+
+std::vector<uint64_t> DeviceCounterBlock::Read(size_t first, size_t count) const {
+  std::vector<uint64_t> out(count, 0);
+  if (ownerPid_ != getpid() || first + count > slots_ || placement_ == Placement::kDevice) {
+    return out;
+  }
   std::lock_guard<std::mutex> lock(mu_);
-  if (host_ == nullptr || devicePtr_ == nullptr) return out;
-  if (placement_ == Placement::kDeviceRead) {
+  if (devicePtr_ == nullptr) return out;
+  if (reader_ != nullptr) {
     CopyFromDevice();
-    return reader_->last;
+    std::copy_n(reader_->last.begin() + first, count, out.begin());
+    return out;
+  }
+  // Device memory goes with HIP: not past the start of the exit.
+  std::unique_lock<std::mutex> exitLock(g_exitMu, std::defer_lock);
+  if (direct_) {
+    exitLock.lock();
+    if (g_exiting.load(std::memory_order_acquire)) return out;
   }
   // An aligned 8-byte load is one value or the next; volatile keeps each a real load.
-  const volatile uint64_t* p = host_;
-  for (size_t i = 0; i < slots_; ++i) out[i] = p[i];
+  const volatile uint64_t* p = direct_ ? devicePtr_ : host_;
+  for (size_t i = 0; i < count; ++i) {
+    out[i] = p[first + i];
+    // What the bus returns when the device does not answer.
+    if (direct_ && out[i] == ~uint64_t{0}) return std::vector<uint64_t>(count, 0);
+  }
   return out;
 }
 

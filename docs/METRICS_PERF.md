@@ -80,7 +80,7 @@ At T = 4096 the difference is below the spread of the runs (about 2 %) on both 2
     host memory, 1.4–1.8 µs across PCIe;
   - in the V2 HIP dispatch on one node, every block reports when it is done.
 - **Every RDMA operation of the GPU**: one atomic add in device memory. Sampling does not apply to
-  it. The metrics thread copies these counters out through ROCr.
+  it. The metrics thread loads these counters from device memory, about 1 µs a word.
 
 ## 4. Sampling
 
