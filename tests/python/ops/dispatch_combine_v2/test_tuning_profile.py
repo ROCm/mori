@@ -102,19 +102,33 @@ def test_capped_reuses_peak_rows_that_fit(gfx1250):
             assert t == peak[key], key
 
 
-def test_capped_runs_the_general_rows_for_a_wide_row(gfx1250, caplog):
+def test_capped_runs_the_general_rows_for_a_wide_row(gfx1250, monkeypatch, caplog):
     tc._warn_no_capped_rows.cache_clear()
-    for topk in (6, 8, 9):
-        for dtype in DTYPES:
-            for quant in ("none", "fp4_blockwise_1x32", "fp8_blockwise_1x32"):
-                kw = dict(dtype=dtype, quant_type=quant, profile="capped")
-                # Topk 7 has no row of its own.
-                general = tc.lookup(4, 7168, 7, **kw)
-                assert tc.lookup(4, 7168, topk, **kw) == general, (topk, dtype, quant)
-    for topk, epr in ((6, 96), (3, 32)):
-        rows = tc.lookup(4, 5120, topk, experts_per_rank=epr, profile="capped")
-        assert rows == tc.lookup(4, 5120, 7, profile="capped")
+    own = (4, 7168, 6, None)
+    monkeypatch.setitem(
+        tc._DISPATCH_TABLE["gfx1250"], own, {None: ((512, 64, 8), (None, 256, 16))}
+    )
+    monkeypatch.setitem(
+        tc._COMBINE_TABLE["gfx1250"], own, ((512, 64, 8), (None, 192, 8))
+    )
+    for dtype in DTYPES:
+        assert widest(tc.lookup(4, 7168, 6, dtype=dtype)) == 256
+        # Topk 7 has no row of its own.
+        general = tc.lookup(4, 7168, 7, dtype=dtype, profile="capped")
+        assert tc.lookup(4, 7168, 6, dtype=dtype, profile="capped") == general
     assert "no capped" not in caplog.text
+
+
+@pytest.mark.parametrize("cus, wide", [(0, True), (256, True), (96, False)])
+def test_peak_has_wide_general_rows_on_a_whole_card(gfx1250, monkeypatch, cus, wide):
+    monkeypatch.setattr(tc._gpu, "cu_count", lambda: cus)
+    for hidden in (1024, 3584, 7168, 8192):
+        for dtype in DTYPES:
+            for quant in QUANTS:
+                t = tc.lookup(4, hidden, 7, dtype=dtype, quant_type=quant)
+                _, disp, _, comb, _ = tc.pick_bucket(t["schedule"], 4096)
+                assert (disp > tc._CAPPED_BLOCKS) is wide, (hidden, dtype, quant)
+                assert (comb > tc._CAPPED_BLOCKS) is wide, (hidden, dtype, quant)
 
 
 def test_capped_without_rows_keeps_the_buckets_that_fit_and_warns(gfx1250, caplog):
@@ -144,7 +158,7 @@ def test_capped_keeps_a_fitting_bucket_after_a_wide_one(gfx1250, monkeypatch):
 def test_capped_push_buckets_keep_their_warps(gfx1250, monkeypatch):
     kw = dict(dtype="fp4", quant_type="fp4_blockwise")
     shape = (4, 7168, 6, None)
-    rows = tc._COMBINE_PUSH_TABLE["fp4_blockwise_1x32"]["gfx1250"][shape]
+    rows = ((256, 64, 8), (2048, 64, 24), (16384, 128, 24), (None, 64, 16))
     monkeypatch.setitem(
         tc._COMBINE_PUSH_TABLE, "fp4_blockwise_1x32", {"gfx1250": {shape: rows}}
     )

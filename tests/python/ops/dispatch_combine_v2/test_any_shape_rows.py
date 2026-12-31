@@ -80,9 +80,25 @@ def test_the_shapes_here_are_in_no_table():
 @pytest.mark.parametrize("world", [4, 8, 16])
 def test_an_unlisted_shape_has_a_schedule(gfx1250, world, quant, hidden, topk):
     for dtype in ("bf16", "fp8", "fp4"):
-        rows = tc.lookup(world, hidden, topk, dtype=dtype, quant_type=quant)["schedule"]
-        assert rows and rows[-1][0] is None
+        kw = dict(dtype=dtype, quant_type=quant)
+        for profile in tc.PROFILES:
+            rows = tc.lookup(world, hidden, topk, profile=profile, **kw)["schedule"]
+            assert rows and rows[-1][0] is None
         assert all(max(row[1], row[3]) <= tc._CAPPED_BLOCKS for row in rows)
+
+
+@pytest.mark.parametrize("quant", (*QUANTS, "fp4_blockwise_1x128"))
+def test_ep4_reads_no_topk(gfx1250, quant):
+    # A row for one topk leaves the ones next to it behind: EP4 has none.
+    for hidden in range(1024, 8193, 256):
+        for dtype in ("bf16", "fp8", "fp4"):
+            for profile in tc.PROFILES:
+                kw = dict(dtype=dtype, quant_type=quant, profile=profile)
+                want = tc.lookup(4, hidden, 1, **kw)
+                for topk in range(2, 17):
+                    for epr in (None, 32, 64, 96):
+                        got = tc.lookup(4, hidden, topk, experts_per_rank=epr, **kw)
+                        assert got == want, (hidden, topk, epr, dtype, profile)
 
 
 @pytest.mark.parametrize("hidden, topk", UNLISTED)
@@ -149,7 +165,8 @@ def test_no_bf16_push_off_whole_vectors(gfx1250):
 @pytest.mark.parametrize("quant", ["fp4_blockwise_1x32", "fp8_blockwise_1x32"])
 def test_a_hidden_size_s_row_comes_before_every_shape_s(gfx1250, quant):
     # 16 warps do not hold a row this long at four ranks.
-    rows = tc.lookup(4, 8192, 8, dtype="bf16", quant_type=quant)["schedule"]
+    kw = dict(dtype="bf16", quant_type=quant, profile="capped")
+    rows = tc.lookup(4, 8192, 8, **kw)["schedule"]
     assert 16 not in {row[4] for row in rows}
 
 
@@ -177,7 +194,8 @@ def test_a_hidden_size_s_row_comes_before_every_shape_s(gfx1250, quant):
 def test_the_push_combine_s_warps_follow_the_row_length(
     gfx1250, quant, hidden, tokens, warps
 ):
-    rows = tc.lookup(4, hidden, 8, dtype="bf16", quant_type=quant)["schedule"]
+    kw = dict(dtype="bf16", quant_type=quant, profile="capped")
+    rows = tc.lookup(4, hidden, 8, **kw)["schedule"]
     assert tc.pick_bucket(rows, tokens)[4] == warps
 
 
