@@ -49,7 +49,7 @@ from mori.cco import (
 import json
 import pathlib
 
-from mori.ops.mega_moe import AsyncExpertMigrator, LplbPolicy, RouteState
+from mori.ops.mega_moe import AsyncEplb, LplbPolicy, RouteState
 from mori.ops.mega_moe.async_eplb import (
     MIG_COPYING,
     MIG_F_DST_RANK,
@@ -336,7 +336,7 @@ class _SyntheticPhysCntRing:
         self._mem.close()
 
 
-def _reset_migrator_state(migrator: AsyncExpertMigrator) -> None:
+def _reset_migrator_state(migrator: AsyncEplb) -> None:
     # Keep migrator.mig_seq monotonic so drain_ack checks stay valid across sub-tests.
     migrator.layer_mig_state.zero_()
     migrator.layer_mig_sig.zero_()
@@ -346,7 +346,7 @@ def _reset_migrator_state(migrator: AsyncExpertMigrator) -> None:
 
 
 def run_test_1_bit_exactness(
-    migrator: AsyncExpertMigrator,
+    migrator: AsyncEplb,
     comm: Communicator,
     rank: int,
     world_size: int,
@@ -499,7 +499,7 @@ def run_test_1_bit_exactness(
             rc,
             world_size=world_size,
             policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
-            migrator=migrator,
+            eplb=migrator,
             layer_id=0,
         )
         _reset_migrator_state(migrator)
@@ -526,7 +526,7 @@ def run_test_1_bit_exactness(
                     log2phy,
                     rc,
                     world_size=world_size,
-                    migrator=migrator,
+                    eplb=migrator,
                     layer_id=0,
                 ),
                 "bind RouteState during in-flight",
@@ -592,7 +592,7 @@ def run_test_1_bit_exactness(
             rc,
             world_size=world_size,
             policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
-            migrator=migrator,
+            eplb=migrator,
             layer_id=0,
         )
         migrator.drain()  # full drain (layer_id=None) — mig_seq MUST remain monotonic!
@@ -674,7 +674,7 @@ def run_test_1b_two_region_weights(
     hot_e, hot_slot = r0_singles[0]
     _hot_e2, hot_slot2 = r0_singles[1]
 
-    with AsyncExpertMigrator(
+    with AsyncEplb(
         comm,
         world_size=world_size,
         epr=epr,
@@ -714,7 +714,7 @@ def run_test_1b_two_region_weights(
                 rc,
                 world_size=world_size,
                 policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
-                migrator=mig2,
+                eplb=mig2,
                 layer_id=0,
             )
             torch.cuda.synchronize()
@@ -756,7 +756,7 @@ def run_test_1b_two_region_weights(
 
 
 def run_test_2_election_consensus(
-    migrator: AsyncExpertMigrator,
+    migrator: AsyncEplb,
     comm: Communicator,
     rank: int,
     world_size: int,
@@ -1175,7 +1175,7 @@ def run_test_2_election_consensus(
             rc,
             world_size=world_size,
             policy=LplbPolicy(algo="auto", update_every=1, ema_shift=0, sbm=64),
-            migrator=migrator,
+            eplb=migrator,
             layer_id=0,
             post_step=True,
         )
@@ -1263,7 +1263,7 @@ def run_test_2_election_consensus(
             rc_2h,
             world_size=world_size,
             policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0, sbm=64),
-            migrator=migrator,
+            eplb=migrator,
             layer_id=0,
             post_step=True,
         )
@@ -1312,7 +1312,7 @@ def run_test_2_election_consensus(
 
 
 def run_test_3_queue_isolation(
-    migrator: AsyncExpertMigrator,
+    migrator: AsyncEplb,
     comm: Communicator,
     rank: int,
     world_size: int,
@@ -1415,7 +1415,7 @@ def run_test_3_queue_isolation(
 
 
 def run_test_4_timing_and_cudagraph(
-    migrator: AsyncExpertMigrator,
+    migrator: AsyncEplb,
     comm: Communicator,
     rank: int,
     world_size: int,
@@ -1649,7 +1649,7 @@ def run_test_5_fused_single_launch_and_cudagraph(
 
     try:
         n_layers_5a = 4
-        with AsyncExpertMigrator(
+        with AsyncEplb(
             comm,
             world_size=world_size,
             epr=epr,
@@ -2044,7 +2044,7 @@ def _build_megamoe_e2e_context(
 def run_test_6a_delayed_rank_cg(
     comm: Communicator,
     op,
-    mig: AsyncExpertMigrator,
+    mig: AsyncEplb,
     w,
     ctx: dict,
     rank: int,
@@ -2061,16 +2061,14 @@ def run_test_6a_delayed_rank_cg(
     wts_chk = torch.zeros((1, topk), dtype=torch.float32, device=device)
     ids_chk = torch.full((1, topk), -1, dtype=torch.int32, device=device)
     try:
-        make_route_state(
-            log2phy, rc, world_size=world_size, migrator=mig, layer_id=None
-        )
+        make_route_state(log2phy, rc, world_size=world_size, eplb=mig, layer_id=None)
         raise AssertionError(
             "make_route_state must require layer_id when migrator is set"
         )
     except ValueError:
         pass
     try:
-        make_route_state(log2phy, rc, world_size=world_size, migrator=mig, layer_id=99)
+        make_route_state(log2phy, rc, world_size=world_size, eplb=mig, layer_id=99)
         raise AssertionError("make_route_state must reject out-of-range layer_id")
     except ValueError:
         pass
@@ -2091,7 +2089,7 @@ def run_test_6a_delayed_rank_cg(
         rc,
         world_size=world_size,
         policy=LplbPolicy(algo="decode", update_every=1, ema_shift=0),
-        migrator=mig,
+        eplb=mig,
         layer_id=0,
     )
     out_cg = torch.empty_like(y_ref)
@@ -2296,7 +2294,7 @@ def run_test_6c_backtoback_direct_ipc(
     x_s, wts_s, ids_log_s = ctx["x_s"], ctx["wts_s"], ctx["ids_log_s"]
 
     w_c = ctx["fresh_weights"]()
-    with AsyncExpertMigrator(
+    with AsyncEplb(
         comm,
         world_size=world_size,
         epr=epr,
@@ -2315,7 +2313,7 @@ def run_test_6c_backtoback_direct_ipc(
         elect_interval=4,
     ) as mig_c:
         mig_c.register_layer(0, w_c)
-        op.warmup(expert_weights=w_c, use_route_state=True, migrator=mig_c)
+        op.warmup(expert_weights=w_c, use_route_state=True, eplb=mig_c)
         torch.cuda.synchronize()
         comm.barrier()
 
@@ -2324,7 +2322,7 @@ def run_test_6c_backtoback_direct_ipc(
             rc,
             world_size=world_size,
             policy=LplbPolicy(algo="decode", update_every=4, ema_shift=0),
-            migrator=mig_c,
+            eplb=mig_c,
             layer_id=0,
         )
         out_c = torch.empty_like(y_ref)
@@ -2424,7 +2422,7 @@ def run_test_6c_backtoback_direct_ipc(
 def run_test_6d_post_step_cg_no_eager(
     comm: Communicator, ctx: dict, rank: int, world_size: int, device: torch.device
 ) -> None:
-    """6D (P2 regression): Fresh op.warmup(..., migrator=mig) -> direct post-step CG capture with ZERO eager calls."""
+    """6D (P2 regression): Fresh op.warmup(..., eplb=mig) -> direct post-step CG capture with ZERO eager calls."""
     from mori.ops.mega_moe import MegaMoeOp
 
     epr, experts, topk, hidden, inter = (
@@ -2439,7 +2437,7 @@ def run_test_6d_post_step_cg_no_eager(
 
     w_d0 = ctx["fresh_weights"]()
     w_d1 = ctx["fresh_weights"]()
-    with AsyncExpertMigrator(
+    with AsyncEplb(
         comm,
         world_size=world_size,
         epr=epr,
@@ -2473,7 +2471,7 @@ def run_test_6d_post_step_cg_no_eager(
             small=256,
         )
         try:
-            op_f.warmup(expert_weights=w_d0, use_route_state=True, migrator=mig_f)
+            op_f.warmup(expert_weights=w_d0, use_route_state=True, eplb=mig_f)
             torch.cuda.synchronize()
             comm.barrier()
 
@@ -2485,7 +2483,7 @@ def run_test_6d_post_step_cg_no_eager(
                 rc,
                 world_size=world_size,
                 policy=pol,
-                migrator=mig_f,
+                eplb=mig_f,
                 layer_id=0,
                 post_step=True,
             )
@@ -2494,7 +2492,7 @@ def run_test_6d_post_step_cg_no_eager(
                 rc,
                 world_size=world_size,
                 policy=pol,
-                migrator=mig_f,
+                eplb=mig_f,
                 layer_id=1,
                 post_step=True,
             )
@@ -2602,7 +2600,7 @@ def run_test_6_megamoe_e2e(
 
     ctx = _build_megamoe_e2e_context(rank, world_size, device)
     w = ctx["fresh_weights"]()
-    with AsyncExpertMigrator(
+    with AsyncEplb(
         comm,
         world_size=world_size,
         epr=ctx["epr"],
@@ -2633,7 +2631,7 @@ def run_test_6_megamoe_e2e(
             small=256,
         )
         try:
-            op.warmup(expert_weights=w, use_route_state=True, migrator=mig)
+            op.warmup(expert_weights=w, use_route_state=True, eplb=mig)
             torch.cuda.synchronize()
             comm.barrier()
             y_ref, y_orig = run_test_6a_delayed_rank_cg(
@@ -2690,7 +2688,7 @@ def main() -> None:
                 f"hidden={hidden}, inter={inter}, expert={sum(expert_byte_sizes) / (1024**2):.2f} MiB) ===",
                 flush=True,
             )
-        with AsyncExpertMigrator(
+        with AsyncEplb(
             comm,
             world_size=world_size,
             epr=epr,

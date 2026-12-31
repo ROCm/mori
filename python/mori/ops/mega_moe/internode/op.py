@@ -532,14 +532,11 @@ class MegaMoeInternodeOp:
     # --- warmup, stats, self-test, lifetime ---------------------------------------------------------------------
 
     def warmup(self, tokens=None, *, expert_weights=None, route_states=None,
-               use_route_state: bool = False, eplb=None, migrator=None) -> None:
+               use_route_state: bool = False, eplb=None) -> None:
         """Set up and compile the row counts ``tokens`` (the ``max_tokens`` a serving loop passes; default
         ``m_max``): one eager call with a balanced routing for each count and each weight format of the shared expert
         among the layers. ``expert_weights``: a layer's weights, or a list of every layer's, whose calls at these counts
         can then be captured, whatever rows each rank passes. Collective."""
-        if eplb is not None and migrator is not None and eplb is not migrator:
-            raise ValueError("pass eplb= or migrator=, not both")
-        ctrl = eplb if eplb is not None else migrator
         layers = expert_weights if isinstance(expert_weights, list) else [expert_weights]
         layers = [self._w if w is None else self._bind(w) for w in layers]
         if None in layers:
@@ -562,10 +559,10 @@ class MegaMoeInternodeOp:
         )
         for w, rs in zip(layers, rs_list):
             self._decode.add_layer(w, route=rs)
-        if use_route_state or route_states is not None or ctrl is not None:
-            self._decode.warmup_route_state(use_route_state=True, eplb=ctrl)
+        if use_route_state or route_states is not None or eplb is not None:
+            self._decode.warmup_route_state(use_route_state=True, eplb=eplb)
             for nd in self._nodes:
-                nd.warmup(expert_weights=layers[0], use_route_state=True, eplb=ctrl)
+                nd.warmup(expert_weights=layers[0], use_route_state=True, eplb=eplb)
         torch.cuda.synchronize(dev)
 
     def _check_open(self) -> None:

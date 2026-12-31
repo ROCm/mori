@@ -509,7 +509,7 @@ class Decode:
                     stream=st_cur,
                 )
         if eplb is not None:
-            eplb.warmup_post_step(stream=st_cur)
+            eplb.warmup(stream=st_cur)
 
     def _run_route_state_update(self, rt: _Runtime, route: _rs.RouteState) -> None:
         st = torch.cuda.current_stream(self.device)
@@ -576,8 +576,8 @@ class Decode:
         start(leg, R.dc.ptr, R.wl, o["fx"], R.genx.data_ptr(), R.reqx.data_ptr(), self.cnt[0].data_ptr(), fdesc, n, t,
               *(v.data_ptr() for v in (x, ids, wts, R.xq, R.xs, R.ids, R.wts)), o["xq"] + M * H, o["xs"] + M * H // 32,
               o["ids"] + M * K * 4, o["wtl"], R.lo_peer, R.enode, *sx[1:5], leg.groups + sx[0])
-        if route is not None and route.eplb is not None and route.eplb.has_pending_fused():
-            route.eplb.flush_pending_fused()
+        if route is not None and route.eplb is not None and route.eplb._has_pending_fused():
+            route.eplb._flush_pending_fused()
         node = self._kernel(n, spec)
         front = sx[1:5] if spec is not None and spec.place == "k" else ()
         start(node, *(v.data_ptr() for v in (rt.rows, rt.scales, w.w1, w.w1_scale, self.s1_out, self.s1_osd, self.tables[key])),

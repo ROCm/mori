@@ -174,16 +174,12 @@ class RouteState:
         rcnt_off: int,
         ema_off: int,
         eplb: "AsyncEplb | None" = None,
-        migrator: "AsyncEplb | None" = None,
         layer_id: int | None = None,
         post_step: bool = False,
     ) -> None:
-        if eplb is not None and migrator is not None and eplb is not migrator:
-            raise ValueError("pass eplb= or migrator=, not both")
-        ctrl = eplb if eplb is not None else migrator
-        if (ctrl is None) != (layer_id is None):
+        if (eplb is None) != (layer_id is None):
             raise ValueError("eplb and layer_id must be provided together")
-        if post_step and ctrl is None:
+        if post_step and eplb is None:
             raise ValueError("post_step=True requires eplb")
         self.buf = buf
         self.num_logical_experts = int(num_logical_experts)
@@ -195,15 +191,11 @@ class RouteState:
         self.rcnt_off = int(rcnt_off)
         self.ema_off = int(ema_off)
         self.multi_off = self.ema_off + self.num_logical_experts
-        self.eplb = ctrl
+        self.eplb = eplb
         self.layer_id = None if layer_id is None else int(layer_id)
         self.post_step = bool(post_step)
-        if ctrl is not None and self.layer_id is not None:
-            ctrl._bind_route_state(self.layer_id, self)
-
-    @property
-    def migrator(self) -> "AsyncEplb | None":
-        return self.eplb
+        if eplb is not None and self.layer_id is not None:
+            eplb._bind_route_state(self.layer_id, self)
 
     @property
     def device(self) -> torch.device:
@@ -329,8 +321,8 @@ class RouteState:
                 f"replica_count shape {tuple(replica_count.shape)} != "
                 f"({self.num_logical_experts},)"
             )
-        if self.migrator is not None:
-            self.migrator.drain(layer_id=self.layer_id, stream=stream)
+        if self.eplb is not None:
+            self.eplb.drain(layer_id=self.layer_id, stream=stream)
 
         def _apply() -> None:
             dev = self.buf.device
@@ -364,13 +356,23 @@ class RouteState:
     def step_layer(
         self,
         *,
+        local_counts: torch.Tensor | None = None,
         allow_elect: bool = True,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        """Advance one post-step Async SDMA EPLB tick on the bound migrator."""
-        if self.migrator is None or self.layer_id is None:
-            raise ValueError("RouteState has no bound migrator")
-        self.migrator.step_layer(self, allow_elect=allow_elect, stream=stream)
+        """Advance one EPLB tick on the bound :class:`AsyncEplb` controller.
+
+        Pass ``local_counts`` (contiguous ``int32[epr]``) for one-kernel standalone
+        (unfused MoE) execution, or omit it for post-step Decode execution.
+        """
+        if self.eplb is None or self.layer_id is None:
+            raise ValueError("RouteState has no bound eplb")
+        self.eplb.step_layer(
+            self,
+            local_counts=local_counts,
+            allow_elect=allow_elect,
+            stream=stream,
+        )
 
 
 def make_route_state(
@@ -381,14 +383,10 @@ def make_route_state(
     num_physical_experts: int | None = None,
     policy: LplbPolicy = LplbPolicy(),
     eplb: "AsyncEplb | None" = None,
-    migrator: "AsyncEplb | None" = None,
     layer_id: int | None = None,
     post_step: bool = False,
 ) -> "RouteState":
     """Allocate a static per-layer :class:`RouteState` with embedded runtime policy."""
-    if eplb is not None and migrator is not None and eplb is not migrator:
-        raise ValueError("pass eplb= or migrator=, not both")
-    ctrl = eplb if eplb is not None else migrator
     if log2phy.ndim != 2:
         raise ValueError(
             f"log2phy must be 2D [E_log, max_rep], got {tuple(log2phy.shape)}"
@@ -406,8 +404,8 @@ def make_route_state(
     rc_i32 = replica_count.to(device=device, dtype=torch.int32).contiguous()
 
     if num_physical_experts is None:
-        if ctrl is not None:
-            n_phy = int(ctrl.world_size * ctrl.epr)
+        if eplb is not None:
+            n_phy = int(eplb.world_size * eplb.epr)
         else:
             max_pid = int(l2p_i32.max().item()) if l2p_i32.numel() > 0 else -1
             raw_phy = max(int(rc_i32.sum().item()), max_pid + 1)
@@ -465,7 +463,7 @@ def make_route_state(
         l2p_off=l2p_off,
         rcnt_off=rcnt_off,
         ema_off=ema_off,
-        eplb=ctrl,
+        eplb=eplb,
         layer_id=layer_id,
         post_step=post_step,
     )
@@ -479,7 +477,6 @@ def make_route_state_from_phy2log(
     max_replicas: int | None = None,
     policy: LplbPolicy = LplbPolicy(),
     eplb: "AsyncEplb | None" = None,
-    migrator: "AsyncEplb | None" = None,
     layer_id: int | None = None,
     post_step: bool = False,
 ) -> "RouteState":
@@ -523,7 +520,6 @@ def make_route_state_from_phy2log(
         num_physical_experts=int(phy2log.shape[0]),
         policy=policy,
         eplb=eplb,
-        migrator=migrator,
         layer_id=layer_id,
         post_step=post_step,
     )

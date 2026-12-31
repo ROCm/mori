@@ -23,7 +23,7 @@
 
 Implements an asynchronous, CUDA-Graph-safe GPU FSM (``IDLE=0 -> COPYING=1 -> IDLE=0``):
 
-* **Zero staging VRAM**: :meth:`AsyncExpertMigrator.register_layer` exchanges 64-byte
+* **Zero staging VRAM**: :meth:`AsyncEplb.register_layer` exchanges 64-byte
   HIP IPC handles across peers through a symmetric metadata buffer (``704 B`` per rank,
   which also hosts the 64-byte ``drain_ack`` handshake slot).
 * **Direct SDMA weight copy**: ``cco.Sdma.put_ptr`` writes source weight tensors directly
@@ -40,7 +40,7 @@ Implements an asynchronous, CUDA-Graph-safe GPU FSM (``IDLE=0 -> COPYING=1 -> ID
 
 Note on communicator queue freezing:
     CCO fixes ``sdma_num_queue`` on the first ``comm.create_dev_comm`` call that requests
-    SDMA queues. Construct :class:`AsyncExpertMigrator` BEFORE :class:`MegaMoeOp` (which
+    SDMA queues. Construct :class:`AsyncEplb` BEFORE :class:`MegaMoeOp` (which
     requests ``sdma_queue_count = 2``).
 """
 
@@ -1741,9 +1741,9 @@ class AsyncEplb:
         self,
         comm,
         *,
-        world_size: int,
         epr: int,
         num_layers: int,
+        world_size: int | None = None,
         expert_byte_sizes: Sequence[int] | None = None,
         queue_id: int = 2,
         device: torch.device | str | int | None = None,
@@ -1758,18 +1758,18 @@ class AsyncEplb:
         elect_interval: int = 1,
         max_inflight: int = 8,
         enabled: bool = True,
+        defer_route: bool = False,
     ) -> None:
-        if world_size < 2:
-            raise ValueError(
-                f"AsyncExpertMigrator requires world_size >= 2, got {world_size}"
-            )
+        ws = int(comm.nranks) if world_size is None else int(world_size)
+        if ws < 2:
+            raise ValueError(f"AsyncEplb requires world_size >= 2, got {ws}")
         if epr < 1 or num_layers < 1:
             raise ValueError(f"epr={epr} and num_layers={num_layers} must be >= 1")
         if queue_id < 0:
             raise ValueError(f"queue_id must be >= 0, got {queue_id}")
 
         self.comm = comm
-        self.world_size = int(world_size)
+        self.world_size = ws
         self.rank = int(comm.rank)
         self.epr = int(epr)
         self.num_layers = int(num_layers)
@@ -1799,7 +1799,7 @@ class AsyncEplb:
             self.weight_dev_comm.close()
             self.weight_dev_comm = None
             raise RuntimeError(
-                f"AsyncExpertMigrator requires all {self.world_size} ranks in one LSA domain, "
+                f"AsyncEplb requires all {self.world_size} ranks in one LSA domain, "
                 f"got lsa_size={got_lsa}"
             )
         if self.weight_dev_comm.sdma_num_queue <= self.queue_id:
@@ -1808,7 +1808,7 @@ class AsyncEplb:
             self.weight_dev_comm = None
             raise RuntimeError(
                 f"Communicator only has {got_q} SDMA queues "
-                f"(need > {self.queue_id}). Create AsyncExpertMigrator BEFORE MegaMoeOp."
+                f"(need > {self.queue_id}). Create AsyncEplb BEFORE MegaMoeOp."
             )
 
         # Symmetric metadata window: up to 8 HIP IPC handle records + 64B drain_ack
@@ -1868,7 +1868,7 @@ class AsyncEplb:
         self._registered_tensors: dict[int, tuple[torch.Tensor, ...]] = {}
         self._route_states: dict[int, RouteState] = {}
         self._max_registered_lid: int = -1
-        self._defer_to_next_route: bool = False
+        self._defer_to_next_route: bool = bool(defer_route)
         self._pending_fused: dict | None = None
         self._enabled_max_inflight: int = max(1, int(max_inflight))
         self.set_policy(
@@ -1905,7 +1905,7 @@ class AsyncEplb:
 
     def _has_inflight(self, lid: int, stream: torch.cuda.Stream | None = None) -> bool:
         st = self._stream(stream)
-        self.flush_pending_fused(st)
+        self._flush_pending_fused(st)
         st.synchronize()
         return int(self.layer_mig_state[lid, MIG_F_STATE].item()) != MIG_IDLE
 
@@ -1935,16 +1935,23 @@ class AsyncEplb:
         elect_interval: int | None = None,
         max_inflight: int | None = None,
         enabled: bool | None = None,
+        defer_route: bool | None = None,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Hot-swap GPU-side EPLB policy parameters without kernel recompilation.
 
         Pass ``enabled=False`` (or ``max_inflight=0``) to disable new EPLB migrations
         orthogonally from LPLB while allowing any in-flight migrations to commit gracefully.
+        Pass ``defer_route=True`` to merge non-final layer ``L-1``'s fused step (WG 0)
+        into layer ``L``'s route launch (WG 1..G).
 
         Collective across all EP ranks on the forward ``stream``.
         """
         self._check_open()
+        st = self._stream(stream)
+        self._flush_pending_fused(st)
+        if defer_route is not None:
+            self._defer_to_next_route = bool(defer_route)
         cfg = list(self._policy_cfg_host)
         for idx, val in (
             (CFG_MIN_RATIO_NUM, min_ratio_num),
@@ -1975,8 +1982,6 @@ class AsyncEplb:
                 f"elect_interval must be >= 1, got {cfg[CFG_ELECT_INTERVAL]}"
             )
         self._policy_cfg_host = cfg
-        st = self._stream(stream)
-        self.flush_pending_fused(st)
         with torch.cuda.stream(st):
             self.policy_cfg.copy_(
                 torch.tensor(cfg, dtype=torch.int32, device=self.device)
@@ -2031,7 +2036,7 @@ class AsyncEplb:
             target_lids = list(range(self.num_layers))
 
         st = self._stream(stream)
-        self.flush_pending_fused(st)
+        self._flush_pending_fused(st)
         st.synchronize()
 
         active_lids = [
@@ -2185,23 +2190,17 @@ class AsyncEplb:
         if lid > self._max_registered_lid:
             self._max_registered_lid = lid
 
-    def set_defer_to_next_route(self, enabled: bool = True) -> None:
-        """Merge non-final layer ``L-1``'s fused step (WG 0) into layer ``L``'s route launch."""
-        self._check_open()
-        self.flush_pending_fused()
-        self._defer_to_next_route = bool(enabled)
-
-    def has_pending_fused(self) -> bool:
+    def _has_pending_fused(self) -> bool:
         return self._pending_fused is not None
 
-    def flush_pending_fused(self, stream: torch.cuda.Stream | None = None) -> None:
+    def _flush_pending_fused(self, stream: torch.cuda.Stream | None = None) -> None:
         """Execute any deferred previous-layer fused LPLB+EPLB step standalone."""
         if self._pending_fused is None:
             return
         pending, self._pending_fused = self._pending_fused, None
         self._launch_fused_raw(**pending, stream=stream)
 
-    def launch_fused_with_route(
+    def _launch_fused_with_route(
         self,
         logical_ids: torch.Tensor,
         cur_route_state: RouteState,
@@ -2334,32 +2333,10 @@ class AsyncEplb:
             fx.Stream(st.cuda_stream),
         )
 
-    def warmup_standalone(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Pre-compile the one-kernel standalone (unfused MoE) ``local_counts`` path."""
-        self._warmup_fused(
-            phys_cnt_stride=self._phys_cnt_stride,
-            slot_direct=True,
-            p2p_phys_cnt_ptr=self._phys_cnt_peers.data_ptr(),
-            expected_ptr=self._local_epoch.data_ptr(),
-            stream=stream,
-        )
-
-    def step_standalone(
-        self,
-        route_state: RouteState,
-        local_counts: torch.Tensor,
-        *,
-        stream: torch.cuda.Stream | None = None,
+    def warmup(
+        self, *, standalone: bool = False, stream: torch.cuda.Stream | None = None
     ) -> None:
-        """Run one-kernel standalone ``local_counts`` publish + LPLB + Async SDMA EPLB step."""
-        self._launch_fused_step(
-            route_state,
-            local_counts=local_counts,
-            stream=stream,
-        )
-
-    def warmup_post_step(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Pre-compile the post-step EPLB-only kernel before CUDA Graph capture."""
+        """Pre-compile the post-step (and optional standalone ``local_counts``) EPLB kernel."""
         self._warmup_fused(
             phys_cnt_stride=0,
             slot_direct=False,
@@ -2367,15 +2344,35 @@ class AsyncEplb:
             expected_ptr=0,
             stream=stream,
         )
+        if standalone:
+            self._warmup_fused(
+                phys_cnt_stride=self._phys_cnt_stride,
+                slot_direct=True,
+                p2p_phys_cnt_ptr=self._phys_cnt_peers.data_ptr(),
+                expected_ptr=self._local_epoch.data_ptr(),
+                stream=stream,
+            )
 
     def step_layer(
         self,
         route_state: RouteState,
         *,
+        local_counts: torch.Tensor | None = None,
         allow_elect: bool = True,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        """Run one post-step Async SDMA EPLB tick outside CUDA Graphs."""
+        """Advance one EPLB step on ``route_state``.
+
+        - ``local_counts=None``: post-step Decode tick outside CUDA Graphs.
+        - ``local_counts=int32[epr]``: one-kernel standalone (unfused MoE) publish + LPLB + EPLB.
+        """
+        if local_counts is not None:
+            self._launch_fused_step(
+                route_state,
+                local_counts=local_counts,
+                stream=stream,
+            )
+            return
         self._check_open()
         if not isinstance(route_state, RouteState):
             raise TypeError(
@@ -2386,7 +2383,7 @@ class AsyncEplb:
         lid = self._validate_layer_id(route_state.layer_id)
         if self._route_states.get(lid) is None:
             self._route_states[lid] = route_state
-        self.flush_pending_fused(stream)
+        self._flush_pending_fused(stream)
         self._launch_fused_raw(
             route_state,
             layer_id=lid,
@@ -2421,7 +2418,7 @@ class AsyncEplb:
         lid = self._validate_layer_id(raw_lid)
         if self._route_states.get(lid) is None:
             self._route_states[lid] = route_state
-        self.flush_pending_fused(stream)
+        self._flush_pending_fused(stream)
         local_counts_ptr = 0
         if local_counts is not None:
             if (
