@@ -159,6 +159,10 @@ struct EpArgs {
   int numTokens = 0;  // tokens this rank contributes this call
   int cardPull = 0;
   unsigned long long offFwdMap = 0;
+  // Pair combine (gfx1250 bf16 LL128 combine only): ranks [r - r % pairSize, +pairSize) each
+  // dispatched a slice of the same rows, and each gets all of them back. dispDestTokIdMap is
+  // then the expert ids of the whole rows and numTokens counts them. 0 or 1 = off.
+  int pairSize = 0;
 };
 
 // The wire schema, generated from the field list rather than kept parallel to it.
@@ -196,7 +200,8 @@ struct EpArgs {
   X(recvIdx, "p")              \
   X(numTokens, "i32")          \
   X(cardPull, "i32")           \
-  X(offFwdMap, "u64")
+  X(offFwdMap, "u64")          \
+  X(pairSize, "i32")
 
 #define MORI_EP_ARGS_SCHEMA_ENTRY(name, tag) #name ":" tag ","
 // Trailing comma: the binding skips empty items, and a separator rule that does
@@ -219,7 +224,7 @@ constexpr bool EpArgsOffsetsAscend() {
 
 }  // namespace detail
 
-static_assert(detail::kEpArgsFieldCount == 30,
+static_assert(detail::kEpArgsFieldCount == 31,
               "added an EpArgs field -- add it to MORI_EP_ARGS_FIELDS in the same position "
               "and bump this count");
 static_assert(detail::EpArgsOffsetsAscend(),
