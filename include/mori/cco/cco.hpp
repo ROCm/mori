@@ -2227,13 +2227,24 @@ __device__ __forceinline__ ccoSdmaRect ccoSdma2DPiece(const ccoSdmaRect& r, uint
 constexpr uint32_t CCO_SDMA_POLL_INTERVAL = 10;
 constexpr uint32_t CCO_SDMA_POLL_RETRY_FOREVER = 0xFFF;
 
+// Low half of a poll address. gfx950 faults on one with 32 zero low bits (a 4 GiB boundary); gfx9
+// ignores the two lowest bits, so 1 names the same dword.
+inline __device__ uint32_t ccoSdmaPollAddrLo(const void* addr) {
+  const uint32_t lo = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(addr));
+#if defined(CCO_GFX125X)
+  return lo;
+#else
+  return lo != 0 ? lo : 1u;
+#endif
+}
+
 inline __device__ void ccoSdmaWritePoll(uint32_t* queueBuf, uint64_t at, const void* addr,
                                         uint32_t value, uint32_t mask, uint32_t func) {
   CCO_SDMA_PKT_POLL_REGMEM pkt = {};
   pkt.HEADER_UNION.op = CCO_SDMA_OP_POLL_REGMEM;
   pkt.HEADER_UNION.mem_poll = 1;
   pkt.HEADER_UNION.func = func;
-  pkt.ADDR_LO = (uint32_t)(uintptr_t)addr;
+  pkt.ADDR_LO = ccoSdmaPollAddrLo(addr);
   pkt.ADDR_HI = (uint32_t)((uintptr_t)addr >> 32);
   pkt.VALUE = value;
   pkt.MASK = mask;

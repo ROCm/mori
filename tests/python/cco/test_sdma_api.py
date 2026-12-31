@@ -2095,6 +2095,95 @@ def _worker_post_wait_mem_put_oversize(
 # ── spawn harness ──────────────────────────────────────────────────────────
 
 
+def _worker_post_wait_mem_4gib(rank, world_size, uid_path, coop_name, results_path):
+    """A flag whose address has 32 zero low bits holds a put until it is raised:
+    on queue 1 post_wait_mem + put, on queue 2 the fused post_wait_mem_put_ptr."""
+    err = None
+    try:
+        import time
+
+        mods = _worker_imports()
+        flyc, fx, Int64, cco = mods["flyc"], mods["fx"], mods["Int64"], mods["cco"]
+        sync, fill, zero, read = mods["sync"], mods["fill"], mods["zero"], mods["read"]
+        u32 = mods["ctypes"].c_uint32
+        reqs = mods["CCODevCommRequirements"]()
+        reqs.gda_connection_type = mods["GDA_CONNECTION_NONE"]
+        reqs.gda_signal_count = 0
+        reqs.gda_counter_count = 0
+        reqs.sdma_queue_count = 3
+
+        # Any 4 GiB hold one boundary; the data goes behind it.
+        win_bytes = (4 << 30) + (4 << 20)
+        comm = _init_comm(rank, world_size, uid_path, per_rank_vmm=2 * win_bytes)
+        mem = comm.alloc_mem(win_bytes)
+        win = comm.register_window(mem.ptr, mem.size)
+        flag_off = -win.local_ptr % (4 << 30)
+        send_off, recv_off = 4 << 30, (4 << 30) + (2 << 20)
+        assert (win.local_ptr + flag_off) & 0xFFFFFFFF == 0
+        fill(win.local_ptr + flag_off, [0], u32)
+        zero(win.local_ptr + recv_off, 2 * NBYTES)
+        dc = comm.create_dev_comm(reqs)
+        me, peer = rank, 1 - rank
+
+        @flyc.kernel(known_block_size=[THREADS, 1, 1])
+        def post_kernel(dev_comm: Int64, w: Int64, epoch: fx.Int32):
+            sdma = cco.DevComm(dev_comm).sdma()
+            window = cco.Window(w)
+            dst = fx.Int64(window.lsa_ptr(peer, recv_off + NBYTES))
+            src = fx.Int64(window.lsa_ptr(me, send_off))
+            if fx.thread_idx.x == 0:
+                sdma.post_wait_mem(peer, 1, w, flag_off, epoch)
+                sdma.put(peer, w, recv_off, w, send_off, NBYTES, 1, signal=False)
+                sdma.post_wait_mem_put_ptr(
+                    peer, 2, w, flag_off, epoch, dst, src, NBYTES
+                )
+
+        @flyc.kernel(known_block_size=[THREADS, 1, 1])
+        def quiet_kernel(dev_comm: Int64):
+            if fx.thread_idx.x == 0:
+                cco.DevComm(dev_comm).sdma().quiet(peer)
+
+        @flyc.jit
+        def post(dev_comm: Int64, w: Int64, epoch: fx.Int32, stream=fx.Stream(None)):
+            post_kernel(dev_comm, w, epoch).launch(
+                grid=(1, 1, 1), block=[THREADS, 1, 1], stream=stream
+            )
+
+        @flyc.jit
+        def drain(dev_comm: Int64, stream=fx.Stream(None)):
+            quiet_kernel(dev_comm).launch(
+                grid=(1, 1, 1), block=[THREADS, 1, 1], stream=stream
+            )
+
+        def expect(epoch, what):
+            comm.barrier()
+            want = [epoch * (peer * 1000 + i) for i in range(NUM_ELEMS)] * 2
+            got = list(read(win.local_ptr + recv_off, 2 * NUM_ELEMS, u32))
+            assert got == want, f"rank {me} epoch {epoch}: {what}: {got[:4]}"
+            comm.barrier()
+
+        for epoch in range(1, 4):
+            comm.barrier()
+            fill(
+                win.local_ptr + send_off,
+                [epoch * (me * 1000 + i) for i in range(NUM_ELEMS)],
+                u32,
+            )
+            post(dc.ptr, win.handle, epoch)
+            sync()
+            time.sleep(0.2)
+            expect(epoch - 1, "arrived before the flag was raised")
+            fill(win.local_ptr + flag_off, [epoch], u32)
+            drain(dc.ptr)
+            sync()
+            expect(epoch, "wrong data")
+        comm.destroy()
+    except Exception:
+        err = traceback.format_exc()
+    with open(results_path % rank, "w") as f:
+        f.write(err or "")
+
+
 def _run(worker, world_size, coop_name):
     _require_gpus(world_size)
     import mori.cco.device.flydsl  # noqa: F401  (fail early if flydsl broken)
@@ -2202,6 +2291,14 @@ def test_sdma_2d_ptr_pieces(coop_name):
 def test_sdma_post_wait_mem(coop_name):
     """An engine-side wait holds the put behind it until the flag is raised."""
     _run(_worker_post_wait_mem, world_size=2, coop_name=coop_name)
+
+
+def test_sdma_post_wait_mem_at_a_4gib_boundary():
+    """The engine waits on a flag whose address has 32 zero low bits. ~4 GiB per GPU."""
+    for i in range(min(2, _num_gpus())):
+        if torch.cuda.get_device_properties(i).total_memory < 8 << 30:
+            pytest.skip("needs 8 GiB per GPU")
+    _run(_worker_post_wait_mem_4gib, world_size=2, coop_name="THREAD")
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
