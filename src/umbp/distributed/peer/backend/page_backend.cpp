@@ -1175,17 +1175,16 @@ void PageBackend::ReaperSweep() {
     }
   }
 
-  // Release ClearLocal()-deferred pages no lease or reader covers any more.
-  for (auto it = deferred_frees_.begin(); it != deferred_frees_.end();) {
-    if (it->release_at <= now && it->hold.use_count() <= 1) {
-      if (allocator_) allocator_->Deallocate(it->pages);
-      MORI_UMBP_DEBUG("[PageBackend] released deferred key='{}' pages={}", it->key,
-                      it->pages.size());
-      it = deferred_frees_.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  // Release ClearLocal()-deferred pages no lease or reader covers any more. In one pass:
+  // a clear can leave tens of thousands of them, and everybody waits for the lock.
+  const auto released = [&](const DeferredFree& df) {
+    if (df.release_at > now || df.hold.use_count() > 1) return false;
+    if (allocator_) allocator_->Deallocate(df.pages);
+    MORI_UMBP_DEBUG("[PageBackend] released deferred key='{}' pages={}", df.key, df.pages.size());
+    return true;
+  };
+  deferred_frees_.erase(std::remove_if(deferred_frees_.begin(), deferred_frees_.end(), released),
+                        deferred_frees_.end());
 }
 
 std::unique_ptr<MediumBackend> MakePageBackend(TierType tier, uint64_t page_size,
