@@ -5478,7 +5478,10 @@ TEST(PeerPoolQueueGauges, PromotionsMadeForAReadRunWithoutEverQueueing) {
   }
   // BatchResolve promotes on the reader's own thread and parks in the gate.
   std::thread reader([&] { t.pool->BatchResolve(keys, /*include_descs=*/false); });
-  ASSERT_TRUE(t.engine.WaitForHeld(3));
+  // Not ASSERT_: returning here would leave `reader` joinable, and its
+  // destructor would call std::terminate and take the whole binary down
+  // instead of failing this one case.  Release() and join() below have to run.
+  EXPECT_TRUE(t.engine.WaitForHeld(3));
   const auto snap = t.pool->TransitionSnapshot();
   EXPECT_EQ(snap.live.running, 3u) << "the reader claimed all three keys as one batch";
   EXPECT_EQ(snap.live.queued, 0u) << "an inline promotion never goes on the queue";
