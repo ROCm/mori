@@ -106,6 +106,12 @@ target_include_directories(test_topology_pci PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(test_topology_pci PRIVATE mori_application gtest_main)
 add_test(NAME topology_pci COMMAND test_topology_pci)
 
+# Collectives of the socket bootstrap between processes of this host; needs no hardware.
+add_executable(test_socket_bootstrap application/test_socket_bootstrap.cpp)
+target_include_directories(test_socket_bootstrap PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_socket_bootstrap PRIVATE mori_application gtest_main)
+add_test(NAME socket_bootstrap COMMAND test_socket_bootstrap)
+
 add_executable(test_transport_tcp application/test_transport_tcp.cpp)
 
 target_include_directories(test_transport_tcp
