@@ -80,15 +80,15 @@ def note_uncounted(what, rank=0):
 
 
 def sampling():
-    """The sampling in effect: ``{"ep": n, "io": n, "interval_ms": ms}``.
+    """The sampling in effect: ``{"io": n, "interval_ms": ms}``.
 
-    One EP dispatch-and-combine pair / one IO transfer in ``n`` is counted, and
-    counts ``n`` times (1: everything, the default; 0: nothing).
+    One IO transfer in ``n`` is counted, and counts ``n`` times (1: everything, the
+    default; 0: nothing). EP counts every call.
     """
     return metrics_sampling()
 
 
-def set_sampling(ep=None, io=None, interval_ms=None):
+def set_sampling(io=None, interval_ms=None):
     """Change the sampling while the process runs; ``None`` leaves a setting.
 
     Returns the settings in effect, as ``sampling()``; raises ``ValueError`` for
@@ -103,6 +103,4 @@ def set_sampling(ep=None, io=None, interval_ms=None):
             raise ValueError(f"{name} must not be negative")
         return value
 
-    return metrics_sampling(
-        arg(ep, "ep"), arg(io, "io"), arg(interval_ms, "interval_ms")
-    )
+    return metrics_sampling(arg(io, "io"), arg(interval_ms, "interval_ms"))

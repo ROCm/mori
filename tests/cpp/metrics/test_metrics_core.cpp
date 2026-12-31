@@ -836,7 +836,7 @@ TEST(Registry, BackgroundThreadTicks) {
 // The periods are the process's: every case leaves them at 1. Not through
 // Registry::Instance(): the fork case must be the first to create it.
 struct RestoreSampling {
-  ~RestoreSampling() { Registry(Quiet()).SetSampling(1, 1, -1); }
+  ~RestoreSampling() { Registry(Quiet()).SetSampling(1, -1); }
 };
 
 TEST(Sampling, StartsAtEverythingAndIsPublished) {
@@ -848,37 +848,28 @@ TEST(Sampling, StartsAtEverythingAndIsPublished) {
   Component c;
   uint64_t h = reg.Register("io", {}, &c);
 
-  EXPECT_EQ(reg.GetSampling().ep, 1u);
   EXPECT_EQ(reg.GetSampling().io, 1u);
   EXPECT_EQ(reg.GetSampling().interval_ms, 250);
   auto snap = reg.Snapshot();
-  const auto* ep = Find(snap, "mori_metrics_sample_period", {{"host", "node-a"}, {"module", "ep"}});
   const auto* io = Find(snap, "mori_metrics_sample_period", {{"host", "node-a"}, {"module", "io"}});
   const auto* interval = Find(snap, "mori_metrics_sample_interval_seconds", {{"host", "node-a"}});
-  ASSERT_NE(ep, nullptr);
   ASSERT_NE(io, nullptr);
   ASSERT_NE(interval, nullptr);
-  EXPECT_EQ(ep->kind, MetricKind::kGauge);
-  EXPECT_EQ(ep->value, 1.0);
+  EXPECT_EQ(io->kind, MetricKind::kGauge);
   EXPECT_EQ(io->value, 1.0);
   EXPECT_DOUBLE_EQ(interval->value, 0.25);
 
   std::string error;
-  const mori::metrics::Sampling now = reg.SetSampling(8, 64, -1, &error);
+  const mori::metrics::Sampling now = reg.SetSampling(64, -1, &error);
   EXPECT_TRUE(error.empty()) << error;
-  EXPECT_EQ(now.ep, 8u);
   EXPECT_EQ(now.io, 64u);
   EXPECT_EQ(now.interval_ms, 250);  // not asked for: as it was
-  EXPECT_EQ(mori::metrics::EpSamplePeriod(), 8u);
   EXPECT_EQ(mori::metrics::IoSamplePeriodPtr()->load(), 64u);
   snap = reg.Snapshot();
-  EXPECT_EQ(Find(snap, "mori_metrics_sample_period", {{"host", "node-a"}, {"module", "ep"}})->value,
-            8.0);
   EXPECT_EQ(Find(snap, "mori_metrics_sample_period", {{"host", "node-a"}, {"module", "io"}})->value,
             64.0);
 
-  EXPECT_EQ(reg.SetSampling(-1, 0, -1).io, 0u);
-  EXPECT_EQ(reg.GetSampling().ep, 8u);
+  EXPECT_EQ(reg.SetSampling(0, -1).io, 0u);
   reg.Unregister(h);
 }
 
@@ -888,22 +879,20 @@ TEST(Sampling, AValueOutOfRangeChangesNothing) {
   o.interval_ms = 250;
   Registry reg(o);
   for (const auto& bad :
-       std::vector<std::array<int64_t, 3>>{{int64_t{mori::metrics::kMaxSamplePeriod} + 1, 4, -1},
-                                           {4, int64_t{mori::metrics::kMaxSamplePeriod} + 1, -1},
-                                           {4, 4, 0},
-                                           {4, 4, mori::metrics::kMaxSampleIntervalMs + 1}}) {
+       std::vector<std::array<int64_t, 2>>{{int64_t{mori::metrics::kMaxSamplePeriod} + 1, -1},
+                                           {4, 0},
+                                           {4, mori::metrics::kMaxSampleIntervalMs + 1}}) {
     std::string error;
-    const mori::metrics::Sampling now = reg.SetSampling(bad[0], bad[1], bad[2], &error);
+    const mori::metrics::Sampling now = reg.SetSampling(bad[0], bad[1], &error);
     EXPECT_FALSE(error.empty());
     // Nothing of a refused change is applied, the valid fields neither.
-    EXPECT_EQ(now.ep, 1u);
     EXPECT_EQ(now.io, 1u);
     EXPECT_EQ(now.interval_ms, 250);
   }
   // A registry without a thread has no interval to change.
   Registry still(Quiet());
   std::string error;
-  still.SetSampling(-1, -1, 10, &error);
+  still.SetSampling(-1, 10, &error);
   EXPECT_FALSE(error.empty());
 }
 
@@ -918,7 +907,7 @@ TEST(Sampling, IntervalIsChangedWhileTheThreadRuns) {
   Component c;
   uint64_t h = reg.Register("io", {}, &c);
   c.bytes = 11;
-  EXPECT_EQ(reg.SetSampling(-1, -1, 10).interval_ms, 10);
+  EXPECT_EQ(reg.SetSampling(-1, 10).interval_ms, 10);
   // What SetSampling itself sampled is 11; only the thread can bring 12.
   c.bytes = 12;
   for (int i = 0; i < 300 && c.sampled.load() != 12u; ++i) {
@@ -944,18 +933,15 @@ TEST(Sampling, IsReadAndChangedOnTheMetricsPort) {
 
   std::string response = HttpRequest(reg.port(), "GET /sampling");
   EXPECT_NE(response.find("200 OK"), std::string::npos) << response;
-  EXPECT_NE(response.find("{\"ep\":1,\"io\":1,\"interval_ms\":250}"), std::string::npos)
-      << response;
+  EXPECT_NE(response.find("{\"io\":1,\"interval_ms\":250}"), std::string::npos) << response;
 
-  response = HttpRequest(reg.port(), "POST /sampling?ep=16&io=4&interval_ms=100");
+  response = HttpRequest(reg.port(), "POST /sampling?io=4&interval_ms=100");
   EXPECT_NE(response.find("200 OK"), std::string::npos) << response;
-  EXPECT_NE(response.find("{\"ep\":16,\"io\":4,\"interval_ms\":100}"), std::string::npos)
-      << response;
-  EXPECT_EQ(mori::metrics::EpSamplePeriod(), 16u);
+  EXPECT_NE(response.find("{\"io\":4,\"interval_ms\":100}"), std::string::npos) << response;
   EXPECT_EQ(mori::metrics::IoSamplePeriodPtr()->load(), 4u);
   EXPECT_EQ(reg.interval_ms(), 100);
   const std::string body = HttpGetBody(reg.port());
-  EXPECT_NE(body.find("mori_metrics_sample_period{host=\"node-a\",module=\"ep\"} 16"),
+  EXPECT_NE(body.find("mori_metrics_sample_period{host=\"node-a\",module=\"io\"} 4"),
             std::string::npos)
       << body;
   EXPECT_NE(body.find("mori_metrics_sample_interval_seconds{host=\"node-a\"} 0.1"),
@@ -963,17 +949,15 @@ TEST(Sampling, IsReadAndChangedOnTheMetricsPort) {
       << body;
 
   response = HttpRequest(reg.port(), "POST /sampling?io=0");
-  EXPECT_NE(response.find("{\"ep\":16,\"io\":0,\"interval_ms\":100}"), std::string::npos)
-      << response;
+  EXPECT_NE(response.find("{\"io\":0,\"interval_ms\":100}"), std::string::npos) << response;
 
-  response = HttpRequest(reg.port(), "GET /sampling?ep=2");
+  response = HttpRequest(reg.port(), "GET /sampling?io=2");
   EXPECT_NE(response.find("405"), std::string::npos) << response;
-  for (const char* bad : {"POST /sampling?ep=two", "POST /sampling?ep=-3", "POST /sampling?gpu=2",
-                          "POST /sampling?ep=2&io=99999999", "POST /sampling?ep"}) {
+  for (const char* bad : {"POST /sampling?io=two", "POST /sampling?ep=3", "POST /sampling?gpu=2",
+                          "POST /sampling?interval_ms=2&io=99999999", "POST /sampling?io"}) {
     response = HttpRequest(reg.port(), bad);
     EXPECT_NE(response.find("400 Bad Request"), std::string::npos) << bad << ": " << response;
   }
-  EXPECT_EQ(mori::metrics::EpSamplePeriod(), 16u);
   EXPECT_NE(HttpRequest(reg.port(), "GET /samplings").find("404"), std::string::npos);
   reg.Unregister(h);
 }

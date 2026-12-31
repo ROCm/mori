@@ -9,10 +9,9 @@ with the hardware's own counters. How to turn them on is in
 - **Metrics off** (the default): no cost. The EP kernels MORI compiles at run time are the ones a
   `BUILD_METRICS=OFF` build compiles. A FlyDSL or Triton kernel that sends RDMA itself (MegaMoE
   across nodes) tests a null pointer for each request.
-- **Metrics on**: about 4–7 µs for each dispatch + combine pair on one node and 8–13 µs across
-  nodes, whatever the number of tokens. That is 3–7 % at 128 tokens a rank and not measurable at
-  4096.
-- **Metrics on, one pair in 8 counted**: 1–2 µs on one node, 3–6 µs across nodes.
+- **Metrics on**: 0–2.5 µs for each dispatch + combine pair on one node, whatever the number of
+  tokens: 1–4 % at 16 tokens a rank, about 1 % at 128, nothing from 512 on. Across two nodes about
+  2–6 µs, 1–3 %.
 - **CPU**: about 0.07 % of a core per process with the defaults.
 - **Accuracy**: IO bytes and RDMA payload match the hardware counters; the counters of an XGMI
   link read 1.14–1.61× the payload, depending on the traffic pattern.
@@ -25,71 +24,73 @@ with the hardware's own counters. How to turn them on is in
 | NICs | 8× ConnectX-7 InfiniBand 400 Gb/s | 8× AINIC |
 | Software | ROCm 7.14, PyTorch 2.12 | ROCm 10.0, PyTorch 2.11 |
 
-- **Shape**: hidden 7168, top-8, 256 experts, BF16, no quantization. T is the number of tokens of
-  each rank.
-- **Compared**: metrics off, `MORI_METRICS_ENABLE=1`, and the same with
-  `MORI_METRICS_SAMPLE_EP=8`. The runs of the settings alternate; a value is the median of 5 to 15
-  runs.
-- **V1, one node**: `tests/python/ops/bench_dispatch_combine.py --max-tokens T --world-size 8
-  --graph-replay-iters 100`; a pair is its end-to-end graph.
-- **V2, one node**: `tests/python/ops/dispatch_combine_v2/bench_ep.py` with `BACKENDS=hip
-  COMB_MODE=pull ITERS=1000`; graph mode on MI300X, eager on MI355X.
-- **V2, across nodes**: `test_dispatch_combine_v2_internode.py --cmd bench --num-qp 8`.
+- **Shape**: hidden 7168, top-8, 256 experts, BF16. T is the number of tokens of each rank.
+- **V2**: one process holds an op with metrics off and one with metrics on, each captured as a CUDA
+  graph of 20 pairs. The graphs are replayed in turn, 40 to 80 times; the difference is the median
+  of the differences within a turn, averaged over the ranks. Two ops with metrics off differ by up
+  to 1.5 µs on one node (3 µs at 4096 tokens) and by 1–5 µs across nodes in the same test.
+- **V1**: `tests/python/ops/bench_dispatch_combine.py --max-tokens T --world-size 8
+  --graph-replay-iters 100`, processes with metrics off and on in turn, the median of 4 each.
 
 ## 2. Cost
 
-### One node
+A pair with metrics off, and what metrics add to it.
 
-Latency of a pair, and what metrics add to it.
-
-| GPU | Kernel | T | Metrics off | On | On, 1 in 8 |
+| Kernel | T | MI300X, off | on | MI355X, off | on |
 |---|---|---|---|---|---|
-| MI355X | V1 | 128 | 74.6 µs | +4.5 µs (+6.0 %) | +1.1 µs (+1.4 %) |
-| | V2 (eager) | 128 | 78.6 µs | +4.4 µs (+5.6 %) | +1.9 µs (+2.4 %) |
-| | V2 (eager) | 4096 | 1584.1 µs | +3.7 µs (+0.2 %) | +1.5 µs (+0.1 %) |
-| MI300X | V1 | 128 | 118.0 µs | +7.1 µs (+6.0 %) | +2.0 µs (+1.7 %) |
-| | V1 | 4096 | 2103.6 µs | +4.4 µs (+0.2 %) | −0.1 µs |
-| | V2 | 128 | 94.3 µs | +5.1 µs (+5.4 %) | +2.1 µs (+2.2 %) |
-| | V2 | 4096 | 1861.0 µs | +5.3 µs (+0.3 %) | +1.3 µs (+0.1 %) |
+| V1 `IntraNode` | 128 | 90.6 µs | +0.9 µs | 75.0 µs | +0.7 µs |
+|  | 4096 | 2114.8 µs | +0.9 µs | 1819.8 µs | +2.9 µs |
+| V1 `IntraNodeLL` | 128 | 85.4 µs | +1.4 µs | 69.2 µs | +0.9 µs |
+| V2, HIP | 16 | 27.9 µs | +0.4 µs | 27.7 µs | +0.9 µs |
+|  | 128 | 82.3 µs | −0.5 µs | 73.1 µs | +0.1 µs |
+|  | 512 | 257.6 µs | +0.1 µs | 221.7 µs | −0.1 µs |
+|  | 4096 | 1865 µs | −11 µs | 1586 µs | +1.7 µs |
+| V2, FlyDSL | 16 | 28.1 µs | +0.6 µs | 29.4 µs | +0.5 µs |
+|  | 128 | 82.2 µs | +0.5 µs | 80.5 µs | +0.6 µs |
+|  | 512 | 286.5 µs | +0.8 µs | 266.1 µs | −1.4 µs |
+|  | 4096 | 2051 µs | +0.8 µs | 1846 µs | −29 µs |
+| V2 `async_ll` | 16 | 66.3 µs | +2.2 µs | 55.3 µs | +2.3 µs |
+|  | 128 | 131.4 µs | +0.9 µs | 95.5 µs | +2.5 µs |
+|  | 1024 | 651.5 µs | −1.6 µs | 416.3 µs | +1.5 µs |
+| V2 `v2_sdma` | 16 | 33.3 µs | +0.2 µs | 33.4 µs | +0.6 µs |
+|  | 128 | 81.8 µs | +1.2 µs | 73.9 µs | 0.0 µs |
+|  | 1024 | 490.1 µs | −0.9 µs | 398.5 µs | +1.3 µs |
 
-### Across nodes
+Across two nodes of 8 MI300X the difference is close to what the test resolves:
 
-MI355X, V2. On the cluster used here the NIC queues had to live in host memory, so its latencies
-are not what V2 reaches elsewhere; only the differences are given.
+| Kernel | T | Off | On |
+|---|---|---|---|
+| V2 `v2` | 128 | 303 µs | +2 µs |
+| | 1024 | 1129 µs | +6 µs |
+| V2 `v2_ll` | 128 | 214 µs | +6 µs |
+| | 1024 | 1129 µs | +3 µs |
 
-| Nodes | Kernel | T | On | On, 1 in 8 |
-|---|---|---|---|---|
-| 2 (16 ranks) | `v2` | 128 | +7.7 µs (+3.2 %) | +3.0 µs (+1.2 %) |
-| | `v2_ll` | 128 | +13.4 µs (+6.9 %) | +5.7 µs (+2.9 %) |
-| 4 (32 ranks) | `v2` | 128 | +11.4 µs (+2.9 %) | +3.9 µs (+1.0 %) |
-| | `v2_ll` | 128 | +13.2 µs (+3.7 %) | +4.8 µs (+1.4 %) |
-
-At T = 4096 the difference is below the spread of the runs (about 2 %) on both 2 and 4 nodes.
+- Where metrics make a kernel faster, at 4096 tokens by up to 1.6 %, it is the code around the
+  counting: the same kernel with any part of it left out runs at the speed of metrics off.
+- With the expert ids of 16 tokens of each dispatch in the records (`MORI_METRICS_EP_TOKENS=16`)
+  the differences are the same.
+- For comparison, on MI355X: counting the tokens of each expert outside the kernels, one PyTorch
+  `scatter_add_` a layer, takes 37–40 µs, and a kernel of its own for it 2.4–3.7 µs.
 
 ## 3. Where the cost comes from
 
-- **A pair that counts**
-  - about 50 atomic adds in device memory for each launch;
-  - one thread reads the device clock when the launch starts and when it ends, and the thread that
-    takes the end waits for every block;
-  - the counters are copied to host memory at the end of the launch, 0.7–1.4 µs on MI300X (EP8).
-    The host reads only that copy and makes no HIP call, so a CUDA graph can be captured and
-    replayed with metrics on.
-- **Every dispatch, counted or not**
-  - one thread decides whether it counts. Once in N dispatches it reads the sampling period from
-    host memory, 1.4–1.8 µs across PCIe;
-  - in the V2 HIP dispatch on one node, every block reports when it is done.
-- **Every RDMA operation of the GPU**: one atomic add in device memory. Sampling does not apply to
-  it. The metrics thread loads these counters from device memory, about 1 µs a word.
+What makes in-kernel statistics expensive is not the bytes written but blocks that meet: 128 blocks
+adding to one word, or one block waiting for all the others, take 1–2 µs at the end of a launch, 256
+blocks 2–3 µs. So no block does either:
 
-## 4. Sampling
+- the kernels store the token counts they have anyway;
+- blocks that are done leave the clock in a slot of their own;
+- a warp of the next call that has nothing to do but wait puts the call together, adds it to the
+  totals and writes it to host memory. The host reads that copy.
 
-`MORI_METRICS_SAMPLE_EP=N` counts one pair in N, N-fold, so the metrics keep their scale. It can be
-changed while the job runs, with `POST /sampling` on the metrics port or
-`mori.metrics.set_sampling(ep=N)`; `ep=0` pauses the counting. A new N takes effect within the old N
-dispatches, or within 64 after a pause.
+The last call before a pause has no next one: when nothing has come for a tick, the metrics thread
+loads what it left, about 200 words, from device memory. It makes no HIP call and starts no copy, so
+a CUDA graph can be captured and replayed with metrics on, and no SDMA queue is taken.
 
-## 5. Accuracy
+**Every RDMA operation of the GPU** adds one atomic in device memory. The metrics thread loads these
+counters from there each tick, about 1 µs a word.
+
+## 4. Accuracy
 
 The metrics count payload. The counters of a NIC or an XGMI link count what goes over the wire.
 
@@ -127,7 +128,7 @@ on MI300X:
 - It depends on the traffic pattern, so there is no fixed factor between the two. For one workload it
   repeats within 0.3 %.
 
-## 6. CPU
+## 5. CPU
 
 Each process has a thread that reads the counters and a thread that answers `/metrics`; with
 `MORI_METRICS_PUSH_URL` there is one more that sends. In percent of a core, EP V2 on one MI300X node:
@@ -141,5 +142,4 @@ Each process has a thread that reads the counters and a thread that answers `/me
 | 1, with push | 11.6, and 3.5 for sending |
 
 - **Prometheus**: a scrape takes about 0.5 ms of CPU, so 0.06 % of a core at one scrape a second.
-- **EP sampling** does not change the CPU time: it is decided on the GPU.
 - **IO**: metering a transfer takes about 82 ns on the thread that starts it, 12 ns with one in 8.

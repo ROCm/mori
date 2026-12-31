@@ -39,7 +39,10 @@
 
 #include "mori/cco/cco.hpp"
 #include "mori/core/transport/p2p/device_primitives.hpp"
-#include "mori/metrics/traffic_counters.hpp"
+#include "mori/metrics/call_record.hpp"
+#ifndef MORI_CALL_SAMPLES
+#define MORI_CALL_SAMPLES 0
+#endif
 #include "mori/ops/dispatch_combine_v2/ep_cfg.hpp"
 #include "src/ops/dispatch_combine_v2/ep_scatter_quant.hpp"
 
@@ -239,13 +242,16 @@ __device__ __forceinline__ bool EpDispatchNotify(EpArgs args) {
                                  1;
       __hip_atomic_store(EpPeer<int>(win, destPe, args.offRecvNum) + myPe, numTokenSignal,
                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-      ::mori::moe::EpStatsDispatchSent(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes,
-                                       destPe, static_cast<uint64_t>(numTokenSignal - 1));
+      ::mori::moe::EpCallSent(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes,
+                              args.callHandle, destPe, static_cast<uint64_t>(numTokenSignal - 1));
       // Cleared here, by the warp that just read it: the inbound loop below runs on
       // the first arriver, which may reach it before this warp has read the sum.
       args.destPeTokenCounter[destPe] = 0;
     }
     __hip_atomic_store(args.gridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (laneId == 0)
+      ::mori::moe::EpCallAt(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, 0, kNpes,
+                            static_cast<unsigned>(::mori::moe::EpCallClock()));
   }
 
   // Inbound rides the first arriver so it is already parked when the peers' signals
@@ -253,15 +259,30 @@ __device__ __forceinline__ bool EpDispatchNotify(EpArgs args) {
   // wait on a peer that is waiting on this rank, with neither having sent. Separate
   // tickets are what break that cycle.
   if (isFirstArriver) {
+    // This rank's own signal among them says that every block here is done: only then may the
+    // counts be stored over what the last dispatch left.
+    constexpr int kRowsOfPes = (kNpes + kCfg.waveSize - 1) / kCfg.waveSize;
+    int got[kRowsOfPes];
+    unsigned seenAt[kRowsOfPes];
     int myRecv = 0;
     int* recvTokenNums = EpLocal<int>(win, args.offRecvNum);
     for (int srcPe = laneId; srcPe < kNpes; srcPe += kCfg.waveSize) {
       int* signal = recvTokenNums + srcPe;
-      const int recv = EpWaitGt(signal, 0) - 1;
-      myRecv += recv;
-      ::mori::moe::EpStatsNoteRecv(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, srcPe,
-                                   static_cast<uint64_t>(recv));
+      const int row = srcPe / kCfg.waveSize;
+      got[row] = ::mori::moe::EpCallWait(signal, [](int v) { return v > 0; }, seenAt[row]) - 1;
+      myRecv += got[row];
       __hip_atomic_store(signal, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    uint64_t* const stats = reinterpret_cast<uint64_t*>(args.trafficStats);
+    if (stats != nullptr) {
+      const uint64_t over = ::mori::moe::EpCallClock();
+      for (int srcPe = laneId; srcPe < kNpes; srcPe += kCfg.waveSize) {
+        const int row = srcPe / kCfg.waveSize;
+        ::mori::moe::EpCallRecv(stats, kNpes, args.callHandle, srcPe,
+                                static_cast<uint64_t>(got[row]));
+        ::mori::moe::EpCallAt(stats, kNpes, 0, srcPe, seenAt[row]);
+      }
+      if (laneId == 0) ::mori::moe::EpCallOver(stats, kNpes, args.callHandle, over);
     }
     // One store instead of an atomicAdd a source -- and the total no longer depends
     // on the body having zeroed it, which block 0 did and block 0 is not necessarily
@@ -441,42 +462,6 @@ __device__ __forceinline__ void EpDispatchRoute(const EpArgs& args, int tokenId,
   }
 }
 
-// Statistics: the last block to finish is not block 0 here, and the first arriver reads the
-// inbound counts possibly before block 0 has decided whether this dispatch counts. So every
-// block reports in once it is done, and warp 0 of block 0 waits for all of them, counts what
-// the first arriver read, and then (EpStatsLaunch's destructor) takes the end time. Only the
-// warps that wrote statistics release before reporting in: a fence in every block cost
-// 27 us a dispatch on MI300X (EP8, 128 tokens).
-template <EpCfg kCfg>
-__device__ __forceinline__ void EpStatsDispatchLeave(const EpArgs& args, int warpId, int laneId,
-                                                     bool wroteStats) {
-#ifdef MORI_ENABLE_METRICS
-  constexpr int kNpes = kCfg.worldSize;
-  uint64_t* stats = reinterpret_cast<uint64_t*>(args.trafficStats);
-  if (stats == nullptr) return;
-  uint64_t* arrived = stats + ::mori::moe::EpStatsArrivedOffset(kNpes);
-  // Thread 0 is in warp 0, the only warp that can have written them.
-  if (wroteStats) __threadfence();
-  if (threadIdx.x == 0) {
-    __hip_atomic_fetch_add(arrived, static_cast<uint64_t>(1), __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_AGENT);
-  }
-  if (blockIdx.x != 0 || warpId != 0) return;
-  while (__hip_atomic_load(arrived, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) !=
-         static_cast<uint64_t>(gridDim.x)) {
-  }
-  if (laneId == 0) {
-    __hip_atomic_store(arrived, static_cast<uint64_t>(0), __ATOMIC_RELAXED,
-                       __HIP_MEMORY_SCOPE_AGENT);
-  }
-  __threadfence();
-  for (int pe = laneId; pe < kNpes; pe += kCfg.waveSize) {
-    ::mori::moe::EpStatsDispatchRecv(stats, kNpes, pe,
-                                     stats[::mori::moe::EpStatsLastRecvOffset(kNpes) + pe]);
-  }
-#endif
-}
-
 template <EpCfg kCfg, typename T>
 __device__ void EpDispatchBody(EpArgs args) {
   constexpr int kTopk = kCfg.numExpertPerToken;
@@ -495,9 +480,10 @@ __device__ void EpDispatchBody(EpArgs args) {
   const int thdId = threadIdx.x;
   const int laneId = thdId & (kCfg.waveSize - 1);
   const int warpId = thdId / kCfg.waveSize;
-  ::mori::moe::EpStatsLaunch statsLaunch(reinterpret_cast<uint64_t*>(args.trafficStats),
-                                         kCfg.worldSize, ::mori::moe::kEpStatsDispatch,
-                                         blockIdx.x == 0 && warpId == 0, laneId, kCfg.waveSize);
+  ::mori::moe::EpCall<kCfg.waveSize, kTopk, MORI_CALL_SAMPLES> call(
+      reinterpret_cast<uint64_t*>(args.trafficStats), kCfg.worldSize, 0, args.callTag,
+      args.callHandle, args.numTokens, args.tokenIndices,
+      ::mori::moe::EpCallReporter() && warpId == 0, laneId);
   const unsigned long long win = args.window;
   const int numTokens = args.numTokens;
 
@@ -551,6 +537,7 @@ __device__ void EpDispatchBody(EpArgs args) {
                                 nextSlot);
           EpDispatchWriteMap<kCfg>(args, nextTok, nextDid, nextSlotK, nextSlot);
         }
+        call.Report();  // the copy warps are still at this token
       } else if (kCfg.scaleBytes > 0 && warpId == 1) {
         if constexpr (kCfg.scaleBytes > 0) {
           constexpr int kSrcDw = kCfg.scaleBytes / 4;
@@ -657,8 +644,8 @@ __device__ void EpDispatchBody(EpArgs args) {
     }
   }
 
-  const bool wroteStats = EpDispatchNotify<kCfg>(args);
-  EpStatsDispatchLeave<kCfg>(args, warpId, laneId, wroteStats);
+  call.Report();  // block 1 had no token
+  EpDispatchNotify<kCfg>(args);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -667,8 +654,13 @@ __device__ void EpDispatchBody(EpArgs args) {
 // Two stages: a grid-wide rendezvous inside this device, then a monotone epoch
 // published to every peer's slot and awaited locally. The epoch comes from a
 // host-owned counter so it never repeats across launches.
-template <EpCfg kCfg>
-__device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long long flag) {
+struct EpNothing {
+  __device__ __forceinline__ void operator()() const {}
+};
+// `idle` runs in every thread while the block has only its peers to wait for.
+template <EpCfg kCfg, typename Idle = EpNothing>
+__device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long long flag,
+                                                     Idle idle = Idle{}) {
   constexpr int kNpes = kCfg.worldSize;
   const int thdId = threadIdx.x;
   const int globalThdId = blockIdx.x * blockDim.x + threadIdx.x;
@@ -712,8 +704,19 @@ __device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long 
   }
 
   if (globalThdId == 0) atomicAdd(args.xdbFlag, 1ull);
+  idle();
 
   unsigned long long* localBarrier = EpLocal<unsigned long long>(win, args.offXdb);
+  // The reporting block notes when each peer came, and this rank's own flag, which goes up once
+  // all its blocks are here.
+  if (thdId < kNpes && args.trafficStats != nullptr && ::mori::moe::EpCallReporter()) {
+    uint64_t* const stats = reinterpret_cast<uint64_t*>(args.trafficStats);
+    unsigned at = 0;
+    ::mori::moe::EpCallWait(
+        localBarrier + thdId, [&](unsigned long long v) { return v == flag; }, at);
+    ::mori::moe::EpCallAt(stats, kNpes, 1, thdId, at);
+    if (thdId == args.rank) ::mori::moe::EpCallAt(stats, kNpes, 1, kNpes, at);
+  }
   if (thdId < kNpes) {
     while (__hip_atomic_load(localBarrier + thdId, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) !=
            flag) {
@@ -726,19 +729,6 @@ __device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long 
 /* ------------------------------------------------------------------------- */
 /*                                   Combine                                  */
 /* ------------------------------------------------------------------------- */
-// Timing: every block reports in on gridBarrier (idle while a combine runs) and
-// thread 0 of block 0 waits for all, so that it times the whole launch.
-__device__ __forceinline__ void EpStatsLeaveLast(const EpArgs& args, int npes, int globalWarpId,
-                                                 int laneId) {
-  if (!::mori::moe::EpStatsActive(reinterpret_cast<uint64_t*>(args.trafficStats), npes)) return;
-  __syncthreads();
-  if (threadIdx.x == 0) atomicAdd(args.gridBarrier, 1u);
-  if (globalWarpId == 0 && laneId == 0) {
-    EpWaitEq(args.gridBarrier, static_cast<unsigned int>(gridDim.x));
-    __hip_atomic_store(args.gridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  }
-}
-
 template <EpCfg kCfg, typename T>
 __device__ void EpCombineBody(EpArgs args) {
   constexpr int kNpes = kCfg.worldSize;
@@ -751,9 +741,11 @@ __device__ void EpCombineBody(EpArgs args) {
   const int warpNum = kCfg.warpPerBlock;
   const int globalWarpId = blockIdx.x * warpNum + warpId;
   const int globalWarpNum = gridDim.x * warpNum;
-  ::mori::moe::EpStatsLaunch statsLaunch(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes,
-                                         ::mori::moe::kEpStatsCombine, globalWarpId == 0, laneId,
-                                         kCfg.waveSize);
+  ::mori::moe::EpCallEnd<> callEnd(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, 1);
+  ::mori::moe::EpCall<kCfg.waveSize> call(
+      reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, 1, args.callTag, args.callHandle,
+      args.numTokens, nullptr, ::mori::moe::EpCallReporter() && warpId == kCfg.warpPerBlock - 1,
+      laneId);
 
   const unsigned long long win = args.window;
   const unsigned long long flag = args.xdbFlag[0];
@@ -762,7 +754,6 @@ __device__ void EpCombineBody(EpArgs args) {
   // Combine totals come from the per-peer counts the dispatch before it left.
   if (globalWarpId == 0) {
     for (int pe = laneId; pe < kNpes; pe += kCfg.waveSize) {
-      ::mori::moe::EpStatsCombinePeer(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, pe);
     }
   }
 
@@ -778,7 +769,7 @@ __device__ void EpCombineBody(EpArgs args) {
     }
   }
 
-  EpCrossDeviceBarrier<kCfg>(args, flag);
+  EpCrossDeviceBarrier<kCfg>(args, flag, [&]() { call.Report(); });
 
   if (args.numTokens == 0) return;
 
@@ -844,7 +835,6 @@ __device__ void EpCombineBody(EpArgs args) {
       }
     }
   }
-  EpStatsLeaveLast(args, kNpes, globalWarpId, laneId);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -990,13 +980,14 @@ __device__ void EpCombineScatterBody(EpArgs args) {
   const int warpId = threadIdx.x / kCfg.waveSize;
   const int globalWarpId = blockIdx.x * kCfg.warpPerBlock + warpId;
   const int globalWarpNum = gridDim.x * kCfg.warpPerBlock;
-  ::mori::moe::EpStatsLaunch statsLaunch(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes,
-                                         ::mori::moe::kEpStatsCombine, globalWarpId == 0, laneId,
-                                         kCfg.waveSize);
+  ::mori::moe::EpCallEnd<> callEnd(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, 1);
+  ::mori::moe::EpCall<kCfg.waveSize> call(
+      reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, 1, args.callTag, args.callHandle,
+      args.numTokens, nullptr, ::mori::moe::EpCallReporter() && warpId == kCfg.warpPerBlock - 1,
+      laneId);
 
   if (globalWarpId == 0) {
     for (int pe = laneId; pe < kNpes; pe += kCfg.waveSize) {
-      ::mori::moe::EpStatsCombinePeer(reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, pe);
     }
   }
 
@@ -1042,7 +1033,7 @@ __device__ void EpCombineScatterBody(EpArgs args) {
     }
   }
 
-  EpCrossDeviceBarrier<kCfg>(args, flag);
+  EpCrossDeviceBarrier<kCfg>(args, flag, [&]() { call.Report(); });
 
   if (args.numTokens == 0) return;
 
@@ -1087,7 +1078,6 @@ __device__ void EpCombineScatterBody(EpArgs args) {
         args.outWeightsBuf[tok * kTopk + laneId] = wacc;
     }
   }
-  EpStatsLeaveLast(args, kNpes, globalWarpId, laneId);
 }
 
 }  // namespace v2

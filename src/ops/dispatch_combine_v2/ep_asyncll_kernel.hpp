@@ -223,6 +223,47 @@ __device__ __forceinline__ int SendTokenCount(const EpInterNodeDeviceCfg& config
   return (raw < cap) ? raw : cap;
 }
 
+// For the call's record: what this rank sent `pe` in this round, and got from it. Where the
+// receive clears the send counts, one lane a peer.
+__device__ __forceinline__ void AsyncLLCounted(const EpDispatchCombineArgs& args, int npes, int pe,
+                                               int sent, uint64_t received) {
+  uint64_t* const stats = reinterpret_cast<uint64_t*>(args.trafficStats);
+  ::mori::moe::EpCallSent(stats, npes, args.callHandle, pe, static_cast<uint64_t>(sent));
+  ::mori::moe::EpCallRecv(stats, npes, args.callHandle, pe, received);
+}
+
+// By one lane of that warp behind it: every count of the round is in.
+__device__ __forceinline__ void AsyncLLAllCounted(const EpDispatchCombineArgs& args, int npes) {
+  ::mori::moe::EpCallOver(reinterpret_cast<uint64_t*>(args.trafficStats), npes, args.callHandle,
+                          ::mori::moe::EpCallClock());
+}
+
+// The first pass of a dispatch or combine leaves its start. A warp without work reports the call in
+// the pass that waits for the peers' copies, or in the last one where there is none (LSA, where the
+// rows are there already, and the fused passes). The last one leaves the end.
+__device__ __forceinline__ void AsyncLLFirstPass(const EpDispatchCombineArgs& args) {
+  if (blockIdx.x == gridDim.x - 1 && threadIdx.x == 0)
+    ::mori::moe::EpCallBegin(reinterpret_cast<uint64_t*>(args.trafficStats));
+}
+template <EpInterNodeKernelCfg kConfig, int kOp>
+__device__ __forceinline__ void AsyncLLReport(const EpDispatchCombineArgs& args) {
+  const int warp = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  ::mori::moe::EpCall<warpSize, kConfig.numExpertPerToken, kOp == 0 ? MORI_CALL_SAMPLES : 0> call(
+      reinterpret_cast<uint64_t*>(args.trafficStats), kConfig.worldSize, kOp, args.callTag,
+      args.callHandle, args.curRankNumToken, args.tokenIndices,
+      warp == static_cast<int>(gridDim.x * (blockDim.x / warpSize)) - 1,
+      threadIdx.x & (warpSize - 1));
+  call.ReportOnce();
+}
+template <EpInterNodeKernelCfg kConfig, int kOp>
+struct AsyncLLLastPass {
+  ::mori::moe::EpCallEnd<4> end;
+  __device__ __forceinline__ explicit AsyncLLLastPass(const EpDispatchCombineArgs& args)
+      : end(reinterpret_cast<uint64_t*>(args.trafficStats), kConfig.worldSize, kOp) {
+    AsyncLLReport<kConfig, kOp>(args);
+  }
+};
+
 // The local staging for a value that is about to be SDMA'd out. ccoSdma moves
 // window to window and has no immediate form, so a number has to exist at a real
 // address before it can be sent; v1 put the same number straight in the WQE with
@@ -1128,6 +1169,7 @@ __device__ __forceinline__ void ReserveFinalize(const EpDispatchCombineArgs& arg
     // Combine's row count per source, as RecvCopy leaves it; and segment_counts().
     *reinterpret_cast<uint64_t*>(words + SendCountSlot(lane)) = n;
     *reinterpret_cast<uint64_t*>(words + SegCountSlot(config, lane)) = n;
+    AsyncLLCounted(args, npes, lane, SendTokenCount(config, args.destPeTokenCounter[lane]), n);
     args.destPeTokenCounter[lane] = 0;
   }
   uint64_t total = n;
@@ -1138,6 +1180,7 @@ __device__ __forceinline__ void ReserveFinalize(const EpDispatchCombineArgs& arg
                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     args.dispatchGridBarrier[0] = 0;
     atomicAdd(args.crossDeviceBarrierFlag, 1ull);
+    asyncll::AsyncLLAllCounted(args, npes);
   }
 }
 
@@ -1671,6 +1714,7 @@ __device__ void EpDispatchAsyncLLSlotAssign_body(EpDispatchCombineArgs args) {
   static_assert(kConfig.worldSize <= 64,
                 "slot claims are tracked in one 64-entry LDS array per destination PE");
   constexpr int numEpt = kConfig.numExpertPerToken;
+  asyncll::AsyncLLFirstPass(args);
   const int tokensPerWarp = warpSize / numEpt;
   const int tokensPerBlock = warpNum * tokensPerWarp;
   const int expertIdx = laneId % numEpt;
@@ -2121,6 +2165,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
                                                    const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  asyncll::AsyncLLReport<kConfig, 0>(args);
   ::mori::cco::ccoSdma sdma{comm};
 
   for (int destPe = blockId; destPe < npes; destPe += blockNum) {
@@ -2205,6 +2250,7 @@ __device__ void EpDispatchAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchAsyncLLRecvCopy_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  asyncll::AsyncLLLastPass<kConfig, 0> lastPass(args);
   // The absolute bound only. The prefix sum below is one wavefront wide, so the
   // real limit is this arch's wave -- 32 on gfx1250, not 64 -- and waveSize is
   // not part of the rendered cfg, so it cannot be said here. The exact check is
@@ -2319,7 +2365,12 @@ __device__ void EpDispatchAsyncLLRecvCopy_body(EpDispatchCombineArgs args) {
     // to know how many tokens each peer sent us -- that is exactly how many we owe
     // it back -- and this is the only place that number exists. v1 clears it in
     // EpCombineLowLatencyAsyncSendTransfer for the same reason, after reading it.
-    if (laneId < npes) args.destPeTokenCounter[laneId] = 0;
+    if (laneId < npes) {
+      asyncll::AsyncLLCounted(args, npes, laneId,
+                              asyncll::SendTokenCount(config, args.destPeTokenCounter[laneId]),
+                              myPeTokens);
+      args.destPeTokenCounter[laneId] = 0;
+    }
     // Direct: combine has no SendCopy to snapshot the counts, so leave them here. This
     // wave drained the sends that read these words before it got here.
     if constexpr (asyncll::Direct<kConfig>) {
@@ -2330,6 +2381,7 @@ __device__ void EpDispatchAsyncLLRecvCopy_body(EpDispatchCombineArgs args) {
     if (laneId == 0) {
       args.dispatchGridBarrier[0] = 0;
       atomicAdd(args.crossDeviceBarrierFlag, 1ull);
+      asyncll::AsyncLLAllCounted(args, npes);
     }
   }
 }
@@ -2639,6 +2691,7 @@ __device__ void EpCombineAsyncLLRecvTransferLsa_body(EpDispatchCombineArgs args)
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAsyncLLSendCopy_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  asyncll::AsyncLLFirstPass(args);
   if constexpr (asyncll::EarlyNotify<kConfig>) {
     if (globalWarpId == 0 && laneId < npes) {
       uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<uint8_t*>();
@@ -2692,6 +2745,8 @@ __device__ void EpCombineAsyncLLSendTransfer_body(EpDispatchCombineArgs args,
   ::mori::cco::ccoSdma sdma{comm};
   // One combine row on the wire: hiddenBytes, or the quantized row.
   constexpr size_t rowBytes = asyncll::CombineRowBytes<kConfig, T>();
+  if constexpr (asyncll::Direct<kConfig>)  // no SendCopy before it
+    asyncll::AsyncLLFirstPass(args);
 
   uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<uint8_t*>();
 
@@ -2881,6 +2936,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
                                                   const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  asyncll::AsyncLLReport<kConfig, 1>(args);
   ::mori::cco::ccoSdma sdma{comm};
   const uint64_t flag = args.crossDeviceBarrierFlag[0];
 
@@ -2950,6 +3006,7 @@ __device__ void EpCombineAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAsyncLLRecvCopy_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  asyncll::AsyncLLLastPass<kConfig, 1> lastPass(args);
   constexpr int kTopk = kConfig.numExpertPerToken;
 
   extern __shared__ char epAsyncLlShared[];
@@ -3556,6 +3613,7 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
 template <EpInterNodeKernelCfg kConfig, typename T, bool kWait, typename Drain>
 __device__ __forceinline__ void EpDispatchAsyncLLRecvFinalizeSegTrim_body(
     EpDispatchCombineArgs args, Drain drain) {
+  asyncll::AsyncLLLastPass<kConfig, 0> lastPass(args);
   if constexpr (asyncll::CompactReserve<kConfig>) {
     drain(false);
     drain(true);
@@ -3679,12 +3737,16 @@ __device__ __forceinline__ void EpDispatchAsyncLLRecvFinalizeSegTrim_body(
         asyncll::SegCountError(args, config, asyncll::SegErrMismatch);
       *reinterpret_cast<uint64_t*>(words + asyncll::SegCountSlot(config, laneId)) =
           static_cast<uint64_t>(segRows[laneId]);
+      asyncll::AsyncLLCounted(args, npes, laneId,
+                              asyncll::SendTokenCount(config, args.destPeTokenCounter[laneId]),
+                              static_cast<uint64_t>(segRows[laneId]));
       args.destPeTokenCounter[laneId] = 0;
     }
     if (laneId == 0) {
       args.totalRecvTokenNum[0] = static_cast<index_t>(rows);
       args.dispatchGridBarrier[0] = 0;
       atomicAdd(args.crossDeviceBarrierFlag, 1ull);
+      asyncll::AsyncLLAllCounted(args, npes);
     }
   }
 }
@@ -3703,6 +3765,7 @@ __device__ void EpDispatchAsyncLLRecvFinalizeSeg_body(EpDispatchCombineArgs args
   EpDispatchAsyncLLRecvFinalizeSegTrim_body<kConfig, T, false>(args, [](bool) {});
 #else
   DEF_COMMON_VARS;
+  asyncll::AsyncLLLastPass<kConfig, 0> lastPass(args);
   static_assert(kConfig.worldSize <= 64, "the segment counts are staged in a 64-entry LDS array");
   const int stride = asyncll::SegStrideOf(args, config);
   const uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<const uint8_t*>();
@@ -3755,12 +3818,16 @@ __device__ void EpDispatchAsyncLLRecvFinalizeSeg_body(EpDispatchCombineArgs args
       *reinterpret_cast<uint64_t*>(args.reg(args.offSendCount)->template GetAs<uint8_t*>() +
                                    asyncll::SegCountSlot(config, laneId)) =
           static_cast<uint64_t>(mine);
+      asyncll::AsyncLLCounted(args, npes, laneId,
+                              asyncll::SendTokenCount(config, args.destPeTokenCounter[laneId]),
+                              static_cast<uint64_t>(mine));
       args.destPeTokenCounter[laneId] = 0;
     }
     if (laneId == 0) {
       args.totalRecvTokenNum[0] = static_cast<index_t>(rows);
       args.dispatchGridBarrier[0] = 0;
       atomicAdd(args.crossDeviceBarrierFlag, 1ull);
+      asyncll::AsyncLLAllCounted(args, npes);
     }
   }
 #endif
@@ -3776,6 +3843,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args,
                                                      const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  asyncll::AsyncLLFirstPass(args);
   ::mori::cco::ccoSdma sdma{comm};
   const int stride = asyncll::SegStrideOf(args, config);
   uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<uint8_t*>();
@@ -3861,6 +3929,7 @@ __device__ void EpCombineAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args,
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAsyncLLRecvCopySeg_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  asyncll::AsyncLLLastPass<kConfig, 1> lastPass(args);
   constexpr int kTopk = kConfig.numExpertPerToken;
 
   extern __shared__ char epAsyncLlShared[];
@@ -3970,6 +4039,7 @@ __device__ void EpCombineAsyncLLRecvCopySegTrim_body(EpDispatchCombineArgs args,
                                                      const ::mori::cco::ccoDevComm& comm) {
   EpAsyncLLSegDrain<kConfig, false>(args, comm);
   DEF_COMMON_VARS;
+  asyncll::AsyncLLLastPass<kConfig, 1> lastPass(args);
   constexpr int kTopk = kConfig.numExpertPerToken;
   constexpr bool kRegs = MORI_ASYNCLL_COMBINE_VEC_SEG == 17;
 

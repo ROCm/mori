@@ -2337,9 +2337,10 @@ def _report_traffic_metrics(comm, dist_handle, rank, npes, counted=True):
 def _report_ep_stats(op, cfg, comm, dist_handle, rank, npes, counted=True):
     """With metrics on, report and check what the inter-node kernels counted for
     themselves (mori_ep_*): hop by hop a rank's count towards a peer must be that
-    peer's count from it, and across nodes only to the proxy rank. With `counted`
+    peer's count from it, and across nodes only to the proxy rank (AsyncLL: to each
+    rank itself). With `counted`
     (every dispatch had its combine) the combine must return what was delivered.
-    Prints nothing when the op has no statistics (metrics off, AsyncLL).
+    Prints nothing when the op has no statistics (metrics off).
     """
     stats = op.get_traffic_stats()
     if stats is None:
@@ -2404,7 +2405,7 @@ def _report_ep_stats(op, cfg, comm, dist_handle, rank, npes, counted=True):
                     f"combine {b}->{a}: came back {int(home[a, b])} of {int(sent[a, b])}"
                 )
             if a // gpn != b // gpn:
-                if b % gpn != a % gpn and sent[a, b] != 0:
+                if not cfg.async_ll and b % gpn != a % gpn and sent[a, b] != 0:
                     problems.append(
                         f"dispatch {a}->{b}: across nodes, not to the proxy rank"
                     )

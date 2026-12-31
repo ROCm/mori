@@ -4,7 +4,7 @@
 #                                   gateway; data in DATA_DIR (default ./data)
 #   ./traffic.sh down               stop them; the data directory is kept
 #   ./traffic.sh sampling           show the sampling of every MORI process Prometheus scrapes
-#   ./traffic.sh sampling ep=8 io=64    count one EP dispatch + combine in 8, one IO transfer in 64
+#   ./traffic.sh sampling io=64         count one IO transfer in 64
 #                                   (counted N-fold; 1 counts everything, 0 nothing)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -136,7 +136,7 @@ up() {
     -v "$data/conf/grafana/dashboards:/var/lib/grafana/dashboards/mori-traffic:ro" \
     grafana/grafana:13.3.1 >/dev/null
   echo "Prometheus: http://$listen:${prom_port}/targets   Grafana: http://$listen:${grafana_port}   VictoriaMetrics: $vm_url"
-  echo "sampling:   the buttons at the bottom of the overview dashboard (open Grafana at ${grafana_url:-http://localhost:$grafana_port/}), or ./traffic.sh sampling"
+  echo "sampling:   the buttons at the top of the overview dashboard (open Grafana at ${grafana_url:-http://localhost:$grafana_port/}), or ./traffic.sh sampling"
   echo "1 ms data:  run the jobs with MORI_METRICS_PUSH_URL=http://${TRAFFIC_VM_LISTEN:-127.0.0.1}:${vm_url##*:} and pick the data source mori-traffic-ms"
   echo "GPU links:  the hardware counters' row needs xgmi-netmon record -o DIR/{host} --push http://${TRAFFIC_VM_LISTEN:-127.0.0.1}:${vm_url##*:} on each host"
   echo "targets:    $targets_dir/*.json (run the jobs with MORI_METRICS_PORT=9400 MORI_METRICS_PORT_DIR=$targets_dir)${TRAFFIC_TARGETS:+ and $TRAFFIC_TARGETS}"
@@ -154,8 +154,8 @@ sampling() {
   prom="http://${TRAFFIC_LISTEN:-127.0.0.1}:${TRAFFIC_PROM_PORT:-9090}"
   query=""
   for arg in "$@"; do
-    if ! [[ $arg =~ ^(ep|io|interval_ms)=[0-9]+$ ]]; then
-      echo "error: '$arg' is not ep=<n>, io=<n> or interval_ms=<n>" >&2
+    if ! [[ $arg =~ ^(io|interval_ms)=[0-9]+$ ]]; then
+      echo "error: '$arg' is not io=<n> or interval_ms=<n>" >&2
       exit 1
     fi
     query="${query:+$query&}$arg"
@@ -203,7 +203,7 @@ case "$cmd" in
   down) down ;;
   sampling) sampling "$@" ;;
   *)
-    echo "usage: $0 up [DATA_DIR] | down | sampling [ep=N] [io=N] [interval_ms=N]" >&2
+    echo "usage: $0 up [DATA_DIR] | down | sampling [io=N] [interval_ms=N]" >&2
     exit 1
     ;;
 esac

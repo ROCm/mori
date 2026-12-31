@@ -42,9 +42,15 @@ namespace moe {
 /* ---------------------------------------------------------------------------------------------- */
 /*                                          BarrierKernel                                         */
 /* ---------------------------------------------------------------------------------------------- */
-template <typename T>
+struct NothingMeanwhile {
+  __device__ void operator()() const {}
+};
+
+// `meanwhile` runs in every thread while its block has only the others to wait for.
+template <typename T, typename Meanwhile = NothingMeanwhile>
 inline __device__ void CrossDeviceBarrierIntraNodeKernel(EpDispatchCombineArgs<T> args,
-                                                         const uint64_t crossDeviceBarrierFlag) {
+                                                         const uint64_t crossDeviceBarrierFlag,
+                                                         Meanwhile meanwhile = {}) {
   int thdId = threadIdx.x;
   int laneId = threadIdx.x & (warpSize - 1);
   int globalThdId = blockIdx.x * blockDim.x + threadIdx.x;
@@ -70,8 +76,18 @@ inline __device__ void CrossDeviceBarrierIntraNodeKernel(EpDispatchCombineArgs<T
   }
 
   if (globalThdId == 0) atomicAdd(args.crossDeviceBarrierFlag, 1);
+  meanwhile();
 
   uint64_t* localBarrierPtr = args.crossDeviceBarrierMemObj->template GetAs<uint64_t*>();
+  if (args.trafficStats != nullptr && EpCallReporter() && thdId < args.config.worldSize) {
+    uint32_t at = 0;
+    EpCallWait(
+        localBarrierPtr + thdId, [&](uint64_t v) { return v == crossDeviceBarrierFlag; }, at);
+    EpCallAt(args.trafficStats, args.config.worldSize, 1, thdId, at);
+    // This rank's own flag goes up once all its blocks are here.
+    if (thdId == args.config.rank)
+      EpCallAt(args.trafficStats, args.config.worldSize, 1, args.config.worldSize, at);
+  }
   if (thdId < args.config.worldSize) {
     while (core::AtomicLoadRelaxedSystem(localBarrierPtr + thdId) != crossDeviceBarrierFlag) {
       __builtin_amdgcn_s_sleep(1);
@@ -99,8 +115,9 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
   int globalWarpNum = gridDim.x * warpNum;
   int myPe = config.rank;
   int npes = config.worldSize;
-  EpStatsLaunch statsLaunch(args.trafficStats, npes, kEpStatsDispatch, globalWarpId == 0, laneId,
-                            warpSize);
+  // The last warp reports, while warp 0 reserves the slots.
+  EpCall<warpSize> call(args.trafficStats, npes, 0, 0, 0, args.curRankNumToken, nullptr,
+                        EpCallReporter() && warpId == warpNum - 1, laneId);
   size_t hiddenDim = config.HiddenDimSz();
   const int topk = config.numExpertPerToken;
   const int Npair = args.curRankNumToken * topk;
@@ -160,6 +177,7 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
       atomicAdd(args.destPeTokenCounter + p, s_N[p]);
     }
   }
+  call.Report();
   __syncthreads();
 
   // ---- Phase 3: distribute LOCAL slots + copy metadata and payload ----
@@ -292,23 +310,27 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
       index_t numTokenSignal = core::AtomicLoadRelaxed(args.destPeTokenCounter + destPe) + 1;
       __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
       core::AtomicStoreRelaxedSystem(signal, numTokenSignal);
-      EpStatsDispatchSent(args.trafficStats, npes, destPe,
-                          static_cast<uint64_t>(numTokenSignal - 1));
+      EpCallSent(args.trafficStats, npes, 0, destPe, static_cast<uint64_t>(numTokenSignal - 1));
+      if (laneId == 0)
+        EpCallAt(args.trafficStats, npes, 0, npes, static_cast<uint32_t>(EpCallClock()));
     }
   }
   if (globalWarpId == 0) {
     for (int destPe = laneId; destPe < npes; destPe += warpSize) {
       index_t* signal = recvTokenNums + destPe;
-      index_t recvTokenNum = shmem::ShmemInt32WaitUntilGreaterThan(signal, 0) - 1;
+      uint32_t at = 0;
+      index_t recvTokenNum = EpCallWait(signal, [](index_t v) { return v > 0; }, at) - 1;
+      EpCallAt(args.trafficStats, npes, 0, destPe, at);
       __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
       core::AtomicStoreRelaxedSystem(signal, 0);
       // A replay's total is the routing handle's; its signal counts for the statistics only.
       if (!args.replayMode) atomicAdd(args.totalRecvTokenNum, recvTokenNum);
-      EpStatsDispatchRecv(args.trafficStats, npes, destPe, static_cast<uint64_t>(recvTokenNum));
+      EpCallRecv(args.trafficStats, npes, 0, destPe, static_cast<uint64_t>(recvTokenNum));
       args.destPeTokenCounter[destPe] = 0;
     }
     if (laneId == 0) {
       args.dispTokOffsetMemObj->template GetAs<index_t*>()[0] = 0;
+      EpCallOver(args.trafficStats, npes, 0, EpCallClock());
     }
   }
 #ifdef ENABLE_STANDARD_MOE_ADAPT
@@ -349,19 +371,14 @@ __device__ __forceinline__ void EpCombineIntraNodeKernel_body(EpDispatchCombineA
 
   int myPe = config.rank;
   int npes = config.worldSize;
-  EpStatsLaunch statsLaunch(args.trafficStats, npes, kEpStatsCombine, globalWarpId == 0, laneId,
-                            warpSize);
+  EpCallEnd<> callEnd(args.trafficStats, npes, 1);
+  EpCall<warpSize> call(args.trafficStats, npes, 1, 0, 0, args.curRankNumToken, nullptr,
+                        EpCallReporter() && warpId == warpNum - 1, laneId);
 
   IF_ENABLE_PROFILER(
       INTRANODE_PROFILER_INIT_CONTEXT(profiler, args.profilerConfig, globalWarpId, laneId));
   MORI_TRACE_SEQ(seq, profiler);
   MORI_TRACE_NEXT(seq, Slot::CombineStageInput);
-
-  // Combine totals come from the per-peer counts the dispatch before it left.
-  if (globalWarpId == 0) {
-    for (int pe = laneId; pe < npes; pe += warpSize)
-      EpStatsCombinePeer(args.trafficStats, npes, pe);
-  }
 
   const uint64_t crossDeviceBarrierFlag = args.crossDeviceBarrierFlag[0];
   // Copy input to shmem registered buffer so that other GPUs can access directly
@@ -545,7 +562,7 @@ __device__ __forceinline__ void EpCombineIntraNodeKernel_body(EpDispatchCombineA
   }
   // Make sure copy on all GPUs are finished
   MORI_TRACE_NEXT(seq, Slot::CombineBarrier);
-  CrossDeviceBarrierIntraNodeKernel(args, crossDeviceBarrierFlag);
+  CrossDeviceBarrierIntraNodeKernel(args, crossDeviceBarrierFlag, [&]() { call.Report(); });
   // With a routing handle, the caller owns this tensor (it may still be alive in autograd ctx),
   // so we skip the reset. The next dispatch will allocate or replay its own.
   if (args.dispTokIdToSrcTokIdLocal == nullptr) {
@@ -705,17 +722,6 @@ __device__ __forceinline__ void EpCombineIntraNodeKernel_body(EpDispatchCombineA
                                   srcWeightsPtr, nullptr, config.numExpertPerToken,
                                   config.numExpertPerToken);
       }
-    }
-  }
-
-  // Timing: every block reports in on dispatchGridBarrier (idle while a combine runs) and
-  // thread 0 of block 0 waits for all, so that it times the whole launch.
-  if (EpStatsActive(args.trafficStats, npes)) {
-    __syncthreads();
-    if (thdId == 0) atomicAdd(args.dispatchGridBarrier, 1);
-    if (globalWarpId == 0 && laneId == 0) {
-      shmem::ShmemUint32WaitUntilEquals(args.dispatchGridBarrier, gridDim.x);
-      __hip_atomic_store(args.dispatchGridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
   }
 }

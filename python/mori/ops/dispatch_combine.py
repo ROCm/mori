@@ -714,7 +714,8 @@ class EpDispatchCombineOp:
         out = {}
         for key, value in raw.items():
             if isinstance(value, list):
-                out[key] = torch.tensor(value, dtype=torch.int64)
+                dtype = torch.float64 if key.endswith("seconds") else torch.int64
+                out[key] = torch.tensor(value, dtype=dtype)
             else:
                 out[key] = value if isinstance(value, float) else int(value)
         return out

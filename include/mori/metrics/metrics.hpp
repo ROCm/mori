@@ -49,6 +49,7 @@
 #include <utility>
 #include <vector>
 
+#include "mori/metrics/call_record.hpp"
 #include "mori/metrics/traffic_counters.hpp"
 #include "mori/utils/env_utils.hpp"
 
@@ -79,6 +80,11 @@ inline bool EnabledFromEnv() {
 inline bool Enabled() {
   static const bool on = EnabledFromEnv();
   return on;
+}
+
+// Tokens of each EP dispatch whose expert ids go into its record (call_record.hpp).
+inline int EpSampledTokens() {
+  return std::min(256, env::GetPositiveIntOr("MORI_METRICS_EP_TOKENS", 0));
 }
 
 // gethostname() as it is (not cut at the first dot).
@@ -259,6 +265,10 @@ class MetricSource {
  public:
   virtual ~MetricSource() = default;
   virtual std::vector<MetricSample> SampleMetrics() const { return {}; }
+
+  // Called before a sample that is not a tick of the thread (a snapshot, the last one): it is
+  // not to leave to the next tick what it can read now.
+  virtual void Settle() const {}
 };
 
 // True when `labels` names the same label twice; the publisher refuses such a sample.
@@ -330,12 +340,10 @@ namespace mori::metrics {
 class MetricsServer;
 
 // How much of the traffic is counted, and how often the counters are read.  Process-wide; starts
-// from MORI_METRICS_SAMPLE_EP, MORI_METRICS_SAMPLE_IO and MORI_METRICS_INTERVAL_MS and can be
-// changed while the process runs (POST /sampling?ep=8&io=8&interval_ms=10, SetSampling()).
+// from MORI_METRICS_SAMPLE_IO and MORI_METRICS_INTERVAL_MS and can be changed while the process
+// runs (POST /sampling?io=8&interval_ms=10, SetSampling()).
 // A period of N counts one event in N, N-fold: 1 counts everything (the default), 0 nothing.
 struct Sampling {
-  // One EP dispatch and its combine in this many are counted and timed.
-  uint32_t ep = 1;
   // One IO transfer in this many is metered.
   uint32_t io = 1;
   // Period of the metrics thread; 0 when the process has no such thread.
@@ -344,8 +352,7 @@ struct Sampling {
 
 inline constexpr int kMaxSampleIntervalMs = 60000;
 
-// The periods as the data paths read them (EpTrafficStats, IoMetrics).
-uint32_t EpSamplePeriod();
+// The period as the data path reads it (IoMetrics).
 const std::atomic<uint32_t>* IoSamplePeriodPtr();
 
 class Registry {
@@ -428,7 +435,7 @@ class Registry {
   Sampling GetSampling() const;
   // Changes the settings that are not negative and returns those in effect. A value out of
   // range changes nothing: `error`, when given, says what was wrong.
-  Sampling SetSampling(int64_t ep, int64_t io, int64_t interval_ms, std::string* error = nullptr);
+  Sampling SetSampling(int64_t io, int64_t interval_ms, std::string* error = nullptr);
 
   // The port being served, or -1.
   int port() const { return port_.load(std::memory_order_acquire); }
@@ -641,9 +648,13 @@ class RdmaTrafficCounters : public metrics::MetricSource {
 
 }  // namespace application
 
-/* ---- 3c. EP (traffic_counters.hpp, section 4) ---- */
+/* ---- 3c. EP (call_record.hpp) ---- */
 
 namespace moe {
+
+inline constexpr int kEpStatsDispatch = 0;
+inline constexpr int kEpStatsCombine = 1;
+inline constexpr int kEpStatsOpCount = 2;
 
 struct EpTrafficStatsConfig {
   int rank{0};
@@ -655,9 +666,15 @@ struct EpTrafficStatsConfig {
   std::string kernel;
   // Identity of every rank, indexed by rank. May be empty (tests): peers are labelled by rank.
   std::vector<metrics::PeIdentity> peers;
+  // Expert ids a dispatch leaves in its record: `sampledTokens` tokens of `topk`. The kernels have
+  // to be built for the same number.
+  int topk{0};
+  int sampledTokens{0};
+  // Records kept for Records(), a power of two.
+  uint32_t records{1024};
 };
 
-// Owns the counter block an EP op's kernels add to, and publishes it as
+// Owns the block an EP op's kernels keep their call records in, and publishes their totals as
 // mori_ep_* for as long as it lives. Create it on the device the op runs on.
 class EpTrafficStats : public metrics::MetricSource {
  public:
@@ -682,28 +699,61 @@ class EpTrafficStats : public metrics::MetricSource {
     std::vector<uint64_t> recv[kEpStatsOpCount];
     uint64_t calls[kEpStatsOpCount] = {0, 0};
     uint64_t ticks[kEpStatsOpCount] = {0, 0};
+    // waited[op][pe]: ticks this rank, done with its own part of a call, waited for pe's.
+    std::vector<uint64_t> waited[kEpStatsOpCount];
   };
+  // Every call so far. Exact when no kernel of the op runs. Of a call that runs, a dispatch is
+  // left out and a combine may count with part of its time.
   Snapshot Read() const;
+
+  // The finished calls after number `since` that are still kept, oldest first: rows of
+  // RecordWords() 4-byte words, laid out as call_record.hpp says.
+  std::vector<uint32_t> Records(uint64_t since) const;
+  size_t RecordWords() const { return recordWords_; }
+  const EpTrafficStatsConfig& Config() const { return config_; }
 
   // Ticks of the device's wall clock in a second; 0 if the device did not say.
   double TicksPerSecond() const { return ticksPerSecond_; }
 
-  // Called by the registry only, under its lock. Also hands the kernels the process's EP
-  // sampling period when it has changed.
+  // Called by the registry only, under its lock.
   std::vector<metrics::MetricSample> SampleMetrics() const override;
+  void Settle() const override;
 
  private:
+  // The number of the last call that has begun, a moment later: what it was before is complete. All
+  // ones while a report is under way.
+  uint64_t SeqAfterStores() const;
+  // The last call, which no later one has reported, from the device block.
+  struct LastCall {
+    uint64_t seq{0};  // 0: none, or another began meanwhile
+    bool over{false};
+    int op{0};
+    std::vector<uint64_t> counts, waited;  // sent, then recv; both by peer
+    uint64_t ticks{0};
+    void AddTo(Snapshot* snap) const;
+  };
+  LastCall ReadLastCall() const;
+  Snapshot ReadMirror(uint64_t* seq) const;
+
   EpTrafficStatsConfig config_;
-  // What the kernels add to (device memory), and the host memory they copy it to.
+  size_t recordWords_{0};
   application::DeviceCounterBlock block_;
-  application::DeviceCounterBlock mirror_;
+  // The mirror, then the ring of records.
+  application::DeviceCounterBlock host_;
   bool ready_{false};
   std::atomic<uint64_t> bytesPerToken_[kEpStatsOpCount] = {};
-  mutable std::atomic<uint32_t> samplePeriod_{1};
   double ticksPerSecond_{0};
-  // [op][tx|rx][pe]: the tokens last seen, and the bytes they have added up to.
+  // Of the metrics thread: the last call it saw, for how many ticks, the tick to look at the
+  // device again, and what that call left there, once over.
+  mutable uint64_t lastSeq_{0};
+  mutable uint64_t idleTicks_{0}, nextLook_{1};
+  mutable LastCall last_;
+  // What was published: a series never goes back. [op][tx|rx][pe] tokens and bytes.
   mutable std::vector<uint64_t> lastTokens_[kEpStatsOpCount][2];
   mutable std::vector<uint64_t> bytes_[kEpStatsOpCount][2];
+  mutable uint64_t lastCalls_[kEpStatsOpCount] = {0, 0};
+  mutable uint64_t lastTicks_[kEpStatsOpCount] = {0, 0};
+  mutable std::vector<uint64_t> lastWaited_[kEpStatsOpCount];
   bool sameGpuPeers_{false};    // AnySameGpu(config_.peers)
   uint64_t registryHandle_{0};  // 0: not registered
 };
@@ -782,11 +832,13 @@ inline std::vector<metrics::MetricSample> RdmaTrafficCounters::SampleMetrics() c
 namespace moe {
 inline EpTrafficStats::EpTrafficStats(EpTrafficStatsConfig config)
     : config_(std::move(config)),
-      block_(0, application::DeviceCounterBlock::Placement::kDevice),
-      mirror_(0, application::DeviceCounterBlock::Placement::kHostMapped) {}
+      block_(0, application::DeviceCounterBlock::Placement::kDeviceRead),
+      host_(0, application::DeviceCounterBlock::Placement::kHostMapped) {}
 inline EpTrafficStats::~EpTrafficStats() {}
 inline EpTrafficStats::Snapshot EpTrafficStats::Read() const { return {}; }
+inline std::vector<uint32_t> EpTrafficStats::Records(uint64_t) const { return {}; }
 inline std::vector<metrics::MetricSample> EpTrafficStats::SampleMetrics() const { return {}; }
+inline void EpTrafficStats::Settle() const {}
 }  // namespace moe
 namespace io {
 namespace internal {

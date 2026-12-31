@@ -305,10 +305,10 @@ TEST(IoSampling, FlowsOfATableFollowTheProcessSetting) {
   IoFlowCounters* flow = table.Flow(id);
   ASSERT_EQ(flow->samplePeriod, mori::metrics::IoSamplePeriodPtr());
 
-  mori::metrics::Registry::Instance().SetSampling(-1, 0, -1);
+  mori::metrics::Registry::Instance().SetSampling(0, -1);
   RunTransfers(flow, IoOp::kWrite, 50, 10);
   EXPECT_EQ(L(flow->op[static_cast<int>(IoOp::kWrite)].submitted), 0u);
-  mori::metrics::Registry::Instance().SetSampling(-1, 1, -1);
+  mori::metrics::Registry::Instance().SetSampling(1, -1);
   RunTransfers(flow, IoOp::kWrite, 50, 10);
   EXPECT_EQ(L(flow->op[static_cast<int>(IoOp::kWrite)].submitted), 50u);
 }

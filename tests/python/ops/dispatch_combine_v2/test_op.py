@@ -708,42 +708,6 @@ def _check_traffic_stats(op, d, rank, npes):
         dist.all_reduce(m, op=dist.ReduceOp.SUM)
         return m
 
-    # MORI_METRICS_SAMPLE_EP=<n>: one dispatch in n counts, n-fold. Checked is each
-    # rank's own bookkeeping: REPLAY does not give every dispatch its combine.
-    import mori.metrics
-
-    period = mori.metrics.sampling()["ep"]
-    if period != 1:
-        calls = stats["dispatch_calls"]
-        sent = int(stats["dispatch_sent"].sum())
-        if calls == 0:
-            # With one in n, a rank may have had none of this run's dispatches taken.
-            ok = stats["combine_calls"] == 0 and sent == 0
-        elif period == 0:
-            ok = False
-        else:
-            ok = (
-                calls % period == 0
-                and sent > 0
-                and bool(
-                    (
-                        stats["combine_sent"] * calls
-                        == stats["dispatch_recv"] * stats["combine_calls"]
-                    ).all()
-                )
-                and stats["dispatch_kernel_seconds"] > 0
-                and stats["combine_kernel_seconds"] > 0
-            )
-        bad = d.allreduce_sum(0 if ok else 1)
-        if rank == 0:
-            print(
-                f"# OP-STATS ct=all: {'PASS' if bad == 0 else 'FAIL'} "
-                f"(sampled 1/{period}: calls={calls}/{stats['combine_calls']} "
-                f"tokens={sent}{'' if bad == 0 else f' bad_ranks={bad}'})",
-                flush=True,
-            )
-        return
-
     disp_tx, disp_rx = world_matrix("dispatch_sent"), world_matrix("dispatch_recv")
     comb_tx, comb_rx = world_matrix("combine_sent"), world_matrix("combine_recv")
     checks = {

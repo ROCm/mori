@@ -427,18 +427,10 @@ int HttpPost(const PushUrl& url, const std::vector<sockaddr_storage>& addrs,
   return status;
 }
 // Leaked on purpose: a CQ thread may meter a transfer while static objects are destroyed.
-struct SamplePeriods {
-  std::atomic<uint32_t> ep;
-  std::atomic<uint32_t> io;
-  SamplePeriods()
-      : ep(static_cast<uint32_t>(std::clamp(env::GetInt("MORI_METRICS_SAMPLE_EP").value_or(1), 0,
-                                            static_cast<int>(kMaxSamplePeriod)))),
-        io(static_cast<uint32_t>(std::clamp(env::GetInt("MORI_METRICS_SAMPLE_IO").value_or(1), 0,
-                                            static_cast<int>(kMaxSamplePeriod)))) {}
-};
-SamplePeriods& Periods() {
-  static SamplePeriods* periods = new SamplePeriods();
-  return *periods;
+std::atomic<uint32_t>& IoPeriod() {
+  static auto* period = new std::atomic<uint32_t>(static_cast<uint32_t>(std::clamp(
+      env::GetInt("MORI_METRICS_SAMPLE_IO").value_or(1), 0, static_cast<int>(kMaxSamplePeriod))));
+  return *period;
 }
 
 class SamplingSource : public MetricSource {
@@ -446,11 +438,6 @@ class SamplingSource : public MetricSource {
   explicit SamplingSource(const Registry* registry) : registry_(registry) {}
   std::vector<MetricSample> SampleMetrics() const override {
     std::vector<MetricSample> out;
-    out.push_back(MetricSample{names::kSamplePeriod,
-                               names::kSamplePeriodHelp,
-                               {{"module", "ep"}},
-                               EpSamplePeriod(),
-                               MetricKind::kGauge});
     out.push_back(MetricSample{names::kSamplePeriod,
                                names::kSamplePeriodHelp,
                                {{"module", "io"}},
@@ -497,25 +484,21 @@ void Registry::FlushPushAtExit() {
   r->FlushPush(1000, /*resolve=*/false);
 }
 
-uint32_t EpSamplePeriod() { return Periods().ep.load(std::memory_order_relaxed); }
-
-const std::atomic<uint32_t>* IoSamplePeriodPtr() { return &Periods().io; }
+const std::atomic<uint32_t>* IoSamplePeriodPtr() { return &IoPeriod(); }
 
 Sampling Registry::GetSampling() const {
   Sampling s;
-  s.ep = EpSamplePeriod();
-  s.io = Periods().io.load(std::memory_order_relaxed);
+  s.io = IoPeriod().load(std::memory_order_relaxed);
   s.interval_ms = interval_ms();
   return s;
 }
 
-Sampling Registry::SetSampling(int64_t ep, int64_t io, int64_t interval_ms, std::string* error) {
+Sampling Registry::SetSampling(int64_t io, int64_t interval_ms, std::string* error) {
   auto fail = [&](const std::string& what) {
     if (error != nullptr) *error = what;
     return GetSampling();
   };
   const int64_t maxPeriod = static_cast<int64_t>(kMaxSamplePeriod);
-  if (ep > maxPeriod) return fail("ep must be 0 to " + std::to_string(maxPeriod));
   if (io > maxPeriod) return fail("io must be 0 to " + std::to_string(maxPeriod));
   if (interval_ms == 0 || interval_ms > kMaxSampleIntervalMs) {
     return fail("interval_ms must be 1 to " + std::to_string(kMaxSampleIntervalMs));
@@ -523,15 +506,12 @@ Sampling Registry::SetSampling(int64_t ep, int64_t io, int64_t interval_ms, std:
   if (interval_ms > 0 && this->interval_ms() <= 0) {
     return fail("this process has no metrics thread whose interval could be changed");
   }
-  if (ep >= 0) Periods().ep.store(static_cast<uint32_t>(ep), std::memory_order_relaxed);
-  if (io >= 0) Periods().io.store(static_cast<uint32_t>(io), std::memory_order_relaxed);
+  if (io >= 0) IoPeriod().store(static_cast<uint32_t>(io), std::memory_order_relaxed);
   if (interval_ms > 0) SetIntervalMs(static_cast<int>(interval_ms));
-  if (ep >= 0 || io >= 0 || interval_ms > 0) {
-    MORI_METRICS_INFO("metrics sampling: ep 1/{}, io 1/{}, counters read every {} ms",
-                      EpSamplePeriod(), Periods().io.load(std::memory_order_relaxed),
-                      this->interval_ms());
-    // Now, not at the next tick: an EP op hands the new period to its kernels when sampled.
-    Tick();
+  if (io >= 0 || interval_ms > 0) {
+    MORI_METRICS_INFO("metrics sampling: io 1/{}, counters read every {} ms",
+                      IoPeriod().load(std::memory_order_relaxed), this->interval_ms());
+    Tick();  // what was counted so far, at the old period's pace
   }
   return GetSampling();
 }
@@ -618,6 +598,7 @@ void Registry::Unregister(uint64_t handle) {
   auto it = sources_.find(handle);
   if (it == sources_.end()) return;
   Source& src = it->second;
+  src.source->Settle();
   PublishLocked(src);  // what happened since the last tick
   for (const std::string& key : src.series) {
     auto sit = series_.find(key);
@@ -642,6 +623,7 @@ void Registry::TickLocked() {
 
 std::vector<Registry::Series> Registry::Snapshot() {
   std::lock_guard<std::mutex> lock(mu_);
+  for (auto& [handle, src] : sources_) src.source->Settle();
   TickLocked();
   std::vector<Series> out;
   out.reserve(series_.size());
@@ -857,8 +839,8 @@ void Registry::SetIntervalMs(int ms) {
 std::string Registry::HandleSamplingRequest(const std::string& method, const std::string& query,
                                             std::string* status) {
   auto json = [](const Sampling& s) {
-    return "{\"ep\":" + std::to_string(s.ep) + ",\"io\":" + std::to_string(s.io) +
-           ",\"interval_ms\":" + std::to_string(s.interval_ms) + "}\n";
+    return "{\"io\":" + std::to_string(s.io) + ",\"interval_ms\":" + std::to_string(s.interval_ms) +
+           "}\n";
   };
   *status = "200 OK";
   if (query.empty()) return json(GetSampling());
@@ -867,7 +849,7 @@ std::string Registry::HandleSamplingRequest(const std::string& method, const std
     return "The settings are changed with POST: curl -X POST 'http://<host>:<port>/sampling?" +
            query + "'\n";
   }
-  int64_t ep = -1, io = -1, interval_ms = -1;
+  int64_t io = -1, interval_ms = -1;
   std::size_t pos = 0;
   while (pos < query.size()) {
     std::size_t end = query.find('&', pos);
@@ -878,23 +860,20 @@ std::string Registry::HandleSamplingRequest(const std::string& method, const std
     const std::size_t eq = item.find('=');
     const std::string key = item.substr(0, eq);
     const std::string value = eq == std::string::npos ? "" : item.substr(eq + 1);
-    int64_t* field = key == "ep"            ? &ep
-                     : key == "io"          ? &io
-                     : key == "interval_ms" ? &interval_ms
-                                            : nullptr;
+    int64_t* field = key == "io" ? &io : key == "interval_ms" ? &interval_ms : nullptr;
     char* rest = nullptr;
     errno = 0;
     const long long n = std::strtoll(value.c_str(), &rest, 10);
     if (field == nullptr || value.empty() || *rest != '\0' || errno != 0 || n < 0) {
       *status = "400 Bad Request";
       return "Cannot use '" + item +
-             "'. Settings: ep=<n>, io=<n> (count one event in n; 1 all, 0 none), "
+             "'. Settings: io=<n> (count one transfer in n; 1 all, 0 none), "
              "interval_ms=<n>\n";
     }
     *field = n;
   }
   std::string error;
-  const Sampling now = SetSampling(ep, io, interval_ms, &error);
+  const Sampling now = SetSampling(io, interval_ms, &error);
   if (!error.empty()) {
     *status = "400 Bad Request";
     return error + "\n";
@@ -1159,8 +1138,11 @@ struct DeviceCounterBlock::DeviceReader {
   void Copy(const void* src, const uint64_t* host) {
     if (!Settle(host)) return;
     hsa_signal_store_relaxed(done, 1);
+    // From the GPU to the GPU, though `dst` is host memory: ROCr then copies with a kernel of its
+    // own. With the CPU as an end it would take an SDMA queue for good, and MORI's own queues on
+    // that engine could no longer be created.
     const hsa_status_t status = hsa_amd_memory_async_copy(
-        dst, cpu, src, gpu, last.size() * sizeof(uint64_t), 0, nullptr, done);
+        dst, gpu, src, gpu, last.size() * sizeof(uint64_t), 0, nullptr, done);
     pending = status == HSA_STATUS_SUCCESS;
     if (!pending) WarnFailed(status);
     (void)Settle(host);
@@ -1428,13 +1410,28 @@ std::vector<MetricSample> EpTrafficStats::SampleMetrics() const {
   const int n = cfg.worldSize;
   const int perNode = cfg.gpuPerNode > 0 ? cfg.gpuPerNode : 1;
 
-  // Tell the kernels the process's EP sampling period if it changed.
-  const uint32_t period = mori::metrics::EpSamplePeriod();
-  if (samplePeriod_.exchange(period, std::memory_order_relaxed) != period) {
-    mirror_.Poke(EpStatsPeriodOffset(n), period);
+  uint64_t seq = 0;
+  Snapshot snap = ReadMirror(&seq);
+  // The last call waits for the next one to report it. When none has come since the previous
+  // tick, take it from the device: each tick until it is over, then after twice as many ticks each
+  // time, for blocks of a combine that were still running.
+  if (seq != lastSeq_) {
+    idleTicks_ = 0;
+    nextLook_ = 1;
+    last_ = LastCall();
+  } else if (seq != 0) {
+    if (++idleTicks_ >= nextLook_) {
+      LastCall call = ReadLastCall();
+      if (call.seq == seq && call.over) last_ = std::move(call);
+      nextLook_ = last_.over ? 2 * idleTicks_ : idleTicks_ + 1;
+    }
+    if (last_.over && SeqAfterStores() == seq) last_.AddTo(&snap);
   }
-
-  const Snapshot snap = Read();
+  lastSeq_ = seq;
+  for (int op = 0; op < kEpStatsOpCount; ++op) {
+    lastCalls_[op] = std::max(lastCalls_[op], snap.calls[op]);
+    lastTicks_[op] = std::max(lastTicks_[op], snap.ticks[op]);
+  }
   const bool known = static_cast<int>(cfg.peers.size()) == n;
   const std::string ibdev = known ? cfg.peers[cfg.rank].ibdev : "";
   const std::string netdev = known ? cfg.peers[cfg.rank].netdev : "";
@@ -1446,14 +1443,16 @@ std::vector<MetricSample> EpTrafficStats::SampleMetrics() const {
       for (int pe = 0; pe < n; ++pe) {
         // Tokens become bytes at the size a token has NOW; earlier ones were charged at theirs.
         uint64_t& last = lastTokens_[op][dir][pe];
-        if (tokens[pe] > last) bytes_[op][dir][pe] += (tokens[pe] - last) * bytesPerToken;
-        last = tokens[pe];
+        if (tokens[pe] > last) {
+          bytes_[op][dir][pe] += (tokens[pe] - last) * bytesPerToken;
+          last = tokens[pe];
+        }
 
         // This node's ranks and the other nodes' proxy ranks are published from the start, at
         // zero; any other rank only once it has carried something.
         const bool sameNode = pe / perNode == cfg.rank / perNode;
         const bool proxy = pe % perNode == cfg.rank % perNode;
-        if (!sameNode && !proxy && tokens[pe] == 0) continue;
+        if (!sameNode && !proxy && last == 0) continue;
 
         const std::string path = pe == cfg.rank ? "local" : sameNode ? "xgmi" : "rdma";
         const std::string peerHost = known ? cfg.peers[pe].hostname : "unknown";
@@ -1468,7 +1467,7 @@ std::vector<MetricSample> EpTrafficStats::SampleMetrics() const {
                                     {"peer_host", peerHost},
                                     {"peer_gpu", peerGpu},
                                     {"impl", cfg.impl}},
-                                   tokens[pe]});
+                                   last});
         if (path == "xgmi") {
           out.push_back(MetricSample{names::kEpXgmiBytes,
                                      names::kEpXgmiBytesHelp,
@@ -1494,15 +1493,29 @@ std::vector<MetricSample> EpTrafficStats::SampleMetrics() const {
     out.push_back(MetricSample{names::kEpCalls,
                                names::kEpCallsHelp,
                                {{"op", OpLabel(op)}, {"kernel", cfg.kernel}, {"impl", cfg.impl}},
-                               snap.calls[op]});
+                               lastCalls_[op]});
     if (ticksPerSecond_ > 0) {
       // Ticks of the device clock; the publisher turns each increment into seconds.
       MetricSample seconds{names::kEpKernelSeconds,
                            names::kEpKernelSecondsHelp,
                            {{"op", OpLabel(op)}, {"kernel", cfg.kernel}, {"impl", cfg.impl}},
-                           snap.ticks[op]};
+                           lastTicks_[op]};
       seconds.scale = 1.0 / ticksPerSecond_;
       out.push_back(std::move(seconds));
+      for (int pe = 0; pe < n; ++pe) {
+        uint64_t& last = lastWaited_[op][pe];
+        last = std::max(last, snap.waited[op][pe]);
+        if (last == 0) continue;
+        MetricSample waited{names::kEpPeerWaitSeconds,
+                            names::kEpPeerWaitSecondsHelp,
+                            {{"op", OpLabel(op)},
+                             {"peer_host", known ? cfg.peers[pe].hostname : "unknown"},
+                             {"peer_gpu", known ? cfg.peers[pe].GpuLabel() : std::to_string(pe)},
+                             {"impl", cfg.impl}},
+                            last};
+        waited.scale = 1.0 / ticksPerSecond_;
+        out.push_back(std::move(waited));
+      }
     }
   }
   if (sameGpuPeers_) mori::metrics::MergeSameSeries(&out);
@@ -1511,12 +1524,14 @@ std::vector<MetricSample> EpTrafficStats::SampleMetrics() const {
 
 EpTrafficStats::EpTrafficStats(EpTrafficStatsConfig config)
     : config_(std::move(config)),
-      block_(EpStatsSlots(config_.worldSize), application::DeviceCounterBlock::Placement::kDevice),
-      // The whole layout: the kernels read the sampling period from the mirror at the same slot.
-      mirror_(EpStatsSlots(config_.worldSize),
-              application::DeviceCounterBlock::Placement::kHostMapped) {
+      recordWords_(
+          EpCallRecordWords(config_.worldSize, std::max(config_.topk, 0), config_.sampledTokens)),
+      block_(EpCallWords(config_.worldSize),
+             application::DeviceCounterBlock::Placement::kDeviceRead),
+      host_(EpCallMirrorWords(config_.worldSize) + config_.records * recordWords_ / 2,
+            application::DeviceCounterBlock::Placement::kHostMapped) {
   const int n = config_.worldSize;
-  if (block_.DevicePtr() == nullptr || mirror_.DevicePtr() == nullptr) {
+  if (block_.DevicePtr() == nullptr || host_.DevicePtr() == nullptr) {
     MORI_METRICS_ERROR(
         "EP traffic statistics are off for this op: their block could not be set up");
     return;
@@ -1527,16 +1542,14 @@ EpTrafficStats::EpTrafficStats(EpTrafficStatsConfig config)
       khz > 0) {
     ticksPerSecond_ = khz * 1e3;
   }
-  std::vector<uint64_t> init(EpStatsSlots(n), 0);
-  init[EpStatsGapLimitOffset(n)] = static_cast<uint64_t>(kLaunchGapSeconds * ticksPerSecond_);
-  init[EpStatsMirrorOffset(n)] = reinterpret_cast<uint64_t>(mirror_.DevicePtr());
-  // The sampling period, and what a combine that runs before any dispatch goes by.
-  const uint32_t period = mori::metrics::EpSamplePeriod();
-  samplePeriod_.store(period, std::memory_order_relaxed);
-  init[EpStatsPeriodOffset(n)] = period;
-  init[EpStatsWeightOffset(n)] = period == 0 ? 0 : 1;
+  std::vector<uint64_t> init(EpCallWords(n), 0);
+  init[kCallMirror] = reinterpret_cast<uint64_t>(host_.DevicePtr());
+  init[kCallRing] = reinterpret_cast<uint64_t>(host_.DevicePtr() + EpCallMirrorWords(n));
+  init[kCallRingMask] = config_.records - 1;
+  init[kCallRecWords] = recordWords_;
+  init[kCallGap] = static_cast<uint64_t>(kLaunchGapSeconds * ticksPerSecond_);
   block_.Write(init);
-  mirror_.Poke(EpStatsPeriodOffset(n), period);
+  for (auto& perOp : lastWaited_) perOp.assign(n, 0);
   for (auto& perOp : lastTokens_) {
     for (auto& perDir : perOp) perDir.assign(n, 0);
   }
@@ -1559,24 +1572,114 @@ EpTrafficStats::~EpTrafficStats() {
   if (registryHandle_ != 0) mori::metrics::Registry::Instance().Unregister(registryHandle_);
 }
 
-EpTrafficStats::Snapshot EpTrafficStats::Read() const {
+// As if the previous tick had seen the last call too, and not looked at it.
+void EpTrafficStats::Settle() const {
+  const uint64_t seq = host_.Read(kCallSeq, 1)[0];
+  if (seq != lastSeq_) last_ = LastCall();
+  lastSeq_ = seq;
+  idleTicks_ = nextLook_ = 0;
+}
+
+// A report stores the number of its call first and last, but nothing orders its stores on their way
+// to host memory. They are microseconds apart: what was there before this wait is complete behind
+// it.
+uint64_t EpTrafficStats::SeqAfterStores() const {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(10);
+  while (std::chrono::steady_clock::now() < until) {
+  }
+  const std::vector<uint64_t> h = host_.Read(0, kCallStart + 1);
+  return h[kCallSeq] == h[kCallStart] ? h[kCallSeq] : ~uint64_t{0};
+}
+
+EpTrafficStats::Snapshot EpTrafficStats::ReadMirror(uint64_t* seq) const {
   Snapshot snap;
   const int n = config_.worldSize;
+  const std::vector<uint64_t> m = host_.Read(0, EpCallMirrorWords(n));
+  *seq = m[kCallSeq];
   for (int op = 0; op < kEpStatsOpCount; ++op) {
-    snap.sent[op].assign(n, 0);
-    snap.recv[op].assign(n, 0);
-  }
-  // The mirror: reading it calls nothing in HIP.
-  const std::vector<uint64_t> p = mirror_.Read();
-  for (int op = 0; op < kEpStatsOpCount; ++op) {
-    for (int pe = 0; pe < n; ++pe) {
-      snap.sent[op][pe] = p[EpStatsSentOffset(op, n) + pe];
-      snap.recv[op][pe] = p[EpStatsRecvOffset(op, n) + pe];
-    }
-    snap.calls[op] = p[EpStatsCallsOffset(n) + op];
-    snap.ticks[op] = p[EpStatsTicksOffset(n) + op];
+    const auto at = m.begin() + EpCallTotal(op, n);
+    snap.sent[op].assign(at, at + n);
+    snap.recv[op].assign(at + n, at + 2 * n);
+    snap.calls[op] = m[kCallCalls + op];
+    snap.ticks[op] = m[kCallTicks + op];
+    const auto waited = m.begin() + EpCallWaited(op, n);
+    snap.waited[op].assign(waited, waited + n);
   }
   return snap;
+}
+
+EpTrafficStats::LastCall EpTrafficStats::ReadLastCall() const {
+  LastCall call;
+  const int n = config_.worldSize;
+  const std::vector<uint64_t> h = block_.Read(0, kCallHeaderWords);
+  if (h[kCallSeq] == 0) return call;
+  call.op = static_cast<int>(h[kCallOp]) & 1;
+  call.counts = block_.Read(
+      call.op != 0 ? EpCallBack(n) : EpCallOpen(static_cast<int>(h[kCallOpen]), n), 2 * n);
+  const std::vector<uint64_t> ends = block_.Read(EpCallEndAt(call.op, n), kCallEndSlots);
+  const std::vector<uint64_t> at = block_.Read(EpCallSeenAt(call.op, n) / 2, n / 2 + 1);
+  // A call that starts in between leaves its mark.
+  if (block_.Read(0, kCallHeaderWords) != h) return call;
+  call.seq = h[kCallSeq];
+  // The counts of a dispatch are complete when it says so, those of a combine from the start; its
+  // time once a block is done, or a little more later on.
+  const uint64_t start = h[kCallStart];
+  const uint64_t end = *std::max_element(ends.begin(), ends.end());
+  call.over = end > start && (call.op == kEpStatsCombine || h[kCallOver] > start);
+  if (!call.over) return call;
+  call.ticks = end - start;
+  const uint32_t* t = reinterpret_cast<const uint32_t*>(at.data());
+  const auto before = [&](uint32_t v) { return static_cast<uint32_t>(end) - v; };
+  const auto noted = [&](uint32_t v) { return v != 0 && before(v) <= call.ticks + kCallEarly; };
+  call.waited.assign(n, 0);
+  for (int pe = 0; pe < n && noted(t[n]); ++pe) {
+    if (noted(t[pe]) && before(t[n]) > before(t[pe])) call.waited[pe] = t[pe] - t[n];
+  }
+  return call;
+}
+
+void EpTrafficStats::LastCall::AddTo(Snapshot* snap) const {
+  const size_t n = waited.size();
+  for (size_t pe = 0; pe < n; ++pe) {
+    snap->sent[op][pe] += counts[pe];
+    snap->recv[op][pe] += counts[n + pe];
+    snap->waited[op][pe] += waited[pe];
+  }
+  snap->calls[op] += 1;
+  snap->ticks[op] += ticks;
+}
+
+EpTrafficStats::Snapshot EpTrafficStats::Read() const {
+  Snapshot snap;
+  for (int tries = 0; tries < 3; ++tries) {
+    const uint64_t before = SeqAfterStores();
+    const LastCall call = ReadLastCall();
+    uint64_t seq = 0;
+    snap = ReadMirror(&seq);
+    if (SeqAfterStores() != before || seq != before) continue;
+    if (call.over && call.seq == before) call.AddTo(&snap);
+    break;
+  }
+  return snap;
+}
+
+std::vector<uint32_t> EpTrafficStats::Records(uint64_t since) const {
+  std::vector<uint32_t> out;
+  const uint64_t ring = config_.records, words = recordWords_;
+  const size_t at = EpCallMirrorWords(config_.worldSize);
+  // Number `seq` has begun; the one before it is the last whose record is complete. The slot
+  // after it may be written at any time.
+  const uint64_t seq = host_.Read(kCallSeq, 1)[0];
+  (void)SeqAfterStores();
+  uint64_t first = std::max(since + 1, seq + 2 > ring ? seq + 2 - ring : 1);
+  for (; first < seq; ++first) {
+    const std::vector<uint64_t> rec =
+        host_.Read(at + ((first - 1) & (ring - 1)) * (words / 2), words / 2);
+    const uint32_t* r = reinterpret_cast<const uint32_t*>(rec.data());
+    if (r[0] != static_cast<uint32_t>(first)) continue;  // overwritten meanwhile
+    out.insert(out.end(), r, r + words);
+  }
+  return out;
 }
 
 }  // namespace moe

@@ -42,7 +42,7 @@
 #include "mori/core/profiler/constants.hpp"
 #include "mori/core/profiler/kernel_profiler.hpp"
 #include "mori/hip_compat.hpp"
-#include "mori/metrics/traffic_counters.hpp"
+#include "mori/metrics/call_record.hpp"
 
 // data_types.hpp and hip_fp8.h contain device builtins on ROCm <=6.x;
 // the template args / variant that need them are also hipcc-only.
@@ -297,7 +297,7 @@ class EpDispatchCombineHandle {
 
   void LaunchReset(hipStream_t = 0);
 
-  // Sets the bytes per token of the launch being prepared (`op` is an EpStatsOp, `hiddenDim`
+  // Sets the bytes per token of the launch being prepared (`op`: 0 dispatch, 1 combine; `hiddenDim`
   // <= 0 means the configured one). Called after PrepareInference.
   void NoteLaunchForStats(int op, int hiddenDim);
 

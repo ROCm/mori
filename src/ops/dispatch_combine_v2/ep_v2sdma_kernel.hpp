@@ -590,6 +590,10 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
       kConfig.maxTotalRecvTokens > 0 &&
       (kConfig.maxTotalRecvTokens + kConfig.worldSize - 1) / kConfig.worldSize <
           kConfig.maxNumInpTokenPerRank;
+  uint64_t* const stats = reinterpret_cast<uint64_t*>(args.trafficStats);
+  ::mori::moe::EpCall<warpSize, numEpt, MORI_CALL_SAMPLES> call(
+      stats, npes, 0, args.callTag, args.callHandle, args.curRankNumToken, args.tokenIndices,
+      ::mori::moe::EpCallReporter() && warpId == warpNum - 1, laneId);
   __shared__ int waveRows[16], waveRuns[16], waveCount[16];
   __shared__ int passTok[1024];  // per pass row (slot - carry): its token
   __shared__ uint64_t passBase, passBase2, epochFlag;
@@ -1062,6 +1066,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   // Wave 1 waits until the engine has read everything this round sent to p (the input is free on
   // return): the mark on one queue, the drain of both on two. Wave 0 waits for p.
   const int wave = __builtin_amdgcn_readfirstlane(warpId);
+  call.Report();
   if (wave == 1) {
     if (laneId == 0 && marked) {
       const uint32_t* mark = reinterpret_cast<const uint32_t*>(words + v2sdma::MarkSlot(config, p));
@@ -1072,6 +1077,8 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
       sdma.quietQueue<::mori::cco::ccoCoopThread>(peer, q);
       sdma.quietQueue<::mori::cco::ccoCoopThread>(peer, q2);
     }
+    if (laneId == 0 && stats != nullptr)
+      ::mori::moe::EpCallEndNow(stats, npes, 0, ::mori::moe::EpCallClock(), 64 + blockIdx.x);
     return;
   }
   if (wave != 0 || laneId != 0) return;
@@ -1091,6 +1098,13 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   // p's rows (its engine copied their base ahead of the count; the reservation keeps it inside
   // the output). A hint that differs only counts: the rows are in place.
   const uint32_t n = self ? static_cast<uint32_t>(sent) : (got & 0xffffu) - 1;
+  if (stats != nullptr) {
+    const uint64_t clock = ::mori::moe::EpCallClock();
+    ::mori::moe::EpCallSent(stats, npes, args.callHandle, p, static_cast<uint64_t>(sent));
+    ::mori::moe::EpCallRecv(stats, npes, args.callHandle, p, n);
+    ::mori::moe::EpCallAt(stats, npes, 0, p, static_cast<uint32_t>(clock));
+    ::mori::moe::EpCallEndNow(stats, npes, 0, clock, blockIdx.x);
+  }
   if (!self && ((got >> 16) & 0xffu) != v2sdma::SyncHintFold(hint))
     v2sdma::CountError(args, config, v2sdma::kErrHint);
   // Exit ticket, n in the high 24 bits: the last block publishes the sum, resets the counter (every
@@ -1106,6 +1120,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     args.dispatchGridBarrier[0] = 0;
     atomicAdd(args.crossDeviceBarrierFlag, 1ull);
+    ::mori::moe::EpCallOver(stats, npes, args.callHandle, ::mori::moe::EpCallClock());
   }
 }
 
@@ -1121,6 +1136,10 @@ __device__ void EpV2SdmaCombineSendImpl(EpDispatchCombineArgs args,
   const uint8_t* words = args.reg(args.offSendCount)->template GetAs<uint8_t*>();
   const uint64_t flag = args.crossDeviceBarrierFlag[0];
   constexpr size_t kWtsRow = kConfig.numExpertPerToken * sizeof(float);
+  ::mori::moe::EpCall<warpSize> call(reinterpret_cast<uint64_t*>(args.trafficStats),
+                                     kConfig.worldSize, 1, args.callTag, args.callHandle,
+                                     args.curRankNumToken, nullptr,
+                                     blockId == myPe % blockNum && warpId == 0, laneId);
 
   for (int destPe = blockId; destPe < npes; destPe += blockNum) {
     if (warpId != 0) continue;
@@ -1157,6 +1176,7 @@ __device__ void EpV2SdmaCombineSendImpl(EpDispatchCombineArgs args,
               : nullptr,
         wts, kFold ? tokenNum * kWtsRow : 0);
   }
+  call.Report();  // this block sent its own rows nowhere
   // Clear the progress words (only streamed rounds write them): a stale one would match a later
   // round whose 16-bit epoch tag wrapped onto it.
   if (threadIdx.x == 0) {
@@ -1199,6 +1219,8 @@ __device__ __forceinline__ void V2SdmaDrain(const EpDispatchCombineArgs& args,
 template <EpInterNodeKernelCfg kConfig, typename T, bool kFold>
 __device__ void EpV2SdmaCombineRecvImpl(EpDispatchCombineArgs args,
                                         const ::mori::cco::ccoDevComm& comm) {
+  ::mori::moe::EpCallEnd<> callEnd(reinterpret_cast<uint64_t*>(args.trafficStats),
+                                   kConfig.worldSize, 1);
   V2SdmaDrain<kConfig, false>(args, comm);
   DEF_COMMON_VARS;
   constexpr int kTopk = kConfig.numExpertPerToken;
@@ -1323,6 +1345,12 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
   DEF_COMMON_VARS;
   constexpr int kTopk = kConfig.numExpertPerToken;
   constexpr uint64_t kMaxCopy = ::mori::cco::CCO_SDMA_MAX_COPY_BYTES;
+  ::mori::moe::EpCallEnd<> callEnd(reinterpret_cast<uint64_t*>(args.trafficStats),
+                                   kConfig.worldSize, 1);
+  ::mori::moe::EpCall<warpSize> call(
+      reinterpret_cast<uint64_t*>(args.trafficStats), kConfig.worldSize, 1, args.callTag,
+      args.callHandle, args.curRankNumToken, nullptr,
+      ::mori::moe::EpCallReporter() && warpId == warpNum - 1, laneId);
 
   // The epoch dispatch moved the flag to; nothing in combine moves it.
   const uint32_t tag = static_cast<uint32_t>(args.crossDeviceBarrierFlag[0]) & 0xffffu;
@@ -1444,6 +1472,7 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       if (laneId == 0) sq.publish();
     }
   }
+  call.Report();  // no reply has landed yet
   // Items: the pair receive's first split, at most SPLIT elements so a round spans fewer tokens.
   const int tokens = args.curRankNumToken;
   const int dim = static_cast<int>(hiddenDim);
@@ -1533,6 +1562,10 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
     for (int b = blockId; b < npes; b += blockNum)
       __hip_atomic_store(barrier + b, args.crossDeviceBarrierFlag[0], __ATOMIC_RELAXED,
                          __HIP_MEMORY_SCOPE_SYSTEM);
+    // Behind callEnd's slots: these blocks wait for the peers, whichever of them it samples.
+    if (blockId < npes)
+      ::mori::moe::EpCallEndNow(reinterpret_cast<uint64_t*>(args.trafficStats), npes, 1,
+                                ::mori::moe::EpCallClock(), 64 + blockId);
   }
 }
 

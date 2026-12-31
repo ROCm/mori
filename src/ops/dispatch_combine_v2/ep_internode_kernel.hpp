@@ -43,7 +43,10 @@
 #pragma once
 
 #include "mori/core/core.hpp"
-#include "mori/metrics/traffic_counters.hpp"
+#include "mori/metrics/call_record.hpp"
+#ifndef MORI_CALL_SAMPLES
+#define MORI_CALL_SAMPLES 0
+#endif
 // The cfg half only. ep_internode_spec.hpp is host-only -- it pulls in the
 // Compiler, which this TU is the OUTPUT of and must not depend on.
 #include "mori/ops/dispatch_combine_v2/ep_internode_cfg.hpp"
@@ -76,6 +79,16 @@ using EpDispatchCombineArgs = EpInterNodeArgs;
 // The traffic counter block of this op; null when statistics are off.
 __device__ __forceinline__ uint64_t* EpInterNodeStats(const EpInterNodeArgs& args) {
   return reinterpret_cast<uint64_t*>(args.trafficStats);
+}
+
+// Tokens of one RDMA chunk to, and from, the proxy rank `pe`.
+__device__ __forceinline__ void EpInterNodeSentChunk(const EpInterNodeArgs& args, int npes, int pe,
+                                                     uint64_t tokens) {
+  ::mori::moe::EpCallAdd(EpInterNodeStats(args), npes, args.callHandle, pe, tokens);
+}
+__device__ __forceinline__ void EpInterNodeRecvChunk(const EpInterNodeArgs& args, int npes, int pe,
+                                                     uint64_t tokens) {
+  ::mori::moe::EpCallAdd(EpInterNodeStats(args), npes, args.callHandle, npes + pe, tokens);
 }
 
 // v1's common.hpp macro, with the config type swapped and the runtime assert
@@ -468,9 +481,9 @@ struct LocalSentCount {
                                         int gpuPerNode) const {
     const int lane = threadIdx.x & (warpSize - 1);
     if (lane >= gpuPerNode) return;
-    ::mori::moe::EpStatsPendingAdd(EpInterNodeStats(args), npes,
-                                   args.rank / gpuPerNode * gpuPerNode + lane,
-                                   static_cast<uint64_t>(tokens));
+    ::mori::moe::EpCallAdd(EpInterNodeStats(args), npes, args.callHandle,
+                           args.rank / gpuPerNode * gpuPerNode + lane,
+                           static_cast<uint64_t>(tokens), true);
   }
 };
 
@@ -619,8 +632,7 @@ inline __device__ void DispatchInterNodeSend(EpDispatchCombineArgs& args,
 
       if (num == 0) continue;
 
-      if (laneId == 0)
-        ::mori::moe::EpStatsDispatchSentChunk(EpInterNodeStats(args), npes, proxyPe, num);
+      if (laneId == 0) EpInterNodeSentChunk(args, npes, proxyPe, num);
 
       // atomicAdd runs in both paths so blockFlagCounter stays in sync with cache routing.
       index_t flag = 0;
@@ -754,8 +766,7 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs& args,
               static_cast<uint64_t>(posted) * warpSize + 1, proxyPe);
         }
         // The whole chunk is counted, whichever of its tokens are for that node.
-        ::mori::moe::EpStatsDispatchSentChunk(EpInterNodeStats(args), npes, proxyPe,
-                                              static_cast<uint64_t>(tokenNum));
+        EpInterNodeSentChunk(args, npes, proxyPe, static_cast<uint64_t>(tokenNum));
       }
 
       bool shouldSend = false;
@@ -818,9 +829,8 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
 
     // numRecvBlock blocks and all their warps share the chunk: one thread counts it.
     if (laneId == 0 && warpId == 0 && (bid % numRecvBlock) == 0) {
-      ::mori::moe::EpStatsDispatchRecvChunk(EpInterNodeStats(args), npes,
-                                            node * config.gpuPerNode + (myPe % config.gpuPerNode),
-                                            thisChunkTokenNum);
+      EpInterNodeRecvChunk(args, npes, node * config.gpuPerNode + (myPe % config.gpuPerNode),
+                           thisChunkTokenNum);
     }
 
     int endTokenIdx = startTokenIdx + thisChunkTokenNum;
@@ -981,9 +991,8 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
     }
     // Every (token, expert) is an iteration of its own: count the chunk at its first.
     if (laneId == 0 && expertId == 0 && tokenId == startTokenIdx) {
-      ::mori::moe::EpStatsDispatchRecvChunk(EpInterNodeStats(args), npes,
-                                            node * config.gpuPerNode + (myPe % config.gpuPerNode),
-                                            thisChunkTokenNum);
+      EpInterNodeRecvChunk(args, npes, node * config.gpuPerNode + (myPe % config.gpuPerNode),
+                           thisChunkTokenNum);
     }
     int endTokenIdx = startTokenIdx + thisChunkTokenNum;
     if (tokenId >= endTokenIdx) continue;
@@ -1081,9 +1090,8 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
     }
     // One iteration a token: count the chunk at its first.
     if (laneId == 0 && tokenId == startTokenIdx) {
-      ::mori::moe::EpStatsDispatchRecvChunk(EpInterNodeStats(args), npes,
-                                            node * config.gpuPerNode + (myPe % config.gpuPerNode),
-                                            thisChunkTokenNum);
+      EpInterNodeRecvChunk(args, npes, node * config.gpuPerNode + (myPe % config.gpuPerNode),
+                           thisChunkTokenNum);
     }
     if (tokenId >= startTokenIdx + static_cast<int>(thisChunkTokenNum)) continue;
     DispatchWaitPiece<kConfig>(chunkFlag, nNodes, maxChunkNum, node, k, tokenId - startTokenIdx,
@@ -1168,8 +1176,11 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs& args,
         // Any value > 0 says done. With traffic statistics it is 1 + the tokens this rank sent
         // the peer over XGMI (its own and those forwarded for other nodes), 1 without.
         const int destPe = nodePeOffset + laneId;
-        const uint64_t sent = ::mori::moe::EpStatsPendingTake(EpInterNodeStats(args), npes, destPe);
-        ::mori::moe::EpStatsDispatchSent(EpInterNodeStats(args), npes, destPe, sent);
+        uint64_t* const stats = EpInterNodeStats(args);
+        const uint64_t sent =
+            stats == nullptr ? 0
+                             : ::mori::moe::EpCallLoad(
+                                   stats + ::mori::moe::EpCallOpen(args.callHandle, npes) + destPe);
         __hip_atomic_store(args.reg(args.offRecvTokenNum)->template GetAs<index_t*>(destPe) + myPe,
                            static_cast<index_t>(1 + sent), __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_SYSTEM);
@@ -1177,13 +1188,12 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs& args,
       if (laneId == 0) {
         __hip_atomic_store(args.dispatchGridBarrier, 0u, __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_AGENT);
-        ::mori::moe::EpStatsCall(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsDispatch);
       }
       if (laneId < config.gpuPerNode) {
         index_t* done = doneFlags + nodePeOffset + laneId;
         const index_t told = EpInterNodeWaitGt(done, 0);
-        ::mori::moe::EpStatsDispatchRecv(EpInterNodeStats(args), npes, nodePeOffset + laneId,
-                                         static_cast<uint64_t>(told - 1));
+        ::mori::moe::EpCallRecv(EpInterNodeStats(args), npes, args.callHandle,
+                                nodePeOffset + laneId, static_cast<uint64_t>(told - 1));
         __hip_atomic_store(done, index_t{0}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
       }
       // Read after every local PE said it is done (the wave reconverges past the waits).
@@ -1193,6 +1203,9 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs& args,
             __hip_atomic_load(slots, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(slots, index_t{0}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         atomicAdd(args.crossDeviceBarrierFlag, 1);
+        if (args.trafficStats != nullptr)
+          ::mori::moe::EpCallOver(EpInterNodeStats(args), npes, args.callHandle,
+                                  ::mori::moe::EpCallClock());
       }
     }
   }
@@ -1215,8 +1228,7 @@ __device__ void EpDispatchInterNodeV2_body(EpDispatchCombineArgs args,
                                            const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
   // A dispatch is timed in its last launch.
-  ::mori::moe::EpStatsSpan statsSpan(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsDispatch,
-                                     thdId, blockId, warpSize, blockNum);
+  ::mori::moe::EpCallEnd<4> callEnd(EpInterNodeStats(args), npes, 0);
   if (blockId < args.rdmaBlockNum) {
     internode::DispatchInterNodeSend<kConfig, T>(args, comm);
     internode::DispatchInterNodeRecv<kConfig, T>(args);
@@ -1229,8 +1241,11 @@ __device__ void EpDispatchInterNodeV2_body(EpDispatchCombineArgs args,
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchCopyToStaging_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
-  if (globalThdId == 0) {
-    ::mori::moe::EpStatsSeqBegin(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsDispatch);
+  {  // The last warp of the grid: the first to have no token.
+    ::mori::moe::EpCall<warpSize, kConfig.numExpertPerToken, MORI_CALL_SAMPLES> call(
+        EpInterNodeStats(args), npes, 0, args.callTag, args.callHandle, args.curRankNumToken,
+        args.tokenIndices, globalWarpId == globalWarpNum - 1, laneId);
+    call.Report(true);
   }
 
   if (args.curRankNumToken == 0) return;
@@ -1302,8 +1317,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchInterNodeV2LL_body(EpDispatchCombineArgs args,
                                              const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  ::mori::moe::EpStatsSpan statsSpan(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsDispatch,
-                                     thdId, blockId, warpSize, blockNum);
+  ::mori::moe::EpCallEnd<4> callEnd(EpInterNodeStats(args), npes, 0);
   if (blockId < args.rdmaBlockNum) {
     internode::DispatchInterNodeLLSend<kConfig, T>(args, comm);
     if constexpr (ForwardTokenVec16<kConfig, T>::kUsable) {
@@ -1354,7 +1368,7 @@ inline __device__ void CombineSync(EpDispatchCombineArgs& args) {
 // same-node PE that this PE's combine input is in place, and every block waits until each of them
 // has said the same, before it reads their inputs.
 template <EpInterNodeKernelCfg kConfig, typename T>
-inline __device__ void CombineIntraNodeBarrier(EpDispatchCombineArgs& args) {
+inline __device__ void CombineIntraNodeBarrier(EpDispatchCombineArgs& args, bool records = false) {
   DEF_COMMON_VARS;
   if (warpId == 0) {
     uint64_t barrierFlag = 0;
@@ -1368,6 +1382,15 @@ inline __device__ void CombineIntraNodeBarrier(EpDispatchCombineArgs& args) {
             args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>(destPe) + args.rank,
             barrierFlag);
       }
+    }
+    if (records) {
+      ::mori::moe::EpCall<warpSize> call(EpInterNodeStats(args), npes, 1, args.callTag,
+                                         args.callHandle, args.curRankNumToken, nullptr,
+                                         ::mori::moe::EpCallReporter(), laneId);
+      call.Report();
+    }
+    if (laneId < config.gpuPerNode) {
+      const int destPe = myNode * config.gpuPerNode + laneId;
       while (core::AtomicLoadRelaxedSystem(localBarrierPtr + destPe) != barrierFlag) {
       }
     }
@@ -2018,19 +2041,9 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineInterNodeV2_body(EpDispatchCombineArgs args,
                                           const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  // The first launch of a zero-copy combine, which has no EpCombineSync.
-  if (globalThdId == 0) {
-    ::mori::moe::EpStatsSeqBegin(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsCombine);
-  }
-  internode::CombineIntraNodeBarrier<kConfig, T>(args);
+  internode::CombineIntraNodeBarrier<kConfig, T>(args, true);
 
   // Combine totals come from the per-peer counts the dispatch before it left.
-  if (globalWarpId == 0) {
-    for (int pe = laneId; pe < npes; pe += warpSize)
-      ::mori::moe::EpStatsCombinePeer(EpInterNodeStats(args), npes, pe);
-    if (laneId == 0)
-      ::mori::moe::EpStatsCall(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsCombine);
-  }
 
   if (blockId < args.rdmaBlockNum) {
     internode::CombineInterNode<kConfig, T>(args, comm);
@@ -2103,8 +2116,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAll_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
   // A combine is timed in its last launch.
-  ::mori::moe::EpStatsSpan statsSpan(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsCombine,
-                                     thdId, blockId, warpSize, blockNum);
+  ::mori::moe::EpCallEnd<4> callEnd(EpInterNodeStats(args), npes, 1);
 
   if (globalWarpId == 0) {
     if (laneId == 0) args.totalRecvTokenNum[0] = 0;
@@ -2118,18 +2130,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineInterNodeV2LL_body(EpDispatchCombineArgs args,
                                             const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  // The first launch of a zero-copy combine, which has no EpCombineSync.
-  if (globalThdId == 0) {
-    ::mori::moe::EpStatsSeqBegin(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsCombine);
-  }
-  internode::CombineIntraNodeBarrier<kConfig, T>(args);
-
-  if (globalWarpId == 0) {
-    for (int pe = laneId; pe < npes; pe += warpSize)
-      ::mori::moe::EpStatsCombinePeer(EpInterNodeStats(args), npes, pe);
-    if (laneId == 0)
-      ::mori::moe::EpStatsCall(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsCombine);
-  }
+  internode::CombineIntraNodeBarrier<kConfig, T>(args, true);
 
   if (blockId < args.rdmaBlockNum) {
     internode::CombineInterNodeLL<kConfig, T>(args, comm);
@@ -2141,9 +2142,7 @@ __device__ void EpCombineInterNodeV2LL_body(EpDispatchCombineArgs args,
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineSync_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
-  if (globalThdId == 0) {
-    ::mori::moe::EpStatsSeqBegin(EpInterNodeStats(args), npes, ::mori::moe::kEpStatsCombine);
-  }
+  if (globalThdId == 0) ::mori::moe::EpCallBegin(EpInterNodeStats(args));
   internode::CombineSync<kConfig, T>(args);
 }
 

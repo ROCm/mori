@@ -28,8 +28,8 @@ every process Prometheus scrapes. Whoever can reach it can change what every job
 It also answers a Prometheus instant query (/api/v1/query, data source `mori-sampling-now`)
 with what the processes are set to at this moment, whatever time the query names: the
 dashboard's switch shows the setting in effect even when the dashboard looks at the past.
-  mori_sampling_period{module="ep"}             the period (the largest among the processes)
-  mori_sampling_is{module="ep",period="8"}      1 if every process is at that period, else 0
+  mori_sampling_period{module="io"}             the period (the largest among the processes)
+  mori_sampling_is{module="io",period="8"}      1 if every process is at that period, else 0
 
 With --prometheus-config it also sets how often Prometheus reads the processes: POST
 /scrape?interval=2s rewrites scrape_interval (and scrape_timeout) in that file and asks
@@ -50,7 +50,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
-SETTINGS = ("ep", "io", "interval_ms")
+SETTINGS = ("io", "interval_ms")
 # Scrape intervals the switch offers. Longer than 10 s and the dashboards' 20 s rate window
 # (the data source's $__rate_interval) holds fewer than two samples.
 SCRAPE_INTERVALS = ("1s", "2s", "5s", "10s")
@@ -147,7 +147,7 @@ def instant_vector(args, expr, at):
             {"metric": dict(labels, __name__=m.group(1)), "value": [at, str(value)]}
         ]
     module = labels.get("module")
-    if module not in ("ep", "io"):
+    if module != "io":
         return []
     values = current_state(args).get(module) or []
     if not values:
@@ -251,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(
                     400,
                     {
-                        "error": "settings are ep=<n>, io=<n>, interval_ms=<n>",
+                        "error": "settings are io=<n>, interval_ms=<n>",
                         "bad": bad,
                     },
                 )

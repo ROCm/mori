@@ -42,14 +42,11 @@
 //  an allocation or a library. With metrics off the pointer to a block is null.
 //  Who owns a block and how it becomes series: metrics.hpp, section 3.
 //
-//  Sampling: one event in N is counted, N-fold, so every total stays an estimate
-//  of the same quantity. IO decides per thread (section 2), EP on the device
-//  (section 4). The per-NIC bytes and the GPU-issued RDMA (section 3) stay exact.
+//  Sampling (IO only): one transfer in N is counted, N-fold, so every total stays an
+//  estimate of the same quantity. The per-NIC bytes and the GPU-issued RDMA stay exact.
 //
-//  The FlyDSL kernels repeat the EP block layout of section 4
-//  (python/mori/ops/dispatch_combine_v2/intranode_kernels.py): change both together.
-//
-//  Sections: 1 metric names and help   2 IO   3 RDMA issued by the GPU   4 EP
+//  Sections: 1 metric names and help   2 IO   3 RDMA issued by the GPU
+//  What the EP kernels keep: call_record.hpp.
 // ===========================================================================
 
 /* ------------------------------------------------------------------------ */
@@ -106,12 +103,13 @@ inline constexpr const char* kGpuRdmaNicInfoHelp =
     "Always 1: which NIC a rank's GPU-initiated RDMA goes through (every queue pair of a rank "
     "is on this one device)";
 
-// ---- EP (section 4) ----
+// ---- EP (call_record.hpp) ----
 inline constexpr const char* kEpTokens = "mori_ep_tokens_total";
 inline constexpr const char* kEpTokensHelp =
     "Tokens an EP rank sent to (tx) or received from (rx) a peer rank, per physical hop: "
-    "path=local stays on the GPU, xgmi goes to a GPU of the same node, rdma to the proxy rank "
-    "of another node. Counted on the device by the dispatch and combine kernels; a rank's tx "
+    "path=local stays on the GPU, xgmi goes to a GPU of the same node, rdma to another node (to "
+    "the proxy rank there, but for async_ll). Counted on the device by the dispatch and combine "
+    "kernels; a rank's tx "
     "towards a peer equals that peer's rx from it";
 inline constexpr const char* kEpXgmiBytes = "mori_ep_xgmi_bytes_total";
 inline constexpr const char* kEpXgmiBytesHelp =
@@ -131,12 +129,18 @@ inline constexpr const char* kEpKernelSecondsHelp =
     "wall time say how much EP moves; bytes over this say how fast the "
     "links carry it while a kernel runs, which is the bandwidth an EP benchmark reports";
 
+inline constexpr const char* kEpPeerWaitSeconds = "mori_ep_peer_wait_seconds_total";
+inline constexpr const char* kEpPeerWaitSecondsHelp =
+    "Time a rank whose own part of a dispatch or combine was done waited for a peer's. The waits "
+    "for several peers overlap. The peer every other rank waits for is the one behind. Not "
+    "published by kernels that do not note when each peer's signal arrived";
+
 // ---- The sampling in effect (mori/metrics/metrics.hpp, section 2) ----
 inline constexpr const char* kSamplePeriod = "mori_metrics_sample_period";
 inline constexpr const char* kSamplePeriodHelp =
-    "One in this many events is counted, and counts this many times: IO transfers (module=io), "
-    "EP dispatch and combine pairs (module=ep). 1 counts everything, 0 nothing. Set while the "
-    "process runs: POST /sampling on this port, or mori.metrics.set_sampling()";
+    "One in this many events is counted, and counts this many times: IO transfers (module=io). "
+    "1 counts everything, 0 nothing. Set while the process runs: POST /sampling on this port, or "
+    "mori.metrics.set_sampling()";
 inline constexpr const char* kSampleInterval = "mori_metrics_sample_interval_seconds";
 inline constexpr const char* kSampleIntervalHelp =
     "How often the metrics thread of this process reads the counters";
@@ -397,414 +401,4 @@ MORI_COUNTER_DEVICE_FN void RdmaTrafficCount(uint64_t*, int, int, int, uint64_t)
 #endif
 
 }  // namespace application
-}  // namespace mori
-
-/* ------------------------------------------------------------------------ */
-/*  4. EP                                                                    */
-/* ------------------------------------------------------------------------ */
-
-// ---------------------------------------------------------------------------
-//  EP statistics, counted ON THE DEVICE by the dispatch and combine kernels: a
-//  captured graph replays the kernels with no host code in between.
-//
-//  One flat uint64 block, the same for v1 HIP, v2 HIP and v2 FlyDSL. `n` is the
-//  world size, `op` dispatch (0) or combine (1):
-//
-//    sent[op][pe]   n * 2   tokens this rank sent to pe           (cumulative)
-//    recv[op][pe]   n * 2   tokens this rank received from pe     (cumulative)
-//    lastSent[pe]   n       what the latest dispatch sent to pe, until combined
-//    lastRecv[pe]   n       what the latest dispatch got from pe, until combined
-//    calls[op]      2       kernel launches                       (cumulative)
-//    ticks[op]      2       their time, in device clock ticks     (cumulative)
-//    lastEnd        1       when the latest timed launch ended
-//    gapLimit       1       host-set: a launch this soon after lastEnd is timed from lastEnd, so
-//                           that the start of a launch right behind another is not lost; no
-//                           longer than that takes, or work between the two would be counted
-//    mirror         1       host-set: address of the host-mapped copy of the counters
-//    arrived        1       blocks of the running launch that are done (EpStatsSpan)
-//    seqStart       1       when a dispatch or combine of several launches started
-//    period         1       one dispatch in so many counts: the mirror's, as last read
-//    weight         1       what the dispatch in progress and its combine count for; 0 = skipped
-//    seq            1       dispatches so far, counted or not
-//    mark           1       1 in a skipped dispatch right before one that counts
-//    pending[pe]    n       tokens the dispatch in progress has sent to pe so far
-//    (EpStatsPendingAdd)
-//
-//  Hops. Each PHYSICAL hop is counted, `pe` being the rank at its other end: a
-//  token forwarded by a proxy counts on the RDMA hop and again on the proxy's
-//  XGMI hop. Combine has no per-peer counting point: it returns what its
-//  dispatch left in lastSent / lastRecv, swapped.
-//
-//  Time. Lane 0 of one warp reads the clock at entry and exit (EpStatsLaunch);
-//  back-to-back launches are timed from the previous end (gapLimit). An
-//  inter-node dispatch or combine is several launches with no thread known to
-//  leave last: timed from EpStatsSeqBegin to the last block of the last launch
-//  (EpStatsSpan).
-//
-//  Where the block lives. In device memory; the timing warp copies the counters
-//  to `mirror` with plain stores and the host reads only that: a HIP read from
-//  the metrics thread would invalidate a graph capture.
-//
-//  Sampling. The host writes `period` into host-mapped memory (the mirror's
-//  slot); the device re-reads it at the first dispatch of each row of `period`
-//  (every kEpStatsPeriodRefresh while 0), so a change takes up to that many
-//  dispatches. One thread per dispatch turns it into `weight` (EpStatsDecide) before
-//  any counting site runs; the combine goes by its dispatch's weight. Which
-//  dispatch of every N counts is a hash of its number, the same on every rank.
-//  A skipped dispatch right before one that counts (`mark`) records its end.
-//
-//  A null block pointer means statistics are off.
-// ---------------------------------------------------------------------------
-
-namespace mori {
-namespace moe {
-
-enum EpStatsOp : int { kEpStatsDispatch = 0, kEpStatsCombine = 1 };
-inline constexpr int kEpStatsOpCount = 2;
-
-constexpr size_t EpStatsSentOffset(int op, int n) { return static_cast<size_t>(op) * n; }
-constexpr size_t EpStatsRecvOffset(int op, int n) { return static_cast<size_t>(2 + op) * n; }
-constexpr size_t EpStatsLastSentOffset(int n) { return static_cast<size_t>(4) * n; }
-constexpr size_t EpStatsLastRecvOffset(int n) { return static_cast<size_t>(5) * n; }
-constexpr size_t EpStatsCallsOffset(int n) { return static_cast<size_t>(6) * n; }
-constexpr size_t EpStatsTicksOffset(int n) { return static_cast<size_t>(6) * n + kEpStatsOpCount; }
-// End of the counters (what the mirror copies); timing and sampling state follows.
-constexpr size_t EpStatsCounterSlots(int n) {
-  return static_cast<size_t>(6) * n + 2 * kEpStatsOpCount;
-}
-constexpr size_t EpStatsLastEndOffset(int n) { return EpStatsCounterSlots(n); }
-constexpr size_t EpStatsGapLimitOffset(int n) { return EpStatsCounterSlots(n) + 1; }
-constexpr size_t EpStatsMirrorOffset(int n) { return EpStatsCounterSlots(n) + 2; }
-constexpr size_t EpStatsArrivedOffset(int n) { return EpStatsCounterSlots(n) + 3; }
-constexpr size_t EpStatsSeqStartOffset(int n) { return EpStatsCounterSlots(n) + 4; }
-constexpr size_t EpStatsPeriodOffset(int n) { return EpStatsCounterSlots(n) + 5; }
-constexpr size_t EpStatsWeightOffset(int n) { return EpStatsCounterSlots(n) + 6; }
-constexpr size_t EpStatsSeqOffset(int n) { return EpStatsCounterSlots(n) + 7; }
-constexpr size_t EpStatsMarkOffset(int n) { return EpStatsCounterSlots(n) + 8; }
-constexpr size_t EpStatsPendingOffset(int n) { return EpStatsCounterSlots(n) + 9; }
-constexpr size_t EpStatsSlots(int n) { return EpStatsCounterSlots(n) + 9 + static_cast<size_t>(n); }
-
-// Dispatches between two reads of the host's period while it is 0 (paused).
-inline constexpr uint64_t kEpStatsPeriodRefresh = 64;
-
-// Place (0 .. period - 1) of the dispatch that counts within row `row` of `period`
-// dispatches. The same on every rank; the FlyDSL kernels compute it too (20-bit steps).
-constexpr uint64_t EpStatsSamplePlace(uint64_t row, uint64_t period) {
-  uint64_t h = row & 0xFFFFF;
-  h = (h * 40503 + 0x9E37) & 0xFFFFF;
-  h ^= h >> 9;
-  h = (h * 69621) & 0xFFFFF;
-  h ^= h >> 11;
-  return (h * period) >> 20;
-}
-
-#if defined(__HIPCC__) || defined(__CUDACC__)
-#ifdef MORI_ENABLE_METRICS
-
-// The device's wall clock (what wall_clock64() reads), declared here for builds without
-// the HIP runtime headers.
-extern "C" __attribute__((device)) unsigned long long __ockl_steadyctr_u64();
-
-MORI_COUNTER_DEVICE_FN void EpStatsAdd(uint64_t* slot, uint64_t v) {
-  __hip_atomic_fetch_add(slot, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-}
-
-// Weight of the dispatch or combine in progress; 0 when skipped or statistics are off.
-MORI_COUNTER_DEVICE_FN uint64_t EpStatsWeight(uint64_t* stats, int n) {
-  if (stats == nullptr) return 0;
-  return __hip_atomic_load(stats + EpStatsWeightOffset(n), __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_AGENT);
-}
-
-// True when the launch must record its end: it counts, or the next dispatch does (`mark`).
-MORI_COUNTER_DEVICE_FN bool EpStatsActive(uint64_t* stats, int n) {
-  if (stats == nullptr) return false;
-  return (__hip_atomic_load(stats + EpStatsWeightOffset(n), __ATOMIC_RELAXED,
-                            __HIP_MEMORY_SCOPE_AGENT) |
-          __hip_atomic_load(stats + EpStatsMarkOffset(n), __ATOMIC_RELAXED,
-                            __HIP_MEMORY_SCOPE_AGENT)) != 0;
-}
-
-// Decides whether this dispatch and its combine count. Call from ONE thread, before any
-// counting site of the dispatch runs.
-MORI_COUNTER_DEVICE_FN void EpStatsDecide(uint64_t* stats, int n) {
-  if (stats == nullptr) return;
-  const uint64_t seq = stats[EpStatsSeqOffset(n)];
-  stats[EpStatsSeqOffset(n)] = seq + 1;
-  uint64_t period = stats[EpStatsPeriodOffset(n)];
-  // The host writes the period into the mirror, a PCIe read away: re-read once a row.
-  if (seq % (period == 0 ? kEpStatsPeriodRefresh : period) == 0) {
-    uint64_t* mirror = reinterpret_cast<uint64_t*>(stats[EpStatsMirrorOffset(n)]);
-    period = mirror[EpStatsPeriodOffset(n)];
-    stats[EpStatsPeriodOffset(n)] = period;
-  }
-  uint64_t weight = period;  // 0: nothing counts; 1: everything does
-  uint64_t mark = 0;
-  if (period > 1 && seq % period != EpStatsSamplePlace(seq / period, period)) {
-    weight = 0;
-    // The next dispatch counts: this one and its combine leave their end for it.
-    const uint64_t next = seq + 1;
-    if (next % period == EpStatsSamplePlace(next / period, period)) mark = 1;
-  }
-  __hip_atomic_store(stats + EpStatsMarkOffset(n), mark, __ATOMIC_RELAXED,
-                     __HIP_MEMORY_SCOPE_AGENT);
-  __hip_atomic_store(stats + EpStatsWeightOffset(n), weight, __ATOMIC_RELAXED,
-                     __HIP_MEMORY_SCOPE_AGENT);
-}
-
-// Dispatch: this rank tells `pe` how many tokens it sent. One thread per (dispatch, pe);
-// lastSent is a plain store, so a replayed dispatch is not combined twice.
-MORI_COUNTER_DEVICE_FN void EpStatsDispatchSent(uint64_t* stats, int n, int pe, uint64_t tokens) {
-  const uint64_t weight = EpStatsWeight(stats, n);
-  if (weight == 0) return;
-  tokens *= weight;
-  EpStatsAdd(stats + EpStatsSentOffset(kEpStatsDispatch, n) + pe, tokens);
-  stats[EpStatsLastSentOffset(n) + pe] = tokens;
-}
-
-// Dispatch: this rank reads how many tokens `pe` sent it.
-MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecv(uint64_t* stats, int n, int pe, uint64_t tokens) {
-  const uint64_t weight = EpStatsWeight(stats, n);
-  if (weight == 0) return;
-  tokens *= weight;
-  EpStatsAdd(stats + EpStatsRecvOffset(kEpStatsDispatch, n) + pe, tokens);
-  stats[EpStatsLastRecvOffset(n) + pe] = tokens;
-}
-
-// Dispatch: leaves what `pe` sent in lastRecv for a later EpStatsDispatchRecv, uncounted.
-MORI_COUNTER_DEVICE_FN void EpStatsNoteRecv(uint64_t* stats, int n, int pe, uint64_t tokens) {
-  if (stats != nullptr) stats[EpStatsLastRecvOffset(n) + pe] = tokens;
-}
-
-// EpStatsDispatchSent / Recv for a hop that reaches a peer in several pieces per dispatch (the RDMA
-// chunks of an inter-node dispatch): the pieces add up in last*, zeroed by EpStatsSeqBegin.
-MORI_COUNTER_DEVICE_FN void EpStatsDispatchSentChunk(uint64_t* stats, int n, int pe,
-                                                     uint64_t tokens) {
-  const uint64_t weight = EpStatsWeight(stats, n);
-  if (weight == 0) return;
-  tokens *= weight;
-  EpStatsAdd(stats + EpStatsSentOffset(kEpStatsDispatch, n) + pe, tokens);
-  EpStatsAdd(stats + EpStatsLastSentOffset(n) + pe, tokens);
-}
-
-MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecvChunk(uint64_t* stats, int n, int pe,
-                                                     uint64_t tokens) {
-  const uint64_t weight = EpStatsWeight(stats, n);
-  if (weight == 0) return;
-  tokens *= weight;
-  EpStatsAdd(stats + EpStatsRecvOffset(kEpStatsDispatch, n) + pe, tokens);
-  EpStatsAdd(stats + EpStatsLastRecvOffset(n) + pe, tokens);
-}
-
-// A hop whose kernels keep no count of it (the same-node hop of an inter-node dispatch): each
-// thread group adds what it sent to `pe`, then one thread per (dispatch, pe) takes the total
-// for EpStatsDispatchSent and for telling `pe`. The add has been performed when this returns.
-MORI_COUNTER_DEVICE_FN void EpStatsPendingAdd(uint64_t* stats, int n, int pe, uint64_t tokens) {
-  if (tokens == 0 || EpStatsWeight(stats, n) == 0) return;
-  const uint32_t before = static_cast<uint32_t>(__hip_atomic_fetch_add(
-      stats + EpStatsPendingOffset(n) + pe, tokens, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
-  __asm__ volatile("" ::"v"(before) : "memory");
-}
-
-// The total for `pe`, taken (zeroed); 0 when the dispatch does not count.
-MORI_COUNTER_DEVICE_FN uint64_t EpStatsPendingTake(uint64_t* stats, int n, int pe) {
-  if (EpStatsWeight(stats, n) == 0) return 0;
-  return __hip_atomic_exchange(stats + EpStatsPendingOffset(n) + pe, static_cast<uint64_t>(0),
-                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-}
-
-// Counts one dispatch or combine, for kernels timed with EpStatsSpan (which does not
-// count). Call from one thread.
-MORI_COUNTER_DEVICE_FN void EpStatsCall(uint64_t* stats, int n, int op) {
-  const uint64_t weight = EpStatsWeight(stats, n);
-  if (weight == 0) return;
-  EpStatsAdd(stats + EpStatsCallsOffset(n) + op, weight);
-}
-
-// One kernel launch, counted and timed. Every thread constructs it first thing in the
-// kernel body; `timing` is true in warp 0 of block 0, `lane` the thread's place in it.
-// Lane 0 decides (in a dispatch), counts and times the launch; on exit the warp copies the
-// counters to the mirror.
-struct EpStatsLaunch {
-  uint64_t* stats;
-  uint64_t start, weight;
-  int n, op, lane, wave;
-
-  MORI_COUNTER_DEVICE_FN EpStatsLaunch(uint64_t* block, int worldSize, int statsOp, bool timing,
-                                       int laneId, int waveSize)
-      : stats(timing ? block : nullptr),
-        start(0),
-        weight(0),
-        n(worldSize),
-        op(statsOp),
-        lane(laneId),
-        wave(waveSize) {
-    if (stats == nullptr) return;
-    if (op == kEpStatsDispatch && lane == 0) EpStatsDecide(stats, n);
-    // Lane 0's verdict, stored by the line above.
-    weight = EpStatsWeight(stats, n);
-    if (weight == 0) {
-      // Skipped: stays on only to record its end (lane 0, when `mark` is set).
-      if (lane != 0 || !EpStatsActive(stats, n)) stats = nullptr;
-      return;
-    }
-    if (lane != 0) return;
-    EpStatsAdd(stats + EpStatsCallsOffset(n) + op, weight);
-    start = __ockl_steadyctr_u64();
-    const uint64_t prev = stats[EpStatsLastEndOffset(n)];
-    if (prev != 0 && start - prev < stats[EpStatsGapLimitOffset(n)]) start = prev;
-  }
-  MORI_COUNTER_DEVICE_FN ~EpStatsLaunch() {
-    if (stats == nullptr) return;
-    if (weight == 0) {
-      stats[EpStatsLastEndOffset(n)] = __ockl_steadyctr_u64();
-      return;
-    }
-    if (lane == 0) {
-      const uint64_t end = __ockl_steadyctr_u64();
-      EpStatsAdd(stats + EpStatsTicksOffset(n) + op, (end - start) * weight);
-      stats[EpStatsLastEndOffset(n)] = end;
-    }
-    uint64_t* mirror = reinterpret_cast<uint64_t*>(stats[EpStatsMirrorOffset(n)]);
-    const int slots = static_cast<int>(EpStatsCounterSlots(n));
-    for (int i = lane; i < slots; i += wave) mirror[i] = stats[i];
-  }
-  EpStatsLaunch(const EpStatsLaunch&) = delete;
-  EpStatsLaunch& operator=(const EpStatsLaunch&) = delete;
-};
-
-// First launch of a dispatch or combine that is several launches: decides (in a dispatch)
-// and records when it started. Call from one thread, first thing. EpStatsSpan ends it.
-MORI_COUNTER_DEVICE_FN void EpStatsSeqBegin(uint64_t* stats, int n, int op) {
-  if (stats == nullptr) return;
-  if (op == kEpStatsDispatch) EpStatsDecide(stats, n);
-  if (EpStatsWeight(stats, n) == 0) return;
-  // Begun by an earlier launch: a combine's first launch is left out when its input is in place.
-  if (op == kEpStatsCombine && stats[EpStatsSeqStartOffset(n)] != 0) return;
-  if (op == kEpStatsDispatch) {
-    // What a dispatch that was never combined left in lastSent and lastRecv.
-    for (int i = 0; i < 2 * n; ++i) stats[EpStatsLastSentOffset(n) + i] = 0;
-  }
-  uint64_t start = __ockl_steadyctr_u64();
-  const uint64_t prev = stats[EpStatsLastEndOffset(n)];
-  if (prev != 0 && start - prev < stats[EpStatsGapLimitOffset(n)]) start = prev;
-  stats[EpStatsSeqStartOffset(n)] = start;
-}
-
-// A sequence is charged from seqStart only if its last launch starts within this many gap
-// limits of it.
-inline constexpr uint64_t kEpStatsSequenceGap = 1u << 20;
-
-// Last launch of a dispatch or combine that is several launches. Every thread constructs it
-// first thing in the kernel body. On exit each block reports in after a barrier; the last
-// block charges the time since seqStart and its first warp copies the counters to the
-// mirror. Does not count the launch: EpStatsCall does.
-struct EpStatsSpan {
-  uint64_t* stats;
-  int n, op, thread, block, wave;
-  uint64_t blocks;
-
-  MORI_COUNTER_DEVICE_FN EpStatsSpan(uint64_t* counters, int worldSize, int statsOp, int threadId,
-                                     int blockId, int waveSize, int blockNum)
-      : stats(EpStatsActive(counters, worldSize) ? counters : nullptr),
-        n(worldSize),
-        op(statsOp),
-        thread(threadId),
-        block(blockId),
-        wave(waveSize),
-        blocks(static_cast<uint64_t>(blockNum)) {
-    if (stats == nullptr || block != 0 || thread != 0) return;
-    if (EpStatsWeight(stats, n) == 0) return;  // only its end is wanted
-    uint64_t start = __ockl_steadyctr_u64();
-    const uint64_t prev = stats[EpStatsLastEndOffset(n)];
-    const uint64_t limit = stats[EpStatsGapLimitOffset(n)];
-    const uint64_t seq = stats[EpStatsSeqStartOffset(n)];
-    if (seq != 0 && seq >= prev && start - seq < limit * kEpStatsSequenceGap) {
-      start = seq;
-    } else if (prev != 0 && start - prev < limit) {
-      start = prev;
-    }
-    // An atomic: read back by another block of this launch.
-    __hip_atomic_store(stats + EpStatsSeqStartOffset(n), start, __ATOMIC_RELAXED,
-                       __HIP_MEMORY_SCOPE_AGENT);
-  }
-  MORI_COUNTER_DEVICE_FN ~EpStatsSpan() {
-    if (stats == nullptr) return;
-    // __syncthreads(), without the HIP runtime headers.
-    __builtin_amdgcn_s_barrier();
-    if (thread >= wave) return;
-    int last = 0;
-    if (thread == 0) {
-      uint64_t* arrived = stats + EpStatsArrivedOffset(n);
-      const uint64_t before = __hip_atomic_fetch_add(arrived, static_cast<uint64_t>(1),
-                                                     __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-      if (before + 1 == blocks) {
-        last = 1;
-        __hip_atomic_store(arrived, static_cast<uint64_t>(0), __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_AGENT);
-        const uint64_t end = __ockl_steadyctr_u64();
-        const uint64_t start = __hip_atomic_load(stats + EpStatsSeqStartOffset(n), __ATOMIC_RELAXED,
-                                                 __HIP_MEMORY_SCOPE_AGENT);
-        const uint64_t weight = EpStatsWeight(stats, n);
-        if (weight != 0 && start != 0 && end > start) {
-          EpStatsAdd(stats + EpStatsTicksOffset(n) + op, (end - start) * weight);
-        }
-        stats[EpStatsLastEndOffset(n)] = end;
-        stats[EpStatsSeqStartOffset(n)] = 0;
-        // Nothing was counted in a launch that only leaves its end: no copy.
-        if (weight == 0) last = 0;
-      }
-    }
-    // Thread 0's `last`, to its whole warp (__shfl(last, 0)).
-    last = __builtin_amdgcn_ds_bpermute(0, last);
-    if (last == 0) return;
-    uint64_t* mirror = reinterpret_cast<uint64_t*>(stats[EpStatsMirrorOffset(n)]);
-    const int slots = static_cast<int>(EpStatsCounterSlots(n));
-    for (int i = thread; i < slots; i += wave) {
-      mirror[i] = __hip_atomic_load(stats + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    }
-  }
-  EpStatsSpan(const EpStatsSpan&) = delete;
-  EpStatsSpan& operator=(const EpStatsSpan&) = delete;
-};
-
-// Combine, once per (combine, pe), from one thread: returns what the latest dispatch
-// exchanged with `pe`, swapped. The counts are taken (zeroed), so a second combine, or one
-// without a dispatch, counts nothing.
-MORI_COUNTER_DEVICE_FN void EpStatsCombinePeer(uint64_t* stats, int n, int pe) {
-  if (EpStatsWeight(stats, n) == 0) return;
-  const uint64_t back =
-      __hip_atomic_exchange(stats + EpStatsLastRecvOffset(n) + pe, static_cast<uint64_t>(0),
-                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  const uint64_t home =
-      __hip_atomic_exchange(stats + EpStatsLastSentOffset(n) + pe, static_cast<uint64_t>(0),
-                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  if (back != 0) EpStatsAdd(stats + EpStatsSentOffset(kEpStatsCombine, n) + pe, back);
-  if (home != 0) EpStatsAdd(stats + EpStatsRecvOffset(kEpStatsCombine, n) + pe, home);
-}
-
-#else  // no MORI_ENABLE_METRICS: what the kernels call, empty
-
-MORI_COUNTER_DEVICE_FN bool EpStatsActive(uint64_t*, int) { return false; }
-MORI_COUNTER_DEVICE_FN void EpStatsDispatchSent(uint64_t*, int, int, uint64_t) {}
-MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecv(uint64_t*, int, int, uint64_t) {}
-MORI_COUNTER_DEVICE_FN void EpStatsNoteRecv(uint64_t*, int, int, uint64_t) {}
-MORI_COUNTER_DEVICE_FN void EpStatsDispatchSentChunk(uint64_t*, int, int, uint64_t) {}
-MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecvChunk(uint64_t*, int, int, uint64_t) {}
-MORI_COUNTER_DEVICE_FN void EpStatsPendingAdd(uint64_t*, int, int, uint64_t) {}
-MORI_COUNTER_DEVICE_FN uint64_t EpStatsPendingTake(uint64_t*, int, int) { return 0; }
-MORI_COUNTER_DEVICE_FN void EpStatsCall(uint64_t*, int, int) {}
-MORI_COUNTER_DEVICE_FN void EpStatsSeqBegin(uint64_t*, int, int) {}
-MORI_COUNTER_DEVICE_FN void EpStatsCombinePeer(uint64_t*, int, int) {}
-struct EpStatsLaunch {
-  MORI_COUNTER_DEVICE_FN EpStatsLaunch(uint64_t*, int, int, bool, int, int) {}
-};
-struct EpStatsSpan {
-  MORI_COUNTER_DEVICE_FN EpStatsSpan(uint64_t*, int, int, int, int, int, int) {}
-};
-
-#endif  // MORI_ENABLE_METRICS
-#endif  // __HIPCC__ || __CUDACC__
-
-}  // namespace moe
 }  // namespace mori

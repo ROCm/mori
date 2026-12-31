@@ -260,6 +260,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             scale_type_size=cfg.scale_type_size,
             fp4=is_fp4,
             enable_stats=stats is not None,
+            sampled_tokens=self._stats_samples,
         )
         # (block, warp) -> compiled dispatch / combine kernel.
         self._dispatch_variants = {
@@ -537,6 +538,8 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                 ),
                 self.cfg.rank,
                 num_tokens,
+                self._call[0],
+                self._call[1],
                 self._stats_addr,
                 fx.Stream(torch.cuda.current_stream()),
             )
@@ -558,6 +561,8 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                 self.combine_out_weights.data_ptr(),
                 self.cfg.rank,
                 num_tokens,
+                self._call[0],
+                self._call[1],
                 self._stats_addr,
                 fx.Stream(torch.cuda.current_stream()),
             )

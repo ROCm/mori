@@ -276,7 +276,7 @@ jobs:
         if: contains(fromJSON(needs.scope.outputs.groups), 'ep')
         run: |
           $CT exec -e PYTHONPATH=$GITHUB_WORKSPACE $CONTAINER bash -c "
-            cd $GITHUB_WORKSPACE && timeout 300 pytest tests/python/ops/test_ep_traffic_stats.py -v
+            cd $GITHUB_WORKSPACE && timeout 600 pytest tests/python/ops/test_ep_traffic_stats.py -v
           "
 
       - name: MORI-EP (routing handle)

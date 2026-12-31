@@ -314,7 +314,7 @@
     {
       "id": 1,
       "type": "row",
-      "title": "Metrics sampling: 1/N = one call in N is counted (EP: a dispatch with its combine; IO: a put / get), in every running process",
+      "title": "IO metrics sampling: 1/N = one put / get in N is counted, in every running process. Every EP call is counted",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -332,7 +332,7 @@
         "type": "prometheus",
         "uid": "mori-sampling-now"
       },
-      "description": "The sampling rate of the metrics, set for every MORI process Prometheus scrapes at this moment, while they run. 1/1: every EP dispatch (with its combine) and every IO transfer is counted. 1/8, 1/64, 1/100: one in so many is counted and counts so many times, so the charts keep showing the same quantities, a little noisier, and the counting costs less. off: nothing is counted and the charts of that side go to zero. The ring marks the rate in effect now (red: off), whatever time range the page shows; it moves at the next refresh after a click. Processes started later begin with their own setting (MORI_METRICS_SAMPLE_EP / _IO, default 1/1). Needs the sampling gateway of up.sh.",
+      "description": "The sampling rate of the IO metrics, set for every MORI process Prometheus scrapes at this moment, while they run. 1/1: every transfer is counted. 1/8, 1/64, 1/100: one in so many is counted and counts so many times, so the charts keep showing the same quantities, a little noisier, and the counting costs less. off: nothing is counted and the IO charts go to zero. The ring marks the rate in effect now (red: off), whatever time range the page shows; it moves at the next refresh after a click. Processes started later begin with their own setting (MORI_METRICS_SAMPLE_IO, default 1/1). Needs the sampling gateway of traffic.sh up.",
       "gridPos": {
         "x": 0,
         "y": 1,
@@ -340,61 +340,6 @@
         "h": 2
       },
       "targets": [
-        {
-          "refId": "EP1",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "mori-sampling-now"
-          },
-          "expr": "mori_sampling_is{module=\"ep\",period=\"1\"}",
-          "legendFormat": "ep_is_1",
-          "instant": true,
-          "range": false
-        },
-        {
-          "refId": "EP2",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "mori-sampling-now"
-          },
-          "expr": "mori_sampling_is{module=\"ep\",period=\"8\"}",
-          "legendFormat": "ep_is_8",
-          "instant": true,
-          "range": false
-        },
-        {
-          "refId": "EP3",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "mori-sampling-now"
-          },
-          "expr": "mori_sampling_is{module=\"ep\",period=\"64\"}",
-          "legendFormat": "ep_is_64",
-          "instant": true,
-          "range": false
-        },
-        {
-          "refId": "EP4",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "mori-sampling-now"
-          },
-          "expr": "mori_sampling_is{module=\"ep\",period=\"100\"}",
-          "legendFormat": "ep_is_100",
-          "instant": true,
-          "range": false
-        },
-        {
-          "refId": "EP5",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "mori-sampling-now"
-          },
-          "expr": "mori_sampling_is{module=\"ep\",period=\"0\"}",
-          "legendFormat": "ep_is_0",
-          "instant": true,
-          "range": false
-        },
         {
           "refId": "IO1",
           "datasource": {
@@ -455,32 +400,6 @@
       "fieldConfig": {
         "defaults": {},
         "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": "/^ep_is_[1-9]/"
-            },
-            "properties": [
-              {
-                "id": "mappings",
-                "value": [
-                  {
-                    "type": "value",
-                    "options": {
-                      "0": {
-                        "color": "transparent",
-                        "index": 0
-                      },
-                      "1": {
-                        "color": "#3987e5",
-                        "index": 1
-                      }
-                    }
-                  }
-                ]
-              }
-            ]
-          },
           {
             "matcher": {
               "id": "byRegexp",
@@ -546,11 +465,11 @@
           "elements": [
             {
               "type": "text",
-              "name": "EP label",
+              "name": "IO label",
               "config": {
                 "text": {
                   "mode": "fixed",
-                  "fixed": "EP calls counted:"
+                  "fixed": "IO calls counted:"
                 },
                 "align": "left",
                 "valign": "middle",
@@ -583,443 +502,6 @@
             },
             {
               "type": "rectangle",
-              "name": "EP 1/1 ring",
-              "config": {},
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "field": "ep_is_1",
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 5,
-                "left": 129,
-                "width": 76,
-                "height": 36,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "button",
-              "name": "EP 1/1",
-              "config": {
-                "text": {
-                  "mode": "fixed",
-                  "fixed": "1/1"
-                },
-                "align": "center",
-                "size": 14,
-                "color": {
-                  "fixed": "text"
-                },
-                "style": {
-                  "variant": "secondary"
-                },
-                "api": {
-                  "endpoint": "/api/datasources/proxy/uid/mori-sampling/sampling",
-                  "method": "POST",
-                  "data": "{}",
-                  "contentType": "application/json",
-                  "queryParams": [
-                    [
-                      "ep",
-                      "1"
-                    ]
-                  ],
-                  "headerParams": [],
-                  "successMessage": "EP: counting every dispatch, in every running process. The ring moves at the next refresh."
-                }
-              },
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 8,
-                "left": 132,
-                "width": 70,
-                "height": 30,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "rectangle",
-              "name": "EP 1/8 ring",
-              "config": {},
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "field": "ep_is_8",
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 5,
-                "left": 205,
-                "width": 76,
-                "height": 36,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "button",
-              "name": "EP 1/8",
-              "config": {
-                "text": {
-                  "mode": "fixed",
-                  "fixed": "1/8"
-                },
-                "align": "center",
-                "size": 14,
-                "color": {
-                  "fixed": "text"
-                },
-                "style": {
-                  "variant": "secondary"
-                },
-                "api": {
-                  "endpoint": "/api/datasources/proxy/uid/mori-sampling/sampling",
-                  "method": "POST",
-                  "data": "{}",
-                  "contentType": "application/json",
-                  "queryParams": [
-                    [
-                      "ep",
-                      "8"
-                    ]
-                  ],
-                  "headerParams": [],
-                  "successMessage": "EP: counting one dispatch in 8, in every running process. The ring moves at the next refresh."
-                }
-              },
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 8,
-                "left": 208,
-                "width": 70,
-                "height": 30,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "rectangle",
-              "name": "EP 1/64 ring",
-              "config": {},
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "field": "ep_is_64",
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 5,
-                "left": 281,
-                "width": 76,
-                "height": 36,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "button",
-              "name": "EP 1/64",
-              "config": {
-                "text": {
-                  "mode": "fixed",
-                  "fixed": "1/64"
-                },
-                "align": "center",
-                "size": 14,
-                "color": {
-                  "fixed": "text"
-                },
-                "style": {
-                  "variant": "secondary"
-                },
-                "api": {
-                  "endpoint": "/api/datasources/proxy/uid/mori-sampling/sampling",
-                  "method": "POST",
-                  "data": "{}",
-                  "contentType": "application/json",
-                  "queryParams": [
-                    [
-                      "ep",
-                      "64"
-                    ]
-                  ],
-                  "headerParams": [],
-                  "successMessage": "EP: counting one dispatch in 64, in every running process. The ring moves at the next refresh."
-                }
-              },
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 8,
-                "left": 284,
-                "width": 70,
-                "height": 30,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "rectangle",
-              "name": "EP 1/100 ring",
-              "config": {},
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "field": "ep_is_100",
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 5,
-                "left": 357,
-                "width": 76,
-                "height": 36,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "button",
-              "name": "EP 1/100",
-              "config": {
-                "text": {
-                  "mode": "fixed",
-                  "fixed": "1/100"
-                },
-                "align": "center",
-                "size": 14,
-                "color": {
-                  "fixed": "text"
-                },
-                "style": {
-                  "variant": "secondary"
-                },
-                "api": {
-                  "endpoint": "/api/datasources/proxy/uid/mori-sampling/sampling",
-                  "method": "POST",
-                  "data": "{}",
-                  "contentType": "application/json",
-                  "queryParams": [
-                    [
-                      "ep",
-                      "100"
-                    ]
-                  ],
-                  "headerParams": [],
-                  "successMessage": "EP: counting one dispatch in 100, in every running process. The ring moves at the next refresh."
-                }
-              },
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 8,
-                "left": 360,
-                "width": 70,
-                "height": 30,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "rectangle",
-              "name": "EP off ring",
-              "config": {},
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "field": "ep_is_0",
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 5,
-                "left": 433,
-                "width": 76,
-                "height": 36,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "button",
-              "name": "EP off",
-              "config": {
-                "text": {
-                  "mode": "fixed",
-                  "fixed": "off"
-                },
-                "align": "center",
-                "size": 14,
-                "color": {
-                  "fixed": "text"
-                },
-                "style": {
-                  "variant": "secondary"
-                },
-                "api": {
-                  "endpoint": "/api/datasources/proxy/uid/mori-sampling/sampling",
-                  "method": "POST",
-                  "data": "{}",
-                  "contentType": "application/json",
-                  "queryParams": [
-                    [
-                      "ep",
-                      "0"
-                    ]
-                  ],
-                  "headerParams": [],
-                  "successMessage": "EP: counting no dispatch, in every running process. The ring moves at the next refresh."
-                }
-              },
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 8,
-                "left": 436,
-                "width": 70,
-                "height": 30,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "text",
-              "name": "IO label",
-              "config": {
-                "text": {
-                  "mode": "fixed",
-                  "fixed": "IO calls counted:"
-                },
-                "align": "left",
-                "valign": "middle",
-                "size": 14,
-                "color": {
-                  "fixed": "text"
-                }
-              },
-              "constraint": {
-                "horizontal": "left",
-                "vertical": "top"
-              },
-              "background": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "border": {
-                "color": {
-                  "fixed": "transparent"
-                }
-              },
-              "placement": {
-                "top": 8,
-                "left": 530,
-                "width": 122,
-                "height": 30,
-                "rotation": 0
-              }
-            },
-            {
-              "type": "rectangle",
               "name": "IO 1/1 ring",
               "config": {},
               "constraint": {
@@ -1039,7 +521,7 @@
               },
               "placement": {
                 "top": 5,
-                "left": 651,
+                "left": 129,
                 "width": 76,
                 "height": 36,
                 "rotation": 0
@@ -1092,7 +574,7 @@
               },
               "placement": {
                 "top": 8,
-                "left": 654,
+                "left": 132,
                 "width": 70,
                 "height": 30,
                 "rotation": 0
@@ -1119,7 +601,7 @@
               },
               "placement": {
                 "top": 5,
-                "left": 727,
+                "left": 205,
                 "width": 76,
                 "height": 36,
                 "rotation": 0
@@ -1172,7 +654,7 @@
               },
               "placement": {
                 "top": 8,
-                "left": 730,
+                "left": 208,
                 "width": 70,
                 "height": 30,
                 "rotation": 0
@@ -1199,7 +681,7 @@
               },
               "placement": {
                 "top": 5,
-                "left": 803,
+                "left": 281,
                 "width": 76,
                 "height": 36,
                 "rotation": 0
@@ -1252,7 +734,7 @@
               },
               "placement": {
                 "top": 8,
-                "left": 806,
+                "left": 284,
                 "width": 70,
                 "height": 30,
                 "rotation": 0
@@ -1279,7 +761,7 @@
               },
               "placement": {
                 "top": 5,
-                "left": 879,
+                "left": 357,
                 "width": 76,
                 "height": 36,
                 "rotation": 0
@@ -1332,7 +814,7 @@
               },
               "placement": {
                 "top": 8,
-                "left": 882,
+                "left": 360,
                 "width": 70,
                 "height": 30,
                 "rotation": 0
@@ -1359,7 +841,7 @@
               },
               "placement": {
                 "top": 5,
-                "left": 955,
+                "left": 433,
                 "width": 76,
                 "height": 36,
                 "rotation": 0
@@ -1412,7 +894,7 @@
               },
               "placement": {
                 "top": 8,
-                "left": 958,
+                "left": 436,
                 "width": 70,
                 "height": 30,
                 "rotation": 0

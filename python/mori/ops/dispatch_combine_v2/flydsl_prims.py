@@ -226,6 +226,23 @@ def _spin(addr_i64, keep_waiting):
     return fx.Int32(loop.results[0])
 
 
+def _spin_at(addr_i64, keep_waiting, wide):
+    """_spin / _spin64, and the clock (realtime()) when this lane saw the value."""
+    elem = T.i64 if wide else T.i32
+    load, wrap = (load_i64_acquire, fx.Int64) if wide else (load_i32_acquire, fx.Int32)
+    types = [elem, T.i64]
+    loop = scf.WhileOp(types, [_unwrap(load(addr_i64)), _unwrap(realtime())])
+    cond = ir.Block.create_at_start(loop.before, types)
+    body = ir.Block.create_at_start(loop.after, types)
+    with ir.InsertionPoint(cond):
+        cur = wrap(cond.arguments[0])
+        scf.ConditionOp(_unwrap(keep_waiting(cur)), list(cond.arguments))
+    with ir.InsertionPoint(body):
+        nxt = load(addr_i64)
+        scf.YieldOp([_unwrap(nxt), _unwrap(realtime())])
+    return wrap(loop.results[0]), fx.Int64(loop.results[1])
+
+
 def _spin64(addr_i64, keep_waiting):
     """i64 analogue of _spin (volatile monotonic loads)."""
     i64 = T.i64
@@ -267,3 +284,18 @@ def spin_until_eq_i32(addr_i64, val):
 def spin_until_gt_i32(addr_i64, val):
     """Spin until *addr > val (signed); return the value seen."""
     return _spin(addr_i64, lambda cur: cur <= fx.Int32(val))
+
+
+def spin_until_gt_i32_at(addr_i64, val):
+    """spin_until_gt_i32: the value, and realtime() when this lane saw it."""
+    return _spin_at(addr_i64, lambda cur: cur <= fx.Int32(val), wide=False)
+
+
+def spin_until_ge_i64_at(addr_i64, val):
+    """spin_until_ge_i64, returning realtime() when this lane saw the value."""
+    return _spin_at(addr_i64, lambda cur: cur < fx.Int64(val), wide=True)[1]
+
+
+def spin_until_eq_i64_at(addr_i64, val):
+    """spin_until_eq_i64, returning realtime() when this lane saw the value."""
+    return _spin_at(addr_i64, lambda cur: cur != fx.Int64(val), wide=True)[1]

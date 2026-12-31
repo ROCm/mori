@@ -299,6 +299,8 @@ __device__ inline int LanePe(const EpInterNodeDeviceCfg& config, int expert, int
   X(crossDeviceBarrierFlag, "p")         \
   X(dispReceiverIdxMap, "p")             \
   X(segStride, "u64")                    \
+  X(callTag, "i32")                      \
+  X(callHandle, "i32")                   \
   X(trafficStats, "p")
 
 #define MORI_EP_INTERNODE_ARGS_SCHEMA_ENTRY(name, tag) #name ":" tag ","
@@ -395,6 +397,9 @@ struct EpInterNodeArgs {
   // struct still ends on an 8-byte boundary (see the tail-padding assert).
   uint64_t segStride{0};
 
+  // For the call's record (EpArgs.callTag, callHandle).
+  int32_t callTag{0};
+  int32_t callHandle{0};
   // Traffic counter block; null = statistics off. Appended so no earlier field moves.
   unsigned long long* trafficStats{nullptr};
 
@@ -423,7 +428,7 @@ constexpr bool EpInterNodeArgsOffsetsAscend() {
 
 }  // namespace detail
 
-static_assert(detail::kEpInterNodeArgsFieldCount == 43,
+static_assert(detail::kEpInterNodeArgsFieldCount == 45,
               "added an EpInterNodeArgs field -- add it to MORI_EP_INTERNODE_ARGS_FIELDS in "
               "the same position and bump this count");
 static_assert(detail::EpInterNodeArgsOffsetsAscend(),

@@ -50,7 +50,8 @@ Read when a process creates its first IO engine or EP op.
 | `MORI_METRICS_PORT_DIR` | Directory for each process's Prometheus `file_sd` target file |
 | `MORI_METRICS_ADDR` | Address to listen on (default all interfaces; see below) |
 | `MORI_METRICS_HOST_ID` | `host` label instead of the hostname |
-| `MORI_METRICS_SAMPLE_EP`, `_IO` | Count one call in N, N-fold (default 1 = all, 0 = none) |
+| `MORI_METRICS_SAMPLE_IO` | Count one IO transfer in N, N-fold (default 1 = all, 0 = none) |
+| `MORI_METRICS_EP_TOKENS=N` | Keep the expert ids of N tokens of each EP v2 dispatch (default 0); see [One record per call](#one-record-per-call) |
 | `MORI_METRICS_INTERVAL_MS` | How often counters are read (default 1000; 1 with a push URL) |
 | `MORI_METRICS_PUSH_URL` | VictoriaMetrics URL: push every sample, millisecond resolution |
 
@@ -82,12 +83,12 @@ The first two rows are buttons, not charts. They act on every running process an
 gateway `traffic.sh up` starts ([`sampling_gateway.py`](sampling_gateway.py)). The button in
 effect has a ring.
 
-- **Metrics sampling** (`1/1`, `1/8`, `1/64`, `1/100`, `off`, for EP and for IO): count one call
-  in N, N-fold, so the charts keep the same scale and the counting costs less. Same as
-  `./traffic.sh sampling ep=8 io=64`, `POST /sampling?ep=8` on a process, or
-  `mori.metrics.set_sampling(ep=8)`. All ranks sample the same dispatches, so give every rank
-  of an EP job the same EP period (and metrics on every rank or none): a rank whose same-node
-  peer does not count a dispatch reads no `rx` from it. Per-NIC RDMA bytes are never sampled.
+- **IO metrics sampling** (`1/1`, `1/8`, `1/64`, `1/100`, `off`): count one IO transfer in N,
+  N-fold, so the charts keep the same scale and the counting costs less. Same as
+  `./traffic.sh sampling io=64`, `POST /sampling?io=64` on a process, or
+  `mori.metrics.set_sampling(io=64)`. Per-NIC RDMA bytes and EP calls are never sampled. Turn
+  metrics on for every rank of an EP job or for none: across nodes, a rank whose same-node peer
+  does not count reads no `rx` from it.
 - **Prometheus scrape interval** (`1s`, `2s`, `5s`, `10s`): rewrites `scrape_interval` and
   reloads Prometheus. Shorter = finer `mori-traffic` charts, more load. Does not affect
   `mori-traffic-ms`.
@@ -111,7 +112,8 @@ Open Grafana at the address it knows itself by (`localhost:<port>` by default, o
 - **Mesh tables**: rows send, columns receive. XGMI: one table per host, GPU by GPU. RDMA: one
   table per host pair, NIC by NIC. Each cell is IO + EP.
 - An IO transfer is counted once, by the process that started it, with both ends in its labels.
-- EP inter-node counts a token once per hop (RDMA to the other node, then XGMI).
+- EP inter-node counts a token once per hop: RDMA to the other node, then XGMI there. `async_ll`
+  sends to each rank directly and counts it once.
 - Not every op is counted: see [What is counted](#what-is-counted).
 
 ## GPU links: hardware counters (xgmi-netmon)
@@ -189,8 +191,8 @@ VictoriaMetrics as a data source with the uid `mori-traffic-ms`
 | EP v2 on one node: gather and scatter combine, bf16 / fp8 / fp4 | yes | – |
 | EP v2 on one node with the HIP backend on gfx125x | no | – |
 | EP v2 across nodes, `v2` and `v2_ll` | yes | yes |
-| EP v2 `async_ll` | no | yes |
-| EP v2 `v2_sdma` | no | – |
+| EP v2 `async_ll` | yes | yes |
+| EP v2 `v2_sdma` | yes | – |
 | EP KIWI | no | no |
 | MegaMoE on one node | no | – |
 | MegaMoE across nodes | no | large calls only |
@@ -208,14 +210,39 @@ VictoriaMetrics as a data source with the uid `mori-traffic-ms`
 - `mori_add_device_target()` defines `MORI_ENABLE_METRICS` for a CMake target; pass it yourself in
   other builds.
 
+## One record per call
+
+An EP op with metrics on also keeps a record of each of its last thousand or so dispatches and
+combines.
+`op.call_records(since=0)` of a v2 op returns the finished ones as numpy columns, one row a call:
+
+| Column | |
+| --- | --- |
+| `seq`, `op`, `layer`, `tokens` | number of the call, 0 dispatch / 1 combine, the `layer_id=` given to `dispatch`, this rank's tokens |
+| `start_us`, `us` | when it started on the GPU's clock, how long it took |
+| `sent`, `recv` | tokens by peer rank |
+| `arrive_us`, `ready_us` | when each peer's data was in, and when this rank's own was out, from the start. On one node only, and not with `async_ll`; `v2_sdma` has `arrive_us` for its dispatch. NaN otherwise |
+| `experts` | the expert ids of N tokens of a dispatch, with `MORI_METRICS_EP_TOKENS=N` |
+
+- It reads host memory only, so any thread may call it at any time, next to a replaying CUDA graph
+  too. A call is there once the next one has started. In a graph, `layer` is the one of the capture.
+- **For expert balancing (EPLB)**: `experts` says which experts tokens use together, `sent` and
+  `recv` what each link carried. A few thousand tokens of a layer are enough to plan a placement:
+  32 dispatches of 8 ranks at N = 16 are 4096.
+- **A rank that falls behind**: `mori_ep_peer_wait_seconds_total` adds up how long each rank, done
+  with its own part, waited for each peer. The peer that all others wait for is the slow one. From
+  the kernels that fill both `arrive_us` and `ready_us`, v1 `IntraNode` and `IntraNodeLL` too.
+
 ## Known limits
 
 - A v1 EP op used with several hidden sizes or dtypes: tokens are exact, but its bytes are counted
   at the size of the last Python call. Replaying a captured graph makes no such call. Give each
   size its own op.
-- A combine is counted with the latest dispatch of its op. With several dispatches open at once
-  (dispatch A, dispatch B, combine A, combine B; `snapshot=True` in v2, routing handles in v1) the
-  combine traffic is wrong; the dispatch traffic is right.
+- A v1 combine is counted with the latest dispatch of its op. With several dispatches open at once
+  (dispatch A, dispatch B, combine A, combine B with routing handles) the combine traffic is wrong;
+  the dispatch traffic is right. A v2 combine is counted with the dispatch of its handle, for up to
+  127 `snapshot=True` handles open at once; rebuild a handle with `from_tensors(..., call=h.call)`.
+- The last EP call before a pause shows within two readings of the counters.
 - Bytes a GPU puts on RDMA itself (`mori_gpu_rdma_bytes_total`) show once the kernel that put them
   has ended.
 - A process killed by a signal leaves its target file; that target shows down until it is deleted.

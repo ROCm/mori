@@ -163,6 +163,10 @@ struct EpArgs {
   // dispatched a slice of the same rows, and each gets all of them back. dispDestTokIdMap is
   // then the expert ids of the whole rows and numTokens counts them. 0 or 1 = off.
   int pairSize = 0;
+  // For the launch's record: the caller's tag (a layer), and which open dispatch this is or
+  // belongs to (0 .. kCallHandles - 1).
+  int callTag = 0;
+  int callHandle = 0;
   // Traffic counter block; null = statistics off.
   unsigned long long* trafficStats = nullptr;
 };
@@ -204,6 +208,8 @@ struct EpArgs {
   X(cardPull, "i32")           \
   X(offFwdMap, "u64")          \
   X(pairSize, "i32")           \
+  X(callTag, "i32")            \
+  X(callHandle, "i32")         \
   X(trafficStats, "p")
 
 #define MORI_EP_ARGS_SCHEMA_ENTRY(name, tag) #name ":" tag ","
@@ -227,7 +233,7 @@ constexpr bool EpArgsOffsetsAscend() {
 
 }  // namespace detail
 
-static_assert(detail::kEpArgsFieldCount == 32,
+static_assert(detail::kEpArgsFieldCount == 34,
               "added an EpArgs field -- add it to MORI_EP_ARGS_FIELDS in the same position "
               "and bump this count");
 static_assert(detail::EpArgsOffsetsAscend(),
