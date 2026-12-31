@@ -196,6 +196,9 @@ class PeerPool {
                                  const FabricDirectPeer& reader,
                                  const std::function<bool()>& cancelled = {},
                                  const std::function<void()>& unfinished = {});
+  // For a peer service that stops: begins no copy for another node any more, and waits for
+  // those under way. A push ends before its next round, a commit that would pull fails.
+  void EndDirectCopies();
   struct FabricDirectStats {
     uint64_t pulled_writes = 0;
     uint64_t pulled_bytes = 0;
@@ -422,6 +425,7 @@ class PeerPool {
   // commit filling that slot shares the lock already.)
   std::shared_mutex fabric_direct_mutex_;
   std::mutex fabric_direct_gate_;
+  std::atomic<bool> direct_copies_over_{false};  // EndDirectCopies()
   // The slots owner pulls are filling: added under operation_mutex_ when a
   // commit claims them, removed when that commit returns. A repeated commit of
   // one of them waits for that, so it answers only once the first one's copy

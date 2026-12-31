@@ -1155,7 +1155,8 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
                                          const std::function<bool()>& cancelled,
                                          const std::function<void()>& unfinished) {
   std::vector<bool> out(keys.size(), false);
-  if (!FabricDirectEnabled() || ranges.size() != keys.size() || !KnowsFabricPeer("push:", reader))
+  if (!FabricDirectEnabled() || direct_copies_over_ || ranges.size() != keys.size() ||
+      !KnowsFabricPeer("push:", reader))
     return out;
   // What the ranges of each key add up to: its class counts those bytes as
   // read, not the object.  The extents name no window, so a medium is asked
@@ -1190,7 +1191,7 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
         std::lock_guard<std::mutex> gate(fabric_direct_gate_);
       }  // behind a waiting abort
       std::shared_lock<std::shared_mutex> direct_lock(fabric_direct_mutex_);
-      if (cancelled && cancelled()) break;  // by that abort, say
+      if (direct_copies_over_ || (cancelled && cancelled())) break;  // by that abort, say
       size_t expected = 0;
       for (const size_t i : at) expected += ranges[i].size();
       DirectPlan plan(transfer_engine_, /*to_remote=*/true, expected);
@@ -1310,6 +1311,7 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
       std::lock_guard<std::mutex> gate(fabric_direct_gate_);
     }  // behind a waiting abort
     direct_lock.lock();
+    if (direct_copies_over_) return std::vector<PoolCommitResult>(requests.size());
   }
   std::unique_lock<std::mutex> operation_lock(operation_mutex_);
   // The slots this commit is filling, taken off pulling_slots_ when it leaves,
@@ -1511,6 +1513,12 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
   MaybeEnqueueWatermarkOffloadLocked();
   WakeLocalEviction();
   return out;
+}
+
+void PeerPool::EndDirectCopies() {
+  direct_copies_over_ = true;
+  // Not through the gate: whoever comes now leaves again at once.
+  std::unique_lock<std::shared_mutex> all_over(fabric_direct_mutex_);
 }
 
 std::vector<bool> PeerPool::BatchAbort(const std::vector<PoolSlotRef>& slots) {

@@ -24,12 +24,10 @@
 #include <grpcpp/grpcpp.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <limits>
 #include <msgpack.hpp>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -408,11 +406,6 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
 
     uint64_t total_committed = 0;
     std::vector<PoolCommitResult> results;
-    std::shared_lock<std::shared_mutex> copying(copying_, std::defer_lock);
-    if (any_pull) {
-      copying.lock();
-      if (closing_) return grpc::Status::OK;
-    }
     try {
       results = pool_->BatchCommit(entries, any_pull ? &writer : nullptr);
     } catch (...) {
@@ -468,7 +461,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
                              ::umbp::BatchPushKeysResponse* response) override {
     const int n = request->keys_size();
     for (int i = 0; i < n; ++i) response->add_success(false);
-    if (pool_ == nullptr || n == 0 || closing_) return grpc::Status::OK;
+    if (pool_ == nullptr || n == 0) return grpc::Status::OK;
     const FabricDirectPeer reader{request->reader_id(), request->engine_desc()};
     std::vector<std::string> keys;
     std::vector<std::vector<FabricDirectRange>> ranges(n);
@@ -481,15 +474,13 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
     }
     uint64_t total_bytes = 0;
-    std::shared_lock<std::shared_mutex> copying(copying_);
     // Nothing is written to a reader that has gone, or has ended this push. An older one
     // numbers none, and ends none.
     // Asked before each round of copies. gRPC takes microseconds to say whether a call was
     // cancelled, so not before the first.
     bool one_round_done = false;
     const auto over = [&] {
-      if (closing_ || (std::exchange(one_round_done, true) && ctx != nullptr && ctx->IsCancelled()))
-        return true;
+      if (std::exchange(one_round_done, true) && ctx != nullptr && ctx->IsCancelled()) return true;
       if (request->number() == 0) return false;
       std::lock_guard<std::mutex> lock(ended_pushes_mutex_);
       const auto ended = ended_pushes_.find(request->reader_id());
@@ -623,20 +614,10 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     return grpc::Status::OK;
   }
 
-  // Begins no copy for another node any more, and waits for those under way.
-  void EndDirectCopies() {
-    closing_ = true;
-    std::unique_lock<std::shared_mutex> all_over(copying_);
-  }
-
  private:
   MediumBackend* Backend(uint32_t backend_id) const {
     return registry_ == nullptr ? nullptr : registry_->Get(backend_id);
   }
-
-  // Held while this node's GPU copies for another one, and by EndDirectCopies().
-  std::shared_mutex copying_;
-  std::atomic<bool> closing_{false};
 
   // By reader, for those that lost a push: up to which number they copy nothing
   // any more, and the last one that ended with an exception, its copies who knows how.
@@ -752,7 +733,7 @@ void PeerServiceServer::Stop() {
     MORI_UMBP_INFO("[PeerService] Shutting down");
     // A port that refuses connections tells other nodes that nothing here copies from or
     // to their memory any more (DirectCopiesEnded).
-    service_->EndDirectCopies();
+    if (pool_ != nullptr) pool_->EndDirectCopies();
     const auto deadline = std::chrono::system_clock::now() + GrpcShutdownDeadline();
     server_->Shutdown(deadline);
     // Block until every in-flight handler has returned (Shutdown's deadline

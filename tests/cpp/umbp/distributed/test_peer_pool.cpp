@@ -6293,6 +6293,56 @@ TEST(PeerPoolFabricDirect, AWaitingAbortHoldsBackNewCopies) {
   }
 }
 
+// A node that stops closes its port only when its GPU is through with the
+// memory of others. It waits for the copies under way, and from then on neither
+// a push nor a pull begins, or waits.
+TEST(PeerPoolFabricDirect, TheEndOfDirectCopiesWaitsForThemAndLetsNoneBegin) {
+  using namespace std::chrono_literals;
+  FabricDirectNode node(/*tier_pages=*/8);
+  auto request = PutRequest("a", "dram");
+  request.size = 64;
+  const auto slot = node.pool->BatchAllocate({request}).front();
+  ASSERT_TRUE(
+      node.pool->BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, "a"}})
+          .front()
+          .commit.success);
+  const auto written = node.pool->BatchAllocate({node.Write("w", 64)}).front();
+  ASSERT_TRUE(written.owner_pull);
+  const auto push = [&]() -> bool {
+    return node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other).front();
+  };
+  std::promise<void> inside, release;
+  auto released = release.get_future().share();
+  std::atomic<int> copies{0};
+  node.engine.before_copy = [&] {
+    if (copies.fetch_add(1) == 0) {
+      inside.set_value();
+      released.wait();
+    }
+  };
+  std::future<bool> pushing;
+  std::future<void> ending;
+  LetGo let_go{release};
+  pushing = std::async(std::launch::async, push);
+  ASSERT_EQ(inside.get_future().wait_for(20s), std::future_status::ready);
+  ending = std::async(std::launch::async, [&] { node.pool->EndDirectCopies(); });
+  ASSERT_TRUE(WaitUntil([&] { return !push(); }));
+  const int begun = copies.load();
+  const auto late =
+      node.pool
+          ->BatchCommit({FabricDirectNode::Commit(written, "w", {node.Range(0, 64, 128)})},
+                        &node.other)
+          .front();
+  EXPECT_FALSE(late.commit.success);
+  EXPECT_FALSE(late.completion_unknown);  // the writer may reuse its memory
+  EXPECT_FALSE(push());
+  EXPECT_EQ(copies.load(), begun);
+  EXPECT_EQ(ending.wait_for(50ms), std::future_status::timeout);
+  let_go();
+  EXPECT_TRUE(pushing.get());
+  ending.get();
+}
+
 // Writes do not queue behind each other on the owner either: the commits of
 // two writers are pulled in side by side. A repeated commit waits for the copy
 // of its own slot, and answers only once that has finished.
