@@ -1233,6 +1233,7 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_route_state_cur: fx.Int64,
         route_n_total: fx.Int32,
         route_topk: fx.Int32,
+        arg_local_counts: fx.Int64,
     ):
         bid = fx.Int32(fx.block_idx.x)
         tid = fx.Int32(fx.thread_idx.x)
@@ -1307,9 +1308,29 @@ def _build_fused_lplb_eplb_direct_kernel(
                     st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
                     st[fx.Int32(7)] = step_before + fx.Int32(1)
             else:
-                # Phase 1: LPLB route_state_update / EMA-only update (skipped in post-step mode).
+                # Phase 1: optional standalone local_counts publish + LPLB / EMA-only update.
                 if const_expr(phys_cnt_stride > 0):
                     if did_lplb_update:
+                        if arg_local_counts != fx.Int64(0):
+                            exp_t = ptr_buf_tensor(arg_expected, fx.Int32)
+                            pub_ep = exp_t[fx.Int32(0)] + fx.Int32(1)
+                            fx.barrier()
+                            if tid == fx.Int32(0):
+                                exp_t[fx.Int32(0)] = pub_ep
+                            pub_slot = pub_ep & fx.Int32(15)
+                            pub_base = ptr_buf_tensor(arg_p2p_phys, fx.Int64)[
+                                fx.Int32(rank)
+                            ] + fx.Int64(pub_slot * fx.Int32(phys_cnt_stride))
+                            lc_t = ptr_buf_tensor(arg_local_counts, fx.Int32)
+                            for e_pub in range(tid, fx.Int32(epr), fx.Int32(wg_size)):
+                                e_pub = fx.Int32(e_pub)
+                                comm_ops.store_i64_global_system_monotonic(
+                                    pub_base + fx.Int64(e_pub) * fx.Int64(8),
+                                    (fx.Int64(pub_ep) << fx.Int64(32))
+                                    | (fx.Int64(lc_t[e_pub]) & fx.Int64(0xFFFFFFFF)),
+                                )
+                            fx.rocdl.s_waitcnt(vmcnt=0)
+                            fx.barrier()
                         fast_eplb_update_device(
                             tid,
                             lds_work_i64,
@@ -1633,6 +1654,7 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_route_state_cur: fx.Int64,
         route_n_total: fx.Int32,
         route_topk: fx.Int32,
+        arg_local_counts: fx.Int64,
         grid_x: fx.Int32,
         stream: fx.Stream,
     ):
@@ -1659,6 +1681,7 @@ def _build_fused_lplb_eplb_direct_kernel(
             arg_route_state_cur,
             route_n_total,
             route_topk,
+            arg_local_counts,
         ).launch(grid=(grid_x, 1, 1), block=(wg_size, 1, 1), stream=stream)
 
     return launch
@@ -1788,8 +1811,13 @@ class AsyncEplb:
                 f"(need > {self.queue_id}). Create AsyncExpertMigrator BEFORE MegaMoeOp."
             )
 
-        # Symmetric 704-byte metadata window: up to 8 HIP IPC handle records + 64B drain_ack.
-        self._ipc_meta_mem = comm.alloc_mem(_IPC_META_BYTES)
+        # Symmetric metadata window: up to 8 HIP IPC handle records + 64B drain_ack
+        # + 16-slot symmetric phys_cnt ring for one-kernel standalone (unfused MoE) callers.
+        self._phys_cnt_stride = ((self.epr * 8 + 127) // 128) * 128
+        self._phys_cnt_off = ((_IPC_META_BYTES + 127) // 128) * 128
+        self._ipc_meta_mem = comm.alloc_mem(
+            self._phys_cnt_off + 16 * self._phys_cnt_stride
+        )
         self._ipc_meta_win = comm.register_window(
             self._ipc_meta_mem.ptr, self._ipc_meta_mem.size
         )
@@ -1805,6 +1833,12 @@ class AsyncEplb:
             dtype=torch.int64,
             device=self.device,
         )
+        self._phys_cnt_peers = torch.tensor(
+            [p + self._phys_cnt_off for p in self._ipc_meta_peers],
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._local_epoch = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
         # Monotonic migration sequence counter (never reset by drain()!).
         self.mig_seq = torch.zeros((1,), dtype=torch.int32, device=self.device)
@@ -2295,8 +2329,33 @@ class AsyncEplb:
             fx.Int64(0),
             fx.Int32(0),
             fx.Int32(1),
+            fx.Int64(0),
             fx.Int32(1),
             fx.Stream(st.cuda_stream),
+        )
+
+    def warmup_standalone(self, stream: torch.cuda.Stream | None = None) -> None:
+        """Pre-compile the one-kernel standalone (unfused MoE) ``local_counts`` path."""
+        self._warmup_fused(
+            phys_cnt_stride=self._phys_cnt_stride,
+            slot_direct=True,
+            p2p_phys_cnt_ptr=self._phys_cnt_peers.data_ptr(),
+            expected_ptr=self._local_epoch.data_ptr(),
+            stream=stream,
+        )
+
+    def step_standalone(
+        self,
+        route_state: RouteState,
+        local_counts: torch.Tensor,
+        *,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Run one-kernel standalone ``local_counts`` publish + LPLB + Async SDMA EPLB step."""
+        self._launch_fused_step(
+            route_state,
+            local_counts=local_counts,
+            stream=stream,
         )
 
     def warmup_post_step(self, stream: torch.cuda.Stream | None = None) -> None:
@@ -2345,15 +2404,16 @@ class AsyncEplb:
         route_state: RouteState,
         *,
         layer_id: int | None = None,
-        p2p_phys_cnt_ptr: int,
-        expected_ptr: int,
-        phys_cnt_stride: int,
-        slot_direct: bool,
+        p2p_phys_cnt_ptr: int = 0,
+        expected_ptr: int = 0,
+        phys_cnt_stride: int = 0,
+        slot_direct: bool = True,
+        local_counts: torch.Tensor | None = None,
         default_sbm: int = 64,
         num_passes: int = 1,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        """Launch the single 1-WG fused LPLB + Async SDMA EPLB kernel (internal to MegaMoeOp)."""
+        """Launch the single 1-WG fused LPLB + Async SDMA EPLB kernel."""
         self._check_open()
         raw_lid = route_state.layer_id if layer_id is None else layer_id
         if raw_lid is None:
@@ -2362,6 +2422,22 @@ class AsyncEplb:
         if self._route_states.get(lid) is None:
             self._route_states[lid] = route_state
         self.flush_pending_fused(stream)
+        local_counts_ptr = 0
+        if local_counts is not None:
+            if (
+                local_counts.dtype != torch.int32
+                or not local_counts.is_contiguous()
+                or local_counts.numel() < self.epr
+                or local_counts.device != self.device
+            ):
+                raise ValueError(
+                    f"local_counts must be contiguous int32[{self.epr}] on {self.device}"
+                )
+            p2p_phys_cnt_ptr = self._phys_cnt_peers.data_ptr()
+            expected_ptr = self._local_epoch.data_ptr()
+            phys_cnt_stride = self._phys_cnt_stride
+            slot_direct = True
+            local_counts_ptr = local_counts.data_ptr()
         kw = dict(
             route_state=route_state,
             layer_id=lid,
@@ -2371,6 +2447,7 @@ class AsyncEplb:
             slot_direct=slot_direct,
             default_sbm=int(default_sbm),
             num_passes=int(num_passes),
+            local_counts_ptr=local_counts_ptr,
         )
         last_lid = (
             self._max_registered_lid
@@ -2393,6 +2470,7 @@ class AsyncEplb:
         slot_direct: bool,
         default_sbm: int,
         num_passes: int,
+        local_counts_ptr: int = 0,
         route_in_ptr: int = 0,
         route_out_ptr: int = 0,
         route_state_cur_ptr: int = 0,
@@ -2428,6 +2506,7 @@ class AsyncEplb:
             fx.Int64(route_state_cur_ptr),
             fx.Int32(int(route_n_total)),
             fx.Int32(int(route_topk)),
+            fx.Int64(local_counts_ptr),
             fx.Int32(int(grid_x)),
             fx.Stream(st.cuda_stream),
         )
