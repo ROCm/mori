@@ -5541,6 +5541,43 @@ TEST(PeerPoolQueueGauges, QueuedBytesAddUpOnlyTheJobsStillWaiting) {
   }
 }
 
+// A medium that frees space a whole file at a time offers a key the dead
+// records of its segment scaled onto it: a segment with 4 of 16 records live
+// offers each of the four a quarter of the file (segment::Index::EvictionOrder,
+// covered by SegmentReclaimTest.EvictionOrderRanksEmptiestAndColdestFirst).
+// That credit is the capacity the eviction pass reclaims by taking the key, and
+// the pass passes it to Evict() as the request's bytes -- but it is several
+// times what the key itself is charged, so the queued job must not size itself
+// by it.  The watermark scan already asks the source (ChargedBytesLocked).
+TEST(PeerPoolQueueGauges, AQueuedDemotionTakesItsSizeFromTheSourceNotTheOfferedCredit) {
+  StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
+  CommitKey(t.pool.get(), "held");
+  CommitKey(t.pool.get(), "amid_dead_records");
+  // The first demotion parks in the gate, so the second one stays on the queue
+  // where the gauge can be read off it.
+  ASSERT_EQ(t.Send("held", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+  ASSERT_TRUE(t.engine.WaitForHeld(1));
+
+  // What a file SSD member offers for a one-page key in a quarter-live segment.
+  constexpr uint64_t kCredit = 4 * kHostPage;
+  ASSERT_EQ(t.hot->GetHolding("amid_dead_records").charged_bytes, kHostPage)
+      << "the medium charges the key one page, whatever it offers to free by taking it";
+  const auto sent = t.pool->Evict({{"amid_dead_records", TierType::DRAM, t.hot_id, kCredit}},
+                                  PoolEvictMode::kReclaim);
+  ASSERT_EQ(sent.size(), 1u);
+  ASSERT_EQ(sent.front().outcome, PoolEvictOutcome::kDemotionQueued);
+
+  const auto snap = t.pool->TransitionSnapshot();
+  ASSERT_EQ(snap.live.queued, 1u) << "the second demotion is no longer waiting";
+  EXPECT_EQ(snap.live.queued_bytes, kHostPage)
+      << "the job sized itself by the offered credit (" << kCredit
+      << ") instead of by what its source charges for the key";
+
+  t.engine.Release();
+  EXPECT_TRUE(t.Idle());
+  EXPECT_EQ(t.pool->TransitionSnapshot().live.queued_bytes, 0u);
+}
+
 // A put's commit publishes the object on its medium and places it afterwards.  A read in
 // between finds the object and places it first, and a reclaim can send it down from there.
 // The entry the commit then meets is of its own object: it stays where it is, with its job.

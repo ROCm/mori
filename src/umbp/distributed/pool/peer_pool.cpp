@@ -2108,10 +2108,15 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     }
     TransitionJob job{TierTransitionKind::kOffload, requests[index].key, source_id, *tier_index};
     job.evict = true;
-    // The offer size the caller gave, else what the source charges: the same
-    // pair the leaving-bytes bookkeeping below settles on.
-    job.bytes = requests[index].bytes != 0 ? requests[index].bytes
-                                           : ChargedBytesLocked(requests[index].key, source_id);
+    // What the source charges, never the offer size the caller gave: a medium
+    // that frees space a whole file at a time offers a key the dead records of
+    // its segment scaled onto it (segment::Index::EvictionOrder), which is the
+    // capacity the local eviction pass reclaims by taking the key but several
+    // times what the key is charged.  The bytes the job stands for are the
+    // latter, the figure the watermark scan already queues with.  The
+    // leaving-bytes bookkeeping below keeps the offer size: that is the one the
+    // pass counts against its own budget.
+    job.bytes = ChargedBytesLocked(requests[index].key, source_id);
     if (EnqueueTransition(std::move(job))) {
       out[index].outcome = PoolEvictOutcome::kDemotionQueued;
       // On its way out: a weighted pass counts its bytes once (LeavingBytes)
