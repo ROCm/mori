@@ -810,7 +810,8 @@ jobs:
             timeout $MEGA_MOE_LIMIT python -m pytest -v \
               $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_small_layout.py \
               $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_internode.py \
-              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_async_sdma_eplb.py"
 
       - *cco-cleanup
 

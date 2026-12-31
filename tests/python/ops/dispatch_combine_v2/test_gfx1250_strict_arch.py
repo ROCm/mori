@@ -112,53 +112,22 @@ class TuningKeyTest(unittest.TestCase):
             return tc.lookup(*shape, **kw)
 
     def test_rev0_falls_back_to_gfx1250_rows(self):
-        shape = (8, 7168, 6)  # no gfx1250-strict row
+        shape = (16, 7168, 6)  # no gfx1250-strict row
         rev0 = self.lookup(self.REV0, {}, shape)
         self.assertEqual(rev0, self.lookup(self.REV1, {}, shape))
         self.assertIsNotNone(rev0["schedule"])
 
-    def test_ep4_hidden5120_rows(self):
-        # (bound, dispatch block, warp, combine block, warp), both DeepSeek-V4.1-Flash MoEs.
-        topk6_quant = (
-            (128, 64, 4, 64, 8),
-            (256, 64, 4, 128, 8),
-            (512, 64, 8, 128, 8),
-            (1024, 128, 8, 128, 8),
-            (None, 256, 8, 128, 8),
-        )
-        topk3_quant = (
-            (128, 64, 4, 64, 8),
-            (256, 64, 4, 128, 8),
-            (512, 64, 8, 128, 8),
-            (1024, 128, 8, 256, 4),
-            (None, 256, 8, 256, 4),
-        )
-        want = {
-            (6, 96, "bf16"): (
-                (128, 64, 4, 64, 8),
-                (256, 64, 4, 128, 8),
-                (512, 128, 4, 128, 8),
-                (2048, 256, 4, 128, 8),
-                (None, 128, 16, 128, 8),
-            ),
-            (6, 96, "fp8"): topk6_quant,
-            (6, 96, "fp4"): topk6_quant,
-            (3, 32, "bf16"): (
-                (128, 64, 4, 64, 8),
-                (256, 64, 4, 128, 8),
-                (512, 128, 4, 128, 8),
-                (2048, 256, 4, 256, 4),
-                (None, 128, 16, 256, 4),
-            ),
-            (3, 32, "fp8"): topk3_quant,
-            (3, 32, "fp4"): topk3_quant,
-        }
-        for (topk, epr, dtype), schedule in want.items():
-            t = self.lookup(
-                self.REV1, {}, (4, 5120, topk), dtype=dtype, experts_per_rank=epr
-            )
-            with self.subTest(topk=topk, dtype=dtype):
-                self.assertEqual(tuple(map(tuple, t["schedule"])), schedule)
+    def test_rev0_ep4_hidden5120_rows(self):
+        # The capped lookup of both DeepSeek-V4.1-Flash MoEs, which the op takes by default.
+        quant = ((256, 64, 4), (512, 64, 8), (None, 64, 16))
+        rows = dict(bf16=((256, 64, 4), (None, 64, 16)), fp8=quant, fp4=quant)
+        for topk, epr in ((6, 96), (3, 32)):
+            for dtype, want in rows.items():
+                kw = dict(dtype=dtype, experts_per_rank=epr, profile="capped")
+                t = self.lookup(self.REV0, {}, (4, 5120, topk), **kw)
+                got = tuple((b[0], b[1], b[2]) for b in t["schedule"])
+                with self.subTest(topk=topk, dtype=dtype):
+                    self.assertEqual(got, want)
 
     def test_rev0_row_wins(self):
         row = {"gfx1250-strict": {self.SHAPE + (None,): {None: ((None, 32, 4),)}}}

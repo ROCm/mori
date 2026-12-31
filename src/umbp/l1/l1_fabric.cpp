@@ -217,6 +217,16 @@ struct CopyDevice {
   hipFunction_t large = nullptr;
 };
 
+// Whether UMBP_L1_FABRIC_COPY_SDMA is set and this process can follow it.
+bool ReadFabricCopySdma() {
+  if (!fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA")) return false;
+  const std::string obstacle = fabric::SdmaObstacle(fabric::RocrHasBatchCopy());
+  if (obstacle.empty()) return true;
+  MORI_UMBP_WARN("[L1Fabric] UMBP_L1_FABRIC_COPY_SDMA is set but {}, keeping the copy kernel",
+                 obstacle);
+  return false;
+}
+
 // `mutex_` guards the mappings and the copy kernel, not the copies the SDMA
 // engines make: those run side by side, on one GPU or several. Both ends of a
 // copy stay mapped until it has returned because its caller sees to that: no
@@ -229,10 +239,6 @@ class FabricMemoryApi final : public MemoryApi {
       MORI_UMBP_INFO(
           "[L1Fabric] UMBP_L1_FABRIC_COPY_SDMA: copies go to the destination GPU's SDMA "
           "engines, and to the copy kernel when those do not take one");
-    } else if (fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA")) {
-      MORI_UMBP_WARN(
-          "[L1Fabric] UMBP_L1_FABRIC_COPY_SDMA is set but this ROCr has no "
-          "hsa_amd_memory_async_batch_copy, keeping the copy kernel");
     }
   }
   ~FabricMemoryApi() override {
@@ -333,6 +339,10 @@ class FabricMemoryApi final : public MemoryApi {
     // copy the engines did not take, or did not finish, is done again by the
     // kernel below: by then none of it is in flight.
     if (sdma_ && fabric::SdmaCopyUsable()) {
+      lock.lock();
+      // Copies run side by side: another one may have ended unknown meanwhile.
+      if (unknown_) return {false, false, "previous FABRIC copy completion unknown"};
+      lock.unlock();
       std::string sdma_error;
       if (auto sdma = fabric::SdmaCopy::Submit(dst_device, segments, &sdma_error)) {
         switch (sdma->Wait()) {
@@ -539,7 +549,7 @@ class FabricMemoryApi final : public MemoryApi {
   }
 
   const std::string kernel_path_;
-  const bool sdma_ = fabric::EnvAsks("UMBP_L1_FABRIC_COPY_SDMA") && fabric::RocrHasBatchCopy();
+  const bool sdma_ = ReadFabricCopySdma();
   bool mode_advised_ = false;
   std::mutex mutex_;
   bool unknown_ = false;

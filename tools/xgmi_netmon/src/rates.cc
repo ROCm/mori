@@ -57,9 +57,53 @@ std::string EscapeLabel(const std::string& v) {
   return out;
 }
 
+Intervals::Intervals(const int peer[kNumLinks], double link_max) : link_max_(link_max) {
+  for (int p = 0; p < kNumLinks; ++p) connected_[p] = peer[p] >= 0;
+}
+
+bool Intervals::Next(const Snapshot& s, Interval* out) {
+  if (!have_prev_) {
+    prev_ = s;
+    have_prev_ = true;
+    return false;
+  }
+  if (s.fw == UINT64_MAX) {  // a failed read returns all ones; as prev_ it would block every later
+    ++stats.stale;
+    return false;
+  }
+  if (s.fw <= prev_.fw) {
+    ++stats.stale;
+    if (s.fw < prev_.fw) prev_ = s;  // the timestamp went back (PMFW restart): new baseline
+    return false;  // unchanged: keep prev_, the next advancing snapshot spans from it
+  }
+  *out = Interval{};
+  out->dt = static_cast<double>(s.fw - prev_.fw) * 1e-8;
+  ++stats.intervals;
+  for (int p = 0; p < kNumLinks; ++p) {
+    if (!connected_[p]) continue;
+    const uint64_t cur[2] = {s.rd[p], s.wr[p]};
+    const uint64_t old[2] = {prev_.rd[p], prev_.wr[p]};
+    for (int d = 0; d < 2; ++d) {
+      if (cur[d] < old[d]) {
+        ++stats.decreases;
+        continue;
+      }
+      const uint64_t bytes = (cur[d] - old[d]) * 1024;
+      if (link_max_ > 0 && static_cast<double>(bytes) / out->dt > 2 * link_max_) {
+        ++stats.implausible;
+        continue;
+      }
+      out->ok[p][d] = true;
+      out->bytes[p][d] = bytes;
+    }
+  }
+  prev_ = s;
+  return true;
+}
+
 RateCalc::RateCalc(const std::string& experiment, const std::string& host, int gpu,
                    const int peer[kNumLinks], double link_max, bool has_pcie)
-    : has_pcie_(has_pcie), link_max_(link_max) {
+    : has_pcie_(has_pcie), intervals_(peer, link_max) {
   const std::string base = ",\"experiment\":" + JsonString(experiment) +
                            ",\"host\":" + JsonString(host) + ",\"gpu\":\"" + std::to_string(gpu) +
                            "\"";
@@ -76,7 +120,6 @@ RateCalc::RateCalc(const std::string& experiment, const std::string& host, int g
   static const char* const kName[2] = {"xgmi_bytes", "xgmi_rate_bytes_per_second"};
   for (int p = 0; p < kNumLinks; ++p) {
     if (peer[p] < 0) continue;
-    connected_[p] = true;
     for (int d = 0; d < 2; ++d)
       for (int m = 0; m < 2; ++m)
         link_[p][d][m].head = std::string("{\"metric\":{\"__name__\":\"") + kName[m] + "\"" + base +
@@ -93,61 +136,29 @@ void RateCalc::Point(Series* s, const char* value, const char* ts) {
   s->values += value;
   s->timestamps += ts;
   ++pending_;
-  ++stats_.points;
+  ++intervals_.stats.points;
 }
 
 void RateCalc::Add(const Record& r) {
-  if (!have_prev_) {
-    prev_ = r.s;
-    have_prev_ = true;
-    return;
-  }
-  if (r.s.fw ==
-      UINT64_MAX) {  // a failed read returns all ones; as prev_ it would block every later record
-    ++stats_.stale;
-    return;
-  }
-  if (r.s.fw < prev_.fw) {  // the timestamp went back (PMFW restart): new baseline
-    ++stats_.stale;
-    prev_ = r.s;
-    return;
-  }
-  if (r.s.fw == prev_.fw) {
-    ++stats_.stale;
-    return;  // keep prev_: the next advancing snapshot spans from it
-  }
-  const double dt = static_cast<double>(r.s.fw - prev_.fw) * 1e-8;
+  Interval iv;
+  if (!intervals_.Next(r.s, &iv)) return;
   char ts[24], v[40];
   std::snprintf(ts, sizeof(ts), "%llu", static_cast<unsigned long long>(r.real_ns / 1000000));
-  ++stats_.intervals;
-  std::snprintf(v, sizeof(v), "%.9f", dt);
+  std::snprintf(v, sizeof(v), "%.9f", iv.dt);
   Point(&interval_, v, ts);
   if (has_pcie_) {
     std::snprintf(v, sizeof(v), "%llu", static_cast<unsigned long long>(r.s.pcie_inst));
     Point(&pcie_, v, ts);
   }
   for (int p = 0; p < kNumLinks; ++p) {
-    if (!connected_[p]) continue;
-    const uint64_t cur[2] = {r.s.rd[p], r.s.wr[p]};
-    const uint64_t old[2] = {prev_.rd[p], prev_.wr[p]};
     for (int d = 0; d < 2; ++d) {
-      if (cur[d] < old[d]) {
-        ++stats_.decreases;
-        continue;
-      }
-      const unsigned long long bytes = (cur[d] - old[d]) * 1024ull;
-      const double rate = static_cast<double>(bytes) / dt;
-      if (link_max_ > 0 && rate > 2 * link_max_) {
-        ++stats_.implausible;
-        continue;
-      }
-      std::snprintf(v, sizeof(v), "%llu", bytes);
+      if (!iv.ok[p][d]) continue;
+      std::snprintf(v, sizeof(v), "%llu", static_cast<unsigned long long>(iv.bytes[p][d]));
       Point(&link_[p][d][0], v, ts);
-      std::snprintf(v, sizeof(v), "%.6g", rate);
+      std::snprintf(v, sizeof(v), "%.6g", static_cast<double>(iv.bytes[p][d]) / iv.dt);
       Point(&link_[p][d][1], v, ts);
     }
   }
-  prev_ = r.s;
 }
 
 void RateCalc::Flush(std::string* out) {

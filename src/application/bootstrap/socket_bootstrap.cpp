@@ -35,8 +35,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -64,6 +66,21 @@ int BootstrapTimeoutMs() {
     return secs * 1000;
   }();
   return kMs;
+}
+
+// The kernel cuts every listen queue to net.core.somaxconn (4096 since Linux 5.4, 128 before).
+void ReportCappedQueue(int worldSize) {
+  static std::once_flag once;
+  std::call_once(once, [worldSize] {
+    int cap = 0;
+    std::ifstream("/proc/sys/net/core/somaxconn") >> cap;
+    if (cap > 0 && cap < worldSize - 1) {
+      MORI_APP_ERROR(
+          "net.core.somaxconn is {}, below the {} ranks that may connect at once: start-up can "
+          "hang. Raise it with sysctl -w net.core.somaxconn=4096",
+          cap, worldSize - 1);
+    }
+  });
 }
 }  // namespace
 
@@ -521,9 +538,13 @@ bool SocketBootstrapNetwork::ListenSocket(Socket& sock) {
     return false;
   }
 
-  if (listen(sock.fd, 16) == -1) {
+  // In AllToAll every other rank may connect at once. A connection that does not fit the queue can
+  // be lost unnoticed: its sender has already sent and closed, and the receiver waits forever.
+  // SOMAXCONN alone is 128 with an older glibc.
+  if (listen(sock.fd, std::max(worldSize, SOMAXCONN)) == -1) {
     return false;
   }
+  ReportCappedQueue(worldSize);
 
   // Get the actual bound address (in case port was 0)
   socklen_t len = sizeof(sock.addr);

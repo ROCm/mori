@@ -91,13 +91,16 @@ def split_card():
     return "gfx1250/96cu" in _device_keys()
 
 
-def _first_bucket(table, devs, *shape):
-    """The shape's own row on the first device that has one, else _any_shape's."""
+def _first_bucket(table, devs, *shape, wide=None):
+    """The shape's own row on the first device that has one, else _any_shape's: ``wide``'s
+    (_PEAK_ROWS) before the table's."""
     for dev in devs:
         found = _bucket_key(table.get(dev, {}), *shape)
         if found is not None:
             return found
-    return _any_shape(table, devs, *shape[:2])
+    return _any_shape(wide or {}, devs, *shape[:2]) or _any_shape(
+        table, devs, *shape[:2]
+    )
 
 
 # The hidden sizes _any_shape's rows serve. A shorter row does not hold the LL128 combine's
@@ -258,9 +261,6 @@ _DISPATCH_TABLE: dict = {
             "fp8": ((128, 64, 16), (512, 128, 16), (None, 96, 16)),
         },
     },
-    # 4x gfx1250 at EP4, hidden 7168, 2026-08-11. topk moves the edges (it sets _tpi),
-    # the expert count does not (64 vs 96 agreed within ~2%), and the dtype only does
-    # for fp4 at topk 6.
     "gfx1250": {
         # Dispatch us, hidden 5120 topk 6, bf16 | fp4:
         #   ct     64x4   64x8  64x16  64x24 |  64x4   64x8  64x16  64x24
@@ -280,87 +280,6 @@ _DISPATCH_TABLE: dict = {
                 (None, 64, 16),
             ),
         },
-        # topk 8 (256 experts at EP4). All three dtypes agree here.
-        #   ct     64x8   64x16  128x16 256x16      (bf16 / fp8 / fp4)
-        #   512    75.0    92.7   92.5   92.4  |  72.7 73.9 73.2 73.6 | 71.2 72.8 73.5 73.0
-        #   2048   97.5   108.8  113.4  105.0  |  80.2 77.8 77.8 78.5 | 76.5 75.0 74.7 74.5
-        #   4096  163.4   158.0  161.1  156.4  | 127.3 99.0 99.3 98.4 |121.4 80.5 81.0 80.7
-        #   16384 560.3   552.4  516.8  507.4  | 428.6 307. 278. 282.9|418.8 243. 174.6 172.1
-        (4, 7168, 8, None): {
-            None: ((512, 64, 8), (4096, 256, 8), (None, 256, 16)),
-        },
-        # topk 9 = 8 routed + 1 shared (what ATOM dispatches: kernel name k9).
-        # The engine selects this key, not topk 8; block 64 default starves the
-        # 256-CU GPU at the ~3456-recv operating point. Block 256 saturates it.
-        (4, 7168, 9, None): {
-            None: ((512, 64, 8), (4096, 256, 8), (None, 256, 16)),
-            "fp4": (
-                (512, 64, 8),
-                (1024, 128, 8),
-                (1536, 192, 8),
-                (2048, 256, 8),
-                (8192, 192, 24),
-                (None, 192, 32),
-            ),
-        },
-        # topk 6 (384 experts at EP4). The edges move in: 64x8 stops paying at 512.
-        #   ct     64x8   64x16  128x16 256x16      (bf16 / fp8 / fp4)
-        #   512    54.4    55.3   55.1   55.3  |  50.4 47.9 48.1  --  | 48.3 46.6 46.6 46.3
-        #   1024   75.8    68.8   68.1   69.4  |  68.0 55.2 55.6 54.7 | 66.6 50.6 50.8 51.3
-        #   2048  101.3   103.5  102.3  101.7  |  86.5 78.5 76.6 76.2 | 85.8 67.9 64.2 64.5
-        #   16384 551.7   518.5  478.5  470.7  | 423.8 303. 264.9 266.| 414.9 233.7 172.6 166.4
-        (4, 7168, 6, None): {
-            None: ((512, 64, 8), (2048, 64, 16), (None, 128, 16)),
-            "fp4": ((512, 64, 8), (1024, 64, 16), (None, 128, 16)),
-        },
-        # hidden 5120 (DeepSeek-V4.1-Flash), topk 6, 96 experts a rank. Swept 64-256 blocks x
-        # 4-16 warps for each dispatch dtype. Graph us, median of 3 rounds, these rows against
-        # 128x8 for bf16 and the 64x16 default for fp8 / fp4:
-        #   ct     bf16 128x8   rows   fp8 64x16   rows   fp4 64x16   rows
-        #   64          24.8    18.8        24.8   19.4        25.8   19.4
-        #   512         27.2    26.2        26.3   23.4        32.1   22.0
-        #   2048        55.9    52.9        46.7   37.5        45.5   29.6
-        #   8192       169.0   165.2       107.8  100.9       100.1   69.2
-        #   16384      321.8   308.8       197.9  195.9       180.4  132.6
-        (4, 5120, 6, 96): {
-            None: ((256, 64, 4), (512, 64, 8), (1024, 128, 8), (None, 256, 8)),
-            "bf16": ((256, 64, 4), (512, 128, 4), (2048, 256, 4), (None, 128, 16)),
-        },
-        # Its 128-expert topk-3 draft MoE (32 experts a rank) takes the same rows: at 2048 tokens
-        # bf16 / fp8 / fp4 run 43.0 / 31.6 / 26.1 against 47.1 / 42.5 / 41.2.
-        (4, 5120, 3, 32): {
-            None: ((256, 64, 4), (512, 64, 8), (1024, 128, 8), (None, 256, 8)),
-            "bf16": ((256, 64, 4), (512, 128, 4), (2048, 256, 4), (None, 128, 16)),
-        },
-        # EP8 on two 4-GPU hosts, topk 6, fp4 dispatch, 2026-10-03; the grid stays at 64 blocks
-        # (the rest of the CUs belong to the co-resident GEMM). What wins is one token a warp:
-        # past 1024 tokens 64x16 gives some warps a second token, and its metadata split
-        # (kPlainMeta in ep_intranode_1250x.hpp) up to four a payload warp, while 64x24 holds
-        # 1536 and 64x32 2048 at one each. Past 2048 64x16 wins again up to about 2900, 64x32
-        # from there to 4096 (its metadata warps borrow the payload warps' metadata slabs), and
-        # 64x16 above that; 8192 is the one point past 4096 where 64x32 is ahead (-2). Dispatch
-        # us, graph, mean over the ranks, 3 alternating rounds (up to 2304 with 4096 tokens a
-        # rank allocated, past it 8192):
-        #   ct     64x16  64x24  64x32
-        #   1088    63.6   54.0   56.3
-        #   1536    66.6   62.4   63.7
-        #   1792    72.4   76.5   69.6
-        #   2048    78.8   79.6   74.8
-        #   2304    82.5   83.0   86.8
-        #   2816    91.1          92.1
-        #   3328   109.5         100.7
-        #   4096   123.2         119.9
-        #   5120   149.4         161.0
-        (8, 7168, 6, None): {
-            None: ((2048, 64, 16), (None, 128, 16)),
-            "bf16": ((None, 64, 16),),
-            "fp4": (
-                (1024, 64, 16),
-                (1536, 64, 24),
-                (2048, 64, 32),
-                (None, 128, 16),
-            ),
-        },
         # EP16 on four 4-GPU hosts, topk 6, fp4 dispatch, 2026-10-11. 128x16 is the only geometry
         # that builds the pinned-destination dispatch (kDPin in ep_intranode_1250x.hpp). 128x16
         (16, 7168, 6, None): {
@@ -370,23 +289,6 @@ _DISPATCH_TABLE: dict = {
         (32, 7168, 6, None): {
             None: ((512, 64, 16), (2048, 64, 16), (None, 128, 16)),
             "fp4": ((512, 64, 16), (1024, 64, 16), (None, 128, 16)),
-        },
-        # EP4, hidden 2048, topk 8, 64 experts a rank (Qwen3.5-35B-A3B at DP4 + EP4), 2026-10-30.
-        # bench_ep.py, graph, ITERS=200, mean of 3 alternating rounds (spread <= 1.3 us). The
-        # 64x16 default costs bf16 up to 9% to 512 tokens a rank and 19-46% past it; fp4 12-26% to
-        # 1024 and about 2x past it, and on 64x16 fp4 is slower than bf16 at 192-256 and 2048-4096
-        # tokens. bf16 and fp4 take the same schedule; fp8 and other expert counts are unswept.
-        # Dispatch us:
-        #   ct     32x8   64x8  64x16  128x8  256x8     (bf16 | fp4)
-        #   64     24.4   24.5   26.6   24.4   24.4  |  21.3   21.1   23.8   21.0   20.9
-        #   256    25.3   25.1   25.3   25.0   25.0  |  21.6   21.5   26.8   21.5   21.5
-        #   512    31.4   26.3   26.9   26.0   26.0  |  31.5   21.9   26.0   21.7   21.7
-        #   1024   41.2   32.5   34.7   29.1   28.8  |  41.0   31.8   26.6   22.9   22.7
-        #   2048   64.2   43.6   51.8   38.3   35.5  |  67.6   41.6   52.7   32.4   25.7
-        #   4096  112.6   68.4   64.9   54.5   50.9  | 119.4   68.9   68.3   43.1   34.5
-        (4, 2048, 8, 64): {
-            "bf16": ((256, 32, 8), (512, 64, 8), (1024, 128, 8), (None, 256, 8)),
-            "fp4": ((256, 32, 8), (512, 64, 8), (1024, 128, 8), (None, 256, 8)),
         },
     },
     # Parts that can run gfx1250-strict (ASIC revision 0), either code target, EP4.
@@ -434,6 +336,26 @@ _DISPATCH_TABLE: dict = {
             "bf16": ((256, 32, 8), (512, 32, 16), (1024, 64, 16), (None, 128, 16)),
             "fp4": ((256, 32, 8), (512, 32, 16), (1024, 64, 16), (None, 128, 16)),
         },
+        # Unswept here: the capped form of the gfx1250 rows these two shapes ran.
+        (4, 5120, 6, 96): {
+            None: ((256, 64, 4), (512, 64, 8), (None, 64, 16)),
+            "bf16": ((256, 64, 4), (None, 64, 16)),
+        },
+        (4, 5120, 3, 32): {
+            None: ((256, 64, 4), (512, 64, 8), (None, 64, 16)),
+            "bf16": ((256, 64, 4), (None, 64, 16)),
+        },
+        # EP8 is unswept here: the rows that ran, tuned on a gfx1250 part.
+        (8, 7168, 6, None): {
+            None: ((2048, 64, 16), (None, 128, 16)),
+            "bf16": ((None, 64, 16),),
+            "fp4": (
+                (1024, 64, 16),
+                (1536, 64, 24),
+                (2048, 64, 32),
+                (None, 128, 16),
+            ),
+        },
     },
     "gfx1250/96cu": {
         (8, 7168, 6, None): {
@@ -453,8 +375,7 @@ _DISPATCH_TABLE: dict = {
 # combine rule runs _hip_default()'s 64x8, which an early MI355X EP8 sweep picked
 # (us at ct=4096, topk 8, for 32x8 / 48x8 / 64x8 / 64x16 / 80x8: 991.6 / 750.5 /
 # 724.3 / 738.5 / 745.2) and which also moved MakeEpCfg off v1's 80; MI355X has since
-# been tuned per bucket in its IntraNodeV2 table. On gfx1250, 128x4 never wins and
-# 256x8 collapses 2x at 16384.
+# been tuned per bucket in its IntraNodeV2 table. gfx1250's wider grids are _PEAK_ROWS'.
 _COMBINE_TABLE: dict = {
     "gfx1250/96cu": {
         (8, 7168, 6, None): ((None, 32, 8),),
@@ -506,24 +427,6 @@ _COMBINE_TABLE: dict = {
         (8, None, None, None): ((None, 64, 8),),
         (16, None, None, None): ((None, 64, 8),),
         (32, None, None, None): ((None, 64, 8),),
-        # topk 9 = 8 routed + 1 shared.
-        (4, 7168, 9, None): (
-            (64, 64, 4),
-            (128, 64, 8),
-            (256, 128, 8),
-            (1024, 256, 8),
-            (None, 192, 8),
-        ),
-        # hidden 5120: 64x8 up to 128 tokens, then 128x8; topk 3 moves to 256x4 past 512 tokens,
-        # where it leads the 128-block grids by 4-10% up to 4096 (128x16 is 6% ahead at 8192).
-        # Graph us, median of 3 rounds, topk 6 | topk 3:
-        #   ct     64x8  128x8 128x16  256x4 |  64x8  128x8 128x16  256x4
-        #   128    13.6   15.0   15.2   14.9 |  13.0   13.9   14.5   13.8
-        #   512    24.4   21.4   20.9   21.2 |  23.0   19.5   18.9   19.4
-        #   2048   65.5   49.1   50.7   48.5 |  54.7   42.8   40.5   39.1
-        #   8192  228.8  163.8  189.7  165.5 | 172.1  131.0  124.4  131.5
-        (4, 5120, 6, 96): ((128, 64, 8), (None, 128, 8)),
-        (4, 5120, 3, 32): ((128, 64, 8), (512, 128, 8), (None, 256, 4)),
     },
     # The gfx1250-strict parts, as their dispatch rows.
     "gfx1250-strict": {
@@ -555,18 +458,21 @@ _EP4_PUSH_ROWS: dict = {
     (4, range(6912, 8193), None, None): ((512, 64, 8), (None, 64, 24)),
 }
 
+# The 1x32 push combine at EP8 on 96 CU parts.
+# Combine us, hidden 5120 topk 6, fp4 | fp8:
+#   ct     64x8  64x16  64x24 |  64x8  64x16  64x24
+#   256    22.5   28.2   28.6 |  29.8   35.0   36.2
+#   512    32.9   37.0   37.0 |  49.1   47.7   48.3
+#   2048   89.2   76.8   78.2 | 130.6  120.1  121.9
+#   8192  278.3  244.2  242.1 | 459.6  407.1  408.0
+_SPLIT_EP8_PUSH_ROWS: dict = {
+    (8, None, None, None): ((512, 64, 8), (None, 64, 16)),
+    (8, 7168, 6, None): ((None, 32, 16),),
+}
+
 _COMBINE_PUSH_TABLE: dict = {
     "fp4_blockwise_1x32": {
-        "gfx1250/96cu": {
-            # Combine us, hidden 5120 topk 6, fp4 | fp8:
-            #   ct     64x8  64x16  64x24 |  64x8  64x16  64x24
-            #   256    22.5   28.2   28.6 |  29.8   35.0   36.2
-            #   512    32.9   37.0   37.0 |  49.1   47.7   48.3
-            #   2048   89.2   76.8   78.2 | 130.6  120.1  121.9
-            #   8192  278.3  244.2  242.1 | 459.6  407.1  408.0
-            (8, None, None, None): ((512, 64, 8), (None, 64, 16)),
-            (8, 7168, 6, None): ((None, 32, 16),),
-        },
+        "gfx1250/96cu": _SPLIT_EP8_PUSH_ROWS,
         "gfx1250": {
             **_EP4_PUSH_ROWS,
             # Combine us at 1000 tokens, hidden 5120:   64x16  64x24
@@ -580,33 +486,6 @@ _COMBINE_PUSH_TABLE: dict = {
             (8, None, None, None): ((1536, 64, 8), (None, 64, 24)),
             (16, None, None, None): ((2048, 64, 8), (None, 64, 24)),
             (32, None, None, None): ((512, 64, 8), (2047, 64, 16), (None, 64, 24)),
-            # EP4 64x24 runs the overlapped path too; from 2048 tokens a rank it is ahead of 64x16
-            # (-1.9 at 2048, -17 at 4096, -46 at 8192, -109 at 16384: 361.9 -> 252.4) and below it
-            # behind (+0.7 at 1792, +4.0 at 1536, +8.1 at 1024).
-            (4, 7168, 6, None): (
-                (256, 64, 8),
-                (2047, 64, 16),
-                (2048, 64, 24),
-                (16384, 128, 24),
-                (None, 64, 16),
-            ),
-            (4, 7168, 9, None): (
-                (128, 64, 8),
-                (512, 192, 8),
-                (1024, 256, 8),
-                (1536, 192, 16),
-                (2048, 256, 16),
-                (None, 192, 24),
-            ),
-            # 64x24 runs the overlapped path with eight producers and twelve reducing waves:
-            # 329.6 -> 314.8 us at 16384 tokens a rank. It tied with 64x16 at 4096 until its store
-            # waves kept one chunk in flight; since then it is ahead at 2048 (-0.4) and 4096 (-1.7).
-            (8, 7168, 6, None): (
-                (1536, 64, 8),
-                (2048, 64, 24),
-                (16384, 128, 24),
-                (None, 64, 8),
-            ),
             # EP16, 2026-10-11, dispatch 128x16, one M=16384 plan, 3 alternating rounds, combine us:
             #   ct     64x8   64x16  64x24  128x16 128x24
             #   64     16.0   24.4   24.9   22.6   22.9
@@ -641,11 +520,36 @@ _COMBINE_PUSH_TABLE: dict = {
                 (4096, 192, 8),
                 (None, 128, 8),
             ),
+            # EP8 is unswept here, as in the dispatch table.
+            (8, 7168, 6, None): (
+                (1536, 64, 8),
+                (2048, 64, 24),
+                (16384, 128, 24),
+                (None, 64, 8),
+            ),
         },
     },
     "fp4_blockwise_1x128": {
+        # Not swept on a split card: it keeps the default grids, not the rows below.
+        "gfx1250/96cu": {
+            (8, None, None, None): ((None, 64, 8),),
+            (8, 7168, 6, None): ((None, 32, 8),),
+        },
+        # LDS does not hold a long row's 1x128 blocks at 24 warps. Combine us, 64x8 | 64x16:
+        #   ct    2048 topk 8   | 5120 topk 6   | 7168 topk 6
+        #   128    13.8   14.1  |  15.4   15.9  |  16.4   17.1
+        #   384    16.8   15.1  |  19.9   17.7  |  22.3   19.8
+        #   2048   40.3   27.7  |  60.2   51.4  |  78.8   69.4
+        #   8192  128.4   90.5  | 204.8  165.9  | 268.8  227.2
         "gfx1250": {
-            (4, 7168, 6, None): ((128, 64, 8), (None, 64, 16)),
+            (4, None, None, None): ((128, 64, 8), (None, 64, 16)),
+            # Two trays, 64x8 | 64x16:
+            #   ct    2048 topk 8   | 7168 topk 6
+            #   128    15.3   14.8  |  18.3   18.8
+            #   384    19.1   16.5  |  27.4   25.1
+            #   2048   50.6   40.9  |  89.5   83.4
+            #   8192  164.1  130.5  | 306.7  256.5
+            (8, None, None, None): ((128, 64, 8), (None, 64, 16)),
         },
         "gfx1250-strict": {
             (4, 7168, 6, None): (
@@ -658,30 +562,25 @@ _COMBINE_PUSH_TABLE: dict = {
         },
     },
     "fp8_blockwise_1x32": {
-        "gfx1250/96cu": {
-            (8, None, None, None): ((512, 64, 8), (None, 64, 16)),
-            (8, 7168, 6, None): ((None, 32, 16),),
-        },
+        "gfx1250/96cu": _SPLIT_EP8_PUSH_ROWS,
         "gfx1250": {
             **_EP4_PUSH_ROWS,
-            (8, None, None, None): ((1536, 64, 8), (None, 64, 24)),
+            # 24 warps do not pay for an fp8 row on two trays. Combine us, 64x8 | 64x16 | 64x24:
+            #   ct    5120 topk 5          | 7168 topk 8
+            #   2048   62.0   62.8   60.8  | 113.2  112.1  133.0
+            #   4096  102.2  109.8  104.5  | 200.0  195.3  230.0
+            # 16 warps pay only between, and more so for a wide row. 64x8 | 64x16:
+            #   ct    2048 topk 6   | 5120 topk 3   | 5120 topk 5   | 8192 topk 5
+            #   768    22.5   26.4  |  29.3   33.0  |  40.0   36.2  |  56.9   53.0
+            #   1024   26.4   28.1  |  35.8   34.8  |  42.8   40.9  |  73.2   62.9
+            (8, None, None, None): ((None, 64, 8),),
+            (8, range(6912, 8193), None, None): (
+                (512, 64, 8),
+                (1024, 64, 16),
+                (None, 64, 8),
+            ),
             (16, None, None, None): ((2048, 64, 8), (None, 64, 24)),
             (32, None, None, None): ((512, 64, 8), (2047, 64, 16), (None, 64, 24)),
-            # 128x16 is ahead of 64x16 from 512 to 1536 tokens a rank (-3.6, -7.0, -14.6 at topk 6).
-            # It stays ahead of 128x24 through 2048 at topk 6 (-3.5) but only through 1792 at topk 9
-            # (-3.2); at 2048 topk 9 128x24 is ahead by 1.8.
-            (4, 7168, 6, None): (
-                (256, 64, 8),
-                (2048, 128, 16),
-                (16384, 128, 24),
-                (None, 64, 16),
-            ),
-            (4, 7168, 9, None): (
-                (256, 64, 8),
-                (2047, 128, 16),
-                (16384, 128, 24),
-                (None, 64, 16),
-            ),
             (32, 7168, 6, None): (
                 (256, 64, 8),
                 (384, 128, 8),
@@ -708,9 +607,16 @@ _BF16_PUSH_TABLE: dict = {
         #   8192   290.3  395.9  374.5  219.2
         (4, None, None, None): ((512, 64, 16), (None, 64, 24)),
         (4, range(6912, 8193), None, None): ((320, 64, 16), (None, 64, 24)),
-        (8, None, None, None): ((192, 64, 8), (512, 64, 16), (None, 64, 24)),
+        # Two trays, combine us, 64x8 | 64x16 | 64x24. The token count sets the edges, not the
+        # row length or topk:
+        #   ct    4096 topk 8         | 5120 topk 5         | 7168 topk 8
+        #   160    20.6   25.1   27.6 |  19.9   25.2   27.5 |  30.7   35.6   40.0
+        #   256    28.8   28.8   31.4 |  25.3   27.2   29.9 |  44.7   42.0   46.2
+        #   384    40.6   33.4   39.0 |  37.3   32.2   36.0 |  65.2   49.2   53.7
+        #   512    49.6   37.9   41.5 |  43.6   36.4   39.3 |  79.9   63.5   69.5
+        #   768    76.3   52.8   51.3 |  67.9   47.4   46.3 | 130.6   85.4   79.0
+        (8, None, None, None): ((256, 64, 8), (512, 64, 16), (None, 64, 24)),
         (16, None, None, None): ((None, 64, 16),),
-        (8, 7168, 6, None): ((192, 64, 8), (512, 64, 16), (None, 64, 24)),
     },
     "gfx1250/96cu": {
         #   ct    gather   64x8  64x16  64x24
@@ -760,14 +666,8 @@ _LL128_TABLE: dict = {
             (32, None, None, None): {
                 "fp4": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8)),
             },
-            (8, 7168, 6, None): {
-                "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
             (16, 7168, 6, None): {
                 "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
-            (32, 7168, 6, None): {
-                "fp4": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8))
             },
         },
     },
@@ -810,15 +710,6 @@ _LL128_TABLE: dict = {
                 "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
                 "fp4": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8)),
             },
-            (8, 7168, 6, None): {
-                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
-            (16, 7168, 6, None): {
-                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
-            },
-            (32, 7168, 6, None): {
-                "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 8))
-            },
         },
     },
     "none": {
@@ -836,19 +727,26 @@ _LL128_TABLE: dict = {
                 "bf16": dict(max_tok=112, dispatch=(64, 8), combine=(64, 8)),
                 "fp8": dict(max_tok=128, dispatch=(64, 8), combine=(64, 8)),
             },
+            # Above 64 tokens the plans send a row through TDM (kTdmSend); a limit of 64 keeps every
+            # call off it. Dispatch + combine us, two trays, 7168 topk 8 bf16:
+            #   ct            8     48     64     80     96
+            #   limit 64   24.5   42.8   48.9
+            #   limit 96   23.3   32.0   36.8   41.2   44.5
+            #   schedule   36.9   40.5   43.6   42.4
             (8, None, None, None): {
-                "bf16": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
-                "fp8": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
+                "bf16": dict(max_tok=96, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=96, dispatch=(64, 16), combine=(64, 16)),
+            },
+            # Rows this wide cross earlier. LL128 | schedule, us:
+            #   ct    7168 topk 8 fp8 | 8192 topk 8 bf16
+            #   64      35.0   43.6   |   40.7   43.1
+            #   80      44.0   42.7   |   46.6   43.6
+            #   96      47.9   43.9   |
+            (8, range(6912, 8193), None, None): {
+                "bf16": dict(max_tok=72, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=72, dispatch=(64, 16), combine=(64, 16)),
             },
             (16, None, None, None): {
-                "bf16": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
-                "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
-            },
-            (8, 7168, 6, None): {
-                "bf16": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
-                "fp8": dict(max_tok=64, dispatch=(64, 16), combine=(64, 16)),
-            },
-            (16, 7168, 6, None): {
                 "bf16": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
                 "fp8": dict(max_tok=16, dispatch=(64, 16), combine=(64, 16)),
             },
@@ -877,6 +775,121 @@ _LL128_TABLE: dict = {
 # has a wider bucket takes the general rows (_any_shape), which were tuned within it.
 PROFILES = ("peak", "capped")
 _CAPPED_BLOCKS = 64
+
+# The general rows of the peak profile, by phase: the tables' own stay within _CAPPED_BLOCKS. Not
+# for a split card, which has too few CUs for these grids. A grid has a warp for every token of
+# the call until it fills the GPU, so the token count sets the edges, and the row length where
+# the fabric fills first. Topk sets none.
+_EP4_PEAK_PUSH: dict = {
+    # Combine us, fp4 | fp8. 24 warps overlap the passes of a token.
+    #   ct    2048 topk 8           | 7168 topk 8           | 7168 topk 8, fp8
+    #          64x8  256x8  192x24  |  64x8  256x8  192x24  |  64x8  256x8  192x24
+    #   256     9.5    9.6    9.5  |  16.1   16.2   16.3  |  19.0   18.1   26.8
+    #   1024   21.4   15.9   19.5  |  39.9   25.2   29.4  |  52.8   34.4   38.3
+    #   1536   29.8   19.0   20.2  |  53.5   33.0   34.3  |  72.2   46.0   46.3
+    #   2048   36.6   20.8   22.6  |  71.2   37.9   38.4  |  96.6   65.6   54.9
+    #   4096   62.8   31.2   29.5  | 129.7   82.6   55.8  | 179.6  124.2   86.8
+    #   8192  123.0   56.9   43.4  | 242.4  144.8   89.9  | 347.3  246.6  145.9
+    (4, None, None, None): ((256, 64, 8), (1536, 256, 8), (None, 192, 24)),
+}
+_PEAK_ROWS: dict = {
+    # Dispatch us, every dtype takes the same grids:
+    #   ct    2048 topk 8, fp4             | 7168 topk 8, fp4
+    #          64x4  128x4  256x4  256x8   |  64x4  128x4  256x4  256x8
+    #   256    11.6   11.5   11.8   11.4   |  17.3   17.4   17.3   17.3
+    #   512    28.7   19.7   19.5   19.6   |  30.3   22.0   21.8   22.1
+    #   1024   38.5   28.9   20.9   20.7   |  41.8   32.0   25.6   25.6
+    #   2048   65.4   39.1   29.6   23.4   |  68.1   44.4   37.4   33.8
+    #   8192  217.4  120.0   69.4   44.6   | 231.9  131.4   92.7   85.3
+    "dispatch": {
+        "gfx1250": {
+            (4, None, None, None): {
+                None: ((256, 64, 4), (512, 128, 4), (1024, 256, 4), (None, 256, 8))
+            },
+            # Two trays. 16 warps pay for a large fp4 call only; fp8 stays within 5%:
+            #   ct    2048 topk 8, fp4             | 7168 topk 6, fp4
+            #         64x16  128x8  256x8  256x16  | 64x16  128x8  256x8  256x16
+            #   200    24.7   25.5   25.1    27.1  |  25.8   25.5   25.8    28.1
+            #   1024   38.4   27.4   27.2    27.9  |  37.6   33.2   32.8    34.1
+            #   2048   49.9   38.4   30.7    31.6  |  50.7   49.3   43.5    43.5
+            #   4096   72.0   62.3   43.4    47.6  |  77.1   77.3   71.0    68.8
+            #   8192  111.0  103.6   71.0    66.9  | 128.4  145.0  120.5   109.2
+            # bf16 keeps the default grid, as does the gather below: with both on wide grids at
+            # hidden 7168 the two hosts reset in two runs, cause open.
+            (8, None, None, None): {
+                None: ((None, 256, 8),),
+                "bf16": ((None, 64, 16),),
+                "fp4": ((3072, 256, 8), (None, 256, 16)),
+            },
+        },
+    },
+    # The bf16 gather. A wide grid wins until its reads outrun the fabric, which a long row
+    # reaches at fewer tokens: past that 128x8 leads, and 128x4 on the longest. Combine us:
+    #   ct    2048 topk 8  | 4096 topk 5         | 5120 topk 3         | 7168 topk 8
+    #         128x8  256x8 | 128x8  256x8  128x4 | 128x8  256x8  128x4 | 128x8  256x8  128x4
+    #   512    15.7   15.5 |  19.7   19.1   22.3 |  19.9   19.0   21.2 |  29.8   26.0   28.6
+    #   2048   34.5   27.8 |  43.2   38.7   58.2 |  42.4   42.0   49.9 |  70.6   69.5   74.8
+    #   4096   59.0   43.8 |  74.0   66.0  105.2 |  70.4   68.3   86.8 | 131.3  133.5  134.6
+    #   8192  106.0   77.8 | 135.8  125.8  199.1 | 126.4  144.7  161.3 | 280.6  420.1  253.4
+    #   16384              |   259    315    385 |   301    722    314 |   590           491
+    "none": {
+        "gfx1250": {
+            (4, None, None, None): ((128, 64, 8), (None, 256, 8)),
+            (4, range(3840, 4864), None, None): (
+                (128, 64, 8),
+                (8192, 256, 8),
+                (None, 128, 8),
+            ),
+            (4, range(4864, 6912), None, None): (
+                (128, 64, 8),
+                (4096, 256, 8),
+                (None, 128, 8),
+            ),
+            (4, range(6912, 8193), None, None): (
+                (128, 64, 8),
+                (4096, 256, 8),
+                (None, 128, 4),
+            ),
+        },
+    },
+    # The 1x128 push, combine us, 64x16 | 128x8 | 256x8:
+    #   ct    2048 topk 8          | 5120 topk 6          | 7168 topk 6
+    #   384    15.1   14.6   14.3  |  17.7   17.1   16.8  |  19.8   18.5   18.4
+    #   1024   19.5   18.9   16.4  |  29.6   24.5   21.3  |  36.7   28.8   24.9
+    #   2048   27.7   26.7   21.6  |  51.4   40.9   31.6  |  69.4   54.6   38.6
+    #   8192   90.5   83.7   60.5  | 165.9  135.9  111.6  | 227.2  184.5  137.8
+    "fp4_blockwise_1x128": {
+        "gfx1250": {
+            (4, None, None, None): ((128, 64, 8), (None, 256, 8)),
+            # Two trays, 64x16 | 128x8 | 256x8:
+            #   ct    2048 topk 8          | 7168 topk 6
+            #   384    16.5   16.5   15.7  |  25.1   22.5   21.3
+            #   1024   27.8   21.7   20.1  |  50.1   38.5   34.9
+            #   2048   40.9   36.0   28.3  |  83.4   58.9   56.3
+            #   8192  130.5   97.3   63.9  | 256.5  174.8  139.8
+            (8, None, None, None): ((128, 64, 8), (None, 256, 8)),
+        },
+    },
+    # Two trays, combine us, 256x8 | 192x24: an fp8 row fills the link sooner.
+    #   ct    2048 topk 8  | 7168 topk 6  | 2048 topk 8, fp8 | 7168 topk 6, fp8
+    #   512    16.1   19.4 |  22.1   30.4 |  18.1   23.0     |  30.7   38.0
+    #   1024   19.4   24.9 |  30.8   37.5 |  24.0   29.5     |  48.5   50.4
+    #   2048   26.3   30.8 |  47.1   48.6 |  36.7   37.2     | 119.3   74.3
+    #   3000   34.9   35.8 |  82.8   60.7 |  48.1   43.8     | 148.9   98.0
+    #   8192   62.4   66.7 | 130.6  118.8 |  86.0   82.7     | 219.9  203.8
+    "fp4_blockwise_1x32": {
+        "gfx1250": {
+            **_EP4_PEAK_PUSH,
+            (8, None, None, None): ((2048, 256, 8), (None, 192, 24)),
+        },
+    },
+    "fp8_blockwise_1x32": {
+        "gfx1250": {
+            **_EP4_PEAK_PUSH,
+            (8, None, None, None): ((1024, 256, 8), (None, 192, 24)),
+        },
+    },
+}
 
 # The scatter combine off gfx125x, quantized or not: device -> shape -> buckets.
 _SCATTER_COMBINE_TABLE: dict = {
@@ -1347,7 +1360,8 @@ def lookup(
     quant_type = _resolve_quant(quant_type, devs)
     shape = (world_size, hidden_dim, topk, experts_per_rank)
     wire = _DISPATCH_DTYPE_ALIAS.get(dtype, dtype)
-    disp = _first_bucket(_DISPATCH_TABLE, devs, *shape)
+    wide = _PEAK_ROWS if profile == "peak" and not split_card() else {}
+    disp = _first_bucket(_DISPATCH_TABLE, devs, *shape, wide=wide.get("dispatch"))
     if disp is not None:
         # None is the "every dtype measured the same" key; an exact dtype overrides it.
         disp = disp.get(wire) or disp.get(None)
@@ -1355,12 +1369,14 @@ def lookup(
     # gather rows.
     comb = None
     if quant_type in _COMBINE_PUSH_TABLE:
-        comb = _first_bucket(_COMBINE_PUSH_TABLE[quant_type], devs, *shape)
+        comb = _first_bucket(
+            _COMBINE_PUSH_TABLE[quant_type], devs, *shape, wide=wide.get(quant_type)
+        )
     gfx125x = bool(devs[0]) and is_gfx125x_arch(devs[0])
     if comb is None and (quant_type != "none" or scatter) and not gfx125x:
         comb = _first_bucket(_SCATTER_COMBINE_TABLE, devs, *shape)
     if comb is None:
-        comb = _first_bucket(_COMBINE_TABLE, devs, *shape)
+        comb = _first_bucket(_COMBINE_TABLE, devs, *shape, wide=wide.get("none"))
     if dispatch_dtype is None:
         dispatch_dtype, combine_dtype = _wire_dtypes(wire)
     # The IntraNodeV2 tables time the gather combine, so a quantized or scatter

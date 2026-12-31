@@ -27,6 +27,7 @@ add_library(
   src/rates.cc
   src/recorder.cc
   src/recording.cc
+  src/summary.cc
   src/topology.cc
   src/vm.cc)
 target_include_directories(xgmi_netmon_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -72,4 +73,16 @@ if(XGMI_NETMON_BUILD_TESTS)
     xgmi_netmon_tests
     PRIVATE XGMI_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   add_test(NAME xgmi_netmon_tests COMMAND xgmi_netmon_tests)
+  # `record` never starts unasked: without --yes and without a terminal it stops.
+  # -d bounds the run should that ever break on a host that has GPUs.
+  add_test(
+    NAME xgmi_netmon_record_needs_yes
+    COMMAND
+      sh -c
+      "$<TARGET_FILE:xgmi-netmon> record -d 1s -o ${CMAKE_CURRENT_BINARY_DIR}/unasked </dev/null"
+  )
+  set_tests_properties(
+    xgmi_netmon_record_needs_yes
+    PROPERTIES PASS_REGULAR_EXPRESSION
+               "not recorded: there is no terminal to ask")
 endif()

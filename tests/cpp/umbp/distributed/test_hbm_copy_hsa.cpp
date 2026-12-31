@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -317,23 +318,24 @@ TEST(HsaBatchCopy, ManyBatchesToSeveralGpusEachLandOrAnswer) {
   for (void* d : device) (void)hipFree(d);
 }
 
-// Puts UMBP_HBM_COPY_HSA back as it was.
+// Puts a variable of the environment back as it was.
 class RestoreEnv {
  public:
-  RestoreEnv() {
-    const char* value = std::getenv("UMBP_HBM_COPY_HSA");
+  explicit RestoreEnv(const char* name = "UMBP_HBM_COPY_HSA") : name_(name) {
+    const char* value = std::getenv(name);
     had_ = value != nullptr;
     if (had_) saved_ = value;
   }
   ~RestoreEnv() {
     if (had_) {
-      ::setenv("UMBP_HBM_COPY_HSA", saved_.c_str(), 1);
+      ::setenv(name_, saved_.c_str(), 1);
     } else {
-      ::unsetenv("UMBP_HBM_COPY_HSA");
+      ::unsetenv(name_);
     }
   }
 
  private:
+  const char* const name_;
   bool had_ = false;
   std::string saved_;
 };
@@ -380,6 +382,82 @@ TEST(HsaBatchCopy, RequestedIgnoresEmptyZeroOffAndFalse) {
   EXPECT_FALSE(requested("0"));
   EXPECT_FALSE(requested("off"));
   EXPECT_FALSE(requested("false"));
+}
+
+// Which servers send the copies between host memory and their GPUs to the SDMA engines untold.
+TEST(HbmSdmaByDefault, OnGfx1250InTheModeThatUsesAllEngines) {
+  EXPECT_TRUE(HbmSdmaByDefault(true, nullptr, nullptr));
+  EXPECT_TRUE(HbmSdmaByDefault(true, "1", "0"));
+  EXPECT_FALSE(HbmSdmaByDefault(false, nullptr, nullptr));  // another GPU as well
+  EXPECT_FALSE(HbmSdmaByDefault(true, "0", nullptr));       // ROCr is told to do without them
+  EXPECT_FALSE(HbmSdmaByDefault(true, nullptr, "1"));
+  EXPECT_FALSE(HbmSdmaByDefault(true, nullptr, ""));
+}
+
+// Which servers send their copies over the fabric to the SDMA engines untold.
+TEST(FabricSdmaByDefault, OnGfx1250ForAServerThatCopiesOverTheFabric) {
+  EXPECT_TRUE(FabricSdmaByDefault(true, "/k.hsaco", nullptr, nullptr));
+  EXPECT_TRUE(FabricSdmaByDefault(true, "/k.hsaco", "1", "0"));
+  EXPECT_FALSE(FabricSdmaByDefault(false, "/k.hsaco", nullptr, nullptr));  // another GPU as well
+  EXPECT_FALSE(FabricSdmaByDefault(false, "/k.hsaco", nullptr, "0"));
+  EXPECT_FALSE(FabricSdmaByDefault(true, nullptr, nullptr, nullptr));  // no copies over the fabric
+  EXPECT_FALSE(FabricSdmaByDefault(true, "", nullptr, nullptr));
+  // ROCr is told to do without the engines.
+  EXPECT_FALSE(FabricSdmaByDefault(true, "/k.hsaco", "0", nullptr));
+  EXPECT_FALSE(FabricSdmaByDefault(true, "/k.hsaco", "0", "0"));
+  // ROCr is in a mode in which the engines are slower than the copy kernel.
+  EXPECT_FALSE(FabricSdmaByDefault(true, "/k.hsaco", nullptr, "1"));
+  EXPECT_FALSE(FabricSdmaByDefault(true, "/k.hsaco", nullptr, ""));
+}
+
+// By KFD's topology, as the server asks.  Not any other gfx12.5.
+bool EveryGpuIsGfx1250() {
+  bool any = false;
+  for (int node = 0;; ++node) {
+    std::ifstream properties("/sys/class/kfd/kfd/topology/nodes/" + std::to_string(node) +
+                             "/properties");
+    if (!properties) return any;
+    for (std::string line; std::getline(properties, line);) {
+      if (line.rfind("gfx_target_version ", 0) != 0 || line == "gfx_target_version 0") continue;
+      if (line != "gfx_target_version 120500") return false;
+      any = true;
+    }
+  }
+}
+
+// Asked of this host: what the standalone server does at its start.
+TEST(FabricSdmaByDefault, FollowsTheHostAndTheEnvironment) {
+  RestoreEnv kernel("UMBP_FABRIC_KERNEL_PATH");
+  RestoreEnv engines("HSA_ENABLE_SDMA");
+  RestoreEnv mode("HSA_SDMA_LINEAR_B2B");
+  ::setenv("UMBP_FABRIC_KERNEL_PATH", "/k.hsaco", 1);
+  ::unsetenv("HSA_ENABLE_SDMA");
+  ::unsetenv("HSA_SDMA_LINEAR_B2B");
+  EXPECT_EQ(FabricSdmaByDefault(), mori::io::fabric::RocrHasBatchCopy() && EveryGpuIsGfx1250());
+  ::setenv("HSA_ENABLE_SDMA", "0", 1);
+  EXPECT_FALSE(FabricSdmaByDefault());
+  ::unsetenv("HSA_ENABLE_SDMA");
+  ::setenv("HSA_SDMA_LINEAR_B2B", "1", 1);
+  EXPECT_FALSE(FabricSdmaByDefault());
+  EXPECT_FALSE(HbmSdmaByDefault());
+  ::setenv("HSA_SDMA_LINEAR_B2B", "0", 1);
+  ::unsetenv("UMBP_FABRIC_KERNEL_PATH");
+  EXPECT_FALSE(FabricSdmaByDefault());
+  // The copies inside the node do not ask for the fabric.
+  EXPECT_EQ(HbmSdmaByDefault(), mori::io::fabric::RocrHasBatchCopy() && EveryGpuIsGfx1250());
+}
+
+// What the server says it has turned on is what nobody else has said anything about.
+TEST(FabricSdmaByDefault, NamesTheSwitchesThatAreNotSet) {
+  RestoreEnv io("MORI_IO_FABRIC_COPY_SDMA");
+  RestoreEnv l1("UMBP_L1_FABRIC_COPY_SDMA");
+  ::unsetenv("MORI_IO_FABRIC_COPY_SDMA");
+  ::unsetenv("UMBP_L1_FABRIC_COPY_SDMA");
+  EXPECT_EQ(UnsetFabricSdmaSwitches(), "MORI_IO_FABRIC_COPY_SDMA and UMBP_L1_FABRIC_COPY_SDMA");
+  ::setenv("MORI_IO_FABRIC_COPY_SDMA", "0", 1);
+  EXPECT_EQ(UnsetFabricSdmaSwitches(), "UMBP_L1_FABRIC_COPY_SDMA");
+  ::setenv("UMBP_L1_FABRIC_COPY_SDMA", "1", 1);
+  EXPECT_EQ(UnsetFabricSdmaSwitches(), "");
 }
 
 TransferItem Item(const TransferRef& src, const TransferRef& dst, uint64_t offset, size_t tag,

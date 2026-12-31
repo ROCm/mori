@@ -33,7 +33,7 @@ torch, FlyDSL and the kernel are imported where they are used: the sizing functi
 from __future__ import annotations
 
 from . import small_config as cfg
-from .tuning import ACT, NAMES, SHARED_MX, Layout, small_top
+from .tuning import ACT, NAMES, SHARED_MX, Layout, base_layout, small_top
 
 _ALIGN = 256
 # the window's regions that the producers of other ranks write
@@ -46,6 +46,7 @@ _PEER_REGIONS = (
     "count_done",
     "headers",
     "arrived",
+    "phys_cnt",
 )
 
 
@@ -69,6 +70,10 @@ def small_window_layout(layout: Layout, cap: int) -> dict:
         ("comb_inp", cap * topk * 2 * hidden),  # row token * topk + slot
         ("tok_done", 4 * 2 * cap),  # per-token GEMM2 counts, two halves
         ("xdb", 8 * world),  # combine flags
+        (
+            "phys_cnt",
+            16 * (((epr * 8 + 127) // 128) * 128),
+        ),  # 16-slot ring of epoch-tagged int64 received rows per local expert
     ]
     if epr <= cfg.ARRIVE_MAX_EPR:
         sizes += [
@@ -112,6 +117,7 @@ def small_cap_rule(
     ``swiglu_limit``. A capacity: that, ``ValueError`` when unsupported or with an activation other than the layout's
     and ``"silu"``.
     """
+    layout = base_layout(layout)
     ok = arch == "gfx950" and num_cu == 256 and layout in ACT and bool(uncached)
     if small is None:
         act_ok = act == ACT.get(layout) and (swiglu_limit > 0 or act == "situv2")
@@ -145,7 +151,7 @@ def small_window_cap(
     here, nor perhaps ``layout.inter``)."""
     if small is not None:
         return int(small) if int(small) in cfg.CAPACITIES else 0
-    known = (a for a in ACT if a._replace(inter=0) == layout._replace(inter=0))
+    known = (a for a in ACT if base_layout(layout._replace(inter=a.inter)) == a)
     return max((_auto_cap(a, m_max, b16, shared) for a in known), default=0)
 
 
@@ -173,7 +179,7 @@ class SmallPath:
 
     def __init__(self, op, cap: int):
         self.op, self.cap, self.rank, self.device = op, int(cap), op.rank, op.device
-        self.shape = op.shape
+        self.shape, self.base = op.shape, base_layout(op.shape)
         self.shared = bool(op.shared_inter)
         self.mem = self.win = None
         self._launchers: dict = {}
@@ -185,7 +191,7 @@ class SmallPath:
             swiglu_limit=float(op.swiglu_limit or 0.0),
             swiglu_alpha=float(op.swiglu_alpha),
             situ_betas=op.situ_betas or (),
-            bf16_rows=op.comb_rows == "bf16" or self.shape not in cfg.FP8_ROWS,
+            bf16_rows=op.comb_rows == "bf16" or self.base not in cfg.FP8_ROWS,
             peer_off=tuple(
                 (r, self.layout[r]) for r in _PEER_REGIONS if r in self.layout
             ),
@@ -293,6 +299,11 @@ class SmallPath:
             local[slot] = torch.tensor(
                 [p + lay[region] for p in peers], dtype=torch.int64, device=dev
             )
+        self.phys_cnt_stride = ((epr * 8 + 127) // 128) * 128
+        self.p2p_phys_cnt = torch.tensor(
+            [p + lay["phys_cnt"] for p in peers], dtype=torch.int64, device=dev
+        )
+        self.epoch_word = local["LAUNCH_EPOCH"][K.EPOCH_WORD :]
         self._local = local  # the table holds their addresses
         words = dict(
             RUNNING=base + lay["running"],
@@ -353,9 +364,7 @@ class SmallPath:
         from .shared_small import shared_split
 
         _, _, hidden, inter, _ = self.shape
-        return shared_split(
-            max(int(tokens), 1), hidden, inter, SHARED_MX[self.shape][0]
-        )
+        return shared_split(max(int(tokens), 1), hidden, inter, SHARED_MX[self.base][0])
 
     def ksplit(self, tokens: int, fp4: bool = False) -> int:
         """The shared expert's GEMM1 K split for ``tokens`` rows (0: no shared expert)."""
@@ -372,7 +381,7 @@ class SmallPath:
         its bits, or it is faster (``DENSE_TOKENS``; MXFP4 weights: never)."""
         if not (self.shared and tokens) or fp4:
             return False
-        return tokens <= cfg.DENSE_TOKENS[self.shape] or not self.same_bits(tokens)
+        return tokens <= cfg.DENSE_TOKENS[self.base] or not self.same_bits(tokens)
 
     def warm_tokens(
         self, hint: int, routed_only: bool = False, fp4: bool = False

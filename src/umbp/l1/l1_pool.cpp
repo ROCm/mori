@@ -1100,7 +1100,19 @@ PoolManager::StoreCall PoolManager::StoreCallLocked(const Pool* pool) const {
 }
 
 bool PoolManager::LastCopyLocked(const Slot& slot) const {
-  return slot.content != nullptr && (!peer_source_ || slot.content->second.size() <= 1);
+  if (slot.content == nullptr) return false;
+  const Holders& holders = slot.content->second;
+  if (!peer_source_ || holders.size() <= 1) return true;
+  // A copy that is still being written may never be finished: it does not
+  // stand in for one that can be read.
+  bool readable = false;
+  for (const Holder& holder : holders) {
+    const Slot& copy = holder.pool->slots[holder.slot];
+    if (!Readable(*holder.pool, copy)) continue;
+    if (&copy != &slot) return false;
+    readable = true;
+  }
+  return readable;
 }
 
 bool PoolManager::PeerHeldLocked(const Slot& slot) const {
@@ -1680,7 +1692,9 @@ size_t PoolManager::ReleaseSliceLocked(Pool* pool, size_t want,
     pass.cursor = s.prev;
     ++walked;
     --pass.budget;
-    if (s.content == nullptr || s.pins != 0) continue;
+    // A copy still being written, which may never be finished, does not
+    // replace the store's.
+    if (s.content == nullptr || s.pins != 0 || !Readable(*pool, s)) continue;
     const Holders& holders = s.content->second;
     if (!holders.stored || holders.writing || holders.dropping != 0) continue;
     // Where copies stand in order of use, a key is named through its newest

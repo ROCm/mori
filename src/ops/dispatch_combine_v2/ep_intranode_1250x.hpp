@@ -4942,6 +4942,26 @@ __device__ __forceinline__ void EpFp4CombineReduce(const EpArgs& args,
   }
 }
 
+// Ends a pass of row loads; `last` is the newest one's result. A pass sums every row it loads, but
+// the compiler sees two loops that may each leave early and takes some loads for still in flight.
+// It can then put a wait in front of each load of the next pass, and they go out one by one instead
+// of as one clause: that made the bf16 combine on two trays slower at topk 5 than at topk 6 (hidden
+// 5120, 112 tokens: 29.0 us against 23.8, 22.9 since). Reading `last` settles them here, where they
+// are long in.
+__device__ __forceinline__ void EpLoadsSettled(const unsigned last) {
+  asm volatile("" : : "v"(last));
+}
+// Where a lane's loads of a pass start in each of a token's rows, all formed before the first load:
+// formed between two rows' loads, an address can take the register of the row before.
+template <EpCfg kCfg>
+__device__ __forceinline__ void EpFp4PassStarts(const EpFp4Item<kCfg>& r, const size_t off,
+                                                EpGU64* (&q)[EpFp4Rows<kCfg>()]) {
+#pragma unroll
+  for (int j = 0; j < EpFp4Rows<kCfg>(); ++j) q[j] = (EpGU64*)(r.rp[j] + off);
+#pragma unroll
+  for (int j = 0; j < EpFp4Rows<kCfg>(); ++j) asm volatile("" : "+v"(q[j]));
+}
+
 template <EpCfg kCfg, typename T>
 __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Item<kCfg>& r,
                                               const int t, const int p0 = 0, const int pn = 0) {
@@ -4962,19 +4982,21 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
       const int g = p * WS + laneId;
       if (kCfg.hiddenDim % (16 * WS) != 0 && g >= kCfg.hiddenDim / 16) continue;
       uint4 pk[kRows][2];
+      pk[kRows - 1][1] = make_uint4(0u, 0u, 0u, 0u);
+      EpGU64* q[kRows];
+      EpFp4PassStarts<kCfg>(r, (size_t)g * 32, q);
 #pragma unroll
       for (int j = 0; j < kRows; ++j) {
         if (j >= nr) {
           if constexpr (EpFp4RowsLeave<kCfg>()) break;
           continue;
         }
-        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)g * 32);
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
           const unsigned long long a =
-              __hip_atomic_load(q + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           const unsigned long long b =
-              __hip_atomic_load(q + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           pk[j][k] = make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
         }
       }
@@ -4997,6 +5019,7 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
           }
         }
       }
+      EpLoadsSettled(pk[kRows - 1][1].w);
       uint4* const o = reinterpret_cast<uint4*>(orow + (size_t)g * 32);
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
@@ -5021,6 +5044,11 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
     if (!kAcross && !EpFp4InRow<kCfg>(g)) continue;
     EpFp4Lane<kCfg> pk[kRows];
     unsigned sb[kRows];
+    pk[kRows - 1].v[W::kLaneB / 16 - 1] = make_uint4(0u, 0u, 0u, 0u);
+    sb[kRows - 1] = 0u;
+    EpGU64* q[kRows];
+    EpFp4PassStarts<kCfg>(
+        r, kAcross ? (size_t)p * WS * W::kLaneB + (size_t)laneId * 8 : (size_t)g * W::kLaneB, q);
 #pragma unroll
     for (int j = 0; j < kRows; ++j) {
       if (j >= nr) {
@@ -5028,7 +5056,6 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
         continue;
       }
       if constexpr (kAcross) {
-        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)p * WS * W::kLaneB) + laneId;
 #pragma unroll
         for (int k = 0; k < W::kLaneB / 16; ++k) {
           if (!lineIn(p, 2 * k)) {
@@ -5036,20 +5063,19 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
             continue;
           }
           const unsigned long long a =
-              __hip_atomic_load(q + (2 * k) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-          const unsigned long long b =
-              __hip_atomic_load(q + (2 * k + 1) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + (2 * k) * WS, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          const unsigned long long b = __hip_atomic_load(q[j] + (2 * k + 1) * WS, __ATOMIC_RELAXED,
+                                                         __HIP_MEMORY_SCOPE_AGENT);
           pk[j].v[k] =
               make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
         }
       } else {
-        EpGU64* const q = (EpGU64*)(r.rp[j] + (size_t)g * W::kLaneB);
 #pragma unroll
         for (int k = 0; k < W::kLaneB / 16; ++k) {
           const unsigned long long a =
-              __hip_atomic_load(q + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + 2 * k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           const unsigned long long b =
-              __hip_atomic_load(q + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              __hip_atomic_load(q[j] + 2 * k + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
           pk[j].v[k] =
               make_uint4((unsigned)a, (unsigned)(a >> 32), (unsigned)b, (unsigned)(b >> 32));
         }
@@ -5074,6 +5100,7 @@ __device__ __forceinline__ void EpFp4OvlToken(const EpArgs& args, const EpFp4Ite
       }
       EpFp4Accum<kCfg>(acc, pk[j], __uint_as_float(sb[j] << 23));
     }
+    EpLoadsSettled(W::kBf16 ? pk[kRows - 1].v[W::kLaneB / 16 - 1].w : sb[kRows - 1]);
     if constexpr (kAcross) {
       unsigned char* const ob = orow + (size_t)p * WS * W::kLaneB + (size_t)laneId * 8;
 #pragma unroll
@@ -5803,13 +5830,16 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   const int warpId = thdId / WS;
   asm volatile("" ::"s"(args.window), "s"(args.totalRecvTokenNum), "s"(args.recvToSrc),
                "s"(args.recvIdx), "s"(args.inpTokenBuf), "s"(args.offOutTok), "s"(args.outTokenBuf),
-               "s"(args.dispDestTokIdMap), "s"(args.numTokens), "s"(args.rank));
+               "s"(args.dispDestTokIdMap), "s"(args.numTokens), "s"(args.rank), "s"(args.pairSize));
   const int G = kCfg.blockNum;
   const int nWaves = G * kCfg.warpPerBlock;
   const int wv = blockIdx.x + G * warpId;
   const int lg = laneId >> 3, lp = laneId & 7;
   const int myPe = args.rank;
   const int N = args.numTokens;
+  // A pair combine lands member m's row t at row m * pairT + t on every rank of the group.
+  const int pairSize = args.pairSize > 1 ? args.pairSize : 1;
+  const int pairT = kCfg.maxTokPerRank / pairSize;
   const EpWinRegs wr = EpWinRegsLoad(args.window);
   const unsigned seq =
       __hip_atomic_load(_lcSeq + blockIdx.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
@@ -5887,16 +5917,22 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
       const unsigned long long me = fm & __ballot(rq == myPe);
       if (!me) continue;
       const int k = __popcll(fm & (me - 1ull));
+      // As in the push loop below: m is the sender's place in its pair group, and the
+      // row every member of the group gets this result at is m * pairT + t.
+      const int m = pairSize > 1 ? s % pairSize : 0;
+      if (pairSize > 1 && t >= pairT) continue;
       if (used) __builtin_amdgcn_s_wait_tensorcnt(0);
       used = true;
 #pragma unroll
       for (int i = 0; i < kTU; ++i)
         *reinterpret_cast<uint4*>(tile + i * kUnitB + laneId * 16) = w[i];
       asm volatile("s_wait_dscnt 0x0" ::: "memory");
-      TdmIssueStore<int, 0, 0, kEpLlTdmCpol>(
-          reinterpret_cast<int*>(EpPeer<char>(wr, s, args.offOutTok) + kLandOff +
-                                 ((size_t)t * kRows + k) * kLlRowB + (size_t)c0 * kUnitB),
-          reinterpret_cast<int*>(tile), TdmShape<int>(min(kTU, kUnits - c0) * kUnitB / 4));
+      for (int p = s - m; p < s - m + pairSize; ++p)
+        TdmIssueStore<int, 0, 0, kEpLlTdmCpol>(
+            reinterpret_cast<int*>(EpPeer<char>(wr, p, args.offOutTok) + kLandOff +
+                                   ((size_t)(m * pairT + t) * kRows + k) * kLlRowB +
+                                   (size_t)c0 * kUnitB),
+            reinterpret_cast<int*>(tile), TdmShape<int>(min(kTU, kUnits - c0) * kUnitB / 4));
     }
   }
   const int nItems = tdmSend ? 0 : nRecv * kParts;
@@ -5947,21 +5983,41 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
       const unsigned long long me = fm & __ballot(rq == myPe);
       if (!me) continue;
       const int k = __popcll(fm & (me - 1ull));
-      const auto dg = EpUniG(reinterpret_cast<uint4*>(
-          EpPeer<char>(wr, s, args.offOutTok) + kLandOff + ((size_t)t * kRows + k) * kLlRowB));
+      // m is the sender's place in its pair group, which sets the landing row every
+      // member of the group writes the result to (lo).
+      const int m = pairSize > 1 ? s % pairSize : 0;
+      if (pairSize > 1 && t >= pairT) continue;
+      const size_t lo = kLandOff + ((size_t)(m * pairT + t) * kRows + k) * kLlRowB;
+      for (int p = s - m; p < s - m + pairSize; ++p) {
+        const auto dg = EpUniG(reinterpret_cast<uint4*>(EpPeer<char>(wr, p, args.offOutTok) + lo));
 #pragma unroll
-      for (int i = 0; i < kUPart; ++i) {
-        const int c = qb[b] * kUPart + i;
-        if (c < kUnits) dg[c * (kUnitB / 16) + laneId] = w[b][i];
+        for (int i = 0; i < kUPart; ++i) {
+          const int c = qb[b] * kUPart + i;
+          if (c < kUnits) dg[c * (kUnitB / 16) + laneId] = w[b][i];
+        }
       }
     }
   }
 
   const char* const land = EpLocal<char>(wr, args.offOutTok) + kLandOff;
   unsigned char* const out = reinterpret_cast<unsigned char*>(args.outTokenBuf);
+  // The group splits its N rows as divmod does: the first N % pairSize ranks take one more.
+  const int pairN = N / pairSize, pairX = N - pairN * pairSize, pairF = pairX * (pairN + 1);
+  // Where row t of the group landed: its owner's slot of pairT rows, then its row in it.
+  auto landTok = [&](const int t) {
+    if (pairSize == 1) return t;
+    if (t < pairF) return t / (pairN + 1) * pairT + t % (pairN + 1);
+    return (pairX + (t - pairF) / pairN) * pairT + (t - pairF) % pairN;
+  };
+  // A pair combine's map holds expert ids, so a rank is a division; a plain one holds slots.
+  auto rankOf = [&](const int v) {
+    if (pairSize == 1) return EpLlMapRank<kCfg>(v);
+    return v >= 0 ? (int)((unsigned)v / (unsigned)kEpr) : -1;
+  };
   for (int it = nWaves - 1 - wv; it < N * kParts; it += nWaves) {
     const int t = it / kParts, q = it - t * kParts;
-    const int r0 = laneId < topk ? EpLlMapRank<kCfg>(args.dispDestTokIdMap[t * topk + laneId]) : -1;
+    const int lt = landTok(t);
+    const int r0 = laneId < topk ? rankOf(args.dispDestTokIdMap[t * topk + laneId]) : -1;
     const unsigned long long fm = firsts(r0 >= 0 && r0 < npes ? r0 : -1);
     const int nRow = __popcll(fm);
     unsigned char* const orow = out + (size_t)t * kTokB;
@@ -5996,7 +6052,7 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
       asm volatile("global_inv scope:SCOPE_SE\n\ts_wait_loadcnt 0x0" ::: "memory");
 #pragma unroll
       for (int b = 0; b < kRows; ++b) {
-        const char* const row = land + ((size_t)t * kRows + (b < nRow ? b : nRow - 1)) * kLlRowB;
+        const char* const row = land + ((size_t)lt * kRows + (b < nRow ? b : nRow - 1)) * kLlRowB;
 #pragma unroll
         for (int i = 0; i < kUPart; ++i) {
           const int c = q * kUPart + i < kUnits ? q * kUPart + i : kUnits - 1;

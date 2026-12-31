@@ -166,11 +166,25 @@ bool EnvAsks(const char* name) {
   return !text.empty() && text != "0" && text != "off" && text != "false";
 }
 
+std::string SdmaObstacle(bool rocrHasBatchCopy) {
+  if (!rocrHasBatchCopy) return "this ROCr has no hsa_amd_memory_async_batch_copy";
+  const char* engines = std::getenv("HSA_ENABLE_SDMA");
+  if (engines != nullptr && std::strcmp(engines, "0") == 0)
+    return "HSA_ENABLE_SDMA=0 turns the SDMA engines off";
+  return {};
+}
+
 std::string SdmaModeAdvice(const char* mode, const char* arch) {
   if (arch == nullptr || std::strncmp(arch, "gfx125", 6) != 0) return {};
-  if (mode != nullptr && std::strcmp(mode, "0") == 0) return {};
-  return std::string("HSA_SDMA_LINEAR_B2B is ") + (mode != nullptr ? mode : "not set") +
-         " on gfx1250: an SDMA copy of many small segments reaches about 40 % of the copy "
-         "kernel's rate. Start the process with HSA_SDMA_LINEAR_B2B=0";
+  const std::string value = mode != nullptr ? mode : "";
+  if (value == "0") return {};
+  const std::string rest =
+      " reaches about 40 % of the copy kernel's rate. Start the process with HSA_SDMA_LINEAR_B2B=0";
+  if (value == "1")
+    return "HSA_SDMA_LINEAR_B2B is 1 on gfx1250: an SDMA copy of many small segments" + rest;
+  // ROCr takes any other value as unset.
+  return "HSA_SDMA_LINEAR_B2B is not set to 0 or 1 on gfx1250: an SDMA copy of many segments of "
+         "16 to 64 KiB" +
+         rest;
 }
 }  // namespace mori::io::fabric

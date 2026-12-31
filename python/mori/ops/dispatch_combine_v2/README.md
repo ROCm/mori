@@ -369,8 +369,13 @@ serves a shape:
    from 24 warps past 640 tokens at hidden 7168, and not up to 4096 tokens at 2048.
 3. `(world_size, None, None, None)`: every hidden size.
 
-A shape's own row always wins, so add one only where a sweep shows it beating the
-general row, at token counts that are not powers of two as well. The bf16 push combine
+The rows above stay within 64 blocks. The `peak` profile below reads `_PEAK_ROWS`
+first, general rows of the same form with grids up to the whole GPU.
+
+A shape's own row always wins, and leaves the topk and hidden sizes next to it behind:
+fix the general row first, and add an own row only where a sweep still shows it ahead,
+at token counts that are not powers of two as well. A whole card has none at EP4 and
+EP8, so there the grid does not depend on topk. The bf16 push combine
 also needs a hidden size that is a multiple of 256, and LL128 the limits under
 [Low latency](#low-latency).
 Other world sizes, and other GPUs, run the default geometry (dispatch 64 × 16,
@@ -380,10 +385,11 @@ combine 64 × 8).
 
 An intra auto schedule on the hip backend comes from one of two profiles:
 
-- `peak`: the tuned tables, each bucket the smallest geometry within ~3% of the
-  fastest.
+- `peak`: the fastest grids, however wide. A gfx1250 shape without a row of its own
+  takes a wide general row (`_PEAK_ROWS`), except on a 96 CU part. At EP8 the bf16
+  dispatch and the bf16 gather combine stay on 64 blocks.
 - `capped`: no grid wider than 64 blocks, which leaves CUs to expert GEMMs sharing
-  the GPU. A shape keeps its peak rows if none is wider than 64 blocks, else it takes
+  the GPU. A shape keeps its own rows if none is wider than 64 blocks, else it takes
   the general rows above, which were tuned within 64 blocks. Without a general row,
   its buckets wider than 64 blocks go on 64 blocks of the larger of their warp count
   and the default's (16 dispatch, 8 combine), with a warning that the shape has no

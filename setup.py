@@ -1117,7 +1117,15 @@ def _try_precompile(root_dir: Path) -> None:
         print(f"[mori] Precompilation skipped: {e}")
 
 
-_BUNDLED_TOOL_FILES = ("env_check.sh", "env_setup.sh", "diagnose_env.sh", "mori.conf")
+_BUNDLED_TOOL_FILES = (
+    "env_check.sh",
+    "env_setup.sh",
+    "diagnose_env.sh",
+    "mori.conf",
+    "mori_probe.py",
+)
+# Agent skills for users of the package (`mori skills install`).
+_BUNDLED_SKILLS = ("mori-check", "deploy-mori", "known-issues", "io-ep-nic-sharing")
 
 
 def _sync_bundled_scripts() -> None:
@@ -1142,6 +1150,18 @@ def _sync_bundled_scripts() -> None:
                 os.chmod(dst, os.stat(dst).st_mode | 0o111)
         except OSError as exc:
             print(f"[mori] WARN: failed to bundle {name}: {exc}")
+    skills = here / "python" / "mori" / "skills"
+    if (here / ".claude" / "skills").is_dir():
+        # Start empty: a skill that is no longer bundled must not stay in the wheel.
+        shutil.rmtree(skills, ignore_errors=True)
+    for name in _BUNDLED_SKILLS:
+        src = here / ".claude" / "skills" / name
+        if not src.is_dir():
+            continue
+        try:
+            shutil.copytree(src, skills / name, dirs_exist_ok=True)
+        except OSError as exc:
+            print(f"[mori] WARN: failed to bundle skill {name}: {exc}")
 
 
 _sync_bundled_scripts()
@@ -1300,6 +1320,7 @@ mori_package_data = [
     "io/sim_catalog.yaml",  # MORI_IO_SIM_CATALOG timing for measured hardware
     "tools/*.sh",
     "tools/mori.conf",
+    "skills/*/*",
     "examples/cco/*",  # CCO C++ example binaries (only present when BUILD_EXAMPLES=ON)
     "benchmarks/cco/*",  # CCO benchmark binaries (only present when BUILD_BENCHMARK=ON)
 ]

@@ -89,6 +89,20 @@ SHARED_MX = {
 #: a BF16 shared expert on the full hidden states, a second output: (shared_hidden, shared_inter)
 SHARED_BF16 = {KIMI_K3_EP8: (7168, 6144)}
 
+#: redundant expert slots (EPLB) a layer may have and still run with the settings of its layout without them
+MOST_REDUNDANT = 64
+
+
+def base_layout(layout: Layout) -> Layout:
+    """The layout whose settings ``layout`` takes: the known one it is with up to ``MOST_REDUNDANT`` more experts over all
+    ranks, else itself."""
+    for known in ACT:
+        more = (layout.epr - known.epr) * known.world
+        if layout._replace(epr=known.epr) == known and 0 <= more <= MOST_REDUNDANT:
+            return known
+    return layout
+
+
 # --- the big path's settings ------------------------------------------------------------------------
 
 
@@ -151,6 +165,8 @@ class Tuning(NamedTuple):
     early: tuple[Early, ...] = ()
     #: the return over both SDMA engines of a peer link from these many tokens (else over one)
     both_engines_from: int = ANY
+    #: decode LPLB fixed HBM weight-load cost ridge (tokens/expert equivalent)
+    decode_sbm: int = 64
     merge: Merge | None = None
     #: spans in which a workgroup publishes its 128-row GEMM1 tiles at once, not one tile late
     publish: tuple = ()
@@ -380,7 +396,7 @@ _BF16 = {
 
 def tuning(layout: Layout, b16: bool) -> Tuning:
     """The layout's record for bf16 (``b16``) or fp8 return rows."""
-    return (_BF16 if b16 else _FP8).get(layout, Tuning())
+    return (_BF16 if b16 else _FP8).get(base_layout(layout), Tuning())
 
 
 def small_top(layout: Layout, b16: bool, shared: bool, m_max: int) -> int:
