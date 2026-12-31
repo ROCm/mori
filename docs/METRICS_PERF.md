@@ -2,7 +2,7 @@
 
 What the IO / EP traffic metrics cost the EP dispatch and combine, and how what they count compares
 with the hardware's own counters. How to turn them on is in
-[`examples/monitoring/traffic`](../examples/monitoring/traffic/README.md).
+[`examples/monitoring/traffic`](https://github.com/ROCm/mori/blob/main/examples/monitoring/traffic/README.md).
 
 **In short**
 
@@ -109,7 +109,7 @@ The metrics count payload. The counters of a NIC or an XGMI link count what goes
 
 ### XGMI
 
-Link bytes from [`xgmi-netmon`](../tools/xgmi_netmon/README.md) over the payload the metrics count,
+Link bytes from [`xgmi-netmon`](https://github.com/ROCm/mori/blob/main/tools/xgmi_netmon/README.md) over the payload the metrics count,
 on MI300X:
 
 | Traffic | Link bytes / payload |
