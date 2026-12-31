@@ -33,15 +33,27 @@ from .weights import (
 )
 
 _LAZY = {
-    "MegaMoeOp": "op",
+    "AsyncExpertMigrator": "async_eplb",
+    "LplbPolicy": "route_state",
     "MegaMoeInternodeOp": "internode.op",
+    "MegaMoeOp": "op",
+    "RouteState": "route_state",
+    "fast_eplb_route": "route_state",
+    "make_route_state": "route_state",
+    "make_route_state_from_phy2log": "route_state",
 }
 
 __all__ = [
+    "AsyncExpertMigrator",
+    "LplbPolicy",
     "MegaMoeInternodeOp",
     "MegaMoeOp",
     "MegaMoeSharedWeights",
     "MegaMoeWeights",
+    "RouteState",
+    "fast_eplb_route",
+    "make_route_state",
+    "make_route_state_from_phy2log",
     "preshuffle_shared_weights",
     "preshuffle_weights",
 ]
