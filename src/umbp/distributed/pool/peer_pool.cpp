@@ -2858,14 +2858,18 @@ TierTransitionSnapshot PeerPool::TransitionSnapshot() const {
   std::lock_guard<std::mutex> operation_lock(operation_mutex_);
   snap.totals = transition_metrics_;
   snap.read_hits = tier_read_hits_;
-  // Every path that moves a key's bytes -- the worker, PromoteForRead and
-  // Prefetch -- puts the key here in PlanTransitionLocked just before the pool
-  // lock is dropped for the copy, and FinishTransitionLocked takes it out in
-  // the same locked step that records the outcome.  So this counts jobs whose
-  // bytes are in flight and nothing else: a finished job is gone from the set
-  // by the time its success or failure is visible in `totals`, and a job
-  // waiting out a retry backoff, or one whose placement went stale before it
-  // ran, was never in it.
+  // Jobs claimed for a copy and not yet finished.  FinishTransitionLocked
+  // takes a key out in the same locked step that records the outcome, so a job
+  // whose success or failure is already visible in `totals` is gone from here,
+  // and one waiting out a retry backoff, or one whose placement went stale
+  // before it ran, was never in it.  It is not a count of copies in flight.
+  // The worker claims one job at a time (PlanTransitionLocked inside
+  // RunTransition), so for that path the two are the same.  PromoteForRead
+  // claims its whole batch -- PlanTransitionLocked per key, all under one hold
+  // -- and Prefetch inserts its batch into migrating_keys_ itself; both then
+  // run at most kPromoteThreads / kPrefetchThreads copies side by side and give
+  // the batch up only once ParallelFor has returned.  So such a batch counts in
+  // full for as long as it lasts, keys whose copy has already landed included.
   snap.live.running = migrating_keys_.size();
 
   // transition_mutex_ inside operation_mutex_, the order the worker and

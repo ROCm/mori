@@ -148,9 +148,16 @@ struct TierQueueGauges {
   // Jobs on the transition queue waiting for the worker.  Disjoint from
   // `running`: a job is popped off the queue before it runs.
   uint64_t queued = 0;
-  // Jobs whose bytes are moving right now.  Not "jobs with a bookkeeping
-  // entry": a job that has finished leaves this count in the same locked step
-  // that records its outcome, so a completed job is never still counted here.
+  // Jobs claimed for a copy and not yet finished.  A key enters this count
+  // when a path takes it to copy and leaves it in the same locked step that
+  // records the outcome, so a job the totals have already accounted for is
+  // never still counted here, and one waiting out a retry backoff is in
+  // neither state.  Not the number of copies in flight: the worker claims one
+  // job at a time, but PromoteForRead and Prefetch claim a whole batch under
+  // one lock hold and give it up only once the batch ends, while running at
+  // most kPromoteThreads / kPrefetchThreads of it side by side.  So a
+  // promote-on-read or prefetch batch counts in full until the whole batch
+  // ends, keys whose own copy has already landed included.
   uint64_t running = 0;
   // Charged bytes of the `queued` jobs, as each key measured when it was
   // queued -- and still measures: a key already in the pool is never rewritten

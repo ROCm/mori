@@ -188,15 +188,17 @@
 // at the head has been there.  All gauges, sampled with the counters in one
 // locked reading (PeerPool::TransitionSnapshot) so a scrape never pairs an
 // empty queue with totals that just moved.
+//
+// `running` counts jobs claimed for a copy, which is not the same as copies in
+// flight: the worker claims one job at a time, but a path that claims a whole
+// batch at once (promote-on-read, prefetch) holds the count at the batch's
+// size until the batch ends, running only part of it side by side.  See
+// TierQueueGauges in distributed/types.h for the rest of the bookkeeping.
 
 #define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS "mori_umbp_client_tier_transition_jobs"
-#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS_HELP                                       \
-  "Tier transitions in flight on this client's pool right now, by state. queued: on the "       \
-  "transition queue, waiting for the worker. running: bytes moving, which is every path that "  \
-  "copies -- the worker, promote-on-read and prefetch -- and only for as long as the copy "     \
-  "itself: a job that has finished leaves this count in the same locked step that adds it to "  \
-  "mori_umbp_client_tier_transitions_total, and one waiting out a retry backoff is in neither " \
-  "state. The two are disjoint; a job is taken off the queue before it runs"
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS_HELP                            \
+  "Tier transitions in flight on this client's pool, by state. queued: waiting for " \
+  "the worker. running: claimed and not yet finished"
 
 #define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUED_BYTES \
   "mori_umbp_client_tier_transition_queued_bytes"

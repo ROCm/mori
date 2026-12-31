@@ -5413,7 +5413,9 @@ TEST(PeerPoolStaleJobs, ARetryForTheSameObjectStillRuns) {
 //
 // The gauges answer "how deep is the queue right now", so every case below
 // parks a copy inside the executor with GatedEngine and reads the snapshot
-// while the queue cannot drain.
+// while the queue cannot drain.  `running` is the jobs claimed for a copy and
+// not yet finished, which is the worker's one job at a time but a whole batch
+// for the paths that claim one (PromoteForRead, Prefetch).
 
 // Queues `count` demotions of one-page keys, holds the first copy, and hands
 // back the snapshot taken while it is held.  Each Send() names kHostPage, so
@@ -5429,17 +5431,17 @@ TierTransitionSnapshot QueueDemotionsAndHoldTheFirst(Fixture* t, int count) {
   return t->pool->TransitionSnapshot();
 }
 
-// `running` is the copies in flight, not the jobs the pool is keeping track of.
-// With one copy held behind the gate and three more demotions waiting, a count
-// taken off the binding map or off the worker's own busy flag would say four
-// and one; only the set of keys whose bytes are moving says one.
-TEST(PeerPoolQueueGauges, RunningIsTheCopiesInFlightAndQueuedIsTheRest) {
+// The worker claims one job at a time, so on its path `running` is that one
+// job and `queued` is everything still waiting.  With one copy held behind the
+// gate and three more demotions waiting, a count taken off the binding map
+// would say four and nothing would say one.
+TEST(PeerPoolQueueGauges, RunningIsTheClaimedJobAndQueuedIsTheRest) {
   StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
   const auto held = QueueDemotionsAndHoldTheFirst(&t, 4);
-  EXPECT_EQ(held.live.running, 1u) << "only the copy behind the gate is moving bytes";
+  EXPECT_EQ(held.live.running, 1u) << "the worker has claimed one job, the one behind the gate";
   EXPECT_EQ(held.live.queued, 3u) << "the job being run has left the queue";
   // The totals come from the same locked reading, so they cannot disagree with
-  // the depth: four jobs were queued, one has been planned, none has landed.
+  // the depth: four jobs were queued, one has been claimed, none has landed.
   EXPECT_EQ(held.totals.attempted, 1u);
   EXPECT_EQ(held.totals.succeeded, 0u);
   EXPECT_EQ(held.live.running + held.live.queued, 4u - held.totals.succeeded);
@@ -5478,7 +5480,7 @@ TEST(PeerPoolQueueGauges, PromotionsMadeForAReadRunWithoutEverQueueing) {
   std::thread reader([&] { t.pool->BatchResolve(keys, /*include_descs=*/false); });
   ASSERT_TRUE(t.engine.WaitForHeld(3));
   const auto snap = t.pool->TransitionSnapshot();
-  EXPECT_EQ(snap.live.running, 3u) << "three copies are in flight on the reader's threads";
+  EXPECT_EQ(snap.live.running, 3u) << "the reader claimed all three keys as one batch";
   EXPECT_EQ(snap.live.queued, 0u) << "an inline promotion never goes on the queue";
   EXPECT_EQ(snap.live.queued_bytes, 0u);
   EXPECT_EQ(snap.live.queue_oldest_ms, 0u) << "an empty queue has no oldest job";
