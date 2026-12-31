@@ -39,12 +39,14 @@ def communicator_and_backend(monkeypatch):
     backend.MEM_DEFAULT = 0
     backend.MEM_CACHED = 1
     backend.MEM_UNCACHED = 2
+    backend.COMM_TIMEOUT, backend.COMM_ABORTED, backend.COMM_NETWORK = 1, 2, 3
     for module in (mori, package, backend):
         monkeypatch.setitem(sys.modules, module.__name__, module)
 
     path = Path(__file__).resolve().parents[3] / "python/mori/cco/communicator.py"
     spec = importlib.util.spec_from_file_location("mori.cco.communicator", path)
     module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)  # its dataclasses look it up
     spec.loader.exec_module(module)
     return module.Communicator, backend
 
