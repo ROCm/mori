@@ -521,7 +521,9 @@ bool SocketBootstrapNetwork::ListenSocket(Socket& sock) {
     return false;
   }
 
-  if (listen(sock.fd, 16) == -1) {
+  // In AllToAll every other rank may connect at once. A connection that does not fit the queue can
+  // be lost unnoticed: its sender has already sent and closed, and the receiver waits forever.
+  if (listen(sock.fd, SOMAXCONN) == -1) {
     return false;
   }
 
