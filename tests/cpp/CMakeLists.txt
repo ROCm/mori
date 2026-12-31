@@ -106,6 +106,11 @@ target_include_directories(test_topology_pci PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(test_topology_pci PRIVATE mori_application gtest_main)
 add_test(NAME topology_pci COMMAND test_topology_pci)
 
+# Limits on the host bootstrap's waits; needs no hardware.
+add_executable(test_bootstrap_timeout application/test_bootstrap_timeout.cpp)
+target_link_libraries(test_bootstrap_timeout PRIVATE mori_application gtest)
+add_test(NAME bootstrap_timeout COMMAND test_bootstrap_timeout)
+
 add_executable(test_transport_tcp application/test_transport_tcp.cpp)
 
 target_include_directories(test_transport_tcp
