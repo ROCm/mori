@@ -260,6 +260,7 @@ grpc::Status MasterClient::RegisterLocked(
   SetHeartbeatDeadline(&ctx);
   auto status = GetStub(stub_.get())->RegisterClient(&ctx, req, &resp);
   _rpc_timer.SetStatus(status);
+  if (status.error_code() != grpc::StatusCode::ALREADY_EXISTS) register_unanswered_ = !status.ok();
   if (!status.ok()) return status;
 
   if (resp.heartbeat_interval_ms() > 0) heartbeat_interval_ms_ = resp.heartbeat_interval_ms();
@@ -302,9 +303,9 @@ grpc::Status MasterClient::ReregisterLocked() {
     status = GetStub(stub_.get())->Heartbeat(&ctx, req, &resp);
     if (status.ok() && resp.status() == ::umbp::CLIENT_STATUS_UNKNOWN)
       status = grpc::Status(grpc::StatusCode::ABORTED, "the master forgot this node just now");
-  } else if (status.error_code() == grpc::StatusCode::ALREADY_EXISTS) {
-    // An earlier attempt got through, and its answer, which says what this master
-    // supports, was lost.
+  } else if (status.error_code() == grpc::StatusCode::ALREADY_EXISTS && register_unanswered_) {
+    // That attempt got through, and its answer, which says what this master
+    // supports, was lost.  Otherwise another process has this name, and keeps it.
     ::umbp::UnregisterClientRequest req;
     req.set_node_id(config_.node_id);
     ::umbp::UnregisterClientResponse resp;
@@ -315,7 +316,7 @@ grpc::Status MasterClient::ReregisterLocked() {
   }
   if (!status.ok()) return status;
   if (!start_over_) external_kv_cleared_ = false;  // it has none of this node
-  reregister_ = start_over_ = false;
+  reregister_ = start_over_ = register_unanswered_ = false;
 
   // A master that just registered this node has none of its keys, so there is
   // nothing for a full sync to replace.  They go out as ADDs in bounded bundles
@@ -838,8 +839,9 @@ grpc::Status MasterClient::SendHeartbeatOnce() {
     // Ask before sending after a failure.  A keepalive learns at little cost
     // whether the master is back, whether it still has this node, and which
     // bundles it had applied although their answer was lost: sending those
-    // again would look like a gap.
-    if (heartbeat_failed_) {
+    // again would look like a gap.  A node that is to register has nothing to
+    // ask, and its keepalives would keep a record alive that is not its own.
+    if (heartbeat_failed_ && (!reregister_ || start_over_)) {
       const grpc::Status status = SendDeltaHeartbeatLocked(/*with_bundles=*/false);
       if (!status.ok()) {
         LimitBacklogLocked();
@@ -851,7 +853,11 @@ grpc::Status MasterClient::SendHeartbeatOnce() {
     for (int pass = 0; pass < 2; ++pass) {
       if (reregister_) {
         const grpc::Status status = ReregisterLocked();
-        if (!status.ok()) return status;
+        if (!status.ok()) {
+          if (NoAnswer(status)) SetMasterSilent(status);
+          LimitBacklogLocked();
+          return status;
+        }
       }
       const grpc::Status status =
           full_sync_pending_ ? SendFullSyncHeartbeatLocked() : SendDeltaHeartbeatLocked(true);

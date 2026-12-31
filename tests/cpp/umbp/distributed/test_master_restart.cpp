@@ -37,6 +37,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "reserved_port.h"
@@ -261,9 +262,13 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
     WhileStuck(ctx);
     std::lock_guard<std::mutex> lock(mu);
     if (away) return Away();
-    if (known) return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "");
+    if (known) {
+      ++refused;
+      return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "");
+    }
     known = true;
     applied = 0;
+    if (std::exchange(lose_registration, false)) return Away();
     resp->set_heartbeat_interval_ms(100);
     return grpc::Status::OK;
   }
@@ -281,7 +286,9 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
     WhileStuck(ctx);
     std::lock_guard<std::mutex> lock(mu);
     if (away) return Away();
+    ++heartbeats;
     if (!known) {
+      known = std::exchange(name_taken, false);
       resp->set_status(::umbp::CLIENT_STATUS_UNKNOWN);
       return grpc::Status::OK;
     }
@@ -363,10 +370,14 @@ class FakeMaster final : public ::umbp::UMBPMaster::Service {
   bool away = false;  // answers nothing but UNAVAILABLE
   bool refuse_full_syncs = false;
   bool refuse_revocations = false;  // of external KV
-  int lost_answers = 0;             // heartbeats applied, but answered with an error
+  bool lose_registration = false;   // takes the next one, but answers it with an error
+  bool name_taken = false;  // by another process, once the node has heard that it is unknown
+  int lost_answers = 0;     // heartbeats applied, but answered with an error
   uint64_t applied = 0;
   uint64_t acks_ahead = 0;  // acknowledges that much more than it has
-  int full_syncs = 0;       // that carried keys
+  int heartbeats = 0;
+  int refused = 0;     // registrations
+  int full_syncs = 0;  // that carried keys
   int unregistrations = 0;
   int external_revocations = 0;  // of all that a node registered
   double counted = 0;            // of "test_counter"
@@ -480,6 +491,42 @@ TEST_F(HeartbeatRecoveryTest, LostAnswerIsNotTakenForAGap) {
   Put({"k3"});
   EXPECT_TRUE(WaitFor([&] { return master_.Has({"k1", "k2", "k3"}); }, 5s));
   EXPECT_EQ(master_.full_syncs, 0);
+}
+
+TEST_F(HeartbeatRecoveryTest, RegistrationWhoseAnswerIsLostIsMadeAgain) {
+  Put({"k"});
+  ASSERT_TRUE(WaitFor([&] { return master_.Has({"k"}); }, 5s));
+  {
+    std::lock_guard<std::mutex> lock(master_.mu);
+    master_.known = false;
+    master_.keys.clear();
+    master_.lose_registration = true;
+  }
+  EXPECT_TRUE(WaitFor([&] { return master_.Has({"k"}); }, 5s));
+  EXPECT_EQ(master_.unregistrations, 1);
+}
+
+// Two processes with one name, say one that drains and its successor: each would
+// go on throwing the other out.  Nor does the one that is refused keep the record
+// of the other alive, which nobody else may be using any more.
+TEST_F(HeartbeatRecoveryTest, NameThatAnotherProcessTookIsLeftToIt) {
+  const auto read = [&](const int& field) {
+    std::lock_guard<std::mutex> lock(master_.mu);
+    return field;
+  };
+  {
+    std::lock_guard<std::mutex> lock(master_.mu);
+    master_.known = false;
+    master_.name_taken = true;
+  }
+  ASSERT_TRUE(WaitFor([&] { return read(master_.refused) > 0; }, 5s));
+  const int heartbeats = read(master_.heartbeats), refused = read(master_.refused);
+  EXPECT_TRUE(WaitFor([&] { return read(master_.refused) >= refused + 3; }, 5s));
+  EXPECT_EQ(read(master_.heartbeats), heartbeats);
+  EXPECT_EQ(read(master_.unregistrations), 0);
+  master_.Set(&master_.known, false);  // the other one is gone
+  Put({"k"});
+  EXPECT_TRUE(WaitFor([&] { return master_.Has({"k"}); }, 5s));
 }
 
 TEST_F(HeartbeatRecoveryTest, FullSyncThatNeverGetsThroughGoesOutInPieces) {

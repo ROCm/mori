@@ -284,6 +284,8 @@ class MasterClient : public MetricSink {
   bool reregister_ = false;
   // The master knows this node, which chose to report everything from the start.
   bool start_over_ = false;
+  // The last registration was not answered: the master may have taken it.
+  bool register_unanswered_ = false;
   // The last heartbeat failed, so the next one asks before it sends (see
   // SendHeartbeatOnce).
   bool heartbeat_failed_ = false;
