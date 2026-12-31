@@ -730,7 +730,7 @@ class MegaMoeOp:
                  expert_weights: MegaMoeWeights | None = None, max_tokens: int | None = None,
                  out: torch.Tensor | None = None, shared_dense=None, shared_x: torch.Tensor | None = None,
                  shared_out: torch.Tensor | None = None, route: _rs.RouteState | None = None,
-                 stream: torch.cuda.Stream | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
+                 stream: torch.cuda.Stream | None = None, _update_route: bool = True) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """One layer call. Collective: every rank calls, in the same order, with the same layer.
 
         ``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
@@ -841,7 +841,7 @@ class MegaMoeOp:
             num_passes = self._call_big(
                 x, topk_weights, topk_ids, w, out, st, max_tokens, fuse, second
             )
-        if route is not None:
+        if route is not None and _update_route:
             self._run_route_state_update(route, small, st, num_passes=num_passes)
         if dense:
             with torch.cuda.stream(st):
