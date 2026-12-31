@@ -112,7 +112,7 @@ class TuningKeyTest(unittest.TestCase):
             return tc.lookup(*shape, **kw)
 
     def test_rev0_falls_back_to_gfx1250_rows(self):
-        shape = (8, 7168, 6)  # no gfx1250-strict row
+        shape = (16, 7168, 6)  # no gfx1250-strict row
         rev0 = self.lookup(self.REV0, {}, shape)
         self.assertEqual(rev0, self.lookup(self.REV1, {}, shape))
         self.assertIsNotNone(rev0["schedule"])
