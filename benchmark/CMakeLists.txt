@@ -132,10 +132,10 @@ endif()
 # Self-contained HIP TUs: they open their own socket and talk to the HIP runtime
 # directly, so they link no mori library.
 #
-# ualoe_latency and ualoe_oneway are one thread issuing one operation at a time,
-# so they build everywhere; ualoe_bw calls the gfx125x tensor-DMA builtins
-# (__builtin_amdgcn_tensor_load_to_lds and friends), which do not exist on other
-# targets, hence the arch filter on that one.
+# ualoe_latency and ualoe_oneway build everywhere; ualoe_oneway leaves out its
+# tensor-DMA messages where they do not exist. ualoe_bw is built around the
+# gfx125x tensor-DMA builtins (__builtin_amdgcn_tensor_load_to_lds and friends),
+# hence the arch filter on that one.
 #
 # The sweeps under cco/ualoe_metric/tools/ compile ualoe_bw themselves, because
 # tile, pipe depth and issuer count are compile time and a sweep changes them per

@@ -19,78 +19,82 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-// One-way latency between two GPUs: from a store on one to the moment the other sees it.
+// One-way latency between two GPUs: from a store on one to the moment the other has the data.
 //
 // ualoe_latency times a store until it is acknowledged, which is a round trip. Here the receiver
-// polls its own memory and answers with the same store, and one way comes out twice:
-//   - half of the exchange, since both ways do the same. This is the number to use;
-//   - each way by itself, from the time it was sent on one GPU's clock and seen on the other's.
-//     The two clocks are aligned through the CPU's, which KFD reads together with each GPU's. That
-//     is good to a few tenths of a microsecond at worst, so this is a check, not a result.
-// A way ends when the receiver can use the data, so it contains the poll that finds it. The same
-// exchange between two blocks of one GPU is the local baseline.
+// polls its own memory and answers with the same message, so half of the exchange is one way. That
+// contains the poll that finds the message and, where a flag announces it, the load of the data.
 //
-// Usage: ualoe_oneway [src dst]     without arguments: every pair
+// Usage:
+//   ualoe_oneway [gpu gpu]                 two GPUs of this host; without arguments every pair
+//   ualoe_oneway listen [-port=N]          every pair across two hosts whose GPUs share a UALoE
+//   ualoe_oneway connect <ip> [-port=N]    fabric: start one on each host, the listening one prints
 
-#include <fcntl.h>
+#include <arpa/inet.h>
 #include <hip/hip_runtime.h>
-#include <sys/ioctl.h>
-#include <time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
-#if __has_include(<linux/kfd_ioctl.h>)
-#include <linux/kfd_ioctl.h>
+#if defined(__gfx1250__)
+#include <hip/amd_detail/amd_gfx1250_TDM.h>
 #endif
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
+#include <cstring>
 #include <map>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
-#define HC(x)                                                                  \
-  do {                                                                         \
-    hipError_t e = (x);                                                        \
-    if (e != hipSuccess) {                                                     \
-      printf("HIP FAIL %s:%d %s\n", __FILE__, __LINE__, hipGetErrorString(e)); \
-      exit(1);                                                                 \
-    }                                                                          \
+#define HC(x)                                                                          \
+  do {                                                                                 \
+    hipError_t e = (x);                                                                \
+    if (e != hipSuccess && e != hipErrorPeerAccessAlreadyEnabled) {                    \
+      printf("HIP FAIL %s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e)); \
+      exit(1);                                                                         \
+    }                                                                                  \
   } while (0)
 
 using Ticks = unsigned long long;
 
-// How the receiver learns that the data is there.
-enum Mode { kDatumIsFlag, kFlagWithData, kFenceThenFlag, kNumModes };
-constexpr const char* kModeNames[kNumModes] = {"4 B, the datum is the flag",
-                                               "8 B, datum and flag (LL)", "8 B, fence, flag"};
+// A message is `words` times the same number, sent and received by `threads` threads of one wave,
+// each its own part.
+struct Mode {
+  const char* name;
+  int threads;
+  int words;
+  bool tdm;   // sent by the tensor DMA from LDS, gfx1250 only
+  bool flag;  // a flag follows when the data is out; otherwise the last word of a part is its flag
+};
+constexpr Mode kModes[] = {
+    {"CU 4 B, the datum is the flag", 1, 1, false, false},
+    {"CU 8 B, datum and flag (LL)", 1, 2, false, false},
+    {"CU 8 B, fence, flag", 1, 2, false, true},
+    {"CU 4 KB, a flag in every 128 B", 32, 1024, false, false},
+    {"TDM 128 B, every word is a flag", 32, 32, true, false},
+    {"TDM 4 KB, a flag in every 128 B", 32, 1024, true, false},
+    {"TDM 4 KB, wait, flag", 32, 1024, true, true},
+};
+constexpr int kNumModes = sizeof(kModes) / sizeof(kModes[0]);
 
-constexpr int kExchanges = 4000;
-constexpr int kSkipped = 200;        // the first ones: the two kernels do not start together
-constexpr int kRounds = 9;           // each with inboxes on other pages, which can be on other dies
+constexpr int kExchanges = 3000;
+constexpr int kSkipped = 200;  // the first ones: the two kernels do not start together
+constexpr int kRounds = 3;
 constexpr double kWarmUp = 3;        // seconds: a GPU that was idle is slower at first
+constexpr Ticks kPause = 500;        // 5 us at 100 MHz, in which the other side prepares its answer
 constexpr Ticks kGiveUp = 50000000;  // 0.5 s at 100 MHz, so that no kernel can hang
 
-struct Inbox {  // a page
-  Ticks word;
-  Ticks pad[15];
-  Ticks data;  // kFenceThenFlag only
-  Ticks rest[495];
+// Where a GPU receives. Messages take turns, because the latency depends on the page.
+struct Box {
+  unsigned data[1024];
+  unsigned flag[1024];
 };
-static_assert(sizeof(Inbox) == 4096);
-
-// Per exchange, on the clock of the GPU that writes it.
-struct Record {
-  Ticks sent;      // side 0
-  Ticks answered;  // side 0
-  Ticks seen;      // side 1
-};
+constexpr int kBoxes = 16;
 
 __device__ __forceinline__ Ticks Now() {
   __builtin_amdgcn_sched_barrier(0);
@@ -104,314 +108,524 @@ __device__ __forceinline__ void Store(T* to, T value) {
   __hip_atomic_store(to, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-__device__ __forceinline__ void Send(int mode, Inbox* to, unsigned i) {
-  const Ticks both = (static_cast<Ticks>(i) << 32) | i;
-  if (mode == kDatumIsFlag) {
-    Store(reinterpret_cast<unsigned*>(&to->word), i);
-  } else if (mode == kFlagWithData) {
-    Store(&to->word, both);
-  } else {
-    Store(&to->data, both);
-    __threadfence_system();
-    Store(&to->word, both);
-  }
+__device__ __forceinline__ unsigned Load(unsigned* from) {
+  return __hip_atomic_load(from, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// When the i-th message was seen; 0 if it did not come in time.
-__device__ __forceinline__ Ticks Await(Inbox* mine, unsigned i) {
-  const Ticks start = Now();
-  while (static_cast<unsigned>(
-             __hip_atomic_load(&mine->word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) != i) {
-    if (Now() - start > kGiveUp) return 0;
-  }
-  return Now();
+// One row from LDS to memory, and the wait for its acknowledgement.
+#if defined(__gfx1250__)
+__device__ __forceinline__ void TdmStore(unsigned* to, unsigned* lds, int words) {
+  using U4 = unsigned __attribute__((ext_vector_type(4)));
+  using U8 = unsigned __attribute__((ext_vector_type(8)));
+  gfx1250_TDM_GROUP0 where;
+  where.ldsAddr(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds)));
+  where.globalAddr(reinterpret_cast<uintptr_t>(to));
+  gfx1250_TDM_GROUP1 shape;
+  shape.dataSize(2);  // log2 of a word
+  shape.tensorDim0(words);
+  shape.tensorDim1(1);
+  shape.tensorDim0Stride(words);
+  shape.tensorDim1Stride(1);
+  shape.tileDim0(words);
+  shape.tileDim1(1);
+  constexpr int kSystemScope = 3 << 3;
+  __builtin_amdgcn_tensor_store_from_lds(__builtin_bit_cast(U4, where.m_bitfield),
+                                         __builtin_bit_cast(U8, shape.m_bitfield), U4{}, U4{}, U8{},
+                                         kSystemScope);
 }
-
-__device__ void Exchange(int side, int mode, Inbox* mine, Inbox* peer, Record* rec, int* done) {
-  for (int i = 1; i <= kExchanges; ++i) {
-    if (side == 0) {
-      rec[i].sent = Now();
-      Send(mode, peer, i);
-      if (!(rec[i].answered = Await(mine, i))) return;
-    } else {
-      if (!(rec[i].seen = Await(mine, i))) return;
-      Send(mode, peer, i);
-    }
-  }
-  *done = 1;
-}
-
-// One side on each GPU, or both sides as two blocks of one.
-__global__ void ExchangeKernel(int side, int mode, Inbox* mine, Inbox* peer, Record* rec,
-                               int* done) {
-  if (threadIdx.x) return;
-  if (blockIdx.x == 0) {
-    Exchange(side, mode, mine, peer, rec, done);
-  } else {
-    Exchange(1 - side, mode, peer, mine, rec + kExchanges + 1, done + 1);
-  }
-}
-
-// A GPU's constant clock and the CPU's CLOCK_MONOTONIC_RAW at the same moment.
-struct ClockPoint {
-  double tick{0};
-  double ns{0};
-};
-
-class GpuClocks {
- public:
-  explicit GpuClocks(int gpus) : ids_(gpus, 0) {
-#ifdef AMDKFD_IOC_GET_CLOCK_COUNTERS
-    for (int node = 0;; ++node) {
-      const std::string dir = "/sys/class/kfd/kfd/topology/nodes/" + std::to_string(node);
-      std::ifstream file(dir + "/properties");
-      if (!file) break;
-      std::map<std::string, long> prop;
-      for (std::string line; std::getline(file, line);) {  // not every value is a number
-        std::istringstream fields(line);
-        std::string key;
-        long value = 0;
-        if (fields >> key >> value) prop[key] = value;
-      }
-      if (prop["simd_count"] == 0) continue;  // a CPU
-      for (int g = 0; g < gpus; ++g) {
-        hipDeviceProp_t p;
-        HC(hipGetDeviceProperties(&p, g));
-        if (p.pciDomainID == prop["domain"] &&
-            ((p.pciBusID << 8) | (p.pciDeviceID << 3)) == (prop["location_id"] & ~7L)) {
-          std::ifstream(dir + "/gpu_id") >> ids_[g];
-        }
-      }
-    }
-    fd_ = open("/dev/kfd", O_RDWR | O_CLOEXEC);
-    for (int g = 0; g < gpus; ++g) ok_ = ok_ && ids_[g] != 0 && Read(g).tick > 0;
+__device__ __forceinline__ void TdmWait() { asm volatile("s_wait_tensorcnt 0" ::: "memory"); }
 #else
-    ok_ = false;
+__device__ __forceinline__ void TdmStore(unsigned*, unsigned*, int) {}
+__device__ __forceinline__ void TdmWait() {}
 #endif
+
+// One side of an exchange. Message i is all i.
+class Side {
+ public:
+  __device__ Side(const Mode& mode, Box* mine, Box* peer, unsigned* lds)
+      : mode_(mode), mine_(mine), peer_(peer), lds_(lds), part_(mode.words / mode.threads) {
+    first_ = threadIdx.x * part_;
   }
 
-  // False without KFD's header or its answer: no way can be timed by itself then.
-  bool ok() const { return ok_; }
+  // TDM reads LDS until it is acknowledged, so this is not part of the time.
+  __device__ void Prepare(unsigned i) {
+    if (!mode_.tdm) return;
+    TdmWait();
+    for (int k = 0; k < part_; ++k) lds_[first_ + k] = i;
+    __threadfence_block();
+  }
 
-  // The best of many looks: the one during which the least time passed.
-  ClockPoint Read(int gpu) const {
-    ClockPoint best;
-#ifdef AMDKFD_IOC_GET_CLOCK_COUNTERS
-    double least = 1e300;
-    for (int i = 0; i < 1000; ++i) {
-      kfd_ioctl_get_clock_counters_args args{};
-      args.gpu_id = ids_[gpu];
-      const double before = RawNs();
-      if (ioctl(fd_, AMDKFD_IOC_GET_CLOCK_COUNTERS, &args) != 0) return {};
-      const double took = RawNs() - before;
-      if (took >= least) continue;
-      least = took;
-      best = {static_cast<double>(args.gpu_clock_counter),
-              static_cast<double>(args.cpu_clock_counter)};
+  __device__ void Send(unsigned i) {
+    Box* to = peer_ + i % kBoxes;
+    if (mode_.tdm) {
+      TdmStore(to->data, lds_, mode_.words);
+    } else if (part_ == 1) {
+      Store(to->data + first_, i);
+    } else if (part_ == 2) {
+      Store(reinterpret_cast<Ticks*>(to->data + first_), (static_cast<Ticks>(i) << 32) | i);
+    } else {
+      uint4* at = reinterpret_cast<uint4*>(to->data + first_);  // the widest store there is
+      for (int k = 0; k < part_ / 4; ++k) at[k] = make_uint4(i, i, i, i);
+      asm volatile("" : : : "memory");
     }
-#endif
-    return best;
+    if (!mode_.flag) return;
+    if (mode_.tdm) {
+      TdmWait();
+    } else {
+      __threadfence_system();
+    }
+    if (threadIdx.x == 0) Store(to->flag, i);
   }
+
+  // Until every thread has the last word of its part; false if that takes too long.
+  __device__ bool Await(unsigned i) {
+    Box* from = mine_ + i % kBoxes;
+    unsigned* last = from->data + first_ + part_ - 1;
+    const Ticks start = Now();
+    while (!__all(Load(mode_.flag ? from->flag : last) == i)) {
+      if (Now() - start > kGiveUp) return false;
+    }
+    if (mode_.flag) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      const unsigned datum = Load(last);
+      asm volatile("" : : "v"(datum) : "memory");  // here, not where Whole() looks at it
+      if (datum != i) torn_ = true;
+    }
+    return true;
+  }
+
+  // The words that Await() did not look at.
+  __device__ void Whole(unsigned i) {
+    Box* from = mine_ + i % kBoxes;
+    bool whole = true;
+    for (int k = 0; k < part_; ++k) whole &= Load(from->data + first_ + k) == i;
+    if (!whole) torn_ = true;
+  }
+
+  __device__ bool Torn() const { return !__all(!torn_); }
 
  private:
-  static double RawNs() {
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
-    return t.tv_sec * 1e9 + t.tv_nsec;
+  Mode mode_;
+  Box *mine_, *peer_;
+  unsigned* lds_;
+  int part_, first_;
+  bool torn_{false};
+};
+
+enum Outcome { kGaveUp, kArrived, kTorn };
+
+// Side 0 starts every exchange and times it. As two blocks on one GPU: both sides.
+__global__ void ExchangeKernel(Mode mode, int side, Box* mine, Box* peer, Ticks* took,
+                               int* outcome) {
+  __shared__ unsigned lds[1024];
+  const bool second = blockIdx.x == 1;
+  if (second) side = 1 - side;
+  Side self(mode, second ? peer : mine, second ? mine : peer, lds);
+  self.Prepare(1);
+  for (int i = 1; i <= kExchanges; ++i) {
+    if (side == 0) {
+      for (const Ticks start = Now(); Now() - start < kPause;) {
+      }
+      const Ticks start = Now();
+      self.Send(i);
+      if (!self.Await(i)) return;
+      const Ticks end = Now();
+      if (threadIdx.x == 0) took[i] = end - start;
+      self.Whole(i);
+      self.Prepare(i + 1);
+    } else {
+      if (!self.Await(i)) return;
+      self.Send(i);
+      self.Prepare(i + 1);
+      self.Whole(i);
+    }
+  }
+  const bool torn = self.Torn();
+  if (threadIdx.x == 0) outcome[blockIdx.x] = torn ? kTorn : kArrived;
+}
+
+__global__ void SpinKernel(Ticks* took, Ticks ticks) {
+  const Ticks start = wall_clock64();
+  while (wall_clock64() - start < ticks) {
+  }
+  *took = wall_clock64() - start;
+}
+
+// The other host.
+class Link {
+ public:
+  Link(const char* ip, int port) {  // no ip: waits for the other one
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    int s = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+    if (!ip) {
+      setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+      if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) || listen(s, 1)) Fail("listen");
+      printf("# waiting on port %d\n", port);
+      fflush(stdout);
+      fd_ = accept(s, nullptr, nullptr);
+      close(s);
+    } else {
+      if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) Fail("the address");
+      if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) fd_ = s;
+    }
+    if (fd_ < 0) Fail("connect");
+    setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
   }
 
-  std::vector<uint32_t> ids_;  // KFD's, by HIP device
+  template <typename T>
+  T Swap(const T& mine) {
+    T theirs;
+    if (send(fd_, &mine, sizeof(T), MSG_NOSIGNAL) != sizeof(T)) Fail("send");
+    if (recv(fd_, &theirs, sizeof(T), MSG_WAITALL) != sizeof(T)) Fail("receive");
+    return theirs;
+  }
+
+  // Both have come here, and it is true on both.
+  bool Both(bool mine) { return Swap<char>(mine) && mine; }
+
+ private:
+  static void Fail(const char* what) {
+    printf("the other host: %s failed\n", what);
+    exit(1);
+  }
   int fd_{-1};
-  bool ok_{true};
 };
+
+// Boxes that this process's GPUs can reach.
+struct Memory {
+  std::vector<Box*> own;                // by GPU
+  std::vector<std::vector<Box*>> away;  // the other host's GPU, as mapped for one of this host
+};
+
+constexpr size_t kBytes = 2 * kBoxes * sizeof(Box);  // the second half for a GPU's second block
+
+// Uncached, so that a poll reads memory.
+Memory OneHost(int gpus) {
+  Memory m;
+  for (int g = 0; g < gpus; ++g) {
+    HC(hipSetDevice(g));
+    for (int p = 0; p < gpus; ++p) {
+      int can = 0;
+      if (p != g && hipDeviceCanAccessPeer(&can, g, p) == hipSuccess && can) {
+        HC(hipDeviceEnablePeerAccess(p, 0));
+      }
+    }
+    Box* box = nullptr;
+    HC(hipExtMallocWithFlags(reinterpret_cast<void**>(&box), kBytes, hipDeviceMallocUncached));
+    m.own.push_back(box);
+  }
+  return m;
+}
+
+#if defined(HIP_FABRIC_API) || HIP_VERSION >= 71400000
+Box* Map(hipMemGenericAllocationHandle_t handle, size_t bytes, int first, int last) {
+  void* va = nullptr;
+  HC(hipMemAddressReserve(&va, bytes, 0, nullptr, 0));
+  HC(hipMemMap(va, bytes, 0, handle, 0));
+  for (int g = first; g <= last; ++g) {
+    hipMemAccessDesc access{};
+    access.location.type = hipMemLocationTypeDevice;
+    access.location.id = g;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    const hipError_t e = hipMemSetAccess(va, bytes, &access, 1);
+    if (e != hipSuccess) {
+      printf("GPU%d got no access: %s. For the other host's memory see both kernel logs\n", g,
+             hipGetErrorString(e));
+      exit(1);
+    }
+  }
+  return static_cast<Box*>(va);
+}
+
+// Peer access ends at the host. Another host's memory comes as a fabric handle, and an import
+// belongs to the GPU that is current, so every GPU imports for itself.
+Memory TwoHosts(int gpus, Link& link) {
+  Memory m;
+  size_t bytes = 0;
+  std::vector<hipMemFabricHandle_t> theirs;
+  for (int g = 0; g < gpus; ++g) {
+    int fabric = 0;
+    HC(hipDeviceGetAttribute(&fabric, hipDeviceAttributeHandleTypeFabricSupported, g));
+    if (!link.Both(fabric)) {
+      printf("GPU%d of one of the hosts has no fabric handles\n", g);
+      exit(1);
+    }
+    HC(hipSetDevice(g));
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypeUncached;
+    prop.requestedHandleTypes = hipMemHandleTypeFabric;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = g;
+    size_t unit = 0;
+    HC(hipMemGetAllocationGranularity(&unit, &prop, hipMemAllocationGranularityRecommended));
+    bytes = (kBytes + unit - 1) / unit * unit;
+    hipMemGenericAllocationHandle_t handle;
+    HC(hipMemCreate(&handle, bytes, &prop, 0));
+    m.own.push_back(Map(handle, bytes, 0, gpus - 1));
+    hipMemFabricHandle_t mine;
+    HC(hipMemExportToShareableHandle(&mine, handle, hipMemHandleTypeFabric, 0));
+    theirs.push_back(link.Swap(mine));
+  }
+  for (int g = 0; g < gpus; ++g) {
+    HC(hipSetDevice(g));
+    m.away.emplace_back();
+    for (hipMemFabricHandle_t& their : theirs) {
+      hipMemGenericAllocationHandle_t handle;
+      HC(hipMemImportFromShareableHandle(&handle, &their, hipMemHandleTypeFabric));
+      m.away[g].push_back(Map(handle, bytes, g, g));
+    }
+  }
+  return m;
+}
+#else
+Memory TwoHosts(int, Link&) {
+  printf("this ROCm has no fabric handles\n");
+  exit(1);
+}
+#endif
 
 double Median(std::vector<double> v) {
   std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
   return v[v.size() / 2];
 }
 
-struct Result {
-  std::vector<double> half, there, back;  // ns, one per round
-};
+// ns by pair of GPUs, one per round.
+using Results = std::map<std::pair<int, int>, std::vector<double>>;
 
 class Bench {
  public:
-  explicit Bench(int gpus) : clocks_(gpus) {
+  Bench(int gpus, Memory memory) : memory_(std::move(memory)) {
     for (int g = 0; g < gpus; ++g) {
       HC(hipSetDevice(g));
-      for (int p = 0; p < gpus; ++p) {
-        if (p != g) (void)hipDeviceEnablePeerAccess(p, 0);
-      }
-      Buffers b;
-      // Uncached, so that a poll reads memory.
-      HC(hipExtMallocWithFlags(reinterpret_cast<void**>(&b.inbox), kInboxes * sizeof(Inbox),
-                               hipDeviceMallocUncached));
-      HC(hipMalloc(&b.rec, 2 * sizeof(Record) * (kExchanges + 1)));
-      HC(hipMalloc(&b.done, 2 * sizeof(int)));
-      buffers_.push_back(b);
+      Ticks* took = nullptr;
+      int* outcome = nullptr;
+      HC(hipMalloc(&took, sizeof(Ticks) * (kExchanges + 1)));
+      HC(hipMalloc(&outcome, 2 * sizeof(int)));
+      took_.push_back(took);
+      outcome_.push_back(outcome);
     }
+    // The constant clock against the host: its rate attribute can be 0.
+    using Clock = std::chrono::steady_clock;
+    HC(hipSetDevice(0));
+    Launch(SpinKernel, 1, 1, took_[0], Ticks{1000});  // loads the code
+    HC(hipDeviceSynchronize());
+    const auto start = Clock::now();
+    Launch(SpinKernel, 1, 1, took_[0], Ticks{30000000});
+    HC(hipDeviceSynchronize());
+    const double ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
+    Ticks ticks = 0;
+    HC(hipMemcpy(&ticks, took_[0], sizeof(ticks), hipMemcpyDeviceToHost));
+    ns_per_tick_ = ns / ticks;
   }
 
-  bool aligned() const { return clocks_.ok(); }
-
-  void Run(int mode, int src, int dst, int round, Result* result) {
-    const bool local = src == dst;
-    for (int g : {src, dst}) {
-      HC(hipSetDevice(g));
-      HC(hipMemset(buffers_[g].inbox, 0, kInboxes * sizeof(Inbox)));
-      HC(hipMemset(buffers_[g].done, 0, 2 * sizeof(int)));
-      HC(hipDeviceSynchronize());
+  // Both sides on this host; a == b: as two blocks.
+  void Here(int mode, int a, int b, Results* results) {
+    Reset(a);
+    if (a == b) {
+      Start(mode, 0, a, memory_.own[a], memory_.own[a] + kBoxes, 2);
+    } else {
+      Reset(b);
+      Start(mode, 1, b, memory_.own[b], memory_.own[a], 1);
+      Start(mode, 0, a, memory_.own[a], memory_.own[b], 1);
     }
-    const ClockPoint src0 = clocks_.Read(src), dst0 = clocks_.Read(dst);
-    Buffers &a = buffers_[src], &b = buffers_[dst];
-    Inbox* mine = a.inbox + round;
-    Inbox* theirs = local ? mine + kRounds : b.inbox + round;
-    if (!local) {
-      hipLaunchKernelGGL(ExchangeKernel, dim3(1), dim3(1), 0, 0, 1, mode, theirs, mine, b.rec,
-                         b.done);
-      HC(hipSetDevice(src));
-    }
-    hipLaunchKernelGGL(ExchangeKernel, dim3(local ? 2 : 1), dim3(1), 0, 0, 0, mode, mine, theirs,
-                       a.rec, a.done);
-    HC(hipDeviceSynchronize());
-    HC(hipSetDevice(dst));
-    HC(hipDeviceSynchronize());
-    const ClockPoint src1 = clocks_.Read(src), dst1 = clocks_.Read(dst);
-
-    int done[2];
-    std::vector<Record> x(kExchanges + 1), y(kExchanges + 1);
-    const size_t bytes = x.size() * sizeof(Record);
-    HC(hipMemcpy(&done[0], a.done, sizeof(int), hipMemcpyDeviceToHost));
-    HC(hipMemcpy(&done[1], local ? a.done + 1 : b.done, sizeof(int), hipMemcpyDeviceToHost));
-    HC(hipMemcpy(x.data(), a.rec, bytes, hipMemcpyDeviceToHost));
-    HC(hipMemcpy(y.data(), local ? a.rec + x.size() : b.rec, bytes, hipMemcpyDeviceToHost));
-    if (!done[0] || !done[1]) {
-      printf("GPU%d <-> GPU%d: a message did not arrive\n", src, dst);
-      exit(1);
-    }
-
-    // Without the clocks aligned, 100 MHz is close enough for the exchange itself.
-    const bool aligned = clocks_.ok();
-    auto ns = [aligned](Ticks t, const ClockPoint& p, const ClockPoint& q) {
-      if (!aligned) return static_cast<double>(t) * 10;
-      return p.ns + (static_cast<double>(t) - p.tick) * (q.ns - p.ns) / (q.tick - p.tick);
-    };
-    std::vector<double> half, there, back;
-    for (int i = kSkipped; i <= kExchanges; ++i) {
-      const double sent = ns(x[i].sent, src0, src1), answered = ns(x[i].answered, src0, src1);
-      const double seen = ns(y[i].seen, dst0, dst1);
-      half.push_back((answered - sent) / 2);
-      there.push_back(seen - sent);
-      back.push_back(answered - seen);
-    }
-    result->half.push_back(Median(half));
-    result->there.push_back(Median(there));
-    result->back.push_back(Median(back));
+    const bool first = Finish(mode, a, a == b ? 2 : 1), second = a == b || Finish(mode, b, 1);
+    if (!first || !second) exit(1);
+    if (results) (*results)[{a, b}].push_back(Half(a));
   }
+
+  // One side on this host: GPU a of the listening one, which starts, or GPU b of the other.
+  void Across(int mode, int a, int b, Link& link, bool starts, Results* results) {
+    const int gpu = starts ? a : b;
+    Reset(gpu);
+    link.Both(true);
+    Start(mode, starts ? 0 : 1, gpu, memory_.own[gpu], memory_.away[gpu][starts ? b : a], 1);
+    // Neither may leave while the other can still store to its memory.
+    if (!link.Both(Finish(mode, gpu, 1))) exit(1);
+    torn_[mode] = link.Swap(torn_[mode]) || torn_[mode];
+    if (results && starts) (*results)[{a, b}].push_back(Half(gpu));
+  }
+
+  bool torn(int mode) const { return torn_[mode]; }
 
  private:
-  static constexpr int kInboxes = 2 * kRounds;
-  struct Buffers {
-    Inbox* inbox{nullptr};  // by round; the second half is for the second block of the baseline
-    Record* rec{nullptr};
-    int* done{nullptr};
-  };
+  template <typename K, typename... Args>
+  static void Launch(K kernel, int blocks, int threads, Args... args) {
+    hipLaunchKernelGGL(kernel, dim3(blocks), dim3(threads), 0, 0, args...);
+    HC(hipGetLastError());
+  }
 
-  GpuClocks clocks_;
-  std::vector<Buffers> buffers_;
+  void Reset(int gpu) {
+    static const std::vector<char> zeros(kBytes);
+    HC(hipSetDevice(gpu));
+    HC(hipMemcpy(memory_.own[gpu], zeros.data(), kBytes, hipMemcpyHostToDevice));
+    HC(hipMemset(outcome_[gpu], kGaveUp, 2 * sizeof(int)));
+    HC(hipDeviceSynchronize());
+  }
+
+  void Start(int mode, int side, int gpu, Box* mine, Box* peer, int blocks) {
+    HC(hipSetDevice(gpu));
+    Launch(ExchangeKernel, blocks, kModes[mode].threads, kModes[mode], side, mine, peer, took_[gpu],
+           outcome_[gpu]);
+  }
+
+  bool Finish(int mode, int gpu, int blocks) {
+    HC(hipSetDevice(gpu));
+    HC(hipDeviceSynchronize());
+    int outcome[2];
+    HC(hipMemcpy(outcome, outcome_[gpu], sizeof(outcome), hipMemcpyDeviceToHost));
+    bool all = true;
+    for (int b = 0; b < blocks; ++b) {
+      all = all && outcome[b] != kGaveUp;
+      torn_[mode] = torn_[mode] || outcome[b] == kTorn;
+    }
+    if (!all) printf("%s: a message to GPU%d did not arrive\n", kModes[mode].name, gpu);
+    return all;
+  }
+
+  double Half(int gpu) {
+    std::vector<Ticks> took(kExchanges + 1);
+    HC(hipSetDevice(gpu));
+    HC(hipMemcpy(took.data(), took_[gpu], took.size() * sizeof(Ticks), hipMemcpyDeviceToHost));
+    std::vector<double> half;
+    for (int i = kSkipped + 1; i <= kExchanges; ++i) half.push_back(took[i] * ns_per_tick_ / 2);
+    return Median(half);
+  }
+
+  Memory memory_;
+  std::vector<Ticks*> took_;
+  std::vector<int*> outcome_;
+  double ns_per_tick_{0};
+  bool torn_[kNumModes]{};
 };
 
+// Median over the pairs, and the range.
+void PrintCell(const Results& results) {
+  std::vector<double> v;
+  for (auto& [pair, rounds] : results) v.push_back(Median(rounds));
+  if (v.empty()) {
+    printf("%22s", "-");
+  } else if (v.size() == 1) {
+    printf("%22.0f", v[0]);
+  } else {
+    const auto [least, most] = std::minmax_element(v.begin(), v.end());
+    char text[64];
+    snprintf(text, sizeof(text), "%.0f (%.0f-%.0f)", Median(v), *least, *most);
+    printf("%22s", text);
+  }
+}
+
+void PrintPairs(const char* title, const Results& results, int gpus, bool symmetric) {
+  printf("\n# %s: %s, by pair\n%6s", kModes[0].name, title, "");
+  for (int b = 0; b < gpus; ++b) printf("%7d", b);
+  for (int a = 0; a < gpus; ++a) {
+    printf("\n%6d", a);
+    for (int b = 0; b < gpus; ++b) {
+      auto it = results.find(symmetric && a > b ? std::make_pair(b, a) : std::make_pair(a, b));
+      if (it == results.end()) {
+        printf("%7s", "-");
+      } else {
+        printf("%7.0f", Median(it->second));
+      }
+    }
+  }
+  printf("\n");
+}
+
+int Usage() {
+  printf(
+      "usage: ualoe_oneway [gpu gpu]\n"
+      "       ualoe_oneway listen [-port=N]\n"
+      "       ualoe_oneway connect <ip> [-port=N]\n");
+  return 1;
+}
+
 int main(int argc, char** argv) {
+  std::vector<std::string> args(argv + 1, argv + argc);
+  int port = 55553;
+  if (!args.empty() && args.back().rfind("-port=", 0) == 0) {
+    port = atoi(args.back().c_str() + 6);
+    args.pop_back();
+  }
+  const bool listens = args.size() == 1 && args[0] == "listen";
+  const bool connects = args.size() == 2 && args[0] == "connect";
+  if (!listens && !connects && !args.empty() && args.size() != 2) return Usage();
+
   int gpus = 0;
   HC(hipGetDeviceCount(&gpus));
-  std::vector<std::pair<int, int>> pairs;
-  if (argc == 3) {
-    pairs = {{atoi(argv[1]), atoi(argv[2])}};
+  std::vector<std::pair<int, int>> pairs;  // on this host; {g, g} is within one GPU
+  auto add = [&](int a, int b) {
+    int ab = 0, ba = 0;
+    if (hipDeviceCanAccessPeer(&ab, a, b) != hipSuccess || !ab) return;
+    if (hipDeviceCanAccessPeer(&ba, b, a) != hipSuccess || !ba) return;
+    pairs.push_back({a, b});
+  };
+  if (args.size() == 2 && !connects) {
+    const int a = atoi(args[0].c_str()), b = atoi(args[1].c_str());
+    if (a < 0 || b < 0 || a >= gpus || b >= gpus || a == b) return Usage();
+    pairs = {{a, a}, {b, b}};
+    add(a, b);
   } else {
-    for (int s = 0; s < gpus; ++s) {
-      for (int d = 0; d < gpus; ++d) {
-        if (s != d) pairs.push_back({s, d});
-      }
+    for (int g = 0; g < gpus; ++g) pairs.push_back({g, g});
+    for (int a = 0; a < gpus; ++a) {
+      for (int b = a + 1; b < gpus; ++b) add(a, b);
     }
   }
-  std::vector<int> used;
-  for (auto [s, d] : pairs) {
-    int ok = 0;
-    if (s < 0 || d < 0 || s >= gpus || d >= gpus || s == d ||
-        hipDeviceCanAccessPeer(&ok, s, d) != hipSuccess || !ok) {
-      printf("usage: ualoe_oneway [src dst], two GPUs of %d with peer access\n", gpus);
-      return 1;
-    }
-    for (int g : {s, d}) {
-      if (std::find(used.begin(), used.end(), g) == used.end()) used.push_back(g);
-    }
-  }
-  if (pairs.empty()) {
-    printf("needs two GPUs\n");
+
+  Link* link = listens || connects ? new Link(connects ? args[1].c_str() : nullptr, port) : nullptr;
+  if (link && link->Swap(gpus) != gpus) {
+    printf("the hosts have different numbers of GPUs\n");
     return 1;
   }
+  if (!link &&
+      std::all_of(pairs.begin(), pairs.end(), [](auto p) { return p.first == p.second; })) {
+    printf("no two GPUs with peer access\n");
+    return 1;
+  }
+  Bench bench(gpus, link ? TwoHosts(gpus, *link) : OneHost(gpus));
 
-  Bench bench(gpus);
-  std::map<std::pair<int, int>, Result> results[kNumModes];
-  auto run = [&](int round) {
-    for (int mode = 0; mode < kNumModes; ++mode) {
-      for (int g : used) bench.Run(mode, g, g, round, &results[mode][{g, g}]);
-      for (auto [s, d] : pairs) bench.Run(mode, s, d, round, &results[mode][{s, d}]);
-    }
-  };
-  const auto start = std::chrono::steady_clock::now();
-  while (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < kWarmUp)
-    run(0);
-  for (auto& r : results) r.clear();
-  for (int i = 0; i < kRounds; ++i) run(i);
+  hipDeviceProp_t prop;
+  HC(hipGetDeviceProperties(&prop, 0));
+  const int modes = strncmp(prop.gcnArchName, "gfx1250", 7) == 0 ? kNumModes : 4;  // TDM is last
 
-  printf("# one way in ns, medians of %d rounds of %d exchanges, %zu pair(s)\n", kRounds,
-         kExchanges - kSkipped, pairs.size());
-  printf("%-28s %10s %8s %8s %8s %8s\n", "", "exchange/2", "there", "back", "local", "crossing");
-  double unlike = 0;
-  for (int mode = 0; mode < kNumModes; ++mode) {
-    std::vector<double> half, there, back, local;
-    for (auto& [pair, r] : results[mode]) {
-      if (pair.first == pair.second) {
-        local.push_back(Median(r.half));
-        continue;
+  Results one[kNumModes], two[kNumModes], across[kNumModes];
+  auto round = [&](bool keep) {
+    for (int m = 0; m < modes; ++m) {
+      if (!connects) {
+        for (auto [a, b] : pairs) bench.Here(m, a, b, keep ? (a == b ? one : two) + m : nullptr);
       }
-      half.push_back(Median(r.half));
-      there.push_back(Median(r.there));
-      back.push_back(Median(r.back));
-      unlike = std::max(unlike, std::abs(there.back() - back.back()));
-    }
-    printf("%-28s %10.0f ", kModeNames[mode], Median(half));
-    if (bench.aligned()) {
-      printf("%8.0f %8.0f ", Median(there), Median(back));
-    } else {
-      printf("%8s %8s ", "-", "-");
-    }
-    printf("%8.0f %8.0f\n", Median(local), Median(half) - Median(local));
-  }
-  if (bench.aligned()) {
-    printf(
-        "# there and back of a pair differ by up to %.0f ns, the error of aligning the clocks "
-        "included\n",
-        unlike);
-  } else {
-    printf("# no there and back: KFD did not give the GPUs' clocks\n");
-  }
-
-  if (pairs.size() > 1) {
-    printf("\n# %s: exchange/2 by pair\n%6s", kModeNames[kDatumIsFlag], "");
-    for (int d = 0; d < gpus; ++d) printf("%7d", d);
-    for (int s = 0; s < gpus; ++s) {
-      printf("\n%6d", s);
-      for (int d = 0; d < gpus; ++d) {
-        if (s == d) {
-          printf("%7s", "-");
-        } else {
-          printf("%7.0f", Median(results[kDatumIsFlag][{s, d}].half));
+      if (!link) continue;
+      link->Both(true);
+      for (int a = 0; a < gpus; ++a) {
+        for (int b = 0; b < gpus; ++b) {
+          bench.Across(m, a, b, *link, listens, keep ? across + m : nullptr);
         }
       }
     }
-    printf("\n");
+  };
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  auto cold = [&] { return std::chrono::duration<double>(Clock::now() - start).count() < kWarmUp; };
+  while (link ? link->Both(cold()) : cold()) round(false);
+  for (int i = 0; i < kRounds; ++i) round(true);
+  if (connects) return 0;
+
+  printf(
+      "# one way in ns, medians of %d rounds of %d exchanges; with several pairs: the median pair "
+      "(least-most)\n",
+      kRounds, kExchanges - kSkipped);
+  printf("%-32s%22s%22s", "", "one GPU", "two GPUs");
+  if (link) printf("%22s", "two hosts");
+  printf("\n");
+  for (int m = 0; m < modes; ++m) {
+    printf("%-32s", kModes[m].name);
+    PrintCell(one[m]);
+    PrintCell(two[m]);
+    if (link) PrintCell(across[m]);
+    printf("%s\n", bench.torn(m) ? "  TORN: the flag came before all of its data" : "");
   }
+  if (two[0].size() > 1) PrintPairs("two GPUs", two[0], gpus, true);
+  if (link) PrintPairs("this host's GPUs by row, the other's by column", across[0], gpus, false);
   return 0;
 }

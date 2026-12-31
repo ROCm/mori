@@ -6,7 +6,7 @@ Three questions about the link, one tool for each:
 |---|---|
 | `ualoe_bw.cpp` | how much of a GPU it costs to *saturate* the link, and at what transfer size that is worth paying |
 | `ualoe_latency.cpp` | how long *one* operation takes until it is acknowledged (a round trip), with nothing else in flight |
-| `ualoe_oneway.cpp` | how long it takes until the *other* GPU sees one store |
+| `ualoe_oneway.cpp` | how long it takes until the *other* GPU has the data, on one host or across two |
 
 Most of this document is about the first; the other two are at the end under
 [One-operation latency](#one-operation-latency) and [One-way latency](#one-way-latency).
@@ -365,40 +365,62 @@ returning `hipSuccess` either way**, so dividing by it silently yields infinity.
 
 ## One-way latency
 
-`ualoe_oneway.cpp` measures from a store on one GPU to the moment the other GPU sees it. The receiver
-polls its own uncached memory and answers with the same store, so half of the exchange is one way.
+`ualoe_oneway.cpp` measures from a store on one GPU to the moment the other GPU has the data. The
+receiver polls its own uncached memory and answers with the same message, so half of the exchange is
+one way.
 
 ```bash
-./ualoe_oneway          # every pair, then a table by pair
-./ualoe_oneway 0 1      # GPU 0 <-> GPU 1
+./ualoe_oneway                 # every pair of GPUs on this host
+./ualoe_oneway 0 1             # GPU 0 <-> GPU 1
+
+# across two hosts whose GPUs share a UALoE fabric: every pair, printed by the listening one
+./ualoe_oneway listen          # on the first host;  -port=N if 55553 is taken
+./ualoe_oneway connect <ip>    # on the second
 ```
 
-Three ways for the receiver to learn that the data is there:
-
-| mode | what is sent |
+| message | how the receiver learns that the data is there |
 |---|---|
-| 4 B, the datum is the flag | one store; the receiver waits for the value itself |
-| 8 B, datum and flag (LL) | one store that carries the datum and its flag |
-| 8 B, fence, flag | the datum, a system-scope release, then a flag |
+| CU 4 B, the datum is the flag | it waits for the value itself |
+| CU 8 B, datum and flag (LL) | one store carries both |
+| CU 8 B, fence, flag | the datum, a system-scope release, then a flag |
+| CU 4 KB, a flag in every 128 B | 32 threads, each waits for the end of its own 128 B |
+| TDM 128 B, every word is a flag | as above, sent as one tensor store |
+| TDM 4 KB, a flag in every 128 B | as above, sent as one tensor store |
+| TDM 4 KB, wait, flag | a tensor store, `s_wait_tensorcnt 0`, then a flag |
 
-The first two cost one way. The third also waits for the datum's acknowledgement before the flag
-leaves, so it costs a round trip more.
+The TDM messages run on gfx1250 only. A message without a separate flag costs one way. With one, the
+flag leaves only after the data is acknowledged, so it costs a round trip more.
 
-8x MI355X, ROCm 7.1.1, medians over all 56 ordered pairs, in ns:
+8x MI355X, ROCm 7.1.1, all 28 pairs: the median pair and the range, in ns:
 
-| | exchange/2 | there | back | local | crossing |
-|---|---:|---:|---:|---:|---:|
-| 4 B, the datum is the flag | 720 | 733 | 682 | 560 | 160 |
-| 8 B, datum and flag (LL) | 700 | 747 | 656 | 540 | 160 |
-| 8 B, fence, flag | 1280 | 1260 | 1194 | 860 | 420 |
+| | one GPU | two GPUs |
+|---|---:|---:|
+| CU 4 B, the datum is the flag | 660 (620-720) | 840 (740-860) |
+| CU 8 B, datum and flag (LL) | 660 (600-680) | 840 (720-840) |
+| CU 8 B, fence, flag | 1500 (1320-1520) | 1840 (1600-1880) |
+| CU 4 KB, a flag in every 128 B | 1040 (1000-1100) | 1580 (1300-1600) |
 
-- **`exchange/2` is the result.** It ends when the receiver can use the data, so it contains the poll
-  that finds it.
-- **`local`** is the same exchange between two blocks of one GPU, and **`crossing`** is the
-  difference, i.e. the link. On the same machine `store+sysfence` in `ualoe_latency` takes 0.36 us
-  locally and 0.66 us remotely, a round trip of 0.30 us over the link, which agrees.
-- **`there` and `back`** time each way by itself, with the two GPUs' constant clocks aligned through
-  the CPU's. The alignment can be off by a few tenths of a microsecond for a pair, so they are only a
-  check that both ways are alike. They need KFD's clock ioctl and are `-` without it.
-- Each round uses other pages, because the result depends on where in memory the flag lies. The tool
-  also runs for 3 s before it measures, because a GPU that was idle is slower at first.
+- **A way ends when the receiver has the data**, so it contains the poll that finds the message and,
+  after a separate flag, the load of the data.
+- **`one GPU`** is the same exchange between two blocks of one GPU, so the difference is the link:
+  180 ns here. On the same machine a round trip over the link takes 300 ns (`store+sysfence` in
+  `ualoe_latency`, remote minus local).
+- **`TORN`** after a row means that a flag was seen before all of its data.
+- Messages take turns over 16 pages, because the latency depends on where in memory they land. The
+  tool also runs for 3 s before it measures, because a GPU that was idle is slower at first.
+
+### Memory across two hosts
+
+Peer access ends at the host, so the two modes set up their memory differently:
+
+- **One host:** `hipExtMallocWithFlags(hipDeviceMallocUncached)` and `hipDeviceEnablePeerAccess`.
+- **Two hosts:** each GPU's memory is a `hipMemCreate` allocation of type
+  `hipMemAllocationTypeUncached`, exported with `hipMemHandleTypeFabric`; the 64-byte handles go over
+  TCP. An imported allocation belongs to the GPU that is current at the import, so every GPU imports
+  each handle for itself and maps it for itself only.
+- If two GPUs cannot connect over the fabric, `hipMemSetAccess` on the other host's memory fails with
+  `invalid argument`; the kernel logs of the two hosts say more.
+- Neither host leaves a run before both kernels have ended: memory that goes away while the other
+  host still stores to it is a memory fault over there.
+
+Fabric handles need ROCm 7.14 or later. Without them, `listen` and `connect` say so and exit.
