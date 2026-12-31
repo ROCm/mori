@@ -2282,7 +2282,8 @@ def _report_traffic_metrics(comm, dist_handle, rank, npes, counted=True):
         labels = s["labels"]
         by_op[labels["op"]] = by_op.get(labels["op"], 0) + int(s["value"])
         for end in ("src", "dst"):
-            for key in ("host", "gpu", "ibdev", "netdev"):
+            # Not netdev: an InfiniBand port without IPoIB has none.
+            for key in ("host", "gpu", "ibdev"):
                 if not labels.get(f"{end}_{key}"):
                     problems.append(f"empty {end}_{key}")
         # The initiator is the source of everything but a get.
@@ -2307,7 +2308,7 @@ def _report_traffic_metrics(comm, dist_handle, rank, npes, counted=True):
         problems.append("no RDMA flow was counted")
     if len(info) != 1 or info[0]["labels"].get("ibdev") != mine["ibdev"]:
         problems.append("nic_info does not name this rank's NIC")
-    if not mine["gpu_pci"] or not mine["ibdev"] or not mine["netdev"]:
+    if not mine["gpu_pci"] or not mine["ibdev"]:
         problems.append(f"incomplete identity {mine}")
 
     print(

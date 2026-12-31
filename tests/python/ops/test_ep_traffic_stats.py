@@ -536,7 +536,7 @@ def test_internode_v1_two_nodes_on_one_box(stats_workers, kernel):
         for s in series:
             if s["name"] != "mori_gpu_rdma_bytes_total":
                 continue
-            for key in ("src_ibdev", "src_netdev", "dst_ibdev", "dst_netdev"):
+            for key in ("src_ibdev", "dst_ibdev"):  # a netdev only with IPoIB or RoCE
                 assert s["labels"][key], (key, s["labels"])
     assert rdma_tokens > 0, "no token crossed the two nodes"
 
