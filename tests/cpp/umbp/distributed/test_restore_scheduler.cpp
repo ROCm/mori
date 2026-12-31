@@ -242,8 +242,9 @@ TEST(RestoreScheduler, PagedRestorePreservesShuffledPagesAndGaps) {
     return registration.DeviceAddress(host_ptr, bytes, device);
   };
   const auto before = DeviceGatherLaunchCount();
-  // Deliberately split inside pages and logical ranges; no fallback is available here.
-  ASSERT_TRUE(TryStripedRestore({0, 2}, kPage, pages, ranges, 0, map_host, 1000));
+  // Match the process-wide scheduler's chunk size while still splitting 128 KiB pages.
+  constexpr size_t kChunk = 64 << 10;
+  ASSERT_TRUE(TryStripedRestore({0, 2}, kPage, pages, ranges, 0, map_host, kChunk));
   EXPECT_GT(DeviceGatherLaunchCount(), before + 1);
   if (devices > 1) EXPECT_GT(helpers.size(), 1u);
   std::vector<char> expected(kBytes, 0x5a), actual(kBytes);
@@ -255,7 +256,7 @@ TEST(RestoreScheduler, PagedRestorePreservesShuffledPagesAndGaps) {
   EXPECT_EQ(actual, expected);
   EXPECT_FALSE(TryStripedRestore(
       {0, 2}, kPage, pages, ranges, 0, [](const void*, size_t, int) -> void* { return nullptr; },
-      1000));
+      kChunk));
 }
 
 TEST(RestoreScheduler, PagedChunkMapsEachTouchedPageOnce) {
