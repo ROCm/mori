@@ -141,7 +141,7 @@ The checklist below lists what to look at, not what to demand. An item becomes a
 - A new shared library needs `install(TARGETS ...)` in `CMakeLists.txt`, an entry in the `setup.py` copy list, and an entry in `mori_package_data`. Non-`.py` package files (tuning JSON, `.bc`, YAML) need `package_data` entries.
 - Optional native pieces are skipped with only a warning (`mori.cco.cco` without Cython, UMBP without gRPC/protobuf). A new extension the package cannot work without goes into `_REQUIRED_EXTENSIONS` in `tools/verify_install.py`, which CI runs instead of a bare `import mori`.
 - A new build dependency goes into `requirements-build.txt` (read by `--no-build-isolation` builds), `pyproject.toml` `[build-system].requires`, and `docker/Dockerfile.dev`. Libraries outside UMBP must not link gRPC/protobuf (`verify_install.py` checks every non-UMBP `.so`).
-- ROCm 6.4 and later are supported: newer HIP APIs go behind `HIP_VERSION` checks or the shims in `include/mori/utils/hip_compat.hpp`. Wheels are built for Python 3.10 on ROCm 7.2.4 and Python 3.12 on ROCm 7.14 (`nightly.yml`).
+- ROCm 7.0 and later are supported: newer HIP APIs go behind `HIP_VERSION` checks or the shims in `include/mori/utils/hip_compat.hpp`. Wheels are built for Python 3.10 on ROCm 7.2.4 and Python 3.12 on ROCm 7.14 (`nightly.yml`).
 - `CMakeLists.txt` and `setup.py` set some defaults differently (`BUILD_UMBP` is OFF in CMake and ON in `setup.py`). A new option must behave the same through `pip install .` and a plain CMake build.
 
 ### 9. General C++/HIP Correctness
