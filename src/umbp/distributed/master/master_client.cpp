@@ -218,22 +218,16 @@ grpc::Status MasterClient::RegisterSelf(
   registration_capacities_ = tier_capacities;
   registered_peer_address_ = peer_address;
   registered_engine_desc_bytes_ = engine_desc_bytes;
-  {
-    std::lock_guard lock(caps_mutex_);
-    current_capacities_ = tier_capacities;
-  }
+  current_capacities_ = tier_capacities;
   const grpc::Status status = RegisterLocked(tier_capacities, logical_tier_capacities);
   if (!status.ok()) {
     MORI_UMBP_WARN("[Client] RegisterSelf failed: {}", status.error_message());
     return status;
   }
-  {
-    std::lock_guard lock(hb_state_mutex_);
-    hb_last_acked_seq_ = hb_last_sent_seq_ = 0;
-    next_bundle_seq_ = 1;
-    outbox_.clear();
-    full_sync_pending_ = supports_logical_tiers_ && peer_pool_ != nullptr;
-  }
+  hb_last_acked_seq_ = hb_last_sent_seq_ = 0;
+  next_bundle_seq_ = 1;
+  outbox_.clear();
+  full_sync_pending_ = supports_logical_tiers_ && peer_pool_ != nullptr;
   registered_ = true;
   MORI_UMBP_INFO("[Client] Registered with master (heartbeat={}ms)", heartbeat_interval_ms_);
   StartMetricsReporting();
@@ -328,14 +322,11 @@ grpc::Status MasterClient::ReregisterLocked() {
   // instead: a full sync is one message with one deadline, however many keys.
   auto owned = SnapshotOwnedKeys();
   const size_t keys = owned.size();
-  {
-    std::lock_guard lock(hb_state_mutex_);
-    hb_last_acked_seq_ = hb_last_sent_seq_ = 0;
-    next_bundle_seq_ = 1;
-    outbox_.clear();
-    full_sync_pending_ = false;
-    QueueBundlesLocked(std::move(owned));
-  }
+  hb_last_acked_seq_ = hb_last_sent_seq_ = 0;
+  next_bundle_seq_ = 1;
+  outbox_.clear();
+  full_sync_pending_ = false;
+  QueueBundlesLocked(std::move(owned));
   MORI_UMBP_WARN("[Client] Registered with the master as {}; reporting the {} keys held here",
                  config_.node_id, keys);
   StartMetricsReporting();
@@ -672,11 +663,8 @@ bool MasterClient::ClearFullSync() {
 
   ::umbp::HeartbeatRequest req;
   FillHeartbeatLocked(/*is_full_sync=*/true, &req);
-  {
-    std::lock_guard state_lock(hb_state_mutex_);
-    hb_last_sent_seq_ = next_bundle_seq_ - 1;
-    req.set_delta_seq_baseline(hb_last_sent_seq_);
-  }
+  hb_last_sent_seq_ = next_bundle_seq_ - 1;
+  req.set_delta_seq_baseline(hb_last_sent_seq_);
   // No bundles: ReplaceNodeLocations({}) drops every prior placement for this node.
 
   ::umbp::HeartbeatResponse resp;
@@ -688,9 +676,7 @@ bool MasterClient::ClearFullSync() {
     MORI_UMBP_WARN("[Client] Clear full-sync RPC failed: {}", status.error_message());
     // The first heartbeat to get through carries all this node holds, and so
     // tells the master of the clear as well.
-    heartbeat_failed_ = external_kv_cleared_ = true;
-    std::lock_guard state_lock(hb_state_mutex_);
-    full_sync_pending_ = true;
+    heartbeat_failed_ = external_kv_cleared_ = full_sync_pending_ = true;
   }
   // Either way no key stored from here on can go missing at the master, so
   // writes do not wait for one that may stay away.
@@ -834,7 +820,6 @@ std::map<TierType, TierCapacity> MasterClient::SnapshotAndCacheTierCapacities() 
     }
     have_live = true;
   }
-  std::lock_guard lock(caps_mutex_);
   if (!have_live) return current_capacities_;
   // Fill tiers we have no live source for from the cached snapshot.
   for (auto& [t, c] : current_capacities_) {
@@ -868,13 +853,8 @@ grpc::Status MasterClient::SendHeartbeatOnce() {
         const grpc::Status status = ReregisterLocked();
         if (!status.ok()) return status;
       }
-      bool full_sync;
-      {
-        std::lock_guard state_lock(hb_state_mutex_);
-        full_sync = full_sync_pending_;
-      }
       const grpc::Status status =
-          full_sync ? SendFullSyncHeartbeatLocked() : SendDeltaHeartbeatLocked(true);
+          full_sync_pending_ ? SendFullSyncHeartbeatLocked() : SendDeltaHeartbeatLocked(true);
       if (!status.ok() || !reregister_ || !heartbeat_running_) return status;
     }
     return grpc::Status(grpc::StatusCode::ABORTED, "the master lost this node again");
@@ -926,12 +906,9 @@ grpc::Status MasterClient::SendFullSyncHeartbeatLocked() {
   FillHeartbeatLocked(/*is_full_sync=*/true, &req);
 
   EventBundle snapshot;
-  {
-    std::lock_guard state_lock(hb_state_mutex_);
-    full_sync_pending_ = true;  // until the master has it
-    snapshot.seq = hb_last_sent_seq_ = next_bundle_seq_ - 1;
-    req.set_delta_seq_baseline(snapshot.seq);
-  }
+  full_sync_pending_ = true;  // until the master has it
+  snapshot.seq = hb_last_sent_seq_ = next_bundle_seq_ - 1;
+  req.set_delta_seq_baseline(snapshot.seq);
   snapshot.events = SnapshotOwnedKeys();
   FillBundle(req.add_bundles(), snapshot, supports_logical_tiers_);
 
@@ -942,7 +919,6 @@ grpc::Status MasterClient::SendFullSyncHeartbeatLocked() {
     // many keys.  Starting over reports the same keys in bounded pieces.
     if (status.error_code() != grpc::StatusCode::UNAVAILABLE) reregister_ = start_over_ = true;
   } else if (!reregister_) {
-    std::lock_guard state_lock(hb_state_mutex_);
     full_sync_pending_ = false;
   }
   return status;
@@ -953,7 +929,6 @@ void MasterClient::LimitBacklogLocked() {
   for (const auto& [tier, count] : OwnedKeyCountsByTier()) owned += count;
   auto events = DrainEvents();
   if (reregister_) return;  // reports what is held by then, not how it came about
-  std::lock_guard state_lock(hb_state_mutex_);
   QueueBundlesLocked(std::move(events));
   size_t queued = 0;
   for (const auto& bundle : outbox_) queued += bundle.events.size();
@@ -969,9 +944,7 @@ grpc::Status MasterClient::SendDeltaHeartbeatLocked(bool with_bundles) {
     // Drain every owned-location source (DRAM allocator + SSD manager) and
     // concat under ONE monotonic seq — never one seq per source, which would
     // break ack / seq-gap full-sync recovery.
-    auto new_events = DrainEvents();
-    std::lock_guard state_lock(hb_state_mutex_);
-    QueueBundlesLocked(std::move(new_events));
+    QueueBundlesLocked(DrainEvents());
     size_t added = 0;
     for (const auto& bundle : outbox_) {
       if (bundle.seq <= hb_last_acked_seq_) continue;
@@ -1024,23 +997,15 @@ grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
   // Not before it knows this node again: until then it would place this node's
   // puts elsewhere, or nowhere.
   master_silent_ = false;
-  bool more_pending = false;
-  bool made_progress = false;
-  {
-    std::lock_guard state_lock(hb_state_mutex_);
-    const uint64_t previous_ack = hb_last_acked_seq_;
-    // Whatever it says, it has not what was not sent yet, and will find the gap.
-    hb_last_acked_seq_ =
-        std::max(hb_last_acked_seq_, std::min(resp->acked_seq(), hb_last_sent_seq_));
-    made_progress = hb_last_acked_seq_ > previous_ack;
-    while (!outbox_.empty() && outbox_.front().seq <= hb_last_acked_seq_) {
-      outbox_.pop_front();
-    }
-    more_pending = !outbox_.empty();
+  const uint64_t previous_ack = hb_last_acked_seq_;
+  // Whatever it says, it has not what was not sent yet, and will find the gap.
+  hb_last_acked_seq_ = std::max(hb_last_acked_seq_, std::min(resp->acked_seq(), hb_last_sent_seq_));
+  while (!outbox_.empty() && outbox_.front().seq <= hb_last_acked_seq_) {
+    outbox_.pop_front();
   }
   // Drain a bounded backlog immediately in consecutive RPCs instead of paying
   // one heartbeat interval per chunk. Each RPC remains independently bounded.
-  if (more_pending && made_progress && heartbeat_running_) {
+  if (!outbox_.empty() && hb_last_acked_seq_ > previous_ack && heartbeat_running_) {
     flush_requested_ = true;
     hb_cv_.notify_one();
   }

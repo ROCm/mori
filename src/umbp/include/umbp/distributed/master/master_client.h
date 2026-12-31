@@ -248,7 +248,7 @@ class MasterClient : public MetricSink {
 
   // Cached tier capacities — heartbeat reports the live per-backend snapshot
   // when a registry is bound, else falls back to whatever was last set here.
-  std::mutex caps_mutex_;
+  // Under hb_send_mutex_.
   std::map<TierType, TierCapacity> current_capacities_;
 
   // Every storage medium on this peer: the heartbeat's event sources AND the
@@ -273,9 +273,9 @@ class MasterClient : public MetricSink {
   std::string registered_peer_address_;
   std::vector<uint8_t> registered_engine_desc_bytes_;
 
-  // Serializes the actual Heartbeat RPC: at most one full-sync or
-  // delta heartbeat is on the wire at a time. ClearFullSync() takes
-  // it too so it cannot race with the heartbeat thread.
+  // Serializes registrations and heartbeats: at most one of them is on the
+  // wire at a time. RegisterSelf() and ClearFullSync() take it too so they
+  // cannot race with the heartbeat thread.
   std::mutex hb_send_mutex_;
 
   // All under hb_send_mutex_.  The next heartbeat first registers this node and
@@ -291,10 +291,6 @@ class MasterClient : public MetricSink {
   // reported before it has would go with it, and is refused.
   std::atomic<bool> external_kv_cleared_{false};
 
-  // Protects fields shared between the heartbeat thread, RegisterSelf,
-  // and ClearFullSync: outbox_, next_bundle_seq_, hb_last_acked_seq_,
-  // full_sync_pending_.
-  std::mutex hb_state_mutex_;
   std::deque<EventBundle> outbox_;
   uint64_t next_bundle_seq_ = 1;
   uint64_t hb_last_acked_seq_ = 0;
@@ -334,11 +330,10 @@ class MasterClient : public MetricSink {
   // While the master is away: what waits for it never grows beyond a report of
   // everything this node holds.
   void LimitBacklogLocked();
-  // Caller must hold hb_state_mutex_.
   void QueueBundlesLocked(std::vector<KvEvent> events);
 
-  // Use live backend capacities where available and retain cached values for missing tiers under
-  // caps_mutex_.
+  // Use live backend capacities where available and retain cached values for missing tiers. Caller
+  // must hold hb_send_mutex_.
   std::map<TierType, TierCapacity> SnapshotAndCacheTierCapacities();
 
   // Owned-key count per tier, aggregated over every registered backend.
