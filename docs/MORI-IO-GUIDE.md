@@ -235,6 +235,8 @@ for status in statuses:
     status.Wait()
 ```
 
+- **ROCm.** 7.0 or later, and 7.1 for memory from PyTorch's `expandable_segments:True`, for which older ones do not
+  say which GPUs map it. Before that, SDMA cannot start a transfer.
 - **`PREFER` or `REQUIRE`.** When SDMA cannot start a transfer, `PREFER` logs a warning once and uses `hipMemcpy`;
   `REQUIRE` fails the transfer. That happens when both ends are on one GPU, when ROCr recommends no engine for the
   pair, when its engines have no free hardware queue, when the local GPU does not map both ends, when

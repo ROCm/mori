@@ -121,9 +121,9 @@ class SdmaInFlight {
   std::deque<std::shared_ptr<SdmaCopy>> copies_;  // oldest first
 };
 
-// Empty when the SDMA path can be used in this process. Otherwise why not: ROCr was told not to
-// use SDMA (it would run a blit kernel without saying so) or to copy on the other GPU, or an
-// earlier copy failed or stalled.
+// Empty when the SDMA path can be used in this process. Otherwise why not: ROCr is too old, was
+// told not to use SDMA (it would run a blit kernel without saying so) or to copy on the other GPU,
+// or an earlier copy failed or stalled.
 std::string SdmaUnavailableReason();
 
 }  // namespace mori::io::xgmi

@@ -370,7 +370,8 @@ def run_vmm():
     for i in range(3):
         handle, at = ctypes.c_void_p(), base.value + i * chunk
         args = ctypes.byref(prop), ctypes.c_ulonglong(0)
-        call("hipMemCreate", ctypes.byref(handle), size, *args)
+        with torch.cuda.device(1):  # hipMemCreate allocates on the current one
+            call("hipMemCreate", ctypes.byref(handle), size, *args)
         args = ctypes.c_void_p(at), size, zero, handle, ctypes.c_ulonglong(0)
         call("hipMemMap", *args)
         map_on(1, at, chunk)
@@ -391,6 +392,8 @@ def run_vmm():
 
     status = write()
     assert status.Failed() and "does not map both ends" in status.Message()
+    if tuple(map(int, torch.version.hip.split(".")[:2])) < (7, 1):
+        return  # ROCr does not say who maps VMM memory
     map_on(0, base.value + 2 * chunk, chunk)
     wait_ok(write())
     assert torch.equal(_view(start, nbytes, 1).cpu(), src.cpu())

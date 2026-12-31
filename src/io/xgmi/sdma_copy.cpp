@@ -40,6 +40,14 @@
 #include "mori/io/logging.hpp"
 #include "src/io/fabric/hsa_agents.hpp"
 
+#define HSA_AMD_INTERFACE_AT_LEAST(minor) \
+  (HSA_AMD_INTERFACE_VERSION_MAJOR > 1 || HSA_AMD_INTERFACE_VERSION_MINOR >= (minor))
+
+#if HSA_AMD_INTERFACE_AT_LEAST(8)
+// Weak, so that the library still loads on a ROCr without it (before ROCm 7.0).
+#pragma weak hsa_amd_memory_get_preferred_copy_engine
+#endif
+
 namespace mori::io::xgmi {
 
 namespace {
@@ -112,9 +120,20 @@ const std::unordered_map<std::string, Agent>& Agents() {
   return agents;
 }
 
-uint32_t RecommendedEngines(hsa_agent_t local, hsa_agent_t peer) {
+// Whether both the headers of this build and the running ROCr can name the engine of a link.
+bool RocrRecommendsEngines() {
+#if HSA_AMD_INTERFACE_AT_LEAST(8)
+  return hsa_amd_memory_get_preferred_copy_engine != nullptr;
+#else
+  return false;
+#endif
+}
+
+uint32_t RecommendedEngines([[maybe_unused]] hsa_agent_t local, [[maybe_unused]] hsa_agent_t peer) {
   uint32_t mask = 0;
+#if HSA_AMD_INTERFACE_AT_LEAST(8)
   if (hsa_amd_memory_get_preferred_copy_engine(peer, local, &mask) != HSA_STATUS_SUCCESS) return 0;
+#endif
   return mask;
 }
 
@@ -267,6 +286,7 @@ bool CopiesInBatch(size_t bytes) {
 }
 
 std::string SdmaUnavailableReason() {
+  if (!RocrRecommendsEngines()) return "ROCr is too old to name a link's engine, ROCm 7.0 does";
   for (const char* name : {"HSA_ENABLE_SDMA", "HSA_ENABLE_PEER_SDMA"}) {
     if (EnvIs(name, "0")) return std::string(name) + "=0 makes ROCr copy with kernels";
   }
@@ -373,16 +393,23 @@ Mapping MappingAt(uintptr_t at, uintptr_t start) {
   hsa_amd_pointer_info_t info{};
   info.size = sizeof(info);
   uint32_t count = 0;
-  hsa_agent_t* agents = nullptr;
+  hsa_agent_t* list = nullptr;
+  const hsa_status_t status =
+      hsa_amd_pointer_info(reinterpret_cast<void*>(at), &info, std::malloc, &count, &list);
+  const std::unique_ptr<hsa_agent_t, decltype(&std::free)> agents(list, &std::free);
   Mapping mapping;
-  if (hsa_amd_pointer_info(reinterpret_cast<void*>(at), &info, std::malloc, &count, &agents) !=
-          HSA_STATUS_SUCCESS ||
-      info.type == HSA_EXT_POINTER_TYPE_UNKNOWN || info.agentBaseAddress == nullptr) {
-    return mapping;
-  }
-  for (uint32_t i = 0; i < count; ++i) mapping.gpus.push_back(agents[i].handle);
-  std::free(agents);
-  if (info.type != HSA_EXT_POINTER_TYPE_HSA_VMEM) {
+  if (status != HSA_STATUS_SUCCESS || info.agentBaseAddress == nullptr) return mapping;
+  const bool allocation =
+      info.type == HSA_EXT_POINTER_TYPE_HSA || info.type == HSA_EXT_POINTER_TYPE_LOCKED ||
+      info.type == HSA_EXT_POINTER_TYPE_GRAPHICS || info.type == HSA_EXT_POINTER_TYPE_IPC;
+#if HSA_AMD_INTERFACE_AT_LEAST(12)
+  const bool vmm = info.type == HSA_EXT_POINTER_TYPE_HSA_VMEM;
+#else
+  const bool vmm = false;
+#endif
+  if (!allocation && !vmm) return mapping;
+  for (uint32_t i = 0; i < count; ++i) mapping.gpus.push_back(list[i].handle);
+  if (allocation) {
     mapping.end = reinterpret_cast<uintptr_t>(info.agentBaseAddress) + info.sizeInBytes;
   } else if (start != 0 && start <= at && at < start + info.sizeInBytes) {
     mapping.end = start + info.sizeInBytes;
