@@ -57,6 +57,7 @@ constexpr NamedValue kKinds[] = {
     {"port_down", static_cast<int>(FaultKind::PortDown)},
     {"port_flap", static_cast<int>(FaultKind::PortFlap)},
     {"qp_stuck", static_cast<int>(FaultKind::QpStuck)},
+    {"cq_stuck", static_cast<int>(FaultKind::CqStuck)},
 };
 
 constexpr NamedValue kOpcodes[] = {
@@ -194,7 +195,7 @@ FaultRule ParseFaultRule(const std::string& spec) {
   FaultRule rule;
   rule.kind = static_cast<FaultKind>(Lookup(kKinds, parts[0], false));
   if (rule.kind == FaultKind::PostSendFail || rule.kind == FaultKind::PostRecvFail ||
-      rule.kind == FaultKind::QpStuck) {
+      rule.kind == FaultKind::QpStuck || rule.kind == FaultKind::CqStuck) {
     rule.value = EIO;
   } else if (rule.kind == FaultKind::CqeError) {
     rule.value = IBV_WC_RETRY_EXC_ERR;
@@ -299,6 +300,7 @@ void FaultInjector::Disarm() noexcept try {
   tracking_.store(false, std::memory_order_release);
   dataWrsInFlight_.clear();
   stuckQps_.clear();
+  stuckCqs_.clear();
   // Rule exhaustion already stopped new triggers. Only port_down uses explicit
   // Disarm as recovery; a flap must finish its timed interval independently.
   for (auto it = downPorts_.begin(); it != downPorts_.end();) {
@@ -483,6 +485,7 @@ int FaultInjector::PollCq(ibv_cq* cq, int numEntries, ibv_wc* wc) try {
   if (hasDeadResources_.load(std::memory_order_relaxed)) {
     std::lock_guard<std::mutex> lock(mu_);
     if (deadCqs_.count(cq) || deadDevices_.count(cq->context)) return 0;
+    if (auto it = stuckCqs_.find(cq); it != stuckCqs_.end()) return -it->second;
   }
   int n = real_.PollCq(cq, numEntries, wc);
   if (n > 0 && tracking_.load(std::memory_order_acquire)) {
@@ -493,6 +496,7 @@ int FaultInjector::PollCq(ibv_cq* cq, int numEntries, ibv_wc* wc) try {
   if (hasDeadResources_.load(std::memory_order_relaxed)) {
     std::lock_guard<std::mutex> lock(mu_);
     if (deadCqs_.count(cq) || deadDevices_.count(cq->context)) return 0;
+    if (auto it = stuckCqs_.find(cq); it != stuckCqs_.end()) return -it->second;
   }
   if (n <= 0 || !armed_.load(std::memory_order_relaxed)) return n;
 
@@ -502,6 +506,13 @@ int FaultInjector::PollCq(ibv_cq* cq, int numEntries, ibv_wc* wc) try {
   for (int i = 0; i < n; ++i) {
     int value = 0;
     if (wc[i].status == IBV_WC_SUCCESS) {
+      if (ShouldFire(FaultKind::CqStuck, wc[i].qp_num, wc[i].opcode, &value)) {
+        RecordInjection(FaultKind::CqStuck, wc[i].qp_num, wc[i].opcode, value);
+        std::lock_guard<std::mutex> lock(mu_);
+        stuckCqs_[cq] = value;
+        hasDeadResources_.store(true, std::memory_order_relaxed);
+        return kept > 0 ? kept : -value;
+      }
       if (ShouldFire(FaultKind::CqeDrop, wc[i].qp_num, wc[i].opcode, &value)) {
         RecordInjection(FaultKind::CqeDrop, wc[i].qp_num, wc[i].opcode, value);
         continue;
@@ -716,7 +727,8 @@ void FaultInjector::ReleaseAsyncContext(ibv_context* ctx) noexcept try {
     else
       ++it;
   }
-  hasDeadResources_.store(!deadCqs_.empty() || !deadDevices_.empty(), std::memory_order_relaxed);
+  hasDeadResources_.store(!deadCqs_.empty() || !deadDevices_.empty() || !stuckCqs_.empty(),
+                          std::memory_order_relaxed);
 } catch (const std::exception& error) {
   FailInjection(error.what());
 } catch (...) {
@@ -735,6 +747,7 @@ void FaultInjector::ForgetAsyncEndpoint(ibv_context* ctx, uint32_t qpn, ibv_cq* 
     }
   }
   deadCqs_.erase(cq);
+  stuckCqs_.erase(cq);
   // A queued event points at the QP or CQ, which is being destroyed or already is: the
   // monitor must not read it. The destroy path holds the monitor's event lock, so it is not
   // reading one right now either.
@@ -754,7 +767,8 @@ void FaultInjector::ForgetAsyncEndpoint(ibv_context* ctx, uint32_t qpn, ibv_cq* 
       FailInjection("eventfd read", errno);
     }
   }
-  hasDeadResources_.store(!deadCqs_.empty() || !deadDevices_.empty(), std::memory_order_relaxed);
+  hasDeadResources_.store(!deadCqs_.empty() || !deadDevices_.empty() || !stuckCqs_.empty(),
+                          std::memory_order_relaxed);
 } catch (const std::exception& error) {
   FailInjection(error.what());
 } catch (...) {

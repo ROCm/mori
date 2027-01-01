@@ -1751,10 +1751,11 @@ DirectRdmaBackend MakeDirectRdmaBackend(const std::string& key) {
   return b;
 }
 
-MemoryDesc RegisterOnBackend(DirectRdmaBackend& b, const RegisteredGpuMem& mem, size_t size) {
+MemoryDesc RegisterOnBackend(DirectRdmaBackend& b, const RegisteredGpuMem& mem, size_t size,
+                             MemoryUniqueId id = 1) {
   MemoryDesc desc;
   desc.engineKey = b.desc.key;
-  desc.id = 1;  // Each engine numbers its memory from the same start.
+  desc.id = id;  // Each engine numbers its memory from the same start.
   desc.deviceId = 0;
   desc.data = reinterpret_cast<uintptr_t>(mem.ptr);
   desc.size = size;
@@ -2104,6 +2105,36 @@ void CaseRdmaDeregisterNamesItselfInTheStatus() {
   b.backend->DeregisterMemory(dstDesc);
   a.backend->DeregisterMemory(srcDesc);
 #endif
+}
+
+// Deregistering a buffer keeps the session with another engine's buffer of the same number: a
+// transfer may be using it.
+void CaseRdmaDeregisterMemoryKeepsSessionsWithOtherEngines() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  constexpr size_t kSize = 64 * 1024;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("same_number_initiator");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("same_number_target");
+  a.backend->RegisterRemoteEngine(b.desc);
+  b.backend->RegisterRemoteEngine(a.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xF1);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  RegisteredGpuMem other = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize, /*id=*/2);
+  MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize, /*id=*/1);
+  MemoryDesc otherDesc = RegisterOnBackend(a, other, kSize, /*id=*/1);
+
+  TransferStatus status;
+  a.backend->ReadWrite(srcDesc, 0, dstDesc, 0, kSize, &status, /*id=*/1, /*isRead=*/false);
+  WaitOrAbort(&status, 5000, "the write");
+  Require(status.Succeeded(), "the write failed: " + status.Message());
+  a.backend->DeregisterMemory(otherDesc);
+  Require(a.backend->NumCachedSessions() == 1, "the session with the other engine was dropped");
+
+  b.backend->DeregisterMemory(dstDesc);
+  a.backend->DeregisterMemory(srcDesc);
+  Require(a.backend->NumCachedSessions() == 0, "the session outlived its own buffer");
 }
 
 // Subprocess of CaseXgmiTransferAfterDeregisterIsRefused. Writes 0x5A into the exporter's
@@ -3033,6 +3064,8 @@ int main(int argc, char* argv[]) {
       {"rdma_deregistered_live_peer_rebuilds_at_once", CaseRdmaDeregisteredLivePeerRebuildsAtOnce},
       {"rdma_release_waits_out_an_async_event", CaseRdmaReleaseWaitsOutAnAsyncEvent},
       {"rdma_deregister_names_itself_in_the_status", CaseRdmaDeregisterNamesItselfInTheStatus},
+      {"rdma_deregister_memory_keeps_sessions_with_other_engines",
+       CaseRdmaDeregisterMemoryKeepsSessionsWithOtherEngines},
       {"engine_registration_follows_the_incarnation", CaseEngineRegistrationFollowsTheIncarnation},
       {"cp_connect_takes_a_shorter_timeout", CaseCpConnectTakesAShorterTimeout},
       {"xgmi_transfer_after_deregister_is_refused", CaseXgmiTransferAfterDeregisterIsRefused},

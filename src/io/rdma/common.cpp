@@ -1164,7 +1164,7 @@ RdmaOpRet RdmaBatchReadWrite(const EpPairVec& eps,
                                                   static_cast<int>(epMergedSinceSignal[epId]));
       recordId = postGuard.RecordId();
       if (!postGuard) {
-        // A fatal async event retired this endpoint while we were mid-post. The
+        // This endpoint was retired while we were mid-post: a fatal async event, say. The
         // signaled WR must not go out: its CQE is what would complete everything
         // unsignaled behind it, and this QP/CQ can no longer produce one. Give
         // back the depth held on this EP and park what the siblings already
@@ -1172,12 +1172,12 @@ RdmaOpRet RdmaBatchReadWrite(const EpPairVec& eps,
         ReleaseSqDepth(eps[epId], epWrsSinceSignal[epId]);
         epWrsSinceSignal[epId] = 0;
         epMergedSinceSignal[epId] = 0;
-        postedCredits += SettlePendingWrs(
-            eps, remoteMrPerEp, isRead, epId, "endpoint retired by a fatal async event",
-            epWrsSinceSignal, epMergedSinceSignal, callbackMeta, cutQps);
+        postedCredits +=
+            SettlePendingWrs(eps, remoteMrPerEp, isRead, epId, "endpoint retired after a failure",
+                             epWrsSinceSignal, epMergedSinceSignal, callbackMeta, cutQps);
         return {StatusCode::ERR_RDMA_OP,
-                "endpoint was failed by a fatal verbs async event; submission rejected",
-                postedCredits, std::move(cutQps)};
+                "endpoint was retired after a failure; submission rejected", postedCredits,
+                std::move(cutQps)};
       }
       last.wr_id = recordId;
       last.send_flags = IBV_SEND_SIGNALED;
