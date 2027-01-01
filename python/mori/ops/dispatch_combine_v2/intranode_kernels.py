@@ -69,6 +69,7 @@ from flydsl.expr.rocdl import (
 from flydsl.expr.typing import Int32, Int64
 
 import mori.cco.device.flydsl as cco
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 from . import flydsl_prims as P
 
@@ -426,7 +427,7 @@ def make_dispatch(
             stream=stream,
         )
 
-    return run
+    return PinnedLaunch(run)
 
 
 # ── combine (gather + scatter/quant) ──────────────────────────────────────
@@ -912,7 +913,7 @@ def make_combine(
             stream=stream,
         )
 
-    return run
+    return PinnedLaunch(run)
 
 
 # cvt_pk_fp8_f32 is e4m3fnuz on gfx942 (max 240; above it yields NaN), OCP on gfx950.
@@ -1383,7 +1384,7 @@ def make_combine_scatter(
             stream=stream,
         )
 
-    return run
+    return PinnedLaunch(run)
 
 
 # ── StdMoE convert ────────────────────────────────────────────────────────
@@ -1520,7 +1521,7 @@ def make_convert_dispatch_output(
             stream=stream,
         )
 
-    return run
+    return PinnedLaunch(run)
 
 
 def make_convert_combine_input(
@@ -1638,7 +1639,7 @@ def make_convert_combine_input(
             stream=stream,
         )
 
-    return run
+    return PinnedLaunch(run)
 
 
 # ── local expert count ────────────────────────────────────────────────────
@@ -1684,4 +1685,4 @@ def make_local_expert_count(
             grid=(block_num, 1, 1), block=[block_size, 1, 1], stream=stream
         )
 
-    return run
+    return PinnedLaunch(run)

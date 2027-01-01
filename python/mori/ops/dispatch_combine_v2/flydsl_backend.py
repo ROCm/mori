@@ -453,7 +453,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             self.packed_count.data_ptr(),
             self.packed_src.data_ptr(),
             self.slot_map.data_ptr(),
-            fx.Stream(torch.cuda.current_stream()),
+            stream=fx.Stream(torch.cuda.current_stream()),
         )
 
     def _run_convert_combine(self, *, total_recv):
@@ -464,7 +464,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             total_recv.data_ptr(),
             self.packed_x.data_ptr(),
             self.slot_map.data_ptr(),
-            fx.Stream(torch.cuda.current_stream()),
+            stream=fx.Stream(torch.cuda.current_stream()),
         )
 
     def recv_weights(self):
@@ -531,7 +531,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                 ),
                 self.cfg.rank,
                 num_tokens,
-                fx.Stream(torch.cuda.current_stream()),
+                stream=fx.Stream(torch.cuda.current_stream()),
             )
 
         return run
@@ -551,7 +551,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                 self.combine_out_weights.data_ptr(),
                 self.cfg.rank,
                 num_tokens,
-                fx.Stream(torch.cuda.current_stream()),
+                stream=fx.Stream(torch.cuda.current_stream()),
             )
 
         return run
@@ -561,5 +561,5 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             self.arena.local_ptr("out_idx"),
             total_recv.data_ptr(),
             out.data_ptr(),
-            fx.Stream(torch.cuda.current_stream()),
+            stream=fx.Stream(torch.cuda.current_stream()),
         )
