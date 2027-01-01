@@ -10,6 +10,8 @@ set(MORI_IO_SOURCES
     sim/backend_impl.cpp
     xgmi/backend_impl.cpp
     xgmi/hip_resource_pool.cpp
+    xgmi/sdma_copy.cpp
+    xgmi/sdma_plan.cpp
     fabric/backend_impl.cpp
     fabric/torch_allocator.cpp)
 
