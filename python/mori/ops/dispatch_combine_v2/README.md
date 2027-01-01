@@ -160,6 +160,56 @@ the payload pass walks the token map, the warps left without a token then send a
 of the metadata, so the token warps go straight to the payload. Geometries with at
 most 8 warps per block, such as EP4's tuned 64 × 8, keep the plain map.
 
+## Fault tolerance
+
+`peer_wait_timeout_ms` (flydsl backend, intranode; default 0 waits forever)
+bounds the three waits on a peer: the dispatch count signal in both directions
+and the combine cross-device barrier. A wait that runs out marks the peer in the
+op's fault mask. A masked peer is not waited on again and gets no more tokens.
+
+The mask is each rank's own verdict, and the peer is not told. A peer that is
+gone stays out. A peer that was only late (a host stall, a first-use JIT compile)
+keeps stepping against ranks that have stopped counting its tokens, and both
+sides then return wrong rows. So:
+
+- A set bit on any rank invalidates that step and every later one on every
+  rank, the late one included, until all of them have called `recover()`. The
+  caller carries that verdict between ranks (`any_peer_masked()` is the local
+  half); a collective here would wait on the rank that is gone.
+- The timeout must exceed the longest legitimate skew between ranks, warm-up
+  included. Under a framework with its own hang detection that restarts the
+  whole world, either set it above that framework's step timeout, so the
+  framework acts first, or check `any_peer_masked()` after every step.
+- A replay `dispatch(..., routing=handle)` is refused if a peer has been masked
+  since the handle was made: its cached routing still sends to that peer. A
+  handle made with the peer already masked replays as usual, so a world that
+  keeps a dead rank masked can go on replaying. A handle rebuilt with
+  `from_tensors` needs the original's `peer_fault_mask` passed along for that.
+  The check reads the mask back, so with a timeout set a replay dispatch waits
+  for the stream. Combine is not checked.
+- Every live rank must hold the same mask at each step. A rank still waiting on
+  a peer the others skip is a full timeout late to them, and they mask it. So
+  `update_mask_buffer` and `clean_mask_buffer` go on every live rank between
+  the same two steps.
+- A cold first step (bitcode build and JIT) can take tens of seconds. Run a
+  warm-up step and clear the mask before relying on it.
+
+Calls:
+
+- `query_mask_buffer(mask)` copies the mask (int32, `world_size` long, 1 =
+  masked); `update_mask_buffer(rank, masked)` and `clean_mask_buffer()` edit it.
+  `reset()` and `recover()` both keep it.
+- `recover()` is `reset()` without its barrier, which a dead rank would never
+  join. Before the first rank calls it, every live rank must have stopped
+  launching dispatch and combine and its last kernels must have finished; no
+  rank resumes until all have called it. A kernel still running on one rank
+  writes into state its peers have already reset, and every later step is then
+  wrong with no error and an empty mask.
+
+The hip backend refuses a config with `peer_wait_timeout_ms` set. The deadline
+counts the device's steady counter, at the rate
+`hipDeviceAttributeWallClockRate` reports when the op is built.
+
 ## Low latency
 
 `low_latency` (config field, default `None`) asks for the low-latency kernels,
