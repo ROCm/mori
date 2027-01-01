@@ -75,6 +75,8 @@ class IOEngineSession {
   std::shared_ptr<BackendSession> backendSess{nullptr};
 };
 
+struct XgmiFenceRecord;  // see src/io/xgmi/backend_impl.hpp
+
 class IOEngine {
  public:
   IOEngine(EngineKey, IOEngineConfig);
@@ -135,8 +137,13 @@ class IOEngine {
   // DeregisterRemoteEngine this drops the live connections, not just the address
   // book entry. The peer can come back only by building new connections.
   // Safe to call for an unknown peer; the result then reports nothing fenced. It is still
-  // not ok while a path that cannot be cut may reach this engine's memory: an XGMI mapping,
-  // a fabric import, or an OFI key, which any peer may hold.
+  // not ok while a path that cannot be cut may reach this engine's memory: a fabric import, or
+  // an OFI key, which any peer may hold.
+  // Over XGMI the transfers of a peer on this node go through a gate the fence closes. Those
+  // in flight are waited for, up to MORI_IO_XGMI_FENCE_TIMEOUT_MS (they complete, unlike over
+  // RDMA). It is not ok while the peer may still have one in flight, e.g. when it is stopped, or
+  // if it does not use the gate. Fence it again later: the peer stays fenced, and is cut off
+  // once it has resumed and finished them, or once its process is gone.
   FenceResult FenceRemoteEngine(const EngineKey& remote);
   // Lets a fenced peer connect again. Until then it is refused, in either direction,
   // so a peer that noticed its connection die cannot quietly rebuild it and land
@@ -228,6 +235,17 @@ class IOEngine {
   std::atomic<uint32_t> nextTransferUid{0};
   std::atomic<uint32_t> nextMemUid{0};
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
+  // Outlives the XGMI backend, so that one created after it was removed still knows its peers.
+  std::shared_ptr<XgmiFenceRecord> xgmiFenceRecord_;
+  std::atomic<bool> registeredGpuMemory_{false};
+  // The caller holds backendsMu_.
+  void NoteGpuMemory();
+  // Engines of this process registered before there was a record. They need no IPC handle to copy
+  // to this engine's GPU memory. Guarded by remoteEnginesMu_.
+  std::vector<EngineDesc> localPeersBeforeXgmi_;
+  void EnsureXgmiFenceRecord();
+  // The record if its backend was removed, else null.
+  XgmiFenceRecord* OrphanedXgmiFenceRecord() const;
   // Exclusive where `backends`, a kernel module or `desc` changes; shared by every other
   // engine call, transfers and Pop* polls included. Session calls skip it: a session must
   // not outlive its backend. Readers are preferred (glibc), so a steady stream of

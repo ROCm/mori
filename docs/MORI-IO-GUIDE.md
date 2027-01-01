@@ -93,7 +93,7 @@ from mori.io import (
 | `remove_backend(type)` | Remove a backend |
 | `register_remote_engine(desc)` | Register a remote engine. A key already registered for another process, e.g. a peer that restarted under its key, is deregistered first, as by `deregister_remote_engine`, with a warning. Each engine draws a random `incarnation` when it is created, so this holds even when the restarted peer has the same address, port and pid. Registering the description it has again changes nothing, nor does one of the same engine taken before it bound its port. Registrations and deregistrations of one key run one at a time. |
 | `deregister_remote_engine(desc)` | Deregister a remote engine. Over RDMA this fences it and at once unfences it: every QP to it is cut and its in-flight transfers fail, sessions to it report `alive()` False, its routes, memory regions, cached sessions and received notifications are forgotten, and its queued `pop_peer_failure()` events are dropped. The cut QPs are destroyed after `MORI_IO_FENCE_RELEASE_DELAY_MS`, and the engine is told in the background which were cut, so if it is still up it rebuilds its ends on its next transfer. To reconnect, for example after the peer restarted under the same key, register it again: new sessions get new QPs and fetch its memory regions anew. Connection builds to it already under way are waited out. An engine the application fenced stays fenced: deregistering it does not unfence it. A description of an engine the key was since registered over is ignored, with a warning, so a late cleanup of a restarted peer leaves its replacement connected. Over XGMI, sessions to it report `alive()` False and refuse transfers, its cached sessions are forgotten, and the IPC mappings of its memory are closed once the transfers already issued have finished (they complete, unlike over RDMA); a session made after registering it again maps its memory anew. |
-| `fence_remote_engine(engine_key)` | Cut a peer off from this engine's memory so buffers it was writing into can be reused. Returns a `FenceResult`; only trust it when `ok` is set (`endpoints_failed == 0`, and `peer_known`: this engine had a connection with the key or has it registered, so a mistyped key is not ok). A known key can still be another peer's; a caller that cannot rule that out should also expect `endpoints_fenced > 0`. Only RDMA connections can be cut: once XGMI, fabric or OFI could have handed a peer access to this engine's memory (a mapping, an import or a key, which outlive deregistration), the fence reports that path as a failed endpoint, so `ok` stays false. The peer stays fenced (refused in both directions) until `unfence_remote_engine` |
+| `fence_remote_engine(engine_key)` | Cut a peer off from this engine's memory so buffers it was writing into can be reused. Returns a `FenceResult`; only trust it when `ok` is set (`endpoints_failed == 0`, and `peer_known`: this engine had a connection with the key or has it registered, so a mistyped key is not ok). A known key can still be another peer's; a caller that cannot rule that out should also expect `endpoints_fenced > 0`. RDMA connections and XGMI peers can be cut (see [Fencing over XGMI](#fencing-over-xgmi) for its conditions): once fabric or OFI could have handed a peer access to this engine's memory (an import or a key, which outlive deregistration), the fence reports that path as a failed endpoint, so `ok` stays false. The peer stays fenced (refused in both directions) until `unfence_remote_engine` |
 | `unfence_remote_engine(engine_key)` | Let a fenced peer connect again; returns whether it was fenced. Call once nothing the peer still has in flight can reach buffers that were handed out. Does no network I/O: the peer is told in the background (best effort) and reconnects on its next transfer |
 | `register_memory(ptr, size, device_id, mem_loc)` | Register memory by raw pointer |
 | `register_torch_tensor(tensor)` | Register a PyTorch tensor |
@@ -120,6 +120,50 @@ change.
 | `Code()` | Get status code |
 | `Message()` | Get status message |
 | `Wait()` | Block until transfer completes |
+
+### Fencing over XGMI
+
+A peer on the same node writes through its own IPC mapping of the target's memory, which neither
+HIP nor the kernel lets the target revoke. So the peer passes a gate the target can close before
+each transfer, and counts the transfer in until it has seen the GPU finish it. A fence closes the
+gate and is `ok` once nothing is counted in. What that means for a peer that is:
+
+| Peer | Fence |
+|------|-------|
+| Running, also when its application hangs | `ok` once its transfers in flight have finished. If a HIP error hides whether one did, not before its process is gone |
+| Stopped, with no transfer in flight | `ok` at once; it is refused when it resumes |
+| Stopped, with a transfer in flight | not `ok`: the copy may land when it resumes. Fence again after it resumed or was killed |
+| Dead | `ok` once KFD has destroyed its GPU queues, seen by its entry in `/sys/class/kfd/kfd/proc` going away. Needed only if it died with transfers in flight, and then subject to the pid namespace condition below |
+| On a MORI without this, or out of reach of the gate | not `ok` |
+
+- The peer gets the gate when it registers the target. The target need not register the peer; if it
+  does, every process it registered under the key must have gone through the gate. One that died
+  before it got there keeps fences of the key from being `ok` for good, so give a restarted process
+  a new key. One registered before it had an XGMI backend has to be registered again with its
+  current description.
+- A target that never registers the peer knows only the processes that came to its gate. If one did,
+  and is later replaced under the same key by one that uses no gate (an older MORI, or another
+  network namespace), the target cannot tell, and the fence is `ok` all the same. Register the peer,
+  or give each process its own key, where that can happen.
+- The gate is handed over through an abstract Unix socket, so both must share a network namespace.
+  If they do not, transfers still work and fences are not `ok`. If the target only fails to answer,
+  e.g. because it is stopped, the peer does not use XGMI with it until it registers it again.
+- KFD names processes by host pid. To recognize a dead peer, the target must run in the host pid
+  namespace (`docker run --pid=host`), or the peer must.
+- The target's own transfers with the peer's memory are waited for, too. If a HIP error hides
+  whether one finished, fences of that peer are not `ok` again for as long as the target lives.
+- Removing the target's XGMI backend, with or without creating it again, changes nothing for a fence:
+  peers keep their mappings, and the gates stay.
+- An engine that never had an XGMI backend does not notice an engine of the same process that has
+  one and copies to its GPU memory directly. Nor does one without a backend now notice such an
+  engine if it registered neither that engine nor, while it had the backend, any GPU memory.
+- The local side of an XGMI transfer must be the engine's own memory. Memory another engine
+  registered, also one of the same process, is refused.
+- Killing a stopped peer, e.g. from the orchestrator, is what turns its fence `ok`.
+- The entry of a dead peer goes away after the driver has unmapped its queues and, if that failed,
+  after the GPU reset it then schedules. If that reset is disabled (`amdgpu.gpu_recovery=0`), skipped
+  or fails, the entry goes away nevertheless, and the fence is `ok` although the GPU may still run
+  the peer's work. The kernel log then reports the failed preemption (amdgpu 6.16.13).
 
 For FABRIC transfers, `MemoryDesc` exposes `fabric_handle` (the 64-byte fabric token, or `b""`
 when none was exported), `vpod_id`, `vpod_ppod_id`, `fabric_offset`, `fabric_alloc_size`, and
@@ -209,6 +253,7 @@ See `examples/io/example.py` for more complete examples including batch transfer
 | `MORI_IO_FAIL_ON_ASYNC_EVENT` | When enabled, a fatal verbs async event (QP/CQ/device fatal) fails every in-flight transfer on the affected endpoints and marks them degraded so later submissions fail fast instead of hanging on a dead QP. Default on; set `0` to disable and restore the previous hang-until-timeout behavior. |
 | `MORI_IO_PORT_DOWN_FAIL_FAST` | Default on. After local PORT_ERR, new transfers using that port fail synchronously until PORT_ACTIVE or a one-second port recheck confirms ACTIVE. Already admitted transfers and their notification SENDs keep their normal retry behavior. Set `0` to disable admission rejection; peer failure reporting remains enabled. Port recovery does not rebuild QPs that exhausted their retry budget. |
 | `MORI_IO_FENCE_RELEASE_DELAY_MS` | The connections a fence cut (QPs, CQs, notification buffers) and the sessions it evicted are kept while the peer is fenced, so their QP numbers cannot go to new QPs, and destroyed this long after the peer is unfenced (default `10000`). `deregister_remote_engine` releases the QPs it cuts the same way. The fence already stops every new use of them; the delay covers a notification send that passed admission just before the fence, the poll loop's last pass, a caller returning from a session it took before the fence, and a write of the peer still retrying on its side of a cut QP, so keep it above the peer's transport retry budget (`MORI_IO_QP_TIMEOUT`, `MORI_IO_QP_RETRY_CNT`). |
+| `MORI_IO_XGMI_FENCE_TIMEOUT_MS` | How long `fence_remote_engine` waits for a same-node peer's XGMI transfers in flight before it reports the peer as not cut off (default `1000`). The peer stays fenced, so the call can be repeated |
 | `IOEngineConfig.port = 0` | Auto-bind to a free port |
 | `LD_LIBRARY_PATH` | MORI-IO loads libibverbs dynamically at runtime (`dlopen` of `libibverbs.so` / `libibverbs.so.1`) rather than linking it. To use an out-of-tree libibverbs, put its directory on `LD_LIBRARY_PATH`. |
 

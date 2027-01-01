@@ -302,7 +302,8 @@ void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConf
                    internal::kXgmiOnlyFallbackPlaceholderPort);
 
       XgmiBackendConfig xgmiConfig{};
-      auto backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig);
+      EnsureXgmiFenceRecord();
+      auto backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig, xgmiFenceRecord_);
       backends.insert({BackendType::XGMI, std::move(backend)});
       InvalidateRouteCache();
       CaptureBackendDesc(BackendType::XGMI);
@@ -341,8 +342,9 @@ void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConf
     CaptureBackendDesc(type);
     EnsureXgmiBackendCreatedIfSupported();
   } else if (type == BackendType::XGMI) {
-    auto backend = std::make_unique<XgmiBackend>(desc.key, config,
-                                                 static_cast<const XgmiBackendConfig&>(beConfig));
+    EnsureXgmiFenceRecord();
+    auto backend = std::make_unique<XgmiBackend>(
+        desc.key, config, static_cast<const XgmiBackendConfig&>(beConfig), xgmiFenceRecord_);
     backends.insert({type, std::move(backend)});
     InvalidateRouteCache();
     CaptureBackendDesc(type);
@@ -474,6 +476,31 @@ bool IOEngine::SupportsXgmiBackendByP2P() const {
   return false;
 }
 
+void IOEngine::EnsureXgmiFenceRecord() {
+  if (xgmiFenceRecord_) return;
+  xgmiFenceRecord_ = std::make_shared<XgmiFenceRecord>();
+  xgmiFenceRecord_->gpuMemory = registeredGpuMemory_.load();
+  // The backend itself learns of a peer only when it is registered again.
+  std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+  auto note = [this](const EngineDesc& remote) {
+    xgmiFenceRecord_->NotePeer(remote, desc.nodeId, desc.hostname, static_cast<int>(desc.pid));
+  };
+  for (const EngineDesc& remote : localPeersBeforeXgmi_) note(remote);
+  localPeersBeforeXgmi_.clear();
+  for (const auto& [key, remote] : remoteEngines_) {
+    if (key != desc.key) note(remote);
+  }
+}
+
+void IOEngine::NoteGpuMemory() {
+  registeredGpuMemory_ = true;
+  if (xgmiFenceRecord_) xgmiFenceRecord_->gpuMemory = true;
+}
+
+XgmiFenceRecord* IOEngine::OrphanedXgmiFenceRecord() const {
+  return backends.count(BackendType::XGMI) == 0 ? xgmiFenceRecord_.get() : nullptr;
+}
+
 void IOEngine::EnsureXgmiBackendCreatedIfSupported() {
   if (!IsAutoXgmiEnabled()) {
     const char* disableAutoXgmi = std::getenv("MORI_DISABLE_AUTO_XGMI");
@@ -499,7 +526,8 @@ void IOEngine::EnsureXgmiBackendCreatedIfSupported() {
       backend = std::make_unique<SimBackend>(BackendType::XGMI, desc, config, false);
     } else {
       XgmiBackendConfig xgmiConfig{};
-      backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig);
+      EnsureXgmiFenceRecord();
+      backend = std::make_unique<XgmiBackend>(desc.key, config, xgmiConfig, xgmiFenceRecord_);
     }
     backends.insert({BackendType::XGMI, std::move(backend)});
     InvalidateRouteCache();
@@ -589,6 +617,20 @@ void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
   for (auto& it : backends) {
     it.second->RegisterRemoteEngine(remote);
   }
+  if (remote.key == desc.key) {
+    // Not a peer.
+  } else if (XgmiFenceRecord* record = OrphanedXgmiFenceRecord()) {
+    record->NotePeer(remote, desc.nodeId, desc.hostname, static_cast<int>(desc.pid));
+  } else if (!xgmiFenceRecord_ && remote.nodeId == desc.nodeId &&
+             remote.hostname == desc.hostname && remote.pid == desc.pid) {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    const bool known = std::any_of(
+        localPeersBeforeXgmi_.begin(), localPeersBeforeXgmi_.end(), [&](const EngineDesc& peer) {
+          return peer.key == remote.key && peer.incarnation == remote.incarnation &&
+                 peer.backendDescs == remote.backendDescs;
+        });
+    if (!known) localPeersBeforeXgmi_.push_back(remote);
+  }
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu_);
     remoteEngines_[remote.key] = remote;
@@ -642,13 +684,10 @@ FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   FenceResult total;
   std::string unsupported;
-  for (auto& it : backends) {
-    FenceResult part = it.second->FenceRemoteEngine(remote);
-    if (!part.supported) {
-      // Skipped: it has no path from the peer. One with a path it cannot cut (XGMI, OFI,
-      // fabric) reports it as a failed endpoint instead, which keeps the result not ok.
-      continue;
-    }
+  auto add = [&total](const FenceResult& part) {
+    // Skipped: it has no path from the peer. One with a path it cannot cut (XGMI, OFI,
+    // fabric) reports it as a failed endpoint instead, which keeps the result not ok.
+    if (!part.supported) return;
     total.supported = true;
     total.endpointsFenced += part.endpointsFenced;
     total.endpointsFailed += part.endpointsFailed;
@@ -658,7 +697,11 @@ FenceResult IOEngine::FenceRemoteEngine(const EngineKey& remote) {
       if (!total.message.empty()) total.message += "; ";
       total.message += part.message;
     }
-  }
+  };
+  for (auto& it : backends) add(it.second->FenceRemoteEngine(remote));
+  // Peers keep their mappings of this engine's memory when its XGMI backend is removed.
+  XgmiFenceRecord* record = OrphanedXgmiFenceRecord();
+  if (record != nullptr && remote != desc.key) add(record->Fence(remote));
   if (total.supported && !total.peerKnown) {
     if (!total.message.empty()) total.message += "; ";
     total.message += "no connection with engine " + remote +
@@ -676,6 +719,9 @@ bool IOEngine::UnfenceRemoteEngine(const EngineKey& remote) {
   bool wasFenced = false;
   for (auto& it : backends) {
     wasFenced = it.second->UnfenceRemoteEngine(remote) || wasFenced;
+  }
+  if (XgmiFenceRecord* record = OrphanedXgmiFenceRecord()) {
+    wasFenced = record->Unfence(remote) || wasFenced;
   }
   MORI_IO_INFO("Unfence remote engine {}: was_fenced={}", remote.c_str(), wasFenced);
   return wasFenced;
@@ -698,6 +744,7 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   if (sim::IsEnabled()) sim::PlaceMemory(memDesc);
 
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  if (loc == MemoryLocationType::GPU) NoteGpuMemory();
   for (auto& it : backends) {
     it.second->RegisterMemory(memDesc);
   }
@@ -729,6 +776,7 @@ MemoryDesc IOEngine::RegisterFabricMemory(void* data, size_t size, int device,
   memory.data = reinterpret_cast<uintptr_t>(data);
   memory.size = size;
   memory.loc = MemoryLocationType::GPU;
+  NoteGpuMemory();
   backend->second->RegisterMemory(memory);
   {
     std::lock_guard<std::mutex> lock(memsMu_);
