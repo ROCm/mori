@@ -41,6 +41,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "umbp/distributed/metrics/transition_delay_metrics.h"
 #include "umbp/distributed/pool/pool_policy.h"
 #include "umbp/distributed/pool/pool_rules.h"
 #include "umbp/distributed/pool/tier_transition.h"
@@ -447,6 +448,12 @@ class PeerPool {
     bool for_read = false;
     // Retries keep this token. Inline promotions have token zero.
     uint64_t token = 0;
+    // When this attempt went on transition_queue_, which is what the queue
+    // stage is charged from. Re-stamped on a retry: the backoff between
+    // attempts is not time the job spent waiting for a worker, so a retried
+    // job is only ever charged for its last attempt. Left unset by the inline
+    // paths, which never queue and never time anything.
+    std::chrono::steady_clock::time_point queued_at{};
   };
 
   // What the copy phase needs, resolved while the pool lock is still held.
@@ -539,7 +546,9 @@ class PeerPool {
   // Plans under `lock`, releases it for the byte copy, then reacquires it to
   // publish the outcome. Holding it across the copy would stall every
   // allocate / commit / resolve on the peer for the duration of an SSD write.
-  TierTransitionResult RunTransition(std::unique_lock<std::mutex>& lock, const TransitionJob& job);
+  // `delay` is charged only if the plan was valid and the move succeeded.
+  TierTransitionResult RunTransition(std::unique_lock<std::mutex>& lock, const TransitionJob& job,
+                                     TransitionDelayTimer& delay);
 
   BackendRegistry* backends_;
   std::unique_ptr<PoolPolicy> policy_;

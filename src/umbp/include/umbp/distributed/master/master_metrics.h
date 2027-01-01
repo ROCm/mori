@@ -174,6 +174,35 @@
 #define MORI_UMBP_METRIC_CLIENT_TIER_MOVE_WRITE_BYTES_HELP \
   "Bytes tier moves wrote into each target medium (already in commit bytes)"
 
+// --- Backend queue delay ----------------------------------------------------
+// How long a queued tier transition sits before its first byte moves, summed
+// per stage=<queue|lock|executor>. The three are consecutive and disjoint, so
+// one job's three observations add up to its whole delay. Counters, like
+// everything else on this path: divide a stage's seconds by the transition
+// count for that stage's mean. Only the seconds carry `stage` — a delayed
+// transition goes through all three, so the count is one unlabelled series.
+
+#define MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS \
+  "mori_umbp_client_tier_transition_delay_seconds_total"
+#define MORI_UMBP_METRIC_CLIENT_TIER_DELAY_SECONDS_HELP                                         \
+  "Seconds queued tier transitions spent in `stage` before their first byte moved. queue: "     \
+  "from being enqueued to the transition worker taking the job. lock: from there to acquiring " \
+  "the pool lock the data path also holds. executor: from there to entering the copy, which "   \
+  "is the re-check and the planning, not contention - nothing queues in front of the "          \
+  "executor. Successful transitions only: a move that failed is in "                            \
+  "mori_umbp_client_tier_transitions_total but has no delay here, and a job whose placement "   \
+  "went stale before it ran is in neither. The copy itself is not included"
+
+#define MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL "mori_umbp_client_tier_transition_delayed_total"
+#define MORI_UMBP_METRIC_CLIENT_TIER_DELAYED_TOTAL_HELP                                 \
+  "Queued tier transitions whose delay was summed into "                                \
+  "mori_umbp_client_tier_transition_delay_seconds_total. One per transition, not per "  \
+  "stage: a transition is timed in all three, so this divides any stage's seconds. A "  \
+  "retried job is counted once, for its last attempt. The gap between this and "        \
+  "tier_transitions_total{outcome=\"succeeded\"} is the moves that never went through " \
+  "the queue: inline promote-on-read, and the prefetch copies PeerPool::Prefetch runs " \
+  "straight on the executor"
+
 // Labelled by logical tier, so which tier served a read stays visible even
 // though the per-backend labels collapse every instance of a medium into one
 // series.

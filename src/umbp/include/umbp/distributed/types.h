@@ -136,6 +136,16 @@ struct TierTransitionMetrics {
   uint64_t promote_failed = 0;  // of `failed`, promotions (the read stays on the source)
   uint64_t offloaded_bytes = 0;
   uint64_t promoted_bytes = 0;
+  // Backend queue delay, for the queued transitions among `succeeded`: how long
+  // one sat before its first byte moved. The three stages are consecutive and
+  // disjoint, so they add up to the whole delay, and one job is timed in all
+  // three — hence the single `delayed`, which every stage sum divides by.
+  // Accumulated in nanoseconds so the addition stays integral; scaled to
+  // seconds once on the way out.
+  uint64_t delayed = 0;
+  uint64_t queue_delay_nanos = 0;     // enqueued -> the transition worker took the job
+  uint64_t lock_delay_nanos = 0;      // -> the pool lock the data path also holds, acquired
+  uint64_t executor_delay_nanos = 0;  // -> inside the copy: the re-check and the planning
   std::map<std::string, uint64_t> read_bytes;   // read off each source medium, by TierTypeName
   std::map<std::string, uint64_t> write_bytes;  // committed into each target medium
 };

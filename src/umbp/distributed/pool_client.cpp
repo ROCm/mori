@@ -6246,6 +6246,14 @@ void PoolClient::PublishComponentMetrics() {
              {{"tier", tier}}, hits);
     }
 
+    // Backend queue delay, out of the same `tiers` snapshot as the outcome
+    // counters above, so no tick can publish more delayed transitions than
+    // succeeded ones. Emitted every tick, zeros included, so the series exist
+    // before this node's first transition.
+    for (MetricSample& delay : SampleTransitionDelayMetrics(tiers)) {
+      samples.push_back(std::move(delay));
+    }
+
     const LocalEvictionMetrics local = default_pool_->LocalEvictionStats();
     sample(MORI_UMBP_METRIC_CLIENT_LOCAL_EVICT, MORI_UMBP_METRIC_CLIENT_LOCAL_EVICT_HELP,
            {{"event", "round"}}, local.rounds);
