@@ -457,15 +457,21 @@ class PoolClient {
     void* base;
     size_t size;
     TransferRef ref;
-    // This registration made the host region addressable from a GPU, and so
-    // must take that back when it ends.
+    // This registration made the host region, with all its pieces, addressable from a
+    // GPU, and so must take that back when it ends.
     bool host_gather = false;
+    // For all pieces but the first of a buffer that NicRegionLimitBytes() divides.
+    // A range across two of them is staged, as one of unregistered memory is.
+    bool continues = false;
   };
   // Names ranges of caller memory in a request to a peer whose GPU will read
   // or write them. See the .cpp.
   class DirectRangeWriter;
   // HBM that a peer's GPU can read and write.
   static bool Exportable(const RegisteredRegion& region);
+  // Forgets a buffer, all its pieces.  What is returned is still to be deregistered.
+  std::vector<RegisteredRegion> TakeRegionsLocked(void* ptr);
+  void Release(const std::vector<RegisteredRegion>& regions);
   // Whether caller host memory is made GPU-addressable so the UALink fabric
   // can carry it.
   bool FabricHostEndpoints() const;

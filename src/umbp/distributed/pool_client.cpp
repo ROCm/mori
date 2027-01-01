@@ -49,6 +49,7 @@
 #include "umbp/common/device_copy.h"
 #include "umbp/common/env_time.h"
 #include "umbp/common/grpc_limits.h"
+#include "umbp/common/nic_limits.h"
 #include "umbp/common/parallel_for.h"
 #include "umbp/common/range_utils.h"
 #include "umbp/distributed/benchmark/workload_trace_recorder.h"
@@ -1031,14 +1032,23 @@ bool PoolClient::Init() {
   // here beyond the buffers existing.
   for (auto* live : registry_.All()) {
     if (live == nullptr) continue;
+    // A pool that the NIC needs in pieces is one region here: a small one is registered at
+    // once, and hundreds of them would take minutes before this node serves anybody.
+    char* begin = nullptr;
+    size_t bytes = 0;
     for (uint32_t i = 0; i < live->BufferCount(); ++i) {
       const TransferRef ref = live->BufferRef(i);
       // Only host buffers: a device-resident medium is already addressable
       // from a kernel, and hipHostRegister on it would fail.
-      if (ref.HasHostPtr() && ref.loc == mori::io::MemoryLocationType::CPU) {
-        platform_->AddHostGatherRegion(ref.host_ptr, ref.size);
+      if (!ref.HasHostPtr() || ref.loc != mori::io::MemoryLocationType::CPU) continue;
+      if (ref.host_ptr != begin + bytes) {
+        if (bytes > 0) platform_->AddHostGatherRegion(begin, bytes);
+        begin = static_cast<char*>(ref.host_ptr);
+        bytes = 0;
       }
+      bytes += ref.size;
     }
+    if (bytes > 0) platform_->AddHostGatherRegion(begin, bytes);
   }
   for (const auto* arenas : {&config_.ranged_get_scratch, &config_.ranged_put_scratch}) {
     for (const auto& arena : *arenas) {
@@ -1437,13 +1447,16 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
       [](const RegisteredRegion& r, const void* p) { return std::less<const void*>{}(r.base, p); });
   if (at != registered_regions_.end() && at->base == ptr) {
     const RegisteredRegion& reg = *at;
+    size_t registered = reg.size;
+    for (auto next = at + 1; next != registered_regions_.end() && next->continues; ++next)
+      registered += next->size;
     // Re-registering the same base with a larger size is not idempotent: the
     // existing registration covers fewer bytes, so FindRegisteredMemory would
     // start rejecting the tail and silently fall back to unregistered bytes.
-    if (size > reg.size) {
+    if (size > registered) {
       MORI_UMBP_ERROR(
           "[PoolClient] RegisterMemory: ptr={} already registered with smaller size {}<{}", ptr,
-          reg.size, size);
+          registered, size);
       return false;
     }
     if (fabric && (reg.ref.mem.fabricHandle != fabric->fabricHandle ||
@@ -1464,47 +1477,66 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
     return true;
   }
 
+  bool scratch = false;
+  for (const auto* arenas : {&config_.ranged_get_scratch, &config_.ranged_put_scratch})
+    for (const auto& arena : *arenas) scratch = scratch || arena.buffer == ptr;
+  // GPU memory has pages large enough for the limit not to matter, and of a scratch
+  // arena no more is used.
+  const bool divide = loc == mori::io::MemoryLocationType::CPU && !scratch;
+  const uint64_t limit = divide ? NicRegionLimitBytes() : std::numeric_limits<uint64_t>::max();
+  // A host buffer is a fabric endpoint only through the address a GPU sees
+  // it at. The scratch arenas were declared at Init; declaring one twice
+  // would register the same pages twice.
+  const bool gather = divide && FabricHostEndpoints();
+  const auto undo = [&] { Release(TakeRegionsLocked(ptr)); };
   // The engine may throw (mori-io pinning can fail on a region the NIC cannot
   // map).  A throw here would propagate out through the pybind boundary; the
   // documented contract is a bool.
   try {
-    TransferRef ref = fabric ? transfer_engine_->RegisterFabricMemory(ptr, size, device, *fabric)
-                             : transfer_engine_->RegisterMemory(ptr, size, loc, device);
-    // Validate what came back rather than trusting it. A ref whose location or
-    // device disagrees with what the caller allocated would send every later
-    // transfer to the wrong engine, and one that covers fewer bytes than asked
-    // would be used for the full range.
-    if (!ref.Valid() || ref.host_ptr != ptr || ref.size < size || ref.loc != loc ||
-        (loc == mori::io::MemoryLocationType::GPU && device >= 0 && ref.device != device)) {
-      MORI_UMBP_ERROR(
-          "[PoolClient] RegisterMemory: engine returned an inconsistent ref for ptr={}, size={}, "
-          "loc={}, device={}",
-          ptr, size, static_cast<uint32_t>(loc), device);
-      transfer_engine_->Deregister(ref);
-      return false;
-    }
-    // A host buffer is a fabric endpoint only through the address a GPU sees
-    // it at. The scratch arenas were declared at Init; declaring one twice
-    // would register the same pages twice.
-    bool host_gather = false;
-    if (loc == mori::io::MemoryLocationType::CPU && FabricHostEndpoints()) {
-      bool declared = false;
-      for (const auto* arenas : {&config_.ranged_get_scratch, &config_.ranged_put_scratch})
-        for (const auto& arena : *arenas) declared = declared || arena.buffer == ptr;
-      if (!declared) {
-        platform_->AddHostGatherRegion(ptr, size);
-        host_gather = true;
-      }
-    }
     // Inserted in place rather than appended: lookups binary-search this.
-    registered_regions_.insert(at, RegisteredRegion{ptr, size, std::move(ref), host_gather});
+    auto next = at;
+    const auto first = at - registered_regions_.begin();
+    for (size_t done = 0; done < size;) {
+      char* const base = static_cast<char*>(ptr) + done;
+      // Whole pages, or a piece would touch one more than the NIC translates.
+      const uint64_t into_page = reinterpret_cast<uintptr_t>(base) % 4096;
+      const size_t bytes = std::min<uint64_t>(size - done, limit - into_page);
+      TransferRef ref = fabric
+                            ? transfer_engine_->RegisterFabricMemory(base, bytes, device, *fabric)
+                            : transfer_engine_->RegisterMemory(base, bytes, loc, device);
+      // Validate what came back rather than trusting it. A ref whose location or
+      // device disagrees with what the caller allocated would send every later
+      // transfer to the wrong engine, and one that covers fewer bytes than asked
+      // would be used for the full range.
+      if (!ref.Valid() || ref.host_ptr != base || ref.size < bytes || ref.loc != loc ||
+          (loc == mori::io::MemoryLocationType::GPU && device >= 0 && ref.device != device)) {
+        MORI_UMBP_ERROR(
+            "[PoolClient] RegisterMemory: engine returned an inconsistent ref for ptr={}, "
+            "size={}, loc={}, device={}",
+            static_cast<void*>(base), bytes, static_cast<uint32_t>(loc), device);
+        transfer_engine_->Deregister(ref);
+        undo();
+        return false;
+      }
+      next = registered_regions_.insert(
+                 next, RegisteredRegion{base, bytes, std::move(ref), /*host_gather=*/false,
+                                        /*continues=*/done > 0}) +
+             1;
+      done += bytes;
+    }
+    if (gather) {
+      platform_->AddHostGatherRegion(ptr, size);
+      registered_regions_[first].host_gather = true;
+    }
   } catch (const std::exception& error) {
     MORI_UMBP_ERROR("[PoolClient] RegisterMemory failed for ptr={}, size={}: {}", ptr, size,
                     error.what());
+    undo();
     return false;
   } catch (...) {
     MORI_UMBP_ERROR("[PoolClient] RegisterMemory failed for ptr={}, size={}: unknown error", ptr,
                     size);
+    undo();
     return false;
   }
   return true;
@@ -1512,20 +1544,36 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
 
 void PoolClient::DeregisterMemory(void* ptr) {
   if (ptr == nullptr) return;
-  RegisteredRegion region;
+  std::vector<RegisteredRegion> regions;
   {
     std::unique_lock<std::shared_mutex> lock(registered_mem_mutex_);
-    auto it = std::lower_bound(registered_regions_.begin(), registered_regions_.end(), ptr,
-                               [](const RegisteredRegion& r, const void* p) {
-                                 return std::less<const void*>{}(r.base, p);
-                               });
-    if (it == registered_regions_.end() || it->base != ptr) return;
-    region = std::move(*it);
-    registered_regions_.erase(it);
+    regions = TakeRegionsLocked(ptr);
   }
   // A NIC takes 20 ms to unpin a GiB, and nobody else's transfer is to wait for that.
-  if (region.host_gather) platform_->RemoveHostGatherRegion(region.base, region.size);
-  if (transfer_engine_) transfer_engine_->Deregister(region.ref);
+  Release(regions);
+}
+
+std::vector<PoolClient::RegisteredRegion> PoolClient::TakeRegionsLocked(void* ptr) {
+  std::vector<RegisteredRegion> regions;
+  auto it = std::lower_bound(
+      registered_regions_.begin(), registered_regions_.end(), ptr,
+      [](const RegisteredRegion& r, const void* p) { return std::less<const void*>{}(r.base, p); });
+  if (it == registered_regions_.end() || it->base != ptr) return regions;
+  do {
+    regions.push_back(std::move(*it));
+    it = registered_regions_.erase(it);
+  } while (it != registered_regions_.end() && it->continues);
+  return regions;
+}
+
+void PoolClient::Release(const std::vector<RegisteredRegion>& regions) {
+  if (!regions.empty() && regions.front().host_gather) {
+    size_t bytes = 0;
+    for (const auto& region : regions) bytes += region.size;
+    platform_->RemoveHostGatherRegion(regions.front().base, bytes);
+  }
+  if (!transfer_engine_) return;
+  for (const auto& region : regions) transfer_engine_->Deregister(region.ref);
 }
 
 bool PoolClient::FabricHostEndpoints() const {

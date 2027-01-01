@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/nic_limits.h"
 #include "umbp/distributed/master/master_metrics.h"
 
 namespace mori::umbp {
@@ -127,9 +128,20 @@ bool SsdBackend::Init(MemoryRegistrar* registrar) {
   staging_size_ = buffers[0].size;
 
   if (registrar != nullptr) {
-    buffer_ref_ = registrar->RegisterMemory(
-        staging_base_, staging_size_, staging_source_->LocationType(), staging_source_->Device());
-    if (buffer_ref_.HasMemoryDesc()) {
+    const auto publish = [&] {
+      buffer_ref_ = registrar->RegisterMemory(
+          staging_base_, staging_size_, staging_source_->LocationType(), staging_source_->Device());
+      return buffer_ref_.HasMemoryDesc();
+    };
+    if (publish()) {
+      const uint64_t usable =
+          UsableAsOneNicRegion("SSD staging arena", staging_size_, buffers[0].backing_page_size,
+                               "UMBP_DISTRIBUTED_SSD_STAGING_USE_HUGEPAGES lifts that.");
+      if (usable < staging_size_) {  // such a NIC may not even take the whole of it
+        registrar->Deregister(buffer_ref_);
+        staging_size_ = usable;
+        publish();
+      }
       msgpack::sbuffer sbuf;
       msgpack::pack(sbuf, buffer_ref_.mem);
       buffer_desc_.assign(sbuf.data(), sbuf.data() + sbuf.size());

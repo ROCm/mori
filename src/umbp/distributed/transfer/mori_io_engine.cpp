@@ -35,6 +35,7 @@
 
 #include "mori/io/backend.hpp"
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/nic_limits.h"
 #include "umbp/distributed/transfer/plan_builder.h"
 
 namespace mori::umbp {
@@ -226,6 +227,8 @@ bool MoriIoEngine::Init() {
   }
 
   if (bounce_size_ > 0) {
+    // It is one region, and need not begin with a page.
+    bounce_size_ = std::min<uint64_t>(bounce_size_, NicRegionLimitBytes() - 4096);
     bounce_buffer_ = std::make_unique<char[]>(bounce_size_);
     std::memset(bounce_buffer_.get(), 0, bounce_size_);
     bounce_ref_ = RegisterMemory(bounce_buffer_.get(), bounce_size_,
