@@ -510,6 +510,11 @@ class RdmaBackend : public Backend {
   bool PopPeerFailure(PeerFailureEvent* out) override;
   // QPs created and not yet destroyed, for tests and logs.
   size_t NumQps() const { return rdma ? rdma->NumQps() : 0; }
+  // Sessions kept for the transfers that bring none of their own, for tests.
+  size_t NumCachedSessions() const {
+    std::lock_guard<std::mutex> lock(sessionCacheMu);
+    return sessionCache.size();
+  }
   FenceResult FenceRemoteEngine(const EngineKey& remote) override;
   bool UnfenceRemoteEngine(const EngineKey& remote) override;
   bool CanHandle(const MemoryDesc& local, const MemoryDesc& remote) const override;
@@ -571,7 +576,9 @@ class RdmaBackend : public Backend {
   // has already forgotten.
   FenceResult FenceLocked(const EngineKey& remote, CutCause cause = CutCause::kFence);
   bool UnfenceLocked(const EngineKey& remote, const EngineDesc* deregistered);
-  RdmaBackendSession* GetOrCreateSessionCached(const MemoryDesc& local, const MemoryDesc& remote);
+  // Shared, since another thread may drop or replace the cached session meanwhile.
+  std::shared_ptr<RdmaBackendSession> GetOrCreateSessionCached(const MemoryDesc& local,
+                                                               const MemoryDesc& remote);
   void InvalidateSessionsForMemory(MemoryUniqueId id);
   std::shared_ptr<std::mutex> GetConnBuildLock(const EngineKey& remoteEngineKey,
                                                const TopoKeyPair& topo);
@@ -584,16 +591,13 @@ class RdmaBackend : public Backend {
   std::unique_ptr<ControlPlaneServer> server{nullptr};
   std::unique_ptr<Executor> executor{nullptr};
   // session cache
-  std::unordered_map<SessionCacheKey, std::unique_ptr<RdmaBackendSession>, SessionCacheKeyHash>
+  std::unordered_map<SessionCacheKey, std::shared_ptr<RdmaBackendSession>, SessionCacheKeyHash>
       sessionCache;
-  // Sessions replaced because one of their QPs failed. GetOrCreateSessionCached hands out
-  // raw pointers that callers use after dropping sessionCacheMu, so these are kept alive.
-  std::vector<std::unique_ptr<RdmaBackendSession>> retiredSessions;
   // After an attempt to replace a failed session failed (the peer may be gone, or the
   // replacement backed off), when to try again. Guarded by sessionCacheMu.
   std::unordered_map<ConnBuildKey, std::chrono::steady_clock::time_point, ConnBuildKeyHash>
       replaceRetryAt;
-  std::mutex sessionCacheMu;
+  mutable std::mutex sessionCacheMu;
   std::mutex connBuildMapMu_;
   std::unordered_map<ConnBuildKey, std::shared_ptr<std::mutex>, ConnBuildKeyHash> connBuildMu_;
   // Failed QPs stay allocated, so QPs that fail again soon after being replaced, as on a
@@ -628,7 +632,7 @@ class RdmaBackend : public Backend {
     std::chrono::steady_clock::time_point at;
     CutCause cause{CutCause::kFence};
     RdmaManager::SnapshotVector endpoints;
-    std::vector<std::unique_ptr<RdmaBackendSession>> sessions;
+    std::vector<std::shared_ptr<RdmaBackendSession>> sessions;
   };
   // Guarded by fenceMu_.
   std::unordered_map<EngineKey, FencedRelease> heldUntilUnfence_;

@@ -2315,7 +2315,7 @@ void RdmaBackend::ReadWrite(const MemoryDesc& localDest, size_t localOffset,
                             const MemoryDesc& remoteSrc, size_t remoteOffset, size_t size,
                             TransferStatus* status, TransferUniqueId id, bool isRead) {
   MORI_IO_FUNCTION_TIMER;
-  RdmaBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc);
+  std::shared_ptr<RdmaBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   sess->ReadWrite(localOffset, remoteOffset, size, status, id, isRead);
 }
 
@@ -2332,7 +2332,7 @@ void RdmaBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
     return;
   }
 
-  RdmaBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc);
+  std::shared_ptr<RdmaBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   sess->BatchReadWrite(localOffsets, remoteOffsets, sizes, status, id, isRead);
 }
 
@@ -2641,27 +2641,27 @@ void RdmaBackend::ForgetQpReplacementBackoff(const EngineKey& remote) {
   }
 }
 
-RdmaBackendSession* RdmaBackend::GetOrCreateSessionCached(const MemoryDesc& local,
-                                                          const MemoryDesc& remote) {
+std::shared_ptr<RdmaBackendSession> RdmaBackend::GetOrCreateSessionCached(
+    const MemoryDesc& local, const MemoryDesc& remote) {
   SessionCacheKey key{remote.engineKey, local.id, remote.id};
   const ConnBuildKey connKey{remote.engineKey,
                              TopoKeyPair{TopoKey{local.deviceId, local.loc, local.numaNode},
                                          TopoKey{remote.deviceId, remote.loc, remote.numaNode}}};
-  RdmaBackendSession* failed = nullptr;
+  std::shared_ptr<RdmaBackendSession> failed;
   {
     std::lock_guard<std::mutex> lock(sessionCacheMu);
     auto it = sessionCache.find(key);
     if (it != sessionCache.end()) {
-      if (!it->second->NeedsQpReplacement()) return it->second.get();
+      if (!it->second->NeedsQpReplacement()) return it->second;
       auto retry = replaceRetryAt.find(connKey);
       if (retry != replaceRetryAt.end() && std::chrono::steady_clock::now() < retry->second) {
-        return it->second.get();
+        return it->second;
       }
-      failed = it->second.get();
+      failed = it->second;
     }
   }
   // create outside lock (CreateSession may allocate / block); then insert
-  auto newSess = std::make_unique<RdmaBackendSession>();
+  auto newSess = std::make_shared<RdmaBackendSession>();
   try {
     CreateSession(local, remote, *newSess, /*paceQpReplacement=*/failed != nullptr);
   } catch (const std::exception& e) {
@@ -2678,7 +2678,7 @@ RdmaBackendSession* RdmaBackend::GetOrCreateSessionCached(const MemoryDesc& loca
     std::lock_guard<std::mutex> lock(sessionCacheMu);
     auto it = sessionCache.find(key);
     if (it == sessionCache.end()) throw;
-    if (it->second.get() == failed) {
+    if (it->second == failed) {
       // The peer may be gone, the path keeps failing, or the peer fenced us. Keep the
       // failed session: a transfer on it ends with an error status, which callers
       // handle, while an exception would escape them.
@@ -2697,26 +2697,28 @@ RdmaBackendSession* RdmaBackend::GetOrCreateSessionCached(const MemoryDesc& loca
       }
       replaceRetryAt[connKey] = retryAt;
     }
-    return it->second.get();
+    return it->second;
   }
   std::lock_guard<std::mutex> lock(sessionCacheMu);
   auto it = sessionCache.find(key);
   if (it == sessionCache.end()) {
     auto [emplacedIt, inserted] = sessionCache.emplace(key, std::move(newSess));
-    return emplacedIt->second.get();
+    return emplacedIt->second;
   }
-  if (it->second.get() == failed) {
-    retiredSessions.push_back(std::move(it->second));
+  if (it->second == failed) {
     it->second = std::move(newSess);
     replaceRetryAt.erase(connKey);
   }
-  return it->second.get();
+  return it->second;
 }
 
 void RdmaBackend::InvalidateSessionsForMemory(MemoryUniqueId id) {
   std::lock_guard<std::mutex> lock(sessionCacheMu);
   for (auto it = sessionCache.begin(); it != sessionCache.end();) {
-    if (it->first.localMemId == id || it->first.remoteMemId == id) {
+    // Every engine numbers its memory from 0: the remote side is this memory only in a
+    // session with this engine itself. A transfer may be using any other session.
+    if (it->first.localMemId == id ||
+        (it->first.remoteMemId == id && it->first.remoteEngineKey == myEngKey)) {
       it = sessionCache.erase(it);
     } else {
       ++it;
