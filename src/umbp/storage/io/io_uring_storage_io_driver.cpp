@@ -154,25 +154,37 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     struct SqeDesc {
       int fd;
       uint64_t file_offset;
-      struct iovec iov;
+      size_t size;
+      uint32_t iov_cnt;
+      struct iovec iov[3];  // what this request takes of the op's head, data and tail
     };
 
     std::vector<SqeDesc> descs;
     descs.reserve(ops.size());
     for (const auto& op : ops) {
-      size_t remaining = op.size;
-      size_t buf_offset = 0;
-      while (remaining > 0) {
-        size_t chunk = std::min(kChunkBytes, remaining);
+      const auto parts = WriteParts(op);
+      const size_t total = op.head_size + op.size + op.tail_size;
+      size_t part = 0;      // the buffer the next byte comes from
+      size_t part_pos = 0;  // and where in it
+      for (size_t pos = 0; pos < total;) {
         SqeDesc d;
         d.fd = op.fd;
-        d.file_offset = op.offset + buf_offset;
-        d.iov.iov_base = const_cast<void*>(
-            static_cast<const void*>(static_cast<const char*>(op.data) + buf_offset));
-        d.iov.iov_len = chunk;
+        d.file_offset = op.offset + pos;
+        d.size = std::min(kChunkBytes, total - pos);
+        d.iov_cnt = 0;
+        for (size_t need = d.size; need > 0;) {
+          if (part_pos == parts[part].iov_len) {
+            ++part;
+            part_pos = 0;
+            continue;
+          }
+          const size_t take = std::min(need, parts[part].iov_len - part_pos);
+          d.iov[d.iov_cnt++] = {static_cast<char*>(parts[part].iov_base) + part_pos, take};
+          part_pos += take;
+          need -= take;
+        }
         descs.push_back(d);
-        buf_offset += chunk;
-        remaining -= chunk;
+        pos += d.size;
       }
     }
 
@@ -204,8 +216,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
         sqe->opcode = IORING_OP_WRITEV;
         sqe->fd = descs[op_idx].fd;
         sqe->off = descs[op_idx].file_offset;
-        sqe->addr = reinterpret_cast<uint64_t>(&descs[op_idx].iov);
-        sqe->len = 1;
+        sqe->addr = reinterpret_cast<uint64_t>(descs[op_idx].iov);
+        sqe->len = descs[op_idx].iov_cnt;
         sqe->user_data = static_cast<uint64_t>(op_idx + 1);
         sq_array_[idx] = idx;
         ++tail;
@@ -245,7 +257,7 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
         if (res < 0) {
           return FailBatch(IoStatus::IoError("io_uring batch write failed", -res), cq_h, inflight);
         }
-        if (static_cast<size_t>(res) != descs[op_idx].iov.iov_len) {
+        if (static_cast<size_t>(res) != descs[op_idx].size) {
           return FailBatch(IoStatus::ShortWrite("io_uring batch write completed partially"), cq_h,
                            inflight);
         }

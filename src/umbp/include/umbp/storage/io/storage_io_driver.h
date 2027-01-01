@@ -36,6 +36,15 @@ struct IoWriteOp {
   const void* data = nullptr;
   size_t size = 0;
   uint64_t offset = 0;
+  // Optional buffers for the bytes before and after `data`: WriteBatch writes
+  // `head` at `offset`, `data` right after it and `tail` after that.  The posix
+  // and io_uring drivers do it as one write (io_uring cuts it every 1 MiB, like
+  // any other); the default WriteBatch calls WriteAt for each part.  Under
+  // direct I/O every buffer and every size must be aligned.
+  const void* head = nullptr;
+  size_t head_size = 0;
+  const void* tail = nullptr;
+  size_t tail_size = 0;
 };
 
 struct IoReadOp {

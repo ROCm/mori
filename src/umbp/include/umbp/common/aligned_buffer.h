@@ -60,9 +60,9 @@ class AlignedBuffer {
     return *this;
   }
 
-  // Grows (never shrinks) the allocation and sets the logical size.  Bytes
-  // between `size` and the padded capacity are zeroed so record padding never
-  // leaks heap contents to disk.
+  // Grows (never shrinks) the allocation and sets the logical size.  Only the
+  // bytes from `size` to the next alignment boundary are zeroed.  A caller whose
+  // `size` already includes padding has to zero that padding itself.
   void Resize(size_t size) {
     const size_t padded = static_cast<size_t>(segment::AlignUp(size));
     if (padded > capacity_) {
@@ -99,10 +99,10 @@ inline bool IsDirectIoCompatible(const void* ptr, size_t size) {
          (size % segment::kRecordAlign) == 0;
 }
 
-// How many leading bytes of a `size`-byte read into `ptr` can land straight in
-// the caller's buffer under direct I/O: every whole alignment block when `ptr`
-// is aligned, none when it is not.  Only the rest (under one block when `ptr`
-// is aligned) needs a bounce buffer.
+// How many leading bytes of a `size`-byte read into `ptr`, or write from it, can
+// move straight between the caller's buffer and the device under direct I/O:
+// every whole alignment block when `ptr` is aligned, none when it is not.  Only
+// the rest (under one block when `ptr` is aligned) needs a bounce buffer.
 inline size_t DirectIoAlignedPrefix(const void* ptr, size_t size) {
   if ((reinterpret_cast<uintptr_t>(ptr) % segment::kRecordAlign) != 0) return 0;
   return size - size % static_cast<size_t>(segment::kRecordAlign);

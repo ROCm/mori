@@ -198,6 +198,58 @@ void test_build_reserve_split() {
   PreparedRecord empty;
   assert(!writer.Reserve(key, value.size(), &seg, index, &empty));
 
+  // A value in an aligned buffer keeps its whole blocks where they are: Build
+  // points at them and copies only the last, partial block, zero-padded, behind
+  // the prefix.  The CRC still covers the whole value, and Reserve still finds
+  // the header at the front of the buffer.
+  const size_t block = static_cast<size_t>(kRecordAlign);
+  const size_t whole_blocks = 2 * block;
+  mori::umbp::AlignedBuffer big(whole_blocks + 100);
+  // The block index is mixed in, so bytes copied from the wrong place differ.
+  for (size_t b = 0; b < big.size(); ++b) big.data()[b] = static_cast<char>(b * 131 + b / block);
+  PreparedRecord split;
+  split.record.Resize(4 * block);  // a reused buffer: stale bytes where the padding goes
+  std::memset(split.record.data(), 0xEE, 4 * block);
+  writer.Build(key, big.data(), big.size(), &split);
+  const size_t prefix = static_cast<size_t>(PrefixBytes(key.size()));
+  const size_t used = sizeof(RecordHeader) + key.size();
+  assert(split.direct == big.data() && split.direct_size == whole_blocks);
+  assert(split.prefix_size == prefix);
+  assert(split.record.size() == prefix + block);
+  assert(split.crc32 == ComputeRecordCrc32(key, big.data(), big.size()));
+  assert(std::memcmp(split.record.data() + prefix, big.data() + whole_blocks, 100) == 0);
+  for (size_t b = used; b < prefix; ++b) assert(split.record.data()[b] == 0);
+  for (size_t b = prefix + 100; b < prefix + block; ++b) assert(split.record.data()[b] == 0);
+  assert(writer.Reserve(key, big.size(), &seg, index, &split));
+  std::memcpy(&reserved, split.record.data(), sizeof(reserved));
+  assert(reserved.generation == split.reservation.meta.generation);
+  assert(reserved.value_size == big.size());
+
+  // An exact block multiple leaves nothing to copy.  Under one block, or in a
+  // misaligned buffer, the whole value is copied as before.
+  PreparedRecord whole, small, shifted;
+  writer.Build(key, big.data(), whole_blocks, &whole);
+  assert(whole.direct_size == whole_blocks && whole.record.size() == prefix);
+  writer.Build(key, big.data(), block - 1, &small);
+  assert(small.direct == nullptr && small.direct_size == 0);
+  assert(small.record.size() == RecordBytes(key.size(), block - 1));
+  writer.Build(key, big.data(), block - 1, &whole);  // reused: nothing left of the direct part
+  assert(whole.direct == nullptr && whole.direct_size == 0);
+  writer.Build(key, big.data() + 1, whole_blocks, &shifted);
+  assert(shifted.direct == nullptr && shifted.direct_size == 0);
+  assert(shifted.record.size() == RecordBytes(key.size(), whole_blocks));
+  assert(std::memcmp(shifted.record.data() + prefix, big.data() + 1, whole_blocks) == 0);
+
+  // The prefix of a record written in place is padded with zeros too, and
+  // nothing is left of a direct part the record had before.
+  PreparedRecord in_place;
+  writer.Build(key, big.data(), big.size(), &in_place);
+  std::memset(in_place.record.data(), 0xEE, in_place.record.size());
+  writer.BuildPrefix(key, big.size(), &in_place);
+  assert(in_place.direct == nullptr && in_place.direct_size == 0);
+  assert(in_place.prefix_size == prefix && in_place.record.size() == prefix);
+  for (size_t b = used; b < prefix; ++b) assert(in_place.record.data()[b] == 0);
+
   std::cout << "OK\n";
 }
 

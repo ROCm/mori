@@ -65,6 +65,21 @@ class PosixStorageIoDriver final : public StorageIoDriver {
     return IoStatus::Ok();
   }
 
+  // A write with a head or a tail is one pwritev, so it costs one system call like any other.
+  IoStatus WriteBatch(const std::vector<IoWriteOp>& ops) override {
+    for (const auto& op : ops) {
+      IoStatus status;
+      if (op.head_size > 0 || op.tail_size > 0) {
+        auto iov = WriteParts(op);
+        status = PwritevFull(op.fd, iov.data(), iov.size(), op.offset);
+      } else {
+        status = WriteAt(op.fd, op.data, op.size, op.offset);
+      }
+      if (!status.ok()) return status;
+    }
+    return IoStatus::Ok();
+  }
+
   // A value with a tail is one preadv, so it costs one system call like any other.
   IoStatus ReadBatch(const std::vector<IoReadOp>& ops) override {
     for (const auto& op : ops) {
