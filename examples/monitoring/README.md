@@ -73,6 +73,10 @@ the failure this dashboard replaced.
 `mori_umbp_client_capacity_total_bytes` — a metric every live deployment
 publishes, so the pickers fill in as soon as one client registers.
 
+With a master, a standalone server is a new node at every start: its `node` is
+`UMBP_NODE_ID` and a random suffix, such as `node0-1f2e3d4c`. Follow one server
+over restarts with a prefix, `node=~"node0-.*"`.
+
 ## Client lookup latency
 
 `mori_umbp_client_lookup_calls_total` counts completed nonempty lookup batches on

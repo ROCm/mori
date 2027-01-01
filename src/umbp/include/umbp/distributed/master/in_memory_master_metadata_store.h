@@ -88,8 +88,8 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
       const std::map<TierType, TierCapacity>& caps, const std::vector<KvEvent>& events,
       bool is_full_sync,
       const std::map<std::string, LogicalTierCapacity>& logical_caps = {}) override;
-  std::vector<std::string> ExpireStaleClients(
-      std::chrono::system_clock::time_point cutoff) override;
+  std::vector<std::string> ExpireStaleClients(std::chrono::system_clock::time_point cutoff,
+                                              const std::vector<std::string>& gone = {}) override;
 
   // --- External-KV writes ---
   bool RegisterExternalKvIfAlive(const std::string& node_id, const std::vector<std::string>& hashes,
@@ -184,6 +184,7 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
     // Reverse index (shard-local) node_id -> this shard's keys the node owns,
     // so node-scoped removal skips a full scan.
     std::unordered_map<std::string, std::unordered_set<std::string>> node_to_keys;
+    std::unordered_map<std::string, uint64_t> full_sync;  // the newest seen of each node
   };
 
   size_t shard_index(std::string_view key) const {
@@ -198,8 +199,10 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   size_t ApplyEventsToShards(const std::string& node_id, const std::vector<KvEvent>& events,
                              std::chrono::system_clock::time_point now);
   void ReplaceNodeLocationsInShards(const std::string& node_id, const std::vector<KvEvent>& adds,
-                                    std::chrono::system_clock::time_point now);
-  void RemoveBlocksByNodeInShards(const std::string& node_id);
+                                    std::chrono::system_clock::time_point now, uint64_t full_sync);
+  // Leaves nothing to a full sync older than `full_sync`. Without one the caller holds
+  // node_wipe_mutex_ alone, and none is being applied.
+  void RemoveBlocksByNodeInShards(const std::string& node_id, uint64_t full_sync = 0);
 
   // --- Single-shard block helpers (caller MUST hold that shard's unique lock).
   // Static members so they can name the private Shard / BlockEntry types. ---
@@ -220,10 +223,17 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   void RemoveExternalKvByNodeLocked(const std::string& node_id);
   bool IsClientAliveLocked(const std::string& node_id) const;
 
+  // Held exclusively from marking a node gone until its keys are wiped, and
+  // shared while one registers or sends a full sync.  A node reports its keys the
+  // moment it learns that it was expired; a wipe still running would drop them,
+  // and nothing would ever report them again.  Taken before meta_mutex_.
+  std::shared_mutex node_wipe_mutex_;
+
   // Meta domain: client records + external-kv locations + per-hash hit counts.
   mutable std::shared_mutex meta_mutex_;
 
   std::unordered_map<std::string, ClientRecord> clients_;
+  uint64_t full_syncs_ = 0;  // numbers them, in the order in which they came
 
   // External-KV locations (from ExternalKvBlockIndex): hash -> node -> tier-set.
   // Keyed hash-first so MatchExternalKv (the hot RPC path) stays O(1) per hash.

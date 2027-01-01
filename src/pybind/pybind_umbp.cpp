@@ -25,6 +25,7 @@
 #include <pybind11/stl.h>
 
 #include <cstdint>
+#include <memory>
 #include <sstream>
 
 #include "src/pybind/mori.hpp"
@@ -51,6 +52,16 @@ KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
   if (!pool.empty() && tags.empty()) return KeyClasses{pool, {0}, labels};
   return KeyClasses{pool, tags, labels};
 }
+
+// Closing a client ends its calls and its threads and tells the server, which can
+// take a while. Other Python threads go on meanwhile.
+struct DeleteWithoutGil {
+  void operator()(IUMBPClient* client) const {
+    py::gil_scoped_release release;
+    delete client;
+  }
+};
+using ClientHolder = std::unique_ptr<IUMBPClient, DeleteWithoutGil>;
 
 using RangeTable = std::vector<std::vector<uint64_t>>;
 
@@ -437,11 +448,13 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("backend_policy_path", &UMBPConfig::backend_policy_path)
       .def_readwrite("page_size", &UMBPConfig::page_size);
 
-  py::class_<IUMBPClient, std::unique_ptr<IUMBPClient>>(m, "UMBPClient")
+  py::class_<IUMBPClient, ClientHolder>(m, "UMBPClient")
       // Not `py::arg("config") = UMBPConfig{}`: that default would snapshot the
       // environment once, at import time.
-      .def(py::init([]() { return CreateUMBPClient(UMBPConfig{}); }))
-      .def(py::init([](const UMBPConfig& cfg) { return CreateUMBPClient(cfg); }), py::arg("config"))
+      .def(py::init([]() { return ClientHolder(CreateUMBPClient(UMBPConfig{}).release()); }))
+      .def(py::init(
+               [](const UMBPConfig& cfg) { return ClientHolder(CreateUMBPClient(cfg).release()); }),
+           py::arg("config"))
       // All I/O-path methods release the GIL: they block on RDMA, SSD, or gRPC
       // Python metadata providers reacquire it through pybind11/functional.h.
       // The puts take the keys' class (doc/pool-rules.md) as `pool` and `tags`:

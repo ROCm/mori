@@ -1,5 +1,7 @@
 # CI runs every test registered below this directory (ctest from
 # build/tests/cpp/umbp), whatever its name: add_test() is all a new test needs.
+# See the top of src/umbp/CMakeLists.txt: calls into gRPC start in the tests.
+add_compile_options(-fno-omit-frame-pointer)
 add_subdirectory(local)
 if(TARGET umbp_common)
   add_subdirectory(distributed)

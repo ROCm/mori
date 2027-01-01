@@ -1854,9 +1854,10 @@ TEST(PeerPoolLocalEviction, RankedCandidatesGoFirstAndTheMediumCoversTheRest) {
   BackendRegistry registry;
   RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
                       std::chrono::milliseconds(1));
-  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
   std::atomic<int> queries{0};
   std::atomic<uint64_t> asked_bytes{0};
+  std::atomic<bool> answered{false};  // for the sources, which the pool asks until it ends
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
   pool.SetEvictionCandidateSource([&](TierType tier, const std::string&, uint64_t bytes) {
     ++queries;
     asked_bytes = tier == TierType::DRAM ? bytes : 0;
@@ -1878,7 +1879,6 @@ TEST(PeerPoolLocalEviction, RankedCandidatesGoFirstAndTheMediumCoversTheRest) {
 
   // A source slower than a pass waits for (a master with a large index): the
   // medium's order covers the overage meanwhile.
-  std::atomic<bool> answered{false};
   pool.SetEvictionCandidateSource([&](TierType, const std::string&, uint64_t) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     answered = true;
@@ -2782,6 +2782,34 @@ TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
             (std::vector<bool>{false}));
 }
 
+// A reader that lost a push asks, once an abort is through, what became of the copies. That
+// nobody knows has to be noted before the abort gets in.
+TEST(PeerPoolFabricDirect, APushThatThrowsSaysSoBeforeAnAbortGetsIn) {
+  FabricDirectNode node;
+  auto request = PutRequest("a", "dram");
+  request.size = 64;
+  const auto slot = node.pool->BatchAllocate({request}).front();
+  ASSERT_TRUE(
+      node.pool->BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, "a"}})
+          .front()
+          .commit.success);
+  const auto dropped = node.pool->BatchAllocate({node.Write("x", 64)}).front();
+  ASSERT_TRUE(dropped.owner_pull);
+
+  node.engine.before_copy = [] { throw std::runtime_error("who knows"); };
+  std::future<bool> aborting;
+  const auto unfinished = [&] {
+    aborting = std::async(std::launch::async, [&]() -> bool {
+      return node.pool->BatchAbort({{dropped.backend_id, dropped.allocation.slot_id}}).front();
+    });
+    EXPECT_EQ(aborting.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  };
+  EXPECT_THROW(node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other, {}, unfinished),
+               std::runtime_error);
+  ASSERT_TRUE(aborting.valid());
+  EXPECT_TRUE(aborting.get());
+}
+
 // A node whose only tier is an SSD with a four-page staging arena, holding six
 // one-page keys, and another tray's exportable HBM as its GPU sees it.
 struct SsdPushNode {
@@ -2930,7 +2958,8 @@ TEST(PeerPoolFabricDirect, OwnerPushStopsBetweenRoundsOnceTheReaderCancelled) {
   }
   // Six keys, two per round: cancelled after the first round.
   const auto begin = std::chrono::steady_clock::now();
-  const auto pushed = node.pool->PushToReader(keys, ranges, node.other, [] { return true; });
+  const auto pushed =
+      node.pool->PushToReader(keys, ranges, node.other, [&] { return node.Landed(0); });
   EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(10));
   EXPECT_EQ(pushed, (std::vector<bool>{true, true, false, false, false, false}));
   for (size_t k = 0; k < SsdPushNode::kKeys; ++k) EXPECT_EQ(node.Landed(k), k < 2) << k;
@@ -2947,18 +2976,19 @@ TEST(PeerPoolFabricDirect, OwnerPushStopsAfterAPauseOnceTheReaderCancelled) {
                                              false, ResolveReader::kLocal);
   ASSERT_TRUE(first_half[0].resolved.found && first_half[1].resolved.found);
   ASSERT_TRUE(second_half[0].resolved.found && second_half[1].resolved.found);
-  // Asked after the round that moved nothing, and again after its pause: by
-  // then the other readers have let go of the arena and this one has gone.
+  // Asked before and after the round that moves nothing, and again after its
+  // pause: by then the other readers have let go of the arena and this one has gone.
   int asked = 0;
   const auto pushed =
       node.pool->PushToReader({SsdPushNode::Key(4)}, {node.Whole(4)}, node.other, [&] {
-        if (++asked > 1) return true;
-        first_half.clear();
-        second_half.clear();
-        return false;
+        if (++asked == 2) {
+          first_half.clear();
+          second_half.clear();
+        }
+        return asked > 2;
       });
   EXPECT_EQ(pushed, (std::vector<bool>{false}));
-  EXPECT_EQ(asked, 2);
+  EXPECT_EQ(asked, 3);
   EXPECT_FALSE(node.Landed(4));
 }
 
@@ -6261,6 +6291,56 @@ TEST(PeerPoolFabricDirect, AWaitingAbortHoldsBackNewCopies) {
     EXPECT_EQ(calls.load(), 2);
     EXPECT_FALSE(node.registry.Get("dram")->Contains("x"));
   }
+}
+
+// A node that stops closes its port only when its GPU is through with the
+// memory of others. It waits for the copies under way, and from then on neither
+// a push nor a pull begins, or waits.
+TEST(PeerPoolFabricDirect, TheEndOfDirectCopiesWaitsForThemAndLetsNoneBegin) {
+  using namespace std::chrono_literals;
+  FabricDirectNode node(/*tier_pages=*/8);
+  auto request = PutRequest("a", "dram");
+  request.size = 64;
+  const auto slot = node.pool->BatchAllocate({request}).front();
+  ASSERT_TRUE(
+      node.pool->BatchCommit({PoolCommitRequest{{slot.backend_id, slot.allocation.slot_id}, "a"}})
+          .front()
+          .commit.success);
+  const auto written = node.pool->BatchAllocate({node.Write("w", 64)}).front();
+  ASSERT_TRUE(written.owner_pull);
+  const auto push = [&]() -> bool {
+    return node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other).front();
+  };
+  std::promise<void> inside, release;
+  auto released = release.get_future().share();
+  std::atomic<int> copies{0};
+  node.engine.before_copy = [&] {
+    if (copies.fetch_add(1) == 0) {
+      inside.set_value();
+      released.wait();
+    }
+  };
+  std::future<bool> pushing;
+  std::future<void> ending;
+  LetGo let_go{release};
+  pushing = std::async(std::launch::async, push);
+  ASSERT_EQ(inside.get_future().wait_for(20s), std::future_status::ready);
+  ending = std::async(std::launch::async, [&] { node.pool->EndDirectCopies(); });
+  ASSERT_TRUE(WaitUntil([&] { return !push(); }));
+  const int begun = copies.load();
+  const auto late =
+      node.pool
+          ->BatchCommit({FabricDirectNode::Commit(written, "w", {node.Range(0, 64, 128)})},
+                        &node.other)
+          .front();
+  EXPECT_FALSE(late.commit.success);
+  EXPECT_FALSE(late.completion_unknown);  // the writer may reuse its memory
+  EXPECT_FALSE(push());
+  EXPECT_EQ(copies.load(), begun);
+  EXPECT_EQ(ending.wait_for(50ms), std::future_status::timeout);
+  let_go();
+  EXPECT_TRUE(pushing.get());
+  ending.get();
 }
 
 // Writes do not queue behind each other on the owner either: the commits of

@@ -41,6 +41,10 @@ namespace {
 // handful of events per shard while keeping per-shard maps cache-friendly.
 constexpr size_t kDefaultIndexShards = 32;
 
+// How long the row of an expired node is kept for its return. A server that
+// restarts comes back under another name, and routing walks all the rows.
+constexpr std::chrono::hours kExpiredRowTtl{1};
+
 // Upper bound so a fat-fingered env value can't try to allocate a runaway
 // number of shards (each shard is a shared_mutex + two maps) and OOM at start.
 constexpr size_t kMaxIndexShards = 4096;
@@ -207,7 +211,7 @@ void InMemoryMasterMetadataStore::NoteBlocksStored(const std::string& node_id,
 
 void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
     const std::string& node_id, const std::vector<KvEvent>& adds,
-    std::chrono::system_clock::time_point now) {
+    std::chrono::system_clock::time_point now, uint64_t full_sync) {
   // Group ADDs by destination shard up front so each shard is locked once.
   std::vector<std::vector<const KvEvent*>> adds_by_shard(num_shards_);
   for (const auto& ev : adds) {
@@ -222,12 +226,21 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
   // others not — see the atomicity contract in master_metadata_store.h.
   std::vector<std::string> gone;
   std::vector<std::string>* const note_gone = NotesBlocksGone() ? &gone : nullptr;
+  bool overtaken = false;
   for (size_t si = 0; si < num_shards_; ++si) {
     std::unordered_set<std::string> next_keys;
     for (const KvEvent* ev : adds_by_shard[si]) next_keys.insert(ev->key);
 
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
+    // A node gives up on one that takes long and sends another, and then what it stored
+    // since. Of all that nothing may go back to what the first one says.
+    uint64_t& last = sh.full_sync[node_id];
+    if (full_sync < last) {
+      overtaken = true;
+      continue;
+    }
+    last = full_sync;
     // Keep leases and recency even when this node owns the only copy of a retained key.
     RemoveNodeLocationsLocked(sh, node_id, next_keys, note_gone);
     for (const KvEvent* ev : adds_by_shard[si]) {
@@ -238,10 +251,11 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
     if (!next_keys.empty()) sh.node_to_keys.emplace(node_id, std::move(next_keys));
   }
   if (!gone.empty()) blocks_gone_(std::move(gone));
-  NoteBlocksStored(node_id, adds);
+  if (!overtaken) NoteBlocksStored(node_id, adds);
 }
 
-void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& node_id) {
+void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& node_id,
+                                                             uint64_t full_sync) {
   // O(N_node_in_shard) per shard via the reverse index (not a full scan).
   // UnregisterClient/ExpireStaleClients hit this per dead node.
   std::vector<std::string> gone;
@@ -250,6 +264,11 @@ void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& 
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
     RemoveNodeLocationsLocked(sh, node_id, {}, note_gone);
+    if (full_sync != 0) {
+      sh.full_sync[node_id] = full_sync;
+    } else {
+      sh.full_sync.erase(node_id);
+    }
   }
   if (!gone.empty()) blocks_gone_(std::move(gone));
 }
@@ -282,9 +301,14 @@ bool InMemoryMasterMetadataStore::IsClientAliveLocked(const std::string& node_id
 bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& registration,
                                                  std::chrono::system_clock::time_point now,
                                                  std::chrono::system_clock::duration stale_after) {
+  std::shared_lock wipe_lock(node_wipe_mutex_);
   std::unique_lock lock(meta_mutex_);
 
   auto it = clients_.find(registration.node_id);
+  const bool replaced = it != clients_.end();
+  // Expiring it dropped its external KV already, and looking for that means going
+  // through what all nodes have.
+  const bool has_external_kv = replaced && it->second.status == ClientStatus::ALIVE;
   if (it != clients_.end()) {
     const bool is_stale = (now - it->second.last_heartbeat > stale_after) ||
                           (it->second.status == ClientStatus::EXPIRED);
@@ -310,6 +334,12 @@ bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& regis
   record.tags = registration.tags;
 
   clients_[registration.node_id] = std::move(record);
+  // A node that registers starts over.  One replaced before the reaper got to it
+  // still has the keys it held back then.
+  if (has_external_kv) RemoveExternalKvByNodeLocked(registration.node_id);
+  const uint64_t full_sync = ++full_syncs_;  // of nothing: an older one is not to undo this
+  lock.unlock();
+  if (replaced) RemoveBlocksByNodeInShards(registration.node_id, full_sync);
 
   std::string tags_str;
   for (const auto& t : registration.tags) {
@@ -327,6 +357,7 @@ void InMemoryMasterMetadataStore::UnregisterClient(const std::string& node_id) {
   // external-kv) under meta_mutex_, then the block wipe AFTER releasing it —
   // never nested. Not globally atomic; the brief residue is benign (see the
   // atomicity contract in master_metadata_store.h).
+  std::unique_lock wipe_lock(node_wipe_mutex_);
   {
     std::unique_lock lock(meta_mutex_);
     auto it = clients_.find(node_id);
@@ -346,6 +377,9 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
     bool is_full_sync, const std::map<std::string, LogicalTierCapacity>& logical_caps) {
   // Release meta_mutex_ before applying events so separate shards can advance in parallel.
   bool apply = false;
+  uint64_t full_sync = 0;
+  std::shared_lock wipe_lock(node_wipe_mutex_, std::defer_lock);
+  if (is_full_sync) wipe_lock.lock();
   {
     std::unique_lock lock(meta_mutex_);
 
@@ -382,33 +416,47 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
     record.logical_tier_capacities = logical_caps;
     record.last_applied_seq = seq;
     apply = true;
+    if (is_full_sync) full_sync = ++full_syncs_;
   }
 
   // meta_mutex_ released: apply events to the block shards without it held.
   if (apply) {
     if (is_full_sync) {
-      ReplaceNodeLocationsInShards(node_id, events, now);
+      ReplaceNodeLocationsInShards(node_id, events, now, full_sync);
     } else {
       ApplyEventsToShards(node_id, events, now);
+      // Its process can have ended meanwhile, and its keys with it: a wipe that
+      // came too early for these leaves them to us.
+      if (!IsClientAlive(node_id)) {
+        std::unique_lock wipe(node_wipe_mutex_);  // not into a full sync that brings it back
+        if (!IsClientAlive(node_id)) RemoveBlocksByNodeInShards(node_id);
+      }
     }
   }
   return HeartbeatResult{HeartbeatResult::APPLIED, seq};
 }
 
 std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
-    std::chrono::system_clock::time_point cutoff) {
+    std::chrono::system_clock::time_point cutoff, const std::vector<std::string>& gone) {
   std::vector<std::string> dead_nodes;
+  std::unique_lock wipe_lock(node_wipe_mutex_);
   {
     std::unique_lock lock(meta_mutex_);
-    for (auto& [node_id, record] : clients_) {
+    for (auto it = clients_.begin(); it != clients_.end();) {
+      auto& [node_id, record] = *it;
       // Only ALIVE rows can transition to EXPIRED; an already-EXPIRED row is
       // left alone so re-ticking the reaper is idempotent (its locations are
-      // already gone). EXPIRED rows are KEPT, not erased — see hazard #3.
-      if (record.status == ClientStatus::ALIVE && record.last_heartbeat < cutoff) {
+      // already gone). EXPIRED rows are KEPT for a while — see hazard #3.
+      const bool dead = record.last_heartbeat < cutoff ||
+                        std::find(gone.begin(), gone.end(), node_id) != gone.end();
+      if (record.status == ClientStatus::ALIVE && dead) {
         MORI_UMBP_WARN("[MetadataStore] Expiring stale client: {}", node_id);
         record.status = ClientStatus::EXPIRED;
         dead_nodes.push_back(node_id);
       }
+      const bool forget =
+          record.status == ClientStatus::EXPIRED && record.last_heartbeat + kExpiredRowTtl < cutoff;
+      it = forget ? clients_.erase(it) : std::next(it);
     }
     for (const auto& dead_id : dead_nodes) RemoveExternalKvByNodeLocked(dead_id);
   }

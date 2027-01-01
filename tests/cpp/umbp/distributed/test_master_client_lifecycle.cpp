@@ -23,8 +23,8 @@
 // Tests for the destructor wall-time bound.  A fake UMBPMaster service
 // that answers RegisterClient quickly but blocks Heartbeat /
 // UnregisterClient stands in for an unreachable master.  ~MasterClient
-// must return within (Heartbeat 3 s + UnregisterClient 3 s + slack)
-// thanks to the per-RPC ClientContext deadlines on the shutdown path.
+// must return within the deadline of the Heartbeat under way (3 s + slack):
+// a master that did not answer that one is not asked to unregister the node.
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/server_builder.h>
@@ -46,7 +46,7 @@ namespace mori::umbp {
 namespace {
 
 constexpr int kHeartbeatIntervalMs = 50;  // fast loop so heartbeat enters quickly
-constexpr int kDestructorBudgetMs = 7000;
+constexpr int kDestructorBudgetMs = 5500;
 
 // Fake master service: RegisterClient returns immediately so the client
 // can proceed to start its heartbeat loop.  Heartbeat and UnregisterClient
@@ -141,8 +141,8 @@ class MasterClientLifecycleTest : public ::testing::Test {
 };
 
 // Master accepts RegisterClient then black-holes Heartbeat and
-// UnregisterClient.  ~MasterClient must finish within the documented
-// 6 s budget (3 s Heartbeat + 3 s Unregister) plus a small slack.
+// UnregisterClient.  ~MasterClient must finish once the heartbeat under way
+// has missed its deadline (3 s), without asking for anything else.
 TEST_F(MasterClientLifecycleTest, DestructorBoundedWhenMasterUnresponsive) {
   UMBPMasterClientConfig cfg;
   cfg.node_id = "lifecycle-test-node";
@@ -178,9 +178,8 @@ TEST_F(MasterClientLifecycleTest, DestructorBoundedWhenMasterUnresponsive) {
 
   EXPECT_LE(elapsed_ms, kDestructorBudgetMs)
       << "Destructor exceeded budget: took " << elapsed_ms << " ms (budget " << kDestructorBudgetMs
-      << " ms).  Heartbeat or UnregisterClient deadline "
-         "may have regressed.";
-  EXPECT_TRUE(service_->UnregisterEntered());
+      << " ms).  Heartbeat deadline may have regressed.";
+  EXPECT_FALSE(service_->UnregisterEntered());
 }
 
 }  // namespace

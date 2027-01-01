@@ -503,8 +503,7 @@ class PageBackend : public MediumBackend {
   std::atomic<uint64_t> next_slot_id_{1};
 
   // Set by ClearLocal(), cleared by ClearFullSyncAcked().  Gates Allocate()
-  // so no new owned key appears between local clear and the first acked
-  // full-sync empty heartbeat.
+  // so no new owned key appears between the two.
   std::atomic<bool> clear_full_sync_pending_{false};
 
   std::thread reaper_thread_;

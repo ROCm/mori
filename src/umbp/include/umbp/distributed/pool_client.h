@@ -419,12 +419,20 @@ class PoolClient {
     std::mutex conn_mutex;
     // The peer takes direct ranges without a descriptor of their own.
     std::atomic<bool> ranges_share_desc{false};
+    std::atomic<bool> closes_port_last{false};
+    std::atomic<int64_t> closed_since{0};
+    // For DirectCopiesEnded.
+    std::atomic<int64_t>* ClosedSince() { return closes_port_last ? &closed_since : nullptr; }
   };
   std::mutex peers_mutex_;
   std::unordered_map<std::string, std::unique_ptr<PeerConnection>> peers_;
 
   // Caller MUST NOT hold peers_mutex_; this helper acquires it.
   PeerConnection& GetOrConnectPeer(const std::string& node_id, const std::string& peer_address);
+  // Numbers the pushes it asks for. From the clock: a node that starts again under
+  // the same name must not come below what it has ended before.
+  std::atomic<uint64_t> owner_pushes_{
+      static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count())};
 
   bool EnsurePeerServiceConnection(PeerConnection& peer);
 
@@ -1020,6 +1028,10 @@ class PoolClient {
   // so every key is routed to it on the medium it serves.  The put paths then
   // proceed exactly as they would for a master-issued self-route.
   void RouteAllPutsLocally(size_t count, std::vector<std::optional<RoutePutResult>>* routes) const;
+  // Where each put goes.  `call` names the caller in the log.
+  bool RoutePuts(const char* call, const std::vector<std::string>& keys,
+                 const std::vector<uint64_t>& sizes,
+                 std::vector<std::optional<RoutePutResult>>* routes);
 
   // Local/remote bandwidth histograms for one BatchGet.  A method rather than
   // an inline tail because local-first gives the call several exit points.

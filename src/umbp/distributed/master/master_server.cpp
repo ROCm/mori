@@ -31,6 +31,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
@@ -124,16 +125,16 @@ int EvictKeyDeadlineMs() {
 }
 
 // Master-owned outbound stub pool.  EvictionManager calls into this to
-// ship EvictKey to peers; the pool keeps one stub per node_id and
-// drops it when the peer's address changes or the RPC fails (so the
-// next dispatch rebuilds against a fresh channel).
+// ship EvictKey to peers; the pool keeps one stub per address, which a
+// node that restarts has again under another id, and drops it when the
+// RPC fails (so the next dispatch rebuilds against a fresh channel).
 class MasterPeerStubPool : public EvictKeyDispatcher {
  public:
   void DispatchEvictKey(const std::string& node_id, const std::string& peer_address,
                         std::vector<EvictionVictim> victims) override {
     if (victims.empty() || peer_address.empty()) return;
 
-    auto stub = GetOrCreateStub(node_id, peer_address);
+    auto stub = GetOrCreateStub(peer_address);
     if (stub == nullptr) return;
 
     // keys and tiers are parallel, so a peer that predates `tiers` still reads
@@ -156,39 +157,33 @@ class MasterPeerStubPool : public EvictKeyDispatcher {
                      status.error_message());
       // Drop the cached stub so the next dispatch picks up a fresh
       // channel (covers transient gRPC channel teardown / restart).
-      DropStub(node_id);
+      DropStub(peer_address);
       return;
     }
     MORI_UMBP_DEBUG("[Master] EvictKey to {}: {} entries acked", node_id, resp.evicted_size());
   }
 
-  void DropStub(const std::string& node_id) {
+  void DropStub(const std::string& peer_address) {
     std::lock_guard<std::mutex> lock(mutex_);
-    entries_.erase(node_id);
+    stubs_.erase(peer_address);
   }
 
  private:
-  struct Entry {
-    std::string peer_address;
-    std::shared_ptr<::umbp::UMBPPeer::Stub> stub;
-  };
-
-  std::shared_ptr<::umbp::UMBPPeer::Stub> GetOrCreateStub(const std::string& node_id,
-                                                          const std::string& peer_address) {
+  std::shared_ptr<::umbp::UMBPPeer::Stub> GetOrCreateStub(const std::string& peer_address) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = entries_.find(node_id);
-    if (it != entries_.end() && it->second.peer_address == peer_address) return it->second.stub;
+    auto it = stubs_.find(peer_address);
+    if (it != stubs_.end()) return it->second;
 
     auto channel = grpc::CreateCustomChannel(peer_address, grpc::InsecureChannelCredentials(),
                                              GrpcChannelArgs());
     if (channel == nullptr) return nullptr;
     std::shared_ptr<::umbp::UMBPPeer::Stub> stub(::umbp::UMBPPeer::NewStub(channel).release());
-    entries_[node_id] = Entry{peer_address, stub};
+    stubs_[peer_address] = stub;
     return stub;
   }
 
   std::mutex mutex_;
-  std::unordered_map<std::string, Entry> entries_;
+  std::unordered_map<std::string, std::shared_ptr<::umbp::UMBPPeer::Stub>> stubs_;
 };
 
 }  // namespace
@@ -267,6 +262,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                           "node is already alive and cannot be re-registered");
     }
 
+    Watch(request->node_id());
     NotePeerDriven(request->node_id(), request->peer_driven_eviction());
     UpdateClientCountMetric();
     UpdateClientCapacityMetrics(request->node_id(), caps);
@@ -286,14 +282,54 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                                 const ::umbp::UnregisterClientRequest* request,
                                 ::umbp::UnregisterClientResponse* /*response*/) override {
     store_.UnregisterClient(request->node_id());
-    NotePeerDriven(request->node_id(), false);
-    UpdateClientCountMetric();
+    NodeLeft(request->node_id());
     return grpc::Status::OK;
+  }
+
+  // After a node unregistered or was expired. All that is kept by node id goes here: a
+  // node that restarts comes back under another one.
+  void NodeLeft(const std::string& node_id) {
+    peer_watch_->Remove(node_id);
+    l1_.NodeLeft(node_id);
+    NotePeerDriven(node_id, false);
+    UpdateClientCountMetric();
+    // They would go on showing what it last had. "node" is the first label of each.
+    if (metrics_) metrics_->dropSeries("node", node_id, /*gauges_only=*/true);
+    DropCountersLater(node_id);
+  }
+
+  // Looks after the process of a node, if it is one: a worker's identity stores nothing
+  // and names its server's peer service.
+  void Watch(const std::string& node_id) {
+    const auto client = store_.GetClient(node_id);
+    if (client && client->status == ClientStatus::ALIVE && !client->tier_capacities.empty() &&
+        !client->peer_address.empty())
+      peer_watch_->Add(node_id, client->peer_address);
+  }
+
+  // What a node counted last is for one more scrape.
+  void DropCountersLater(const std::string& node_id) {
+    std::lock_guard<std::mutex> lock(departed_mutex_);
+    departed_[node_id] = std::chrono::steady_clock::now();
+  }
+
+  void DropCountersOfDeparted() {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(departed_mutex_);
+    for (auto it = departed_.begin(); it != departed_.end();) {
+      const bool back = store_.IsClientAlive(it->first);
+      if (!back && now - it->second < config_.keep_departed_counters) {
+        ++it;
+        continue;
+      }
+      if (!back && metrics_) metrics_->dropSeries("node", it->first);
+      it = departed_.erase(it);
+    }
   }
 
   // -------- Heartbeat (event-driven) --------
 
-  grpc::Status Heartbeat(grpc::ServerContext* /*ctx*/, const ::umbp::HeartbeatRequest* request,
+  grpc::Status Heartbeat(grpc::ServerContext* ctx, const ::umbp::HeartbeatRequest* request,
                          ::umbp::HeartbeatResponse* response) override {
     NotePeerDriven(request->node_id(), request->peer_driven_eviction());
     std::map<TierType, TierCapacity> caps;
@@ -340,12 +376,17 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       for (const auto& bundle : bundles) {
         for (const auto& ev : bundle.events) events.push_back(ev);
       }
+      const bool expired = !store_.IsClientAlive(request->node_id());
+      // The node gave up on this one while it was unpacked, and what it sent since may
+      // be here already.
+      if (ctx->IsCancelled()) return grpc::Status::CANCELLED;
       auto result = store_.ApplyHeartbeat(request->node_id(), request->delta_seq_baseline(), now,
                                           caps, events, /*is_full_sync=*/true, logical_caps);
       if (result.status == HeartbeatResult::UNKNOWN) {
         client_status = ClientStatus::UNKNOWN;
       } else {
         acked_seq = result.acked_seq;
+        if (expired) Watch(request->node_id());  // this brings it back
       }
     } else if (bundles.empty()) {
       // Keepalive heartbeat: no events, but liveness must still refresh so the
@@ -390,6 +431,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     response->set_status(static_cast<::umbp::ClientStatus>(client_status));
     response->set_acked_seq(acked_seq);
     response->set_request_full_sync(request_full_sync);
+    if (client_status == ClientStatus::UNKNOWN) return grpc::Status::OK;  // and so no series
 
     UpdateClientCapacityMetrics(request->node_id(), caps);
     UpdateClientLogicalTierMetrics(request->node_id(), logical_caps);
@@ -802,6 +844,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
           break;
       }
     }
+    if (!store_.IsClientAlive(request->node_id())) DropCountersLater(request->node_id());
     return grpc::Status::OK;
   }
 
@@ -885,6 +928,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   void SetEvictionManager(EvictionManager* eviction_manager) {
     eviction_manager_ = eviction_manager;
   }
+  void SetPeerWatch(PeerWatch* peer_watch) { peer_watch_ = peer_watch; }
 
  private:
   void NotePeerDriven(const std::string& node_id, bool peer_driven) {
@@ -965,6 +1009,9 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   ClientRegistryConfig config_;
   mori::metrics::MetricsServer* metrics_ = nullptr;
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
+  PeerWatch* peer_watch_ = nullptr;              // likewise
+  std::mutex departed_mutex_;
+  std::map<std::string, std::chrono::steady_clock::time_point> departed_;  // when a node left
 };
 
 namespace {
@@ -997,6 +1044,10 @@ MasterServer::MasterServer(MasterServerConfig config)
       l1_directory_(DirectoryOptions(*store_)),
       service_(std::make_unique<UMBPMasterServiceImpl>(*store_, router_, l1_directory_,
                                                        config_.registry_config, nullptr)),
+      peer_watch_(std::make_unique<PeerWatch>([this](const std::string& node_id) {
+        MORI_UMBP_WARN("[Master] The process of node {} is gone", node_id);
+        Expire(std::chrono::system_clock::time_point::min(), {node_id});
+      })),
       peer_stub_pool_(std::make_unique<MasterPeerStubPool>()),
       eviction_manager_(std::make_unique<EvictionManager>(*store_, config_.eviction_config,
                                                           peer_stub_pool_.get(),
@@ -1018,6 +1069,7 @@ MasterServer::MasterServer(MasterServerConfig config)
       },
       [this] { return l1_directory_.Active(); });
   service_->SetEvictionManager(eviction_manager_.get());
+  service_->SetPeerWatch(peer_watch_.get());
 }
 
 MasterServer::~MasterServer() {
@@ -1080,6 +1132,7 @@ void MasterServer::Shutdown() {
     server_->Shutdown(deadline);
   }
   StopReaper();
+  peer_watch_->Stop();
   StopHitIndexGc();
 }
 
@@ -1137,9 +1190,20 @@ void MasterServer::StopReaper() {
   MORI_UMBP_INFO("[Reaper] Stopped");
 }
 
+void MasterServer::Expire(std::chrono::system_clock::time_point cutoff,
+                          const std::vector<std::string>& gone) {
+  for (const auto& node_id : store_->ExpireStaleClients(cutoff, gone)) {
+    // One that was given up on by mistake can have registered again since, or do so now.
+    if (store_->IsClientAlive(node_id)) continue;
+    service_->NodeLeft(node_id);
+    service_->Watch(node_id);
+  }
+}
+
 void MasterServer::ReaperLoop() {
   const auto expiry =
       config_.registry_config.heartbeat_ttl * config_.registry_config.max_missed_heartbeats;
+  auto last = std::chrono::steady_clock::now();
   while (reaper_running_) {
     {
       std::unique_lock lock(reaper_cv_mutex_);
@@ -1147,12 +1211,12 @@ void MasterServer::ReaperLoop() {
                           [this] { return !reaper_running_.load(); });
     }
     if (!reaper_running_) break;
-
-    const auto cutoff = std::chrono::system_clock::now() - expiry;
-    auto expired = store_->ExpireStaleClients(cutoff);
-    for (const auto& node_id : expired) {
-      MORI_UMBP_WARN("[Reaper] Expired client: {}", node_id);
-    }
+    // A master that stood still has heard from nobody meanwhile, and all the nodes
+    // look dead.  They have until the next round to be heard.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - std::exchange(last, now) > 2 * config_.registry_config.reaper_interval) continue;
+    Expire(std::chrono::system_clock::now() - expiry, {});
+    service_->DropCountersOfDeparted();
     // An L1 server that went silent is noticed on another one's call; this
     // is for when none calls any more.
     l1_directory_.ExpireStale();

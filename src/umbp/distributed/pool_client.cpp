@@ -1156,17 +1156,23 @@ bool PoolClient::Init() {
     master_client_->EnableLocalReadReports(config_.eviction_mode != PeerEvictionMode::kLocal);
     auto status =
         master_client_->RegisterSelf(tier_caps, peer_address, engine_desc_bytes, logical_caps);
-    if (!status.ok()) {
+    const bool registered = status.ok();
+    if (MasterClient::NoAnswer(status) && config_.master_config.auto_heartbeat) {
+      // Setting the pool up can take minutes, and it serves this node without a
+      // master.  Giving up would throw that away and make the order in which
+      // master and nodes start, or come back, matter.
+      MORI_UMBP_ERROR(
+          "[PoolClient] no answer from the master at {} ({}); serving this node alone until it "
+          "answers",
+          config_.master_config.master_address, status.error_message());
+      master_client_->RegisterWhenReachable();
+    } else if (!registered) {
       MORI_UMBP_ERROR("[PoolClient] RegisterSelf failed: {}", status.error_message());
       Shutdown();
       return false;
     }
-    if (self_evicting && !master_client_->PeerDrivenEviction()) {
-      MORI_UMBP_WARN(
-          "[PoolClient] master predates peer-driven eviction: it may also evict this node in its "
-          "rounds, and master_ranked falls back to local LRU");
-    } else if (config_.eviction_mode == PeerEvictionMode::kMasterRanked &&
-               default_pool_ != nullptr) {
+    if (config_.eviction_mode == PeerEvictionMode::kMasterRanked && default_pool_ != nullptr &&
+        (!registered || master_client_->PeerDrivenEviction())) {
       default_pool_->SetEvictionCandidateSource(
           [client = master_client_.get()](TierType tier, const std::string& logical_tier,
                                           uint64_t bytes) {
@@ -1177,11 +1183,6 @@ bool PoolClient::Init() {
     MORI_UMBP_INFO("[PoolClient] eviction mode: {}",
                    kModeNames[static_cast<int>(config_.eviction_mode)]);
     if (config_.master_config.auto_heartbeat) master_client_->StartHeartbeat();
-    if (tiered_placement && !master_client_->SupportsMaxAllocatableCapacity()) {
-      MORI_UMBP_WARN(
-          "[PoolClient] Master lacks max_allocatable_bytes support; tiered placement remains "
-          "enabled but capacity advertisement is limited to the first instance per tier");
-    }
   }
 
   // Start the async re-cache worker only when something can feed it and this
@@ -1371,6 +1372,26 @@ void PoolClient::RouteAllPutsLocally(size_t count,
   routes->assign(count, local);
 }
 
+bool PoolClient::RoutePuts(const char* call, const std::vector<std::string>& keys,
+                           const std::vector<uint64_t>& sizes,
+                           std::vector<std::optional<RoutePutResult>>* routes) {
+  grpc::Status status;
+  if (HasMaster()) {
+    const std::unordered_set<std::string> excludes;
+    status = master_client_->BatchRoutePut(keys, sizes, excludes, routes);
+  }
+  // Without a master this node is the whole cluster.  A master that does not
+  // answer hears of what is stored here in the meantime when it is back.
+  if (!HasMaster() || MasterClient::NoAnswer(status)) {
+    RouteAllPutsLocally(keys.size(), routes);
+  } else if (!status.ok()) {
+    MORI_UMBP_ERROR("[PoolClient] {}: BatchRoutePut failed: {}", call, status.error_message());
+    return false;
+  }
+  routes->resize(keys.size());
+  return true;
+}
+
 void PoolClient::CountMetric(std::string name, std::string help, MetricSink::Labels labels,
                              double delta) {
   if (metric_sink_ == nullptr) return;
@@ -1491,15 +1512,20 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
 
 void PoolClient::DeregisterMemory(void* ptr) {
   if (ptr == nullptr) return;
-  std::unique_lock<std::shared_mutex> lock(registered_mem_mutex_);
-  auto it = std::lower_bound(
-      registered_regions_.begin(), registered_regions_.end(), ptr,
-      [](const RegisteredRegion& r, const void* p) { return std::less<const void*>{}(r.base, p); });
-  if (it != registered_regions_.end() && it->base == ptr) {
-    if (it->host_gather) platform_->RemoveHostGatherRegion(it->base, it->size);
-    if (transfer_engine_) transfer_engine_->Deregister(it->ref);
+  RegisteredRegion region;
+  {
+    std::unique_lock<std::shared_mutex> lock(registered_mem_mutex_);
+    auto it = std::lower_bound(registered_regions_.begin(), registered_regions_.end(), ptr,
+                               [](const RegisteredRegion& r, const void* p) {
+                                 return std::less<const void*>{}(r.base, p);
+                               });
+    if (it == registered_regions_.end() || it->base != ptr) return;
+    region = std::move(*it);
     registered_regions_.erase(it);
   }
+  // A NIC takes 20 ms to unpin a GiB, and nobody else's transfer is to wait for that.
+  if (region.host_gather) platform_->RemoveHostGatherRegion(region.base, region.size);
+  if (transfer_engine_) transfer_engine_->Deregister(region.ref);
 }
 
 bool PoolClient::FabricHostEndpoints() const {
@@ -2592,16 +2618,8 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
   std::vector<uint64_t> block_sizes(keys.size());
   for (size_t i = 0; i < sizes.size(); ++i) block_sizes[i] = static_cast<uint64_t>(sizes[i]);
   std::vector<std::optional<RoutePutResult>> routes;
-  std::unordered_set<std::string> excludes;
-  if (!HasMaster()) {
-    RouteAllPutsLocally(keys.size(), &routes);
-  } else {
-    auto status = master_client_->BatchRoutePut(keys, block_sizes, excludes, &routes);
-    if (!status.ok()) {
-      MORI_UMBP_ERROR("[PoolClient] BatchPut: BatchRoutePut failed: {}", status.error_message());
-      return std::vector<bool>(keys.size(), false);
-    }
-    if (routes.size() < keys.size()) routes.resize(keys.size());
+  if (!RoutePuts("BatchPut", keys, block_sizes, &routes)) {
+    return std::vector<bool>(keys.size(), false);
   }
 
   BatchPutPlan plan =
@@ -3201,26 +3219,27 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
         });
     if (!commit_status.ok() ||
         commit_resp.success_size() != static_cast<int>(commit_indices.size())) {
-      if (any_pull && commit_status.error_code() != grpc::StatusCode::UNIMPLEMENTED &&
-          commit_status.error_code() != grpc::StatusCode::INVALID_ARGUMENT) {
-        // Pushes are drained and abort is idempotent after commit. Leave
-        // pulls alone: the owner may still be reading their sources.
-        for (size_t idx : commit_indices) {
-          if (!entries[idx].plan.owner_pull) abort_slots.push_back(entries[idx].slot_id);
-        }
-        AbortRemoteSlots(stub, abort_slots);
-        throw TransferCompletionUnknown("owner pull completion unknown: " +
-                                        commit_status.error_message());
-      }
-      const std::string& node_id = entries[commit_indices.front()].item->route.node_id;
-      MORI_UMBP_WARN("[PoolClient] BatchCommitSlots failed on {}: {}", node_id,
-                     commit_status.error_message());
       for (size_t idx : commit_indices) {
         abort_slots.push_back(entries[idx].slot_id);
         (*results)[entries[idx].result_index] = PutEntryOutcome::kFailed;
         entries[idx].failed = true;
       }
+      if (any_pull && commit_status.error_code() != grpc::StatusCode::UNIMPLEMENTED &&
+          commit_status.error_code() != grpc::StatusCode::INVALID_ARGUMENT) {
+        // The owner may still be reading the sources of its pulls. Once it has
+        // answered the abort it is not: a commit that it gets to later finds no slot.
+        ::umbp::BatchAbortSlotsRequest end;
+        for (uint64_t slot : abort_slots) end.add_slot_ids(slot);
+        abort_slots.clear();
+        if (!DirectCopiesEnded(stub, peer.peer_address, end, peer.ClosedSince()))
+          throw TransferCompletionUnknown("owner pull completion unknown: " +
+                                          commit_status.error_message());
+      }
+      const std::string& node_id = entries[commit_indices.front()].item->route.node_id;
+      MORI_UMBP_WARN("[PoolClient] BatchCommitSlots failed on {}: {}", node_id,
+                     commit_status.error_message());
     } else {
+      peer.closed_since = 0;
       for (size_t i = 0; i < commit_indices.size(); ++i) {
         auto idx = commit_indices[i];
         auto& entry = entries[idx];
@@ -3388,6 +3407,14 @@ std::vector<size_t> PoolClient::ServeLocalBatchGet(const std::vector<std::string
   return missed;
 }
 
+namespace {
+// MasterClient reports a master that does not answer, once.
+void LogRouteGetFailure(const char* call, const grpc::Status& status) {
+  if (MasterClient::NoAnswer(status)) return;
+  MORI_UMBP_ERROR("[PoolClient] {}: BatchRouteGet failed: {}", call, status.error_message());
+}
+}  // namespace
+
 bool PoolClient::RouteGetsInto(const std::vector<std::string>& keys,
                                const std::vector<size_t>& indices, bool exclude_self,
                                std::vector<std::optional<RouteGetResult>>* routes) {
@@ -3404,7 +3431,7 @@ bool PoolClient::RouteGetsInto(const std::vector<std::string>& keys,
   std::vector<std::optional<RouteGetResult>> answers;
   auto status = master_client_->BatchRouteGet(route_keys, excludes, &answers);
   if (!status.ok()) {
-    MORI_UMBP_ERROR("[PoolClient] BatchGet: BatchRouteGet failed: {}", status.error_message());
+    LogRouteGetFailure("BatchGet", status);
     return false;
   }
   // A short reply is not an error; the unanswered keys stay nullopt, which the
@@ -3640,8 +3667,7 @@ bool PoolClient::RouteAllRangesUpFront(const std::vector<std::string>& keys, dou
   PhaseTimer route_timer(route_sink);
   auto status = master_client_->BatchRouteGet(keys, excludes, preroutes);
   if (!status.ok()) {
-    MORI_UMBP_ERROR("[PoolClient] BatchGetRanges: BatchRouteGet failed: {}",
-                    status.error_message());
+    LogRouteGetFailure("BatchGetRanges", status);
     return false;
   }
   preroutes->resize(keys.size());
@@ -3665,8 +3691,7 @@ bool PoolClient::RouteMissedRanges(const std::vector<std::string>& route_keys,
     PhaseTimer route_timer(route_sink);
     auto status = master_client_->BatchRouteGet(route_keys, excludes, routes);
     if (!status.ok()) {
-      MORI_UMBP_ERROR("[PoolClient] BatchGetRanges: BatchRouteGet failed: {}",
-                      status.error_message());
+      LogRouteGetFailure("BatchGetRanges", status);
       return false;
     }
   }
@@ -4409,22 +4434,10 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
   if (valid.empty()) return results;
 
   std::vector<std::optional<RoutePutResult>> routes;
-  std::unordered_set<std::string> excludes;
-  grpc::Status route_status;
   {
     PhaseTimer route_timer(dbg ? &dbg->route : nullptr);
-    if (!HasMaster()) {
-      RouteAllPutsLocally(route_keys.size(), &routes);
-    } else {
-      route_status = master_client_->BatchRoutePut(route_keys, route_sizes, excludes, &routes);
-    }
+    if (!RoutePuts("BatchPutRanges", route_keys, route_sizes, &routes)) return results;
   }
-  if (!route_status.ok()) {
-    MORI_UMBP_ERROR("[PoolClient] BatchPutRanges: BatchRoutePut failed: {}",
-                    route_status.error_message());
-    return results;
-  }
-  routes.resize(valid.size());
 
   std::vector<size_t> remote;
   std::vector<LocalRangeWriteRequest> local_writes;
@@ -5139,6 +5152,7 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
   request.set_reader_id(config_.master_config.node_id);
   const auto engine_desc = peer_directory_->PackedLocalEngineDesc();
   request.set_engine_desc(engine_desc.data(), engine_desc.size());
+  request.set_number(++owner_pushes_);
 
   // No deadline: the owner's GPU writes this node's memory until it replies.
   ::umbp::BatchPushKeysResponse response;
@@ -5154,8 +5168,17 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, PeerConnec
     if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED ||
         status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
       return false;
-    throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
+    ::umbp::BatchAbortSlotsRequest end;
+    end.set_reader_id(request.reader_id());
+    end.set_pushes_up_to(request.number());
+    if (!DirectCopiesEnded(stub, peer.peer_address, end, peer.ClosedSince()))
+      throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
+    MORI_UMBP_WARN("[PoolClient] a push of {} keys from node '{}' broke off and is over: {}",
+                   items.size(), peer.node_id, status.error_message());
+    for (const auto& item : items) (*results)[item.index] = false;
+    return true;
   }
+  peer.closed_since = 0;
   std::vector<BatchGetItem> unpushed;
   for (size_t i = 0; i < items.size(); ++i) {
     if (!response.success(static_cast<int>(i))) {
@@ -6114,6 +6137,7 @@ bool PoolClient::EnsurePeerServiceConnection(PeerConnection& peer) {
       return false;
     }
     peer.ranges_share_desc = resp.ranges_share_desc();
+    peer.closes_port_last = resp.closes_port_last();
 
     if (peer_directory_ != nullptr) {
       if (!peer_directory_->EnsureRemoteEngine(peer.node_id, resp.engine_desc())) return false;
@@ -6155,7 +6179,7 @@ bool PoolClient::EnsurePeerServiceConnection(PeerConnection& peer) {
   }
 
   auto channel = grpc::CreateCustomChannel(peer.peer_address, grpc::InsecureChannelCredentials(),
-                                           GrpcChannelArgs());
+                                           PeerChannelArgs());
   auto stub = ::umbp::UMBPPeer::NewStub(channel);
   if (!hydrate_from_peer(stub.get())) {
     return false;

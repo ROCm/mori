@@ -23,13 +23,15 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp.grpc.pb.h"
+#include "umbp/common/connection_watch.h"
 #include "umbp/common/grpc_limits.h"
+#include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/tier_proto.h"
 
 namespace mori::umbp::standalone {
@@ -37,16 +39,8 @@ namespace {
 
 ::umbp::UMBPMaster::Stub* Stub(void* ptr) { return static_cast<::umbp::UMBPMaster::Stub*>(ptr); }
 
-int RpcShutdownTimeoutMs() {
-  const char* raw = std::getenv("UMBP_RPC_SHUTDOWN_TIMEOUT_MS");
-  if (!raw || raw[0] == '\0') return 3000;
-  const int parsed = std::atoi(raw);
-  return parsed > 0 ? parsed : 3000;
-}
-
-void SetDeadline(grpc::ClientContext* ctx) {
-  ctx->set_deadline(std::chrono::system_clock::now() +
-                    std::chrono::milliseconds(RpcShutdownTimeoutMs()));
+void SetDeadline(grpc::ClientContext* ctx, int timeout_ms = MasterClient::RpcShutdownTimeoutMs()) {
+  ctx->set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms));
 }
 
 }  // namespace
@@ -54,10 +48,8 @@ void SetDeadline(grpc::ClientContext* ctx) {
 ExternalKvIdentityClient::ExternalKvIdentityClient(Config config)
     : config_(std::move(config)),
       stub_(nullptr, [](void* p) { delete static_cast<::umbp::UMBPMaster::Stub*>(p); }) {
-  grpc::ChannelArguments args;
-  ApplyGrpcLimits(&args);
-  auto channel =
-      grpc::CreateCustomChannel(config_.master_address, grpc::InsecureChannelCredentials(), args);
+  auto channel = grpc::CreateCustomChannel(config_.master_address,
+                                           grpc::InsecureChannelCredentials(), MasterChannelArgs());
   channel_ = channel;
   stub_.reset(::umbp::UMBPMaster::NewStub(channel).release());
 }
@@ -72,7 +64,7 @@ bool ExternalKvIdentityClient::Start() {
 
   {
     std::lock_guard lock(rpc_mu_);
-    if (!RegisterLocked()) return false;
+    RegisterLocked();
   }
 
   running_.store(true);
@@ -103,9 +95,7 @@ bool ExternalKvIdentityClient::RegisterLocked() {
   grpc::ClientContext ctx;
   SetDeadline(&ctx);
   auto status = Stub(stub_.get())->RegisterClient(&ctx, req, &resp);
-  if (!status.ok() && status.error_code() != grpc::StatusCode::ALREADY_EXISTS) {
-    MORI_UMBP_WARN("[ExternalKvIdentity] RegisterClient failed node_id={} error={}",
-                   config_.node_id, status.error_message());
+  if (!NoteAnswer(status) && status.error_code() != grpc::StatusCode::ALREADY_EXISTS) {
     registered_ = false;
     return false;
   }
@@ -117,7 +107,8 @@ bool ExternalKvIdentityClient::RegisterLocked() {
 }
 
 void ExternalKvIdentityClient::UnregisterLocked() {
-  if (!registered_) return;
+  // A master that does not answer expires this worker by itself.
+  if (!Reachable()) return;
   ::umbp::UnregisterClientRequest req;
   req.set_node_id(config_.node_id);
   ::umbp::UnregisterClientResponse resp;
@@ -132,7 +123,7 @@ void ExternalKvIdentityClient::UnregisterLocked() {
 }
 
 bool ExternalKvIdentityClient::SendHeartbeatOnceLocked() {
-  if (!registered_) return false;
+  if (!registered_) return RegisterLocked();
 
   ::umbp::HeartbeatRequest req;
   req.set_node_id(config_.node_id);
@@ -141,12 +132,7 @@ bool ExternalKvIdentityClient::SendHeartbeatOnceLocked() {
   ::umbp::HeartbeatResponse resp;
   grpc::ClientContext ctx;
   SetDeadline(&ctx);
-  auto status = Stub(stub_.get())->Heartbeat(&ctx, req, &resp);
-  if (!status.ok()) {
-    MORI_UMBP_WARN("[ExternalKvIdentity] Heartbeat failed node_id={} error={}", config_.node_id,
-                   status.error_message());
-    return false;
-  }
+  if (!NoteAnswer(Stub(stub_.get())->Heartbeat(&ctx, req, &resp))) return false;
   if (resp.status() == ::umbp::CLIENT_STATUS_UNKNOWN) {
     MORI_UMBP_WARN("[ExternalKvIdentity] master forgot node_id={}, re-registering",
                    config_.node_id);
@@ -157,23 +143,45 @@ bool ExternalKvIdentityClient::SendHeartbeatOnceLocked() {
 }
 
 void ExternalKvIdentityClient::HeartbeatLoop() {
+  using Clock = std::chrono::steady_clock;
+  using std::chrono::milliseconds;
+  constexpr milliseconds kRetry{500};  // after one that got no answer
+  auto& channel = *static_cast<grpc::Channel*>(channel_.get());
+  ConnectionWatch connection(channel);
+  auto due = Clock::now() + milliseconds(heartbeat_interval_ms_);
   while (running_.load()) {
-    std::unique_lock lock(cv_mu_);
-    cv_.wait_for(lock, std::chrono::milliseconds(heartbeat_interval_ms_),
-                 [this] { return !running_.load(); });
-    lock.unlock();
+    {
+      std::unique_lock lock(cv_mu_);
+      cv_.wait_for(lock, std::min(ConnectionWatch::kPeriod, milliseconds(heartbeat_interval_ms_)),
+                   [this] { return !running_.load(); });
+    }
     if (!running_.load()) break;
 
+    // Before the next one is due there is something to do only if the master went
+    // away: a new one is to know this worker as soon as it is up. While there is
+    // none, the wait for a connection is the pause between two tries.
+    if (!connection.Lost() && Clock::now() < due) continue;
+    channel.WaitForConnected(std::chrono::system_clock::now() + kRetry);
     std::lock_guard rpc_lock(rpc_mu_);
     SendHeartbeatOnceLocked();
+    const milliseconds interval(heartbeat_interval_ms_);
+    due = Clock::now() + (answering_ ? interval : std::min(kRetry, interval));
   }
+}
+
+bool ExternalKvIdentityClient::NoteAnswer(const grpc::Status& status) {
+  if (answering_.exchange(!MasterClient::NoAnswer(status)) && !status.ok() &&
+      status.error_code() != grpc::StatusCode::ALREADY_EXISTS) {
+    MORI_UMBP_WARN("[ExternalKvIdentity] call to the master failed node_id={} error={}",
+                   config_.node_id, status.error_message());
+  }
+  return status.ok();
 }
 
 bool ExternalKvIdentityClient::ReportExternalKvBlocks(const std::vector<std::string>& hashes,
                                                       TierType tier) {
   if (hashes.empty()) return true;
-  std::lock_guard lock(rpc_mu_);
-  if (!registered_) return false;
+  if (!Reachable()) return false;
   ::umbp::ReportExternalKvBlocksRequest req;
   req.set_node_id(config_.node_id);
   req.set_tier(TierToProto(tier));
@@ -182,14 +190,13 @@ bool ExternalKvIdentityClient::ReportExternalKvBlocks(const std::vector<std::str
   grpc::ClientContext ctx;
   SetDeadline(&ctx);
   auto status = Stub(stub_.get())->ReportExternalKvBlocks(&ctx, req, &resp);
-  return status.ok();
+  return NoteAnswer(status);
 }
 
 bool ExternalKvIdentityClient::RevokeExternalKvBlocks(const std::vector<std::string>& hashes,
                                                       TierType tier) {
   if (hashes.empty()) return true;
-  std::lock_guard lock(rpc_mu_);
-  if (!registered_) return false;
+  if (!Reachable()) return false;
   ::umbp::RevokeExternalKvBlocksRequest req;
   req.set_node_id(config_.node_id);
   req.set_tier(TierToProto(tier));
@@ -198,12 +205,11 @@ bool ExternalKvIdentityClient::RevokeExternalKvBlocks(const std::vector<std::str
   grpc::ClientContext ctx;
   SetDeadline(&ctx);
   auto status = Stub(stub_.get())->RevokeExternalKvBlocks(&ctx, req, &resp);
-  return status.ok();
+  return NoteAnswer(status);
 }
 
 bool ExternalKvIdentityClient::RevokeAllExternalKvBlocksAtTier(TierType tier) {
-  std::lock_guard lock(rpc_mu_);
-  if (!registered_) return false;
+  if (!Reachable()) return false;
   ::umbp::RevokeAllExternalKvBlocksAtTierRequest req;
   req.set_node_id(config_.node_id);
   req.set_tier(TierToProto(tier));
@@ -211,24 +217,23 @@ bool ExternalKvIdentityClient::RevokeAllExternalKvBlocksAtTier(TierType tier) {
   grpc::ClientContext ctx;
   SetDeadline(&ctx);
   auto status = Stub(stub_.get())->RevokeAllExternalKvBlocksAtTier(&ctx, req, &resp);
-  return status.ok();
+  return NoteAnswer(status);
 }
 
 std::vector<IUMBPClient::ExternalKvMatch> ExternalKvIdentityClient::MatchExternalKv(
     const std::vector<std::string>& hashes, bool count_as_hit) {
   std::vector<IUMBPClient::ExternalKvMatch> out;
   if (hashes.empty()) return out;
-  std::lock_guard lock(rpc_mu_);
-  if (!registered_) return out;
+  if (!Reachable()) return out;
 
   ::umbp::MatchExternalKvRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   req.set_count_as_hit(count_as_hit);
   ::umbp::MatchExternalKvResponse resp;
   grpc::ClientContext ctx;
-  SetDeadline(&ctx);
+  SetDeadline(&ctx, MasterClient::MasterRpcTimeoutMs());
   auto status = Stub(stub_.get())->MatchExternalKv(&ctx, req, &resp);
-  if (!status.ok()) return out;
+  if (!NoteAnswer(status)) return out;
 
   out.reserve(resp.matches_size());
   for (const auto& m : resp.matches()) {
@@ -248,16 +253,15 @@ std::vector<IUMBPClient::ExternalKvHitCountEntry> ExternalKvIdentityClient::GetE
     const std::vector<std::string>& hashes) {
   std::vector<IUMBPClient::ExternalKvHitCountEntry> out;
   if (hashes.empty()) return out;
-  std::lock_guard lock(rpc_mu_);
-  if (!registered_) return out;
+  if (!Reachable()) return out;
 
   ::umbp::GetExternalKvHitCountsRequest req;
   for (const auto& hash : hashes) req.add_hashes(hash);
   ::umbp::GetExternalKvHitCountsResponse resp;
   grpc::ClientContext ctx;
-  SetDeadline(&ctx);
+  SetDeadline(&ctx, MasterClient::MasterRpcTimeoutMs());
   auto status = Stub(stub_.get())->GetExternalKvHitCounts(&ctx, req, &resp);
-  if (!status.ok()) return out;
+  if (!NoteAnswer(status)) return out;
 
   out.reserve(resp.entries_size());
   for (const auto& e : resp.entries()) {

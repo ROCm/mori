@@ -21,9 +21,15 @@
 // SOFTWARE.
 #pragma once
 
+#include <pthread.h>
+
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <future>
+#include <memory>
 #include <string>
+#include <thread>
 
 namespace mori::umbp::standalone {
 
@@ -54,15 +60,62 @@ std::string DefaultStandaloneAddress();
 
 bool EnsureParentDirectory(const std::string& path, std::string* error = nullptr);
 
+// The server answers a client's message once it is done with those before it. While the
+// client waits, this is asked five times a second, and true ends the wait. `timeout_ms` is
+// a limit besides; 0 is none.
+using GiveUp = std::function<bool()>;
+
 // With gpu, sends a version-2 (GPU dma-buf) registration.
 int SendFdRegistration(const std::string& socket_path, int fd, const std::string& client_id,
                        uintptr_t worker_base, size_t size, int timeout_ms, std::string* error,
-                       const FdRegistrationGpu* gpu = nullptr);
+                       const FdRegistrationGpu* gpu = nullptr, const GiveUp& give_up = {});
 // Accepts both versions; a version-2 message needs gpu, which receives its extension.
 int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::string* error,
                        FdRegistrationGpu* gpu = nullptr);
 
-bool SendStatus(int socket_fd, int32_t status, std::string* error = nullptr);
-bool RecvStatus(int socket_fd, int32_t* status, std::string* error = nullptr);
+// A client's lifeline: a connection to the fd socket it holds open for as
+// long as it lives. The server releases the client's memory when it closes,
+// which the kernel does however the client exits. Same message as an fd
+// registration, with this magic and no fd.
+constexpr uint32_t kLifelineMagic = 0x554d424c;  // "UMBL"
+
+// Tells a client that its server's process was killed, the moment it is. The
+// connection does not: the kernel takes the server's memory apart before it closes
+// the sockets, 20 s for each TB of 4 KiB pages, and until then a call gets neither
+// an answer nor an error. This is a robust mutex in memory the two share. A thread
+// of the server holds it, and the kernel marks it as the first thing when that
+// thread is gone.
+class DeathNotice {
+ public:
+  // The server's, held until this is destroyed. Null where that is not possible.
+  static std::unique_ptr<DeathNotice> Create();
+  // A client's, from the fd the server sent, which this takes over.
+  static std::unique_ptr<DeathNotice> Open(int fd);
+  ~DeathNotice();
+  DeathNotice(const DeathNotice&) = delete;
+  DeathNotice& operator=(const DeathNotice&) = delete;
+
+  int fd() const { return fd_; }
+  // Whether nobody holds it any more.
+  bool Given();
+
+ private:
+  explicit DeathNotice(int fd);
+
+  int fd_;
+  pthread_mutex_t* mutex_ = nullptr;
+  std::promise<void> released_;
+  std::thread holder_;
+};
+
+// The connected socket, to keep open; -1 if the server refused it. `death_notice`
+// gets the fd of the server's, or -1 if it has none.
+int OpenLifeline(const std::string& socket_path, const std::string& client_id, int timeout_ms,
+                 int* death_notice, std::string* error, const GiveUp& give_up = {});
+bool RecvLifeline(int socket_fd, std::string* client_id, std::string* error);
+
+// With `fd`, passes that along.
+bool SendStatus(int socket_fd, int32_t status, std::string* error = nullptr, int fd = -1);
+bool RecvStatus(int socket_fd, int32_t* status, std::string* error = nullptr, int* fd = nullptr);
 
 }  // namespace mori::umbp::standalone

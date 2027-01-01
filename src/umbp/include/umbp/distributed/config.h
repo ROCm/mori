@@ -65,6 +65,8 @@ struct ClientRegistryConfig {
   std::chrono::seconds heartbeat_ttl{10};
   std::chrono::seconds reaper_interval{5};
   uint32_t max_missed_heartbeats = 3;
+  // How long the counters of a node that left can still be scraped.
+  std::chrono::seconds keep_departed_counters{60};
 
   // Overlay UMBP_* env vars on top of the defaults.  Fields are left
   // untouched when the corresponding env is unset or invalid.

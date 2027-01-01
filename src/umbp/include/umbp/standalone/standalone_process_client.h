@@ -21,17 +21,23 @@
 // SOFTWARE.
 #pragma once
 
+#include <grpcpp/grpcpp.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <shared_mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "umbp/sim/trace.h"
+#include "umbp/standalone/ipc.h"
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
@@ -147,15 +153,92 @@ class StandaloneProcessClient : public IUMBPClient {
   bool OffsetForLocked(uintptr_t ptr, size_t size, uint64_t* offset, uint64_t* region_base) const;
   // Not const: a successful Ping is where the server's backend mode and ranged
   // capability become known, and they are cached on the client.
+  bool Ping();
   bool WaitReady(int timeout_ms);
   void MaybeAutoStart();
   std::string ClientId();
+  // Opens the lifeline the server reclaims this client's memory by, and which
+  // brings the server's death notice, or replaces one the server closed. Call
+  // ahead of a registration, so that no exit after it goes unnoticed, with
+  // op_mutex_ held as Attach or RegisterMemory hold it.
+  void EnsureLifeline();
   void DeregisterMemoryLocked();
   bool RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id);
   // A HIP GEM allocator buffer: hands the server its dma-buf instead of an IPC handle.
   bool RegisterGemDeviceMemory(uintptr_t ptr, size_t size, uintptr_t alloc_base, size_t alloc_size,
                                int device_id, int dmabuf_fd);
   bool RegisterHostShmMemory(uintptr_t ptr, size_t size);
+
+  enum class RegionKind { kHostShm, kGpuIpc, kVirtual };
+
+  // A hybrid worker can register several non-contiguous host or GPU regions.
+  // `base` is the worker VA used as region_base in data requests.
+  struct RegisteredRegion {
+    uintptr_t base = 0;
+    size_t size = 0;
+    RegionKind kind = RegionKind::kHostShm;
+    int device_id = -1;  // -1 for host memory
+  };
+  // With registration_mu_ held, as its last one: what is registered last counts.
+  void AddRegionLocked(const RegisteredRegion& region);
+
+  // ---- A server that restarts under this client ----
+  //
+  // The new server holds nothing of what was registered with the old one. One
+  // thread notices, waits for it and registers everything again. No call waits
+  // for that, since it takes seconds where a whole GPU KV cache is registered:
+  // until it is done puts are refused, and reads and lookups miss. Lookups have
+  // to, even where the server could answer them: an engine loads what it is told
+  // it has, and a load that fails can cost it the request. That covers an engine
+  // whose lookups and loads share a client. vLLM's scheduler has its own, with
+  // nothing to register, and can find what its workers cannot load for a moment.
+  void WatchServer();
+  // Registers everything with the server as it is now.
+  bool Attach();
+  // Drops a region whose memory the application freed without a word.
+  bool ForgetIfFreed(const RegisteredRegion& region);
+  // Makes a call the server serves only to a client it knows. client_unknown in
+  // the answer is a restart WatchServer has not noticed yet. Call with op_mutex_
+  // held.
+  template <typename Method, typename Request, typename Response>
+  grpc::Status CallAttached(Method method, const Request& req, Response& resp);
+  bool Unavailable() const { return closing_ || !attached_; }
+
+  // A call the server's death ends. On its own it would end only with the
+  // connection (see DeathNotice).
+  class ServerCall {
+   public:
+    // Close() ends it as well if `ends_at_close`: a server that hangs could hold it up for
+    // good. Not for data calls, for which the server uses the client's memory.
+    explicit ServerCall(const StandaloneProcessClient& client, bool ends_at_close = false);
+    ~ServerCall();
+    grpc::ClientContext context;
+
+   private:
+    const StandaloneProcessClient& client_;
+  };
+  // Whether the server has died and no other one has answered yet. Ends the calls
+  // that still wait for it.
+  bool ServerDied();
+  void CancelRegistrations();  // the calls that end at Close()
+  // How long to wait for the server to take over what it is handed on the fd socket,
+  // where it sees to one client after the other. An application is told when that takes
+  // too long; WatchServer has the time. With op_mutex_ held.
+  void SetPatience(std::optional<int> timeout_ms);
+  GiveUp give_up_;
+  // op_mutex_ for what no call may overlap. Not taken if Attach() has it for longer than
+  // `patience_ms`: it keeps it for as long as the server takes.
+  std::unique_lock<std::shared_timed_mutex> LockAlone(int patience_ms);
+
+  std::atomic<bool> attached_{true};
+  std::atomic<bool> give_way_{false};  // DeregisterMemory() wants what Attach() has locked
+  mutable std::mutex calls_mu_;
+  // These three are under calls_mu_.
+  mutable std::unordered_map<grpc::ClientContext*, bool> calls_;  // whether Close() ends it
+  std::unique_ptr<DeathNotice> death_notice_;
+  bool server_died_ = false;
+  std::mutex watcher_mu_;  // for the join
+  std::thread watcher_;
 
   class MemoryExporter;
   class RealMemoryExporter;
@@ -170,25 +253,19 @@ class StandaloneProcessClient : public IUMBPClient {
   std::unique_ptr<::umbp::UMBPStandalone::Stub> stub_;
   std::unique_ptr<MemoryExporter> memory_exporter_;
 
-  mutable std::shared_mutex op_mutex_;
+  mutable std::shared_timed_mutex op_mutex_;
   std::atomic<bool> closing_{false};
   bool closed_ = false;
-  UMBPDeploymentMode backend_mode_ = UMBPDeploymentMode::StandaloneProcess;
-  bool supports_ranged_io_ = false;
-
-  enum class RegionKind { kHostShm, kGpuIpc, kVirtual };
-
-  // A hybrid worker can register several non-contiguous host or GPU regions.
-  // `base` is the worker VA used as region_base in data requests.
-  struct RegisteredRegion {
-    uintptr_t base = 0;
-    size_t size = 0;
-    RegionKind kind = RegionKind::kHostShm;
-  };
+  int lifeline_fd_ = -1;  // see EnsureLifeline
+  std::string lifeline_error_;
+  std::atomic<UMBPDeploymentMode> backend_mode_{UMBPDeploymentMode::StandaloneProcess};
+  std::atomic<bool> supports_ranged_io_{false};
 
   mutable std::mutex registration_mu_;
   std::string client_id_;
   std::vector<RegisteredRegion> regions_;
+
+  std::optional<::umbp::StandaloneKvIndexerConfig> kv_indexer_request_;
 
   // Reuse key lists across layer groups to avoid serializing them repeatedly.
   // Matching is by full equality of the key vector, not by hash, so nothing

@@ -121,6 +121,15 @@ def _stop_master_process(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
+def test_master_exits_cleanly_when_told_to_stop():
+    proc = _start_master_process(f"127.0.0.1:{_get_free_port()}")
+    proc.terminate()
+    try:
+        assert proc.wait(timeout=10) == 0
+    finally:
+        proc.kill()
+
+
 @contextlib.contextmanager
 def _running_master(address: str, metrics_port: int = 0):
     proc = _start_master_process(address, metrics_port)
@@ -685,7 +694,7 @@ def test_match_external_kv_connection_refused_raises():
         client.match_external_kv(["some-hash"])
 
 
-def test_report_external_kv_connection_refused_raises():
+def test_client_starts_without_its_master():
     cfg = UMBPConfig()
     cfg.dram.capacity_bytes = 8 * 1024 * 1024
     cfg.ssd.enabled = False
@@ -694,8 +703,8 @@ def test_report_external_kv_connection_refused_raises():
     dist.master_config.node_id = "report-refused"
     dist.master_config.node_address = "report-refused"
     cfg.distributed = dist
-    with pytest.raises(RuntimeError):
-        UMBPClient(cfg)
+    client = UMBPClient(cfg)  # joins a master once one answers
+    assert not client.report_external_kv_blocks(["some-hash"], UMBPTierType.DRAM)
 
 
 def test_large_batch_report_and_match(master_address):

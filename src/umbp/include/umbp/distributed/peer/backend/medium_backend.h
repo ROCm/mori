@@ -265,8 +265,8 @@ class MediumBackend : public MetricSource {
   // ClearFullSyncAcked().
   virtual void ClearLocal() = 0;
 
-  // Called by the heartbeat thread once master has acked the first full-sync
-  // empty snapshot.  Re-enables allocation.
+  // Called once the master has acked the empty snapshot, or did not answer and
+  // so gets one of all that is held when it does.  Re-enables allocation.
   virtual void ClearFullSyncAcked() = 0;
 
   // True between ClearLocal() and ClearFullSyncAcked().

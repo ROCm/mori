@@ -21,7 +21,10 @@
 // SOFTWARE.
 #include "umbp/standalone/standalone_server.h"
 
+#include <fcntl.h>
 #include <grpcpp/grpcpp.h>
+#include <poll.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -37,6 +40,8 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <iomanip>
 #include <limits>
 #include <list>
 #include <map>
@@ -46,6 +51,7 @@
 #include <optional>
 #include <random>
 #include <shared_mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -70,6 +76,7 @@
 #include "umbp/standalone/ipc.h"
 #include "umbp/standalone/l1_backing_store.h"
 #include "umbp/standalone/l1_master_client.h"
+#include "umbp/standalone/writer_first_mutex.h"
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
@@ -119,7 +126,20 @@ UMBPConfig NormalizeBackendConfig(UMBPConfig config) {
   config.standalone_process.reset();
   // Normalize the configuration before client creation so the server and client agree on the peer
   // address and external KV identity.
-  return WithEmbeddedDefaults(config);
+  config = WithEmbeddedDefaults(config);
+  auto& master = config.distributed->master_config;
+  if (!master.master_address.empty()) {
+    // Each start is a node of its own. The master may still hold the last one's
+    // record and would turn this one away, and the other nodes keep what they
+    // know of a node, such as its RDMA keys, for as long as they run.
+    std::random_device random;
+    std::ostringstream id;
+    id << master.node_id << '-' << std::hex << std::setfill('0') << std::setw(8) << random();
+    master.node_id = id.str();
+    MORI_UMBP_INFO("[StandaloneServer] joins the master at {} as node {}", master.master_address,
+                   master.node_id);
+  }
+  return config;
 }
 
 // Return the configured medium selector, defaulting to DRAM.
@@ -143,7 +163,7 @@ enum class DataPathLocking { kNone, kShared, kExclusive };
 // lock policy. At most one of the two deferred locks owns the mutex.
 class DataPathLock {
  public:
-  DataPathLock(std::shared_mutex& mutex, DataPathLocking mode)
+  DataPathLock(WriterFirstMutex& mutex, DataPathLocking mode)
       : shared_(mutex, std::defer_lock), exclusive_(mutex, std::defer_lock) {
     if (mode == DataPathLocking::kShared) {
       shared_.lock();
@@ -156,8 +176,37 @@ class DataPathLock {
   DataPathLock& operator=(const DataPathLock&) = delete;
 
  private:
-  std::shared_lock<std::shared_mutex> shared_;
-  std::unique_lock<std::shared_mutex> exclusive_;
+  std::shared_lock<WriterFirstMutex> shared_;
+  std::unique_lock<WriterFirstMutex> exclusive_;
+};
+
+// A server's claim to its address. Taking the sockets over from a live one would
+// split its clients between the two, and the memory of a second pool may not be
+// there. It goes away with the process that holds it.
+class AddressLock {
+ public:
+  explicit AddressLock(const std::string& socket_path) {
+    std::string error;
+    if (!EnsureParentDirectory(socket_path, &error)) throw std::runtime_error(error);
+    const std::string path = socket_path + ".lock";
+    // One that another user left can only be read, and in a sticky directory
+    // O_CREAT fails on it.
+    for (const int access : {O_RDWR, O_RDONLY, O_RDWR | O_CREAT}) {
+      if ((fd_ = open(path.c_str(), access | O_CLOEXEC, 0644)) >= 0) break;
+    }
+    if (fd_ >= 0) (void)fchmod(fd_, 0644);  // whatever the umask; fails on another user's
+    if (fd_ >= 0 && flock(fd_, LOCK_EX | LOCK_NB) == 0) return;
+    error = "cannot lock " + path + " (" + std::strerror(errno) +
+            "); is another server serving this address?";
+    if (fd_ >= 0) close(fd_);
+    throw std::runtime_error(error);
+  }
+  ~AddressLock() { close(fd_); }
+  AddressLock(const AddressLock&) = delete;
+  AddressLock& operator=(const AddressLock&) = delete;
+
+ private:
+  int fd_ = -1;
 };
 
 // Handles avoid resending key lists for each layer group. Eviction is safe because clients retry
@@ -577,13 +626,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
  public:
   // NormalizeBackendConfig selects a DistributedClient even without a master.
   Impl(const UMBPConfig& config, std::string address)
-      : backend_config_(config),
+      : address_(std::move(address)),
+        fd_socket_path_(DeriveFdSocketPath(address_)),
+        address_lock_(std::in_place, UnixPathFromGrpcAddress(address_)),
+        backend_config_(config),
         client_(CreateUMBPClient(backend_config_)),
         // Only the SSD medium needs to serialize access to its staging arena.
         // ssd.enabled also defaults to true on DRAM servers.
-        concurrent_backend_(BackendMedium(backend_config_) != UMBPMedium::SSD),
-        address_(std::move(address)),
-        fd_socket_path_(DeriveFdSocketPath(address_)) {
+        concurrent_backend_(BackendMedium(backend_config_) != UMBPMedium::SSD) {
     if (backend_config_.sim.enabled)
       memory_importer_ = std::make_unique<VirtualMemoryImporter>();
     else
@@ -607,15 +657,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   bool Start() {
     std::string error;
     const std::string grpc_path = UnixPathFromGrpcAddress(address_);
-    if (!EnsureParentDirectory(grpc_path, &error)) {
-      MORI_UMBP_ERROR("[StandaloneServer] {}", error);
-      return false;
-    }
     if (!EnsureParentDirectory(fd_socket_path_, &error)) {
       MORI_UMBP_ERROR("[StandaloneServer] {}", error);
       return false;
     }
-
     unlink(grpc_path.c_str());
     unlink(fd_socket_path_.c_str());
 
@@ -705,6 +750,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // round numbers would otherwise take its last, most-settled window of
     // measurements with it.
     key_handle_stats_.Report();
+    // The gRPC shutdown below cancels calls that outlast its deadline, and a
+    // cancelled data call looks failed to its client while the handler still
+    // copies into the client's memory, which the client then reuses. Every
+    // data call past its shutdown_ check holds client_mu_, and any later one
+    // returns without touching memory, so taking it waits out the ones that
+    // matter.
+    client_mu_.lock();
+    client_mu_.unlock();
     const auto deadline = std::chrono::system_clock::now() + ShutdownDeadline();
     if (l1_peer_server_) l1_peer_server_->Shutdown(deadline);
     if (server_) server_->Shutdown(deadline);
@@ -724,16 +777,20 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     if (l1_manager_ && client_) client_->SetLocalEvictionHooks(LocalEvictionHooks{});
     {
-      std::unique_lock<std::shared_mutex> lock(client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(client_mu_);
       client_->Flush();
     }
     UnmapAll();
     {
-      std::unique_lock<std::shared_mutex> lock(client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(client_mu_);
       client_->Close();
     }
+    // The sockets belong to whoever holds the lock, and are gone before it
+    // is released to the next server.
     unlink(UnixPathFromGrpcAddress(address_).c_str());
     unlink(fd_socket_path_.c_str());
+    death_notice_.reset();
+    address_lock_.reset();
   }
 
   grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
@@ -754,10 +811,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status Put(grpc::ServerContext*, const ::umbp::PutRequest* request,
                    ::umbp::BoolResponse* response) override {
     DataPathLock lock(client_mu_, DataLocking());
+    const MemoryInUse memory = Use(request->client_id());
     uintptr_t ptr = 0;
-    if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
-                      request->size(), &ptr)) {
+    if (!ResolveRange(memory, request->region_base(), request->shm_offset(), request->size(),
+                      &ptr)) {
       SetBool(response, false, "unregistered or out-of-range shm buffer");
+      FlagUnknownClient(memory, {request->region_base()}, response);
       return grpc::Status::OK;
     }
     if (shutdown_.load()) {
@@ -772,10 +831,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status Get(grpc::ServerContext*, const ::umbp::GetRequest* request,
                    ::umbp::BoolResponse* response) override {
     DataPathLock lock(client_mu_, DataLocking());
+    const MemoryInUse memory = Use(request->client_id());
     uintptr_t ptr = 0;
-    if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
-                      request->size(), &ptr)) {
+    if (!ResolveRange(memory, request->region_base(), request->shm_offset(), request->size(),
+                      &ptr)) {
       SetBool(response, false, "unregistered or out-of-range shm buffer");
+      FlagUnknownClient(memory, {request->region_base()}, response);
       return grpc::Status::OK;
     }
     if (shutdown_.load()) {
@@ -791,9 +852,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<size_t> sizes = Sizes(*request);
     DataPathLock lock(client_mu_, DataLocking());
+    const MemoryInUse memory = Use(request->client_id());
     std::vector<uintptr_t> ptrs;
-    if (!ResolveBatch(*request, &ptrs)) {
+    if (!ResolveBatch(memory, *request, &ptrs)) {
       FillFalse(request->keys_size(), response);
+      FlagUnknownClient(memory, request->region_bases(), response);
       return grpc::Status::OK;
     }
     if (shutdown_.load()) {
@@ -801,6 +864,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return grpc::Status::OK;
     }
     std::vector<KvMetadataPin> metadata;
+    if (LacksKvIndexer(*request, response)) return grpc::Status::OK;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
     FillResults(client_->BatchPut(keys, ptrs, sizes, ClassesOf(request->classes())), response);
@@ -824,10 +888,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
 
     DataPathLock lock(client_mu_, DataLocking());
+    const MemoryInUse memory = Use(request->client_id());
     std::vector<uintptr_t> flat_ptrs;
-    if (!ResolveRanges(request->client_id(), queries, &flat_ptrs, /*allow_zero=*/true) ||
-        shutdown_.load()) {
+    if (!ResolveRanges(memory, queries, &flat_ptrs, /*allow_zero=*/true) || shutdown_.load()) {
       FillFalse(request->keys_size(), response);
+      FlagUnknownClient(memory, request->region_bases(), response);
       return grpc::Status::OK;
     }
 
@@ -852,6 +917,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       }
     }
     std::vector<KvMetadataPin> metadata;
+    if (LacksKvIndexer(*request, response)) return grpc::Status::OK;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
     FillResults(client_->BatchPutRanges(keys, object_sizes, ptrs, sizes, offsets,
@@ -885,9 +951,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
 
     DataPathLock lock(client_mu_, DataLocking());
+    const MemoryInUse memory = Use(request->client_id());
     std::vector<uintptr_t> ptrs;
-    if (!ResolveRanges(request->client_id(), queries, &ptrs, /*allow_zero=*/false)) {
+    if (!ResolveRanges(memory, queries, &ptrs, /*allow_zero=*/false)) {
       FillFalse(request->keys_size(), response);
+      FlagUnknownClient(memory, request->region_bases(), response);
       return grpc::Status::OK;
     }
     if (shutdown_.load()) {
@@ -895,6 +963,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return grpc::Status::OK;
     }
     std::vector<KvMetadataPin> metadata;
+    if (LacksKvIndexer(*request, response)) return grpc::Status::OK;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
     FillResults(
@@ -908,9 +977,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<size_t> sizes = Sizes(*request);
     DataPathLock lock(client_mu_, DataLocking());
+    const MemoryInUse memory = Use(request->client_id());
     std::vector<uintptr_t> ptrs;
-    if (!ResolveBatch(*request, &ptrs)) {
+    if (!ResolveBatch(memory, *request, &ptrs)) {
       FillFalse(request->keys_size(), response);
+      FlagUnknownClient(memory, request->region_bases(), response);
       return grpc::Status::OK;
     }
     if (shutdown_.load()) {
@@ -973,10 +1044,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
 
     DataPathLock lock(client_mu_, DataLocking());
+    const MemoryInUse memory = Use(request->client_id());
     std::vector<uintptr_t> flat_ptrs;
-    if (!ResolveRanges(request->client_id(), queries, &flat_ptrs, /*allow_zero=*/true) ||
-        shutdown_.load()) {
+    if (!ResolveRanges(memory, queries, &flat_ptrs, /*allow_zero=*/true) || shutdown_.load()) {
       FillFalse(static_cast<int>(key_count), response);
+      FlagUnknownClient(memory, request->region_bases(), response);
       return grpc::Status::OK;
     }
 
@@ -1038,7 +1110,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status ConfigureKvIndexer(grpc::ServerContext*,
                                   const ::umbp::StandaloneKvIndexerConfig* request,
                                   ::umbp::BoolResponse* response) override {
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    std::unique_lock<WriterFirstMutex> lock(client_mu_);
     if (shutdown_) return {grpc::StatusCode::UNAVAILABLE, "server is shutting down"};
     try {
       KvIndexerConfig config{
@@ -1046,12 +1118,23 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (request->has_repair_interval_ms())
         config.repair_interval_ms = request->repair_interval_ms();
       client_->ConfigureKvIndexer(config);
+      kv_indexer_configured_ = true;
       response->set_supports_kv_metadata(true);
       SetBool(response, true);
     } catch (const std::exception& error) {
       SetBool(response, false, error.what());
     }
     return grpc::Status::OK;
+  }
+
+  // A client sends metadata only once it has configured the KV Indexer. If not
+  // with this server, then with an earlier server process.
+  template <typename Request>
+  bool LacksKvIndexer(const Request& request, ::umbp::BatchBoolResponse* response) const {
+    if (request.kv_blocks().empty() || kv_indexer_configured_) return false;
+    FillFalse(request.keys_size(), response);
+    response->set_client_unknown(true);
+    return true;
   }
 
   KvMetadataPin RegisterKvMetadata(const ::umbp::StandaloneKvBlock& request) {
@@ -1215,7 +1298,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Clear(grpc::ServerContext*, const ::umbp::Empty*,
                      ::umbp::BoolResponse* response) override {
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    std::unique_lock<WriterFirstMutex> lock(client_mu_);
     if (shutdown_.load()) {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
@@ -1243,6 +1326,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return grpc::Status::OK;
     }
     std::lock_guard<std::mutex> lifecycle_lock(external_identity_lifecycle_mu_);
+    if (gone_.count(request->client_id())) {
+      SetBool(response, false, "the client has exited");
+      return grpc::Status::OK;
+    }
     memory_importer_->Register(*this, *request, response);
     if (response->ok() && !EnsureExternalIdentity(*request)) {
       MORI_UMBP_WARN(
@@ -1256,9 +1343,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   grpc::Status DeregisterMemory(grpc::ServerContext*,
                                 const ::umbp::DeregisterMemoryRequest* request,
                                 ::umbp::Empty*) override {
-    std::lock_guard<std::mutex> lifecycle_lock(external_identity_lifecycle_mu_);
-    RemoveExternalIdentity(request->client_id());
-    UnmapClient(request->client_id());
+    ReleaseClient(request->client_id());
     return grpc::Status::OK;
   }
 
@@ -1268,6 +1353,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
+      FlagUnknownClient(Use(request->client_id()), {}, response);
       return grpc::Status::OK;
     }
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
@@ -1281,6 +1367,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
+      FlagUnknownClient(Use(request->client_id()), {}, response);
       return grpc::Status::OK;
     }
     std::vector<std::string> hashes(request->hashes().begin(), request->hashes().end());
@@ -1294,6 +1381,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     auto identity = GetExternalIdentity(request->client_id());
     if (!identity) {
       SetBool(response, false, "external-KV identity is not registered for client_id");
+      FlagUnknownClient(Use(request->client_id()), {}, response);
       return grpc::Status::OK;
     }
     SetBool(response, identity->RevokeAllExternalKvBlocksAtTier(TierFromProto(request->tier())));
@@ -1340,7 +1428,21 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     MemoryKind kind = MemoryKind::kHostShm;
     int device_id = -1;
     uint64_t alloc_base = 0;
+    std::string ipc_handle;
     std::string client_id;
+  };
+
+  // What one client registered.
+  struct ClientMemory {
+    std::shared_mutex in_use;               // shared by the data calls that use it
+    std::vector<RegisteredMemory> regions;  // changes only when no data call does
+  };
+
+  // A client's memory, which stays registered and mapped for as long as this is held.
+  // Empty if the client has none.  In this order: the lock is in the memory, and goes first.
+  struct MemoryInUse {
+    std::shared_ptr<ClientMemory> client;
+    std::shared_lock<std::shared_mutex> lock;
   };
 
   struct RangeQuery {
@@ -1349,14 +1451,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     uint64_t size = 0;
   };
 
+  // An address names an allocation only until it is freed: the next
+  // allocation of the same size comes back at the same address, while a
+  // mapping of the freed one still reads the old memory. The IPC handle is
+  // what tells the two apart.
   struct IpcKey {
     std::string client_id;
     int device_id = -1;
     uint64_t alloc_base = 0;
+    std::string ipc_handle;
 
     bool operator<(const IpcKey& other) const {
-      return std::tie(client_id, device_id, alloc_base) <
-             std::tie(other.client_id, other.device_id, other.alloc_base);
+      return std::tie(client_id, device_id, alloc_base, ipc_handle) <
+             std::tie(other.client_id, other.device_id, other.alloc_base, other.ipc_handle);
     }
   };
 
@@ -1379,7 +1486,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
                    const l1::ExternalMemory* external = nullptr) override {
       Stage stage(this, kRegister);
-      std::unique_lock<std::shared_mutex> lock(server_->client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(server_->client_mu_);
       stage.Entered();
       if (server_->shutdown_.load()) {
         *error = "the server is shutting down";
@@ -1389,7 +1496,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     void RemoveMemory(void* base) override {
       Stage stage(this, kRegister);
-      std::unique_lock<std::shared_mutex> lock(server_->client_mu_);
+      std::unique_lock<WriterFirstMutex> lock(server_->client_mu_);
       stage.Entered();
       inner_->RemoveMemory(base);
     }
@@ -1711,7 +1818,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
     chmod(fd_socket_path_.c_str(), 0600);
 
-    if (listen(listen_fd_, 16) != 0) {
+    if (listen(listen_fd_, SOMAXCONN) != 0) {
       MORI_UMBP_ERROR("[StandaloneServer] listen('{}') failed: {}", fd_socket_path_,
                       std::strerror(errno));
       close(listen_fd_);
@@ -1720,6 +1827,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
 
     fd_running_.store(true);
+    death_notice_ = DeathNotice::Create();
+    if (!death_notice_) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] no death notice ({}): clients will notice a crash only once the "
+          "kernel has freed this server's memory",
+          std::strerror(errno));
+    }
     fd_thread_ = std::thread([this]() { FdAcceptLoop(); });
     return true;
   }
@@ -1742,7 +1856,15 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   }
 
   void FdAcceptLoop() {
+    std::vector<pollfd> polled;
     while (fd_running_.load()) {
+      polled.assign(1, pollfd{listen_fd_, POLLIN, 0});
+      for (const auto& lifeline : lifelines_) polled.push_back({lifeline.first, POLLRDHUP, 0});
+      if (poll(polled.data(), polled.size(), -1) < 0) continue;
+      for (size_t i = 1; i < polled.size(); ++i) {
+        if (polled[i].revents != 0) DropLifeline(polled[i].fd);
+      }
+      if (polled[0].revents == 0) continue;
       int client_fd = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
       if (client_fd < 0) {
         if (fd_running_.load()) {
@@ -1762,16 +1884,25 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         MORI_UMBP_WARN("[StandaloneServer] failed to set fd socket timeout: {}",
                        std::strerror(errno));
       }
-      HandleFdConnection(client_fd);
+      const bool lifeline = HandleFdConnection(client_fd);
       {
         std::lock_guard<std::mutex> lock(active_fd_mu_);
         active_fd_client_ = -1;
       }
-      close(client_fd);
+      if (!lifeline) close(client_fd);
     }
+    // Shutting down: UnmapAll releases every client's memory.
+    for (const auto& lifeline : lifelines_) close(lifeline.first);
+    lifelines_.clear();
+    releases_.clear();  // waits for them
   }
 
-  void HandleFdConnection(int client_fd) {
+  // True for a client's lifeline, which the accept loop then holds.
+  bool HandleFdConnection(int client_fd) {
+    uint32_t magic = 0;
+    if (recv(client_fd, &magic, sizeof(magic), MSG_PEEK) != sizeof(magic)) return false;
+    if (magic == kLifelineMagic) return AcceptLifeline(client_fd);
+
     FdRegistrationMessage msg;
     FdRegistrationGpu gpu;
     std::string error;
@@ -1779,14 +1910,67 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (fd < 0) {
       MORI_UMBP_WARN("[StandaloneServer] fd registration receive failed: {}", error);
       SendStatus(client_fd, -1);
-      return;
+      return false;
     }
 
-    int32_t status = RegisterFd(fd, msg, gpu) ? 0 : -1;
-    SendStatus(client_fd, status);
+    const bool registered = RegisterFd(fd, msg, gpu);
+    if (!SendStatus(client_fd, registered ? 0 : -1) && registered) {
+      // The client gave up on it meanwhile, and would never deregister it.
+      DropRegion(std::string(msg.client_id), msg.worker_base);
+    }
+    return false;
+  }
+
+  bool AcceptLifeline(int client_fd) {
+    std::string client_id, error;
+    if (!RecvLifeline(client_fd, &client_id, &error)) {
+      MORI_UMBP_WARN("[StandaloneServer] lifeline receive failed: {}", error);
+      SendStatus(client_fd, -1);
+      return false;
+    }
+    if (!SendStatus(client_fd, 0, nullptr, death_notice_ ? death_notice_->fd() : -1)) return false;
+    {
+      // One that had given up on its lifeline, and asks again.
+      std::lock_guard<std::mutex> lock(external_identity_lifecycle_mu_);
+      gone_.erase(client_id);
+    }
+    lifelines_[client_fd] = std::move(client_id);
+    return true;
+  }
+
+  // The client exited, or closed itself after deregistering.
+  void DropLifeline(int fd) {
+    const std::string client_id = std::move(lifelines_.at(fd));
+    lifelines_.erase(fd);
+    close(fd);
+    {
+      const auto now = std::chrono::steady_clock::now();
+      std::lock_guard<std::mutex> lock(external_identity_lifecycle_mu_);
+      for (auto it = gone_.begin(); it != gone_.end();)
+        it = now - it->second > std::chrono::hours(1) ? gone_.erase(it) : std::next(it);
+      gone_[client_id] = now;
+    }
+    // On a thread of its own: it waits for the data calls that the client left behind, and
+    // the next client is to connect meanwhile.
+    releases_.erase(std::remove_if(releases_.begin(), releases_.end(),
+                                   [](const auto& release) {
+                                     return release.wait_for(std::chrono::seconds(0)) ==
+                                            std::future_status::ready;
+                                   }),
+                    releases_.end());
+    releases_.push_back(std::async(std::launch::async, [this, client_id] {
+      if (const size_t regions = ReleaseClient(client_id)) {
+        MORI_UMBP_INFO("[StandaloneServer] client_id={} exited with {} region(s) registered",
+                       client_id, regions);
+      }
+    }));
   }
 
   bool RegisterFd(int fd, const FdRegistrationMessage& msg, const FdRegistrationGpu& gpu) {
+    if (gone_.count(msg.client_id)) {  // which this thread alone changes
+      close(fd);
+      return false;
+    }
     return memory_importer_->RegisterFd(*this, fd, msg, gpu);
   }
 
@@ -1830,6 +2014,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       MORI_UMBP_WARN("[StandaloneServer] mmap received fd failed: {}", std::strerror(errno));
       return false;
     }
+    (void)madvise(mapped, static_cast<size_t>(msg.size), MADV_DONTDUMP);  // see HostMemAllocator
     if (!RegisterBackendMemory(mapped, static_cast<size_t>(msg.size))) {
       MORI_UMBP_WARN("[StandaloneServer] backend RegisterMemory failed for client_id={}",
                      msg.client_id);
@@ -1853,21 +2038,52 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return true;
   }
 
+  // Holds a client's memory for a data call.
+  MemoryInUse Use(const std::string& client_id) {
+    MemoryInUse memory;
+    {
+      std::lock_guard<std::mutex> lock(memory_mu_);
+      const auto it = memory_.find(client_id);
+      if (it == memory_.end()) return memory;
+      memory.client = it->second;
+    }
+    memory.lock = std::shared_lock<std::shared_mutex>(memory.client->in_use);
+    return memory;
+  }
+
+  // Whether the client has a region that `matches`.
+  template <typename Predicate>
+  static bool HasRegion(const MemoryInUse& memory, Predicate matches) {
+    if (!memory.client) return false;
+    const auto& regions = memory.client->regions;
+    return std::any_of(regions.begin(), regions.end(), matches);
+  }
+
   bool HasIdenticalGpuRegion(const ::umbp::RegisterMemoryRequest& request) {
-    std::shared_lock<std::shared_mutex> lock(memory_mu_);
-    auto it = memory_.find(request.client_id());
-    if (it == memory_.end()) return false;
-    return std::any_of(it->second.begin(), it->second.end(), [&](const RegisteredMemory& mem) {
+    return HasRegion(Use(request.client_id()), [&](const RegisteredMemory& mem) {
       return mem.kind == MemoryKind::kGpuIpc && mem.worker_base == request.worker_base() &&
              mem.size == request.size() && mem.device_id == request.device_id() &&
-             mem.alloc_base == request.alloc_base();
+             mem.alloc_base == request.alloc_base() && mem.ipc_handle == request.ipc_handle();
     });
   }
 
   std::optional<RegisteredMemory> InsertOrReplaceRegion(const std::string& client_id,
                                                         const RegisteredMemory& entry) {
-    std::unique_lock<std::shared_mutex> lock(memory_mu_);
-    auto& regions = memory_[client_id];
+    std::shared_ptr<ClientMemory> client;
+    std::unique_lock<std::shared_mutex> lock;
+    while (true) {
+      {
+        std::lock_guard<std::mutex> map_lock(memory_mu_);
+        auto& slot = memory_[client_id];
+        if (!slot) slot = std::make_shared<ClientMemory>();
+        client = slot;
+      }
+      lock = std::unique_lock<std::shared_mutex>(client->in_use);
+      std::lock_guard<std::mutex> map_lock(memory_mu_);
+      const auto it = memory_.find(client_id);
+      if (it != memory_.end() && it->second == client) break;  // else it was just released
+    }
+    auto& regions = client->regions;
     auto existing = std::find_if(regions.begin(), regions.end(), [&](const RegisteredMemory& mem) {
       return mem.worker_base == entry.worker_base;
     });
@@ -1880,19 +2096,35 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return old;
   }
 
+  void DropRegion(const std::string& client_id, uint64_t worker_base) {
+    DropUnclaimedMappings(&client_id);
+    std::shared_ptr<ClientMemory> client;
+    {
+      std::lock_guard<std::mutex> lock(memory_mu_);
+      const auto it = memory_.find(client_id);
+      if (it == memory_.end()) return;
+      client = it->second;
+    }
+    std::optional<RegisteredMemory> dropped;
+    {
+      std::unique_lock<std::shared_mutex> lock(client->in_use);
+      auto& regions = client->regions;
+      const auto it =
+          std::find_if(regions.begin(), regions.end(),
+                       [&](const RegisteredMemory& mem) { return mem.worker_base == worker_base; });
+      if (it == regions.end()) return;
+      dropped = *it;
+      regions.erase(it);
+    }
+    ReleaseRegisteredMemory(*dropped);
+  }
+
   void ConfirmHostRegistration(const ::umbp::RegisterMemoryRequest& request,
                                ::umbp::BoolResponse* response) {
-    bool ok = false;
-    {
-      std::shared_lock<std::shared_mutex> lock(memory_mu_);
-      auto it = memory_.find(request.client_id());
-      if (it != memory_.end()) {
-        ok = std::any_of(it->second.begin(), it->second.end(), [&](const RegisteredMemory& mem) {
-          return mem.kind == MemoryKind::kHostShm && mem.worker_base == request.worker_base() &&
-                 mem.size >= request.size();
-        });
-      }
-    }
+    const bool ok = HasRegion(Use(request.client_id()), [&](const RegisteredMemory& mem) {
+      return mem.kind == MemoryKind::kHostShm && mem.worker_base == request.worker_base() &&
+             mem.size >= request.size();
+    });
     SetBool(response, ok, ok ? "" : "fd handoff registration was not found");
   }
 
@@ -1954,7 +2186,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       return;
     }
 
-    const IpcKey key{request.client_id(), request.device_id(), request.alloc_base()};
+    const IpcKey key{request.client_id(), request.device_id(), request.alloc_base(),
+                     request.ipc_handle()};
     ScopedHipDevice device_guard(request.device_id());
     if (!device_guard.IsValid()) {
       SetBool(response, false, "hipSetDevice failed for the requested device_id");
@@ -1979,7 +2212,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         if (status != hipSuccess) {
           const std::string error = hipGetErrorString(status);
           (void)hipGetLastError();
-          SetBool(response, false, "hipIpcOpenMemHandle failed: " + error);
+          SetBool(response, false,
+                  "hipIpcOpenMemHandle failed: " + error +
+                      ". What containers need to share GPU memory is in docs/umbp-overview.md, "
+                      "\"Deploying the standalone server\"");
           return;
         }
         ipc_maps_.emplace(key, IpcMapping{mapped_base, 1});
@@ -2000,6 +2236,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     entry.kind = MemoryKind::kGpuIpc;
     entry.device_id = request.device_id();
     entry.alloc_base = request.alloc_base();
+    entry.ipc_handle = request.ipc_handle();
     entry.client_id = request.client_id();
     // Register the region so ranges share one transfer plan. Remote I/O uses
     // a host staging arena, and the dmabuf fallback for pinning is unsafe for
@@ -2080,16 +2317,28 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     for (const auto& [key, mapping] : unclaimed) CloseIpcMapping(key, mapping);
   }
 
-  void UnmapClient(const std::string& client_id) {
-    DropUnclaimedMappings(&client_id);
-    std::vector<RegisteredMemory> mems;
+  // Everything a client registered, its external-KV identity included.
+  // Returns how many regions it held.
+  size_t ReleaseClient(const std::string& client_id) {
     {
-      std::unique_lock<std::shared_mutex> lock(memory_mu_);
+      std::lock_guard<std::mutex> lifecycle_lock(external_identity_lifecycle_mu_);
+      RemoveExternalIdentity(client_id);
+    }
+    // Others may register while this waits for the client's own data calls.
+    return UnmapClient(client_id);
+  }
+
+  size_t UnmapClient(const std::string& client_id) {
+    DropUnclaimedMappings(&client_id);
+    std::shared_ptr<ClientMemory> client;
+    {
+      std::lock_guard<std::mutex> lock(memory_mu_);
       auto it = memory_.find(client_id);
-      if (it == memory_.end()) return;
-      mems.swap(it->second);
+      if (it == memory_.end()) return 0;
+      client = std::move(it->second);
       memory_.erase(it);
     }
+    const std::vector<RegisteredMemory> mems = TakeRegions(*client);
     const size_t mappings_before = IpcMappingCount();
     for (const auto& mem : mems) ReleaseRegisteredMemory(mem);
     const size_t mappings_after = IpcMappingCount();
@@ -2098,18 +2347,25 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         "ipc_allocations_remaining={}",
         client_id, mems.size(),
         mappings_before >= mappings_after ? mappings_before - mappings_after : 0, mappings_after);
+    return mems.size();
+  }
+
+  // Waits for the data calls that use them. The client is to be out of memory_, so that
+  // there will be no more.
+  static std::vector<RegisteredMemory> TakeRegions(ClientMemory& client) {
+    std::unique_lock<std::shared_mutex> lock(client.in_use);
+    return std::exchange(client.regions, {});
   }
 
   void UnmapAll() {
-    std::vector<RegisteredMemory> entries;
+    decltype(memory_) clients;
     {
-      std::unique_lock<std::shared_mutex> lock(memory_mu_);
-      for (auto& kv : memory_) {
-        for (const auto& mem : kv.second) entries.push_back(mem);
-      }
-      memory_.clear();
+      std::lock_guard<std::mutex> lock(memory_mu_);
+      clients.swap(memory_);
     }
-    for (const auto& mem : entries) ReleaseRegisteredMemory(mem);
+    for (const auto& [id, client] : clients) {
+      for (const auto& mem : TakeRegions(*client)) ReleaseRegisteredMemory(mem);
+    }
     DropUnclaimedMappings(nullptr);
   }
 
@@ -2122,7 +2378,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                              mori::io::MemoryLocationType loc = mori::io::MemoryLocationType::CPU,
                              int device = -1,
                              MemoryRegistration mode = MemoryRegistration::kPinned) {
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    std::shared_lock<WriterFirstMutex> lock(client_mu_);
     if (shutdown_.load()) return false;
     return client_->RegisterMemory(reinterpret_cast<uintptr_t>(base), size, loc, device, mode);
   }
@@ -2130,26 +2386,23 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   void ReleaseRegisteredMemory(const RegisteredMemory& mem) {
     if (!mem.base) return;
     {
-      std::unique_lock<std::shared_mutex> lock(client_mu_);
+      std::shared_lock<WriterFirstMutex> lock(client_mu_);
       client_->DeregisterMemory(reinterpret_cast<uintptr_t>(mem.base));
     }
     if (mem.kind == MemoryKind::kGpuIpc) {
-      ReleaseIpcMapping(IpcKey{mem.client_id, mem.device_id, mem.alloc_base});
+      ReleaseIpcMapping(IpcKey{mem.client_id, mem.device_id, mem.alloc_base, mem.ipc_handle});
     } else {
       munmap(mem.base, static_cast<size_t>(mem.size));
     }
   }
 
-  // Resolves (client_id, region_base, offset) to a server-local pointer.
+  // Resolves (region_base, offset) in a client's memory to a server-local pointer.
   // region_base selects which of the client's regions the offset is relative to;
   // 0 means legacy/single-region and falls back to the first region that fits.
-  bool ResolveRange(const std::string& client_id, uint64_t region_base, uint64_t offset,
-                    uint64_t size, uintptr_t* out_ptr) {
-    if (!out_ptr || size == 0) return false;
-    std::shared_lock<std::shared_mutex> lock(memory_mu_);
-    auto it = memory_.find(client_id);
-    if (it == memory_.end()) return false;
-    return ResolveRangeInRegions(it->second, region_base, offset, size, out_ptr,
+  static bool ResolveRange(const MemoryInUse& memory, uint64_t region_base, uint64_t offset,
+                           uint64_t size, uintptr_t* out_ptr) {
+    if (!out_ptr || size == 0 || !memory.client) return false;
+    return ResolveRangeInRegions(memory.client->regions, region_base, offset, size, out_ptr,
                                  /*allow_zero=*/false);
   }
 
@@ -2169,21 +2422,18 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return false;
   }
 
-  bool ResolveRanges(const std::string& client_id, const std::vector<RangeQuery>& queries,
-                     std::vector<uintptr_t>* ptrs, bool allow_zero) {
+  static bool ResolveRanges(const MemoryInUse& memory, const std::vector<RangeQuery>& queries,
+                            std::vector<uintptr_t>* ptrs, bool allow_zero) {
     if (!ptrs) return false;
     ptrs->clear();
     ptrs->reserve(queries.size());
     if (queries.empty()) return true;
-
-    std::shared_lock<std::shared_mutex> lock(memory_mu_);
-    auto it = memory_.find(client_id);
-    if (it == memory_.end()) return false;
+    if (!memory.client) return false;
 
     for (const auto& query : queries) {
       uintptr_t ptr = 0;
-      if (!ResolveRangeInRegions(it->second, query.region_base, query.offset, query.size, &ptr,
-                                 allow_zero)) {
+      if (!ResolveRangeInRegions(memory.client->regions, query.region_base, query.offset,
+                                 query.size, &ptr, allow_zero)) {
         ptrs->clear();
         return false;
       }
@@ -2192,7 +2442,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return true;
   }
 
-  bool ResolveBatch(const ::umbp::BatchDataRequest& request, std::vector<uintptr_t>* ptrs) {
+  static bool ResolveBatch(const MemoryInUse& memory, const ::umbp::BatchDataRequest& request,
+                           std::vector<uintptr_t>* ptrs) {
     // region_bases is optional for legacy single-region callers; when present it
     // must be parallel to keys.
     const bool has_region_bases = request.region_bases_size() > 0;
@@ -2207,7 +2458,20 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       uint64_t region_base = has_region_bases ? request.region_bases(i) : 0;
       queries.push_back({region_base, request.shm_offsets(i), request.sizes(i)});
     }
-    return ResolveRanges(request.client_id(), queries, ptrs, /*allow_zero=*/false);
+    return ResolveRanges(memory, queries, ptrs, /*allow_zero=*/false);
+  }
+
+  // For a request from a client this server does not know, or not in full. A
+  // client names only regions it registered, so one this server lacks went to an
+  // earlier server process -- possibly while the client's others came here.
+  template <typename Response, typename Bases = std::initializer_list<uint64_t>>
+  static void FlagUnknownClient(const MemoryInUse& memory, const Bases& bases, Response* response) {
+    const auto held = [&](uint64_t base) {  // 0, the legacy first fit, takes any region
+      return HasRegion(
+          memory, [&](const RegisteredMemory& mem) { return !base || mem.worker_base == base; });
+    };
+    if (!held(0) || !std::all_of(bases.begin(), bases.end(), held))
+      response->set_client_unknown(true);
   }
 
   // `key_count` rather than request.keys_size(): a get may name its keys by a
@@ -2289,6 +2553,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
   }
 
+  const std::string address_;
+  const std::string fd_socket_path_;
+  std::optional<AddressLock> address_lock_;  // before the pool, which client_ allocates
   UMBPConfig backend_config_;
   std::unique_ptr<IUMBPClient> client_;
   std::unique_ptr<MemoryImporter> memory_importer_;
@@ -2296,8 +2563,6 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // gets and lookups itself -- it is driven that way by an embedded client's
   // threads -- so client_mu_ only has to be the lifetime barrier for it.
   const bool concurrent_backend_;
-  std::string address_;
-  std::string fd_socket_path_;
   // Declared before server_ so they outlive it: handlers may still be running
   // until the server is destroyed.
   std::shared_ptr<l1::PoolManager> l1_manager_;
@@ -2312,17 +2577,25 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   bool retain_resources_ = false;
   std::atomic<bool> shutdown_{false};
 
-  // Data operations acquire client_mu_ before memory_mu_ and keep the client
-  // lock through the backend call, making it the lifetime barrier for resolved
-  // host/GPU mappings. Lifecycle paths never hold the two locks at once.
-  // Registration changes take it exclusively. See DataLocking() and LookupLocking().
-  std::shared_mutex client_mu_;
-  mutable std::shared_mutex memory_mu_;
+  // Data operations hold client_mu_ through the backend call, which makes it the
+  // lifetime barrier for the store. See DataLocking() and LookupLocking().
+  //
+  // The mappings they resolve have one of their own per client (MemoryInUse), taken
+  // after client_mu_. So a registration or a release waits for no other client's data
+  // calls, which overlap without end where a few engines are busy, and they not for it.
+  // It never holds the two locks at once.
+  WriterFirstMutex client_mu_{concurrent_backend_};
+  bool kv_indexer_configured_ = false;  // under client_mu_
+  std::mutex memory_mu_;                // for the map, not for what a client registered
   std::mutex ipc_mu_;
   // Each client can register multiple host or GPU regions keyed by the worker base address.
-  std::map<std::string, std::vector<RegisteredMemory>> memory_;
+  std::map<std::string, std::shared_ptr<ClientMemory>> memory_;
   std::map<IpcKey, IpcMapping> ipc_maps_;
   std::mutex external_identity_lifecycle_mu_;
+  // Clients whose lifeline ended within the last hour, and when. What one asked for before
+  // it died may be served only after its release, and would then stay registered. Under the
+  // mutex above.
+  std::map<std::string, std::chrono::steady_clock::time_point> gone_;
   std::mutex external_identity_mu_;
   std::map<std::string, std::shared_ptr<ExternalKvIdentityClient>> external_identities_;
 
@@ -2333,6 +2606,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   int listen_fd_ = -1;
   std::mutex active_fd_mu_;
   int active_fd_client_ = -1;
+  std::map<int, std::string> lifelines_;       // fd -> client_id; the accept loop's alone
+  std::vector<std::future<void>> releases_;    // of clients that exited; the accept loop's
+  std::unique_ptr<DeathNotice> death_notice_;  // until the server ends, in order or not
   std::thread fd_thread_;
 };
 

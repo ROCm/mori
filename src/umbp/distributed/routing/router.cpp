@@ -21,6 +21,7 @@
 // SOFTWARE.
 #include "umbp/distributed/routing/router.h"
 
+#include <algorithm>
 #include <unordered_map>
 
 #include "mori/utils/mori_log.hpp"
@@ -94,11 +95,20 @@ std::vector<std::optional<RouteGetResolution>> Router::BatchRouteGet(
       continue;
     }
     Location selected = selected_all[i];
+    auto it = node_to_peer.find(selected.node_id);
+    if (it == node_to_peer.end()) {
+      // The node is gone and its locations are about to go.
+      const auto alive = std::find_if(locations.begin(), locations.end(), [&](const Location& l) {
+        return node_to_peer.count(l.node_id) != 0;
+      });
+      if (alive == locations.end()) continue;
+      selected = *alive;
+      it = node_to_peer.find(selected.node_id);
+    }
 
     RouteGetResolution out;
     out.location = selected;
-    auto it = node_to_peer.find(selected.node_id);
-    if (it != node_to_peer.end()) out.peer_address = it->second;
+    out.peer_address = it->second;
     MORI_UMBP_DEBUG("[Router] BatchRouteGet key='{}': selected node={}, tier={}, size={}", keys[i],
                     selected.node_id, TierTypeName(selected.tier), selected.size);
     results[i] = std::move(out);

@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -55,6 +56,12 @@
 
 namespace mori::umbp {
 namespace {
+
+// Of this process only: ctest may run test_transfer_engine_hsa, which is this binary as
+// well, at the same time.
+std::string TempFile(const std::string& name) {
+  return ::testing::TempDir() + "/" + name + "-" + std::to_string(getpid()) + ".bin";
+}
 
 TransferItem MakeItem(const TransferRef& src, uint64_t src_off, const TransferRef& dst,
                       uint64_t dst_off, uint64_t size, size_t tag) {
@@ -444,6 +451,29 @@ TEST(HostRegistrationLimit, ARegionPastTheLimitIsNotRegistered) {
   if (within.GatherableOn(0)) {
     EXPECT_NE(within.DeviceAddress(first.data(), 4096, 0), nullptr);
   }
+}
+
+// A server told to stop has seconds, and registering its pool takes minutes.
+TEST(HostTierRegistration, ReleasingARegionDoesNotWaitForTheRestOfIt) {
+  AlignedBuffer probe(1 << 20);
+  if (HostTierRegistration(probe.data(), 1 << 20).RegisteredBytes() == 0)
+    GTEST_SKIP() << "host memory cannot be registered here";
+  constexpr size_t kBytes = size_t{8} << 30;  // eight pieces
+  void* base = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  ASSERT_NE(base, MAP_FAILED);
+  const auto seconds = [&](bool whole) {
+    const auto start = std::chrono::steady_clock::now();
+    {
+      HostTierRegistration registration(base, kBytes);
+      for (int i = 0; whole && registration.RegisteredBytes() < kBytes && i < 6000; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  };
+  const double whole = seconds(true);
+  EXPECT_LT(seconds(false), whole / 2);
+  munmap(base, kBytes);
 }
 
 // A region registered in part: bytes copied to a GPU and back are right
@@ -1767,7 +1797,7 @@ TEST(CompositeTransferEngine, RegisterFileIsInvalidWithoutAFileEngine) {
 TEST(PosixEngine, RoundTripsScatteredPagesThroughAFile) {
   constexpr size_t kPage = 4096;
   constexpr size_t kValue = 2 * kPage + 100;
-  const std::string path = ::testing::TempDir() + "/umbp_posix_engine.bin";
+  const std::string path = TempFile("umbp_posix_engine");
   for (int flags : {O_DIRECT, 0}) {
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | flags, 0644);
     if (fd < 0) continue;  // no O_DIRECT here
@@ -1816,7 +1846,7 @@ TEST(PosixEngine, RoundTripsScatteredPagesThroughAFile) {
 // errno was left from before.
 TEST(PosixEngine, AReadPastTheEndOfTheFileFailsWithEio) {
   constexpr size_t kPage = 4096;
-  const std::string path = ::testing::TempDir() + "/umbp_posix_engine_eof.bin";
+  const std::string path = TempFile("umbp_posix_engine_eof");
   const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
   ASSERT_GE(fd, 0);
   const std::vector<char> page(kPage, 'x');

@@ -30,6 +30,14 @@
 
 namespace mori::umbp {
 
+// Calls `is_open(fd)`, which says whether that was an open fd, for each from 3 on. The
+// lowest free number is taken for each new fd: after a long gap there are no more. (The
+// limit is no help, it can be a billion.) Safe in a signal handler.
+template <typename IsOpen>
+void ForEachFd(const IsOpen& is_open) {
+  for (int fd = 3, gap = 0; gap < 65536; ++fd) gap = is_open(fd) ? 0 : gap + 1;
+}
+
 // Raises this process's soft RLIMIT_NOFILE to its hard limit (no privileges
 // needed): the SSD tier keeps every segment file open for its lifetime, and the
 // usual soft limit is 1,024.  The limit is process-wide, so only UMBP's own

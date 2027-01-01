@@ -87,9 +87,49 @@ inline void ApplyGrpcLimits(grpc::ChannelArguments* args) {
   args->SetMaxSendMessageSize(bytes);
 }
 
+// Every client channel: the limits above, and at most a second between two attempts
+// to reach a server that went away.  gRPC's own pause grows to two minutes, and it gives
+// an attempt at a host that does not answer 20 s.
 inline grpc::ChannelArguments GrpcChannelArgs() {
   grpc::ChannelArguments args;
   ApplyGrpcLimits(&args);
+  args.SetInt(GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS, 200);
+  args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, 1000);
+  args.SetInt(GRPC_ARG_MIN_RECONNECT_BACKOFF_MS, 2000);             // what one attempt gets
+  args.SetInt(GRPC_ARG_DNS_MIN_TIME_BETWEEN_RESOLUTIONS_MS, 2000);  // it may move
+  return args;
+}
+
+// A channel to the master.  A host that is gone or cut off does not close its
+// connections, and TCP goes on trying for a quarter of an hour.  gRPC hands the
+// keepalive timeout to the kernel (TCP_USER_TIMEOUT): a connection on which
+// anything, if only a heartbeat, stays unacknowledged for that long is over, and
+// the next one is made as above.
+//
+// The pings themselves need no consent of the server: they are sent only while a
+// call is waiting, and at most two without data in between, which a server that
+// configures nothing, such as an older master, allows.
+inline grpc::ChannelArguments MasterChannelArgs() {
+  grpc::ChannelArguments args = GrpcChannelArgs();
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 10000);
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 5000);
+  return args;
+}
+
+// A channel to the peer service of another node.  A process that is killed keeps its
+// connections, and answers nothing on them, until the kernel has freed its memory:
+// about 20 s per TiB of 4 KiB pages.  Its keys are to be missed then, not waited for.
+// Only a ping tells it from a node that takes its time for a call, and gRPC would send
+// no more than two of them into a call that waits.  An older node ends the connection over
+// that after 6 to 8 s of a call ("too many pings"), and gRPC then doubles the time between
+// them.
+inline grpc::ChannelArguments PeerChannelArgs() {
+  grpc::ChannelArguments args = GrpcChannelArgs();
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 2000);
+  args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 3000);
+  args.SetInt(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
+  // gRPC up to 1.45 or so waits five minutes between two of them unless told otherwise.
+  args.SetInt("grpc.http2.min_time_between_pings_ms", 1000);
   return args;
 }
 

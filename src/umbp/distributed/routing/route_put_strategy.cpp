@@ -492,12 +492,12 @@ std::vector<std::optional<RoutePutResult>> ConfigurableRoutePutStrategy::SelectB
     // Apply projected capacity, then log against the FINAL returned value: a
     // routed pick whose deduction fails is dropped to nullopt and reported as a
     // failure, never as a route (capture available_bytes before the deduction
-    // so the INFO reflects the snapshot the decision was made on).
+    // so the line reflects the snapshot the decision was made on).
     if (selected && selected->outcome == RoutePutOutcome::kRouted) {
       const uint64_t available = LookupAvailableBytes(candidates, selected->node_id, selected->tier,
                                                       selected->logical_tier);
       if (ApplyProjectedDeduction(candidates, *selected, block_size)) {
-        MORI_UMBP_INFO(
+        MORI_UMBP_DEBUG(
             "[RoutePutStrategy] block_size={} tier={} selected node={} available_bytes={} "
             "algo=[{}] excludes=[{}]",
             block_size, TierTypeName(selected->tier), selected->node_id, available, algo_desc,

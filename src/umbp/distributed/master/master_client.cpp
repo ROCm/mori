@@ -34,6 +34,7 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp.grpc.pb.h"
+#include "umbp/common/connection_watch.h"
 #include "umbp/common/env_time.h"
 #include "umbp/common/grpc_limits.h"
 #include "umbp/distributed/master/master_metrics.h"
@@ -47,14 +48,6 @@ namespace {
 constexpr std::array<double, 14> kMasterClientRpcLatencyBucketsArr = {
     0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 2.0, 5.0};
 
-int RpcShutdownTimeoutMs() {
-  static const int v =
-      static_cast<int>(GetEnvMilliseconds("UMBP_RPC_SHUTDOWN_TIMEOUT_MS",
-                                          std::chrono::milliseconds(3000), /*min_allowed=*/1)
-                           .count());
-  return v;
-}
-
 int HeartbeatRpcTimeoutMs() {
   static const int timeout = [] {
     const char* raw = std::getenv("UMBP_HEARTBEAT_RPC_TIMEOUT_MS");
@@ -63,6 +56,14 @@ int HeartbeatRpcTimeoutMs() {
     return parsed > 0 ? parsed : 3000;
   }();
   return timeout;
+}
+
+constexpr std::chrono::milliseconds kHeartbeatRetry{500};  // after one that failed
+constexpr std::chrono::seconds kHeartbeatWarningInterval{10};
+
+void SetHeartbeatDeadline(grpc::ClientContext* ctx) {
+  ctx->set_deadline(std::chrono::system_clock::now() +
+                    std::chrono::milliseconds(HeartbeatRpcTimeoutMs()));
 }
 
 size_t HeartbeatEventsPerBundle() {
@@ -170,21 +171,36 @@ void FillBundle(::umbp::EventBundle* dst, const EventBundle& src, bool include_l
 
 }  // namespace
 
+int MasterClient::RpcShutdownTimeoutMs() {
+  static const int v =
+      static_cast<int>(GetEnvMilliseconds("UMBP_RPC_SHUTDOWN_TIMEOUT_MS",
+                                          std::chrono::milliseconds(3000), /*min_allowed=*/1)
+                           .count());
+  return v;
+}
+
+int MasterClient::MasterRpcTimeoutMs() {
+  static const int v =
+      static_cast<int>(GetEnvMilliseconds("UMBP_MASTER_RPC_TIMEOUT_MS",
+                                          std::chrono::milliseconds(2000), /*min_allowed=*/1)
+                           .count());
+  return v;
+}
+
 MasterClient::MasterClient(const UMBPMasterClientConfig& config)
     : config_(config),
       stub_(nullptr, [](void* p) { delete static_cast<::umbp::UMBPMaster::Stub*>(p); }) {
-  grpc::ChannelArguments args;
-  ApplyGrpcLimits(&args);
-  channel_ =
-      grpc::CreateCustomChannel(config.master_address, grpc::InsecureChannelCredentials(), args);
+  channel_ = grpc::CreateCustomChannel(config.master_address, grpc::InsecureChannelCredentials(),
+                                       MasterChannelArgs());
   stub_.reset(::umbp::UMBPMaster::NewStub(channel_).release());
   metrics_interval_ms_ = MetricsReportIntervalMs();
   MORI_UMBP_INFO("[Client] Created, master={}", config.master_address);
 }
 
 MasterClient::~MasterClient() {
-  StopMetricsReporting();
+  // The heartbeat first: one that registers starts the metrics thread.
   StopHeartbeat();
+  StopMetricsReporting();
   if (registered_) {
     UnregisterSelf();
   }
@@ -194,16 +210,46 @@ grpc::Status MasterClient::RegisterSelf(
     const std::map<TierType, TierCapacity>& tier_capacities, const std::string& peer_address,
     const std::vector<uint8_t>& engine_desc_bytes,
     const std::map<std::string, LogicalTierCapacity>& logical_tier_capacities) {
-  ScopedRpcTimer _rpc_timer(this, "RegisterClient");
   if (registered_) {
     return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "node is already registered");
   }
 
+  std::lock_guard send_lock(hb_send_mutex_);
+  registration_capacities_ = tier_capacities;
+  registered_peer_address_ = peer_address;
+  registered_engine_desc_bytes_ = engine_desc_bytes;
+  current_capacities_ = tier_capacities;
+  const grpc::Status status = RegisterLocked(tier_capacities, logical_tier_capacities);
+  if (!status.ok()) {
+    MORI_UMBP_WARN("[Client] RegisterSelf failed: {}", status.error_message());
+    return status;
+  }
+  hb_last_acked_seq_ = hb_last_sent_seq_ = 0;
+  next_bundle_seq_ = 1;
+  outbox_.clear();
+  full_sync_pending_ = supports_logical_tiers_ && peer_pool_ != nullptr;
+  registered_ = true;
+  MORI_UMBP_INFO("[Client] Registered with master (heartbeat={}ms)", heartbeat_interval_ms_);
+  StartMetricsReporting();
+  return grpc::Status::OK;
+}
+
+void MasterClient::RegisterWhenReachable() {
+  std::lock_guard send_lock(hb_send_mutex_);
+  registered_ = true;
+  reregister_ = true;
+  master_silent_ = true;
+}
+
+grpc::Status MasterClient::RegisterLocked(
+    const std::map<TierType, TierCapacity>& tier_capacities,
+    const std::map<std::string, LogicalTierCapacity>& logical_tier_capacities) {
+  ScopedRpcTimer _rpc_timer(this, "RegisterClient");
   ::umbp::RegisterClientRequest req;
   req.set_node_id(config_.node_id);
   req.set_node_address(config_.node_address);
-  req.set_peer_address(peer_address);
-  req.set_engine_desc(engine_desc_bytes.data(), engine_desc_bytes.size());
+  req.set_peer_address(registered_peer_address_);
+  req.set_engine_desc(registered_engine_desc_bytes_.data(), registered_engine_desc_bytes_.size());
   FillTierCapacities(req.mutable_tier_capacities(), tier_capacities);
   FillLogicalTierCapacities(req.mutable_logical_tier_capacities(), logical_tier_capacities);
   for (const auto& tag : config_.tags) req.add_tags(tag);
@@ -211,12 +257,11 @@ grpc::Status MasterClient::RegisterSelf(
 
   ::umbp::RegisterClientResponse resp;
   grpc::ClientContext ctx;
+  SetHeartbeatDeadline(&ctx);
   auto status = GetStub(stub_.get())->RegisterClient(&ctx, req, &resp);
   _rpc_timer.SetStatus(status);
-  if (!status.ok()) {
-    MORI_UMBP_WARN("[Client] RegisterSelf failed: {}", status.error_message());
-    return status;
-  }
+  if (status.error_code() != grpc::StatusCode::ALREADY_EXISTS) register_unanswered_ = !status.ok();
+  if (!status.ok()) return status;
 
   if (resp.heartbeat_interval_ms() > 0) heartbeat_interval_ms_ = resp.heartbeat_interval_ms();
   supports_max_allocatable_capacity_ = resp.supports_max_allocatable_bytes();
@@ -224,28 +269,77 @@ grpc::Status MasterClient::RegisterSelf(
   supports_peer_driven_eviction_ = resp.supports_peer_driven_eviction();
   aggregate_backend_capacities_ =
       aggregate_backend_capacities_requested_ && supports_max_allocatable_capacity_;
-  {
-    std::lock_guard lock(hb_state_mutex_);
-    hb_last_acked_seq_ = 0;
-    next_bundle_seq_ = 1;
-    outbox_.clear();
-    full_sync_pending_ = supports_logical_tiers_ && peer_pool_ != nullptr;
+  if (peer_driven_requested_ && !supports_peer_driven_eviction_) {
+    MORI_UMBP_WARN(
+        "[Client] master predates peer-driven eviction: it may also evict this node in its "
+        "rounds, and master_ranked falls back to local LRU");
   }
-  {
-    std::lock_guard lock(caps_mutex_);
-    current_capacities_ = tier_capacities;
+  if (aggregate_backend_capacities_requested_ && !supports_max_allocatable_capacity_) {
+    MORI_UMBP_WARN(
+        "[Client] Master lacks max_allocatable_bytes support; tiered placement remains "
+        "enabled but capacity advertisement is limited to the first instance per tier");
   }
-  registration_capacities_ = tier_capacities;
-  registered_peer_address_ = peer_address;
-  registered_engine_desc_bytes_ = engine_desc_bytes;
-  registered_ = true;
-  MORI_UMBP_INFO("[Client] Registered with master (heartbeat={}ms)", heartbeat_interval_ms_);
+  return status;
+}
+
+grpc::Status MasterClient::ReregisterLocked() {
+  // Re-register conservatively until the replacement Master confirms support
+  // for aggregate-tier single-allocation limits.
+  const auto live_backends = Backends();
+  std::map<TierType, TierCapacity> caps;
+  if (live_backends.empty()) caps = registration_capacities_;
+  for (auto* backend : live_backends) caps.try_emplace(backend->Tier(), backend->Capacity());
+  const auto logical_caps = peer_pool_ == nullptr ? std::map<std::string, LogicalTierCapacity>{}
+                                                  : peer_pool_->LogicalTierCapacities();
+
+  grpc::Status status = RegisterLocked(caps, logical_caps);
+  if (status.error_code() == grpc::StatusCode::ALREADY_EXISTS && start_over_) {
+    // Only its keys are to go: an empty full sync has none.
+    ::umbp::HeartbeatRequest req;
+    FillHeartbeatLocked(/*is_full_sync=*/true, &req);
+    ::umbp::HeartbeatResponse resp;
+    grpc::ClientContext ctx;
+    SetHeartbeatDeadline(&ctx);
+    status = GetStub(stub_.get())->Heartbeat(&ctx, req, &resp);
+    if (status.ok() && resp.status() == ::umbp::CLIENT_STATUS_UNKNOWN)
+      status = grpc::Status(grpc::StatusCode::ABORTED, "the master forgot this node just now");
+  } else if (status.error_code() == grpc::StatusCode::ALREADY_EXISTS && register_unanswered_) {
+    // That attempt got through, and its answer, which says what this master
+    // supports, was lost.  Otherwise another process has this name, and keeps it.
+    ::umbp::UnregisterClientRequest req;
+    req.set_node_id(config_.node_id);
+    ::umbp::UnregisterClientResponse resp;
+    grpc::ClientContext ctx;
+    SetHeartbeatDeadline(&ctx);
+    status = GetStub(stub_.get())->UnregisterClient(&ctx, req, &resp);
+    if (status.ok()) status = RegisterLocked(caps, logical_caps);
+  }
+  if (!status.ok()) return status;
+  if (!start_over_) external_kv_cleared_ = false;  // it has none of this node
+  reregister_ = start_over_ = register_unanswered_ = false;
+
+  // A master that just registered this node has none of its keys, so there is
+  // nothing for a full sync to replace.  They go out as ADDs in bounded bundles
+  // instead: a full sync is one message with one deadline, however many keys.
+  auto owned = SnapshotOwnedKeys();
+  const size_t keys = owned.size();
+  hb_last_acked_seq_ = hb_last_sent_seq_ = 0;
+  next_bundle_seq_ = 1;
+  outbox_.clear();
+  full_sync_pending_ = false;
+  QueueBundlesLocked(std::move(owned));
+  MORI_UMBP_WARN("[Client] Registered with the master as {}; reporting the {} keys held here",
+                 config_.node_id, keys);
   StartMetricsReporting();
   return grpc::Status::OK;
 }
 
 grpc::Status MasterClient::UnregisterSelf() {
   if (!registered_) return grpc::Status::OK;
+  if (master_silent_) {
+    registered_ = false;  // the master will find that out by itself
+    return grpc::Status::OK;
+  }
   ScopedRpcTimer _rpc_timer(this, "UnregisterClient");
   ::umbp::UnregisterClientRequest req;
   req.set_node_id(config_.node_id);
@@ -256,6 +350,30 @@ grpc::Status MasterClient::UnregisterSelf() {
   auto status = GetStub(stub_.get())->UnregisterClient(&ctx, req, &resp);
   _rpc_timer.SetStatus(status);
   registered_ = false;
+  return status;
+}
+
+void MasterClient::SetMasterSilent(const grpc::Status& status) {
+  // The heartbeats are what finds out that it answers again.
+  if (!heartbeat_running_ || master_silent_.exchange(true)) return;
+  MORI_UMBP_ERROR(
+      "[Client] The master at {} does not answer ({}): until it does, node {} serves only what it "
+      "holds itself",
+      config_.master_address, status.error_message(), config_.node_id);
+  FlushHeartbeat();  // it may have been a hiccup
+}
+
+template <typename Rpc>
+grpc::Status MasterClient::Call(ScopedRpcTimer& timer, int timeout_ms, Rpc&& rpc) {
+  if (master_silent_ && heartbeat_running_) {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the master does not answer");
+  }
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout_ms));
+  const grpc::Status status = rpc(&ctx);
+  timer.SetStatus(status);
+  // The caller of one that is refused has not waited.
+  if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) SetMasterSilent(status);
   return status;
 }
 
@@ -275,9 +393,9 @@ grpc::Status MasterClient::RoutePut(const std::string& key, uint64_t block_size,
   FillExcludeNodes(req.mutable_exclude_nodes(), exclude_nodes);
 
   ::umbp::RoutePutResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->RoutePut(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RoutePut(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
 
   switch (resp.outcome()) {
@@ -316,9 +434,9 @@ grpc::Status MasterClient::RouteGet(const std::string& key,
   FillExcludeNodes(req.mutable_exclude_nodes(), exclude_nodes);
 
   ::umbp::RouteGetResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->RouteGet(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RouteGet(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
   if (!resp.found()) return grpc::Status::OK;
 
@@ -351,9 +469,9 @@ grpc::Status MasterClient::BatchRoutePut(const std::vector<std::string>& keys,
   FillExcludeNodes(req.mutable_exclude_nodes(), exclude_nodes);
 
   ::umbp::BatchRoutePutResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->BatchRoutePut(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->BatchRoutePut(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
 
   out->resize(static_cast<size_t>(resp.entries_size()));
@@ -395,9 +513,9 @@ grpc::Status MasterClient::BatchRouteGet(const std::vector<std::string>& keys,
   FillExcludeNodes(req.mutable_exclude_nodes(), exclude_nodes);
 
   ::umbp::BatchRouteGetResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->BatchRouteGet(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->BatchRouteGet(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
 
   // Columnar response: node_ref[i] is a 1-based index into resp.nodes()
@@ -440,9 +558,9 @@ grpc::Status MasterClient::BatchLookup(const std::vector<std::string>& keys,
   for (const auto& k : keys) req.add_keys(k);
 
   ::umbp::BatchLookupResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->BatchLookup(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->BatchLookup(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
 
   out->reserve(static_cast<size_t>(resp.found_size()));
@@ -543,40 +661,39 @@ std::map<TierType, uint64_t> MasterClient::OwnedKeyCountsByTier() const {
 bool MasterClient::ClearFullSync() {
   std::lock_guard send_lock(hb_send_mutex_);
   if (!registered_) return false;
-
-  auto caps = SnapshotAndCacheTierCapacities();
-  auto kv_counts = OwnedKeyCountsByTier();
+  external_kv_cleared_ = true;  // what is reported from here on would be revoked below
 
   ::umbp::HeartbeatRequest req;
-  req.set_node_id(config_.node_id);
-  req.set_is_full_sync(true);
-  FillTierCapacities(req.mutable_tier_capacities(), caps);
-  if (supports_logical_tiers_ && peer_pool_ != nullptr) {
-    FillLogicalTierCapacities(req.mutable_logical_tier_capacities(),
-                              peer_pool_->LogicalTierCapacities());
-  }
-  FillTierKvCounts(req.mutable_tier_kv_counts(), kv_counts);
-  {
-    std::lock_guard state_lock(hb_state_mutex_);
-    req.set_delta_seq_baseline(next_bundle_seq_ - 1);
-  }
+  FillHeartbeatLocked(/*is_full_sync=*/true, &req);
+  hb_last_sent_seq_ = next_bundle_seq_ - 1;
+  req.set_delta_seq_baseline(hb_last_sent_seq_);
   // No bundles: ReplaceNodeLocations({}) drops every prior placement for this node.
 
   ::umbp::HeartbeatResponse resp;
-  grpc::Status status = SendHeartbeatRpcLocked(req, &resp);
+  // No other call goes on while this one waits, so not for a master that is known not to answer.
+  const grpc::Status status =
+      master_silent_ ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "the master does not answer")
+                     : SendHeartbeatRpcLocked(req, &resp);
   if (!status.ok()) {
     MORI_UMBP_WARN("[Client] Clear full-sync RPC failed: {}", status.error_message());
-    return false;
+    // The first heartbeat to get through carries all this node holds, and so
+    // tells the master of the clear as well.
+    heartbeat_failed_ = full_sync_pending_ = true;
   }
+  // Either way no key stored from here on can go missing at the master, so
+  // writes do not wait for one that may stay away.
+  auto backends = Backends();
+  for (auto* backend : backends) backend->ClearFullSyncAcked();
+  if (!status.ok() || reregister_) FlushHeartbeat();
+  if (!status.ok()) return false;
+  if (reregister_ && !start_over_) return true;  // a master that lost this node lost all it held
 
   auto external_status = RevokeAllExternalKvBlocksForNode(config_.node_id);
-  if (!external_status.ok()) {
+  external_kv_cleared_ = !external_status.ok();
+  if (external_kv_cleared_) {
     MORI_UMBP_WARN("[Client] Clear external KV revoke failed: {}", external_status.error_message());
     return false;
   }
-
-  auto backends = Backends();
-  for (auto* backend : backends) backend->ClearFullSyncAcked();
   if (!backends.empty()) {
     MORI_UMBP_INFO("[Client] Clear full-sync acked by master; writes re-enabled on {} backend(s)",
                    backends.size());
@@ -609,6 +726,11 @@ void MasterClient::StopHeartbeat() {
   }
   hb_cv_.notify_one();
   if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
+  {
+    // What is left to tell the master is not worth another timeout then.
+    std::lock_guard send_lock(hb_send_mutex_);
+    if (heartbeat_failed_) master_silent_ = true;
+  }
   MORI_UMBP_INFO("[Client] Heartbeat thread stopped");
 }
 
@@ -622,15 +744,58 @@ void MasterClient::FlushHeartbeat() {
 }
 
 void MasterClient::HeartbeatLoop() {
+  using Clock = std::chrono::steady_clock;
+  using std::chrono::milliseconds;
+  auto due = Clock::now() + milliseconds(heartbeat_interval_ms_);
+  milliseconds retry = kHeartbeatRetry;
+  std::optional<Clock::time_point> failing_since;
+  Clock::time_point next_warning;
+  ConnectionWatch connection(*channel_);
   while (heartbeat_running_) {
     {
       std::unique_lock lock(hb_cv_mutex_);
-      hb_cv_.wait_for(lock, std::chrono::milliseconds(heartbeat_interval_ms_),
-                      [this] { return !heartbeat_running_.load() || flush_requested_.load(); });
-      flush_requested_ = false;
+      // Between failures the pauses below apply, however much there is to report.
+      const auto flush = [&] { return flush_requested_ && !failing_since.has_value(); };
+      hb_cv_.wait_for(lock, std::min<Clock::duration>(due - Clock::now(), ConnectionWatch::kPeriod),
+                      [&] { return !heartbeat_running_ || flush(); });
+      if (!heartbeat_running_) break;
+      if (flush()) due = Clock::now();
     }
-    if (!heartbeat_running_) break;
-    SendHeartbeatOnce();
+    // The connection breaks the moment the master's process ends.  A node that
+    // asks from then on finds the next master once it is up, not an interval
+    // later.  Looked at without the lock, which puts take to ask for a flush.
+    if (!connection.Lost() && Clock::now() < due) continue;
+    flush_requested_ = false;  // ahead of what it was asked for
+
+    // Wait for the connection instead of looking at it again later: unless
+    // something waits, gRPC may take seconds to notice that one was made.
+    channel_->WaitForConnected(std::chrono::system_clock::now() + kHeartbeatRetry);
+    const grpc::Status status = SendHeartbeatOnce();
+    const auto now = Clock::now();
+    const milliseconds interval(heartbeat_interval_ms_);
+    if (status.ok()) {
+      if (failing_since.has_value()) {
+        MORI_UMBP_WARN("[Client] The master answers node {} again after {} ms", config_.node_id,
+                       std::chrono::duration_cast<milliseconds>(now - *failing_since).count());
+        failing_since.reset();
+      }
+      retry = kHeartbeatRetry;
+      due = now + interval;
+      continue;
+    }
+    if (!failing_since.has_value()) failing_since = next_warning = now;
+    if (now >= next_warning) {
+      MORI_UMBP_WARN("[Client] Heartbeat failed: node_id={}, error={}; trying again until it works",
+                     config_.node_id, status.error_message());
+      next_warning = now + kHeartbeatWarningInterval;
+    }
+    if (channel_->GetState(/*try_to_connect=*/false) != GRPC_CHANNEL_READY) {
+      due = now;  // nobody there: the wait for a connection is the pause
+      continue;
+    }
+    // The master is up but slow, or refuses the message: give it longer each time.
+    due = now + std::min(retry, interval);
+    retry = std::min(retry * 2, interval);
   }
 }
 
@@ -657,7 +822,6 @@ std::map<TierType, TierCapacity> MasterClient::SnapshotAndCacheTierCapacities() 
     }
     have_live = true;
   }
-  std::lock_guard lock(caps_mutex_);
   if (!have_live) return current_capacities_;
   // Fill tiers we have no live source for from the cached snapshot.
   for (auto& [t, c] : current_capacities_) {
@@ -667,172 +831,142 @@ std::map<TierType, TierCapacity> MasterClient::SnapshotAndCacheTierCapacities() 
   return caps;
 }
 
-bool MasterClient::SendHeartbeatOnce() {
+grpc::Status MasterClient::SendHeartbeatOnce() {
   std::lock_guard send_lock(hb_send_mutex_);
-  if (!registered_) return false;
-
-  auto caps = SnapshotAndCacheTierCapacities();
-  auto kv_counts = OwnedKeyCountsByTier();
-
-  bool do_full_sync;
-  {
-    std::lock_guard state_lock(hb_state_mutex_);
-    do_full_sync = std::exchange(full_sync_pending_, false);
+  if (!registered_) {
+    return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "node is not registered");
   }
-
-  if (do_full_sync) {
-    if (SendFullSyncHeartbeatLocked(caps, kv_counts)) return true;
-    std::lock_guard state_lock(hb_state_mutex_);
-    full_sync_pending_ = true;
-    return false;
+  const auto send = [this]() -> grpc::Status {
+    // Ask before sending after a failure.  A keepalive learns at little cost
+    // whether the master is back, whether it still has this node, and which
+    // bundles it had applied although their answer was lost: sending those
+    // again would look like a gap.  A node that is to register has nothing to
+    // ask, and its keepalives would keep a record alive that is not its own.
+    if (heartbeat_failed_ && (!reregister_ || start_over_)) {
+      const grpc::Status status = SendDeltaHeartbeatLocked(/*with_bundles=*/false);
+      if (!status.ok()) {
+        LimitBacklogLocked();
+        return status;
+      }
+    }
+    // The second pass is for a master that turns out to have lost this node:
+    // it hears of the node and its keys now, not an interval later.
+    for (int pass = 0; pass < 2; ++pass) {
+      if (reregister_) {
+        const grpc::Status status = ReregisterLocked();
+        if (!status.ok()) {
+          if (NoAnswer(status)) SetMasterSilent(status);
+          LimitBacklogLocked();
+          return status;
+        }
+      }
+      const grpc::Status status =
+          full_sync_pending_ ? SendFullSyncHeartbeatLocked() : SendDeltaHeartbeatLocked(true);
+      if (!status.ok() || !reregister_ || !heartbeat_running_) return status;
+    }
+    return grpc::Status(grpc::StatusCode::ABORTED, "the master lost this node again");
+  };
+  const grpc::Status status = send();
+  heartbeat_failed_ = !status.ok();
+  if (status.ok() && external_kv_cleared_) {
+    external_kv_cleared_ = !RevokeAllExternalKvBlocksForNode(config_.node_id).ok();
   }
-  return SendDeltaHeartbeatLocked(caps, kv_counts);
+  return status;
 }
 
-bool MasterClient::SendFullSyncHeartbeatLocked(const std::map<TierType, TierCapacity>& caps,
-                                               const std::map<TierType, uint64_t>& kv_counts) {
-  ::umbp::HeartbeatRequest req;
-  req.set_node_id(config_.node_id);
-  req.set_is_full_sync(true);
-  FillTierCapacities(req.mutable_tier_capacities(), caps);
+void MasterClient::FillHeartbeatLocked(bool is_full_sync, ::umbp::HeartbeatRequest* req) {
+  req->set_node_id(config_.node_id);
+  req->set_is_full_sync(is_full_sync);
+  FillTierCapacities(req->mutable_tier_capacities(), SnapshotAndCacheTierCapacities());
   if (supports_logical_tiers_ && peer_pool_ != nullptr) {
-    FillLogicalTierCapacities(req.mutable_logical_tier_capacities(),
+    FillLogicalTierCapacities(req->mutable_logical_tier_capacities(),
                               peer_pool_->LogicalTierCapacities());
   }
-  FillTierKvCounts(req.mutable_tier_kv_counts(), kv_counts);
+  FillTierKvCounts(req->mutable_tier_kv_counts(), OwnedKeyCountsByTier());
+}
+
+std::vector<KvEvent> MasterClient::DrainEvents() {
+  return supports_logical_tiers_ && peer_pool_ != nullptr ? peer_pool_->DrainPendingEvents()
+                                                          : DrainAllBackends(Backends());
+}
+
+std::vector<KvEvent> MasterClient::SnapshotOwnedKeys() {
+  return supports_logical_tiers_ && peer_pool_ != nullptr
+             ? peer_pool_->SnapshotOwnedKeysForFullSync()
+             : SnapshotAllBackendsForFullSync(Backends());
+}
+
+void MasterClient::QueueBundlesLocked(std::vector<KvEvent> events) {
+  const size_t per_bundle = HeartbeatEventsPerBundle();
+  for (size_t begin = 0; begin < events.size(); begin += per_bundle) {
+    const size_t end = std::min(events.size(), begin + per_bundle);
+    EventBundle bundle;
+    bundle.seq = next_bundle_seq_++;
+    bundle.events.reserve(end - begin);
+    std::move(events.begin() + begin, events.begin() + end, std::back_inserter(bundle.events));
+    outbox_.push_back(std::move(bundle));
+  }
+}
+
+grpc::Status MasterClient::SendFullSyncHeartbeatLocked() {
+  ::umbp::HeartbeatRequest req;
+  FillHeartbeatLocked(/*is_full_sync=*/true, &req);
 
   EventBundle snapshot;
-  {
-    std::lock_guard state_lock(hb_state_mutex_);
-    snapshot.seq = next_bundle_seq_ - 1;
-    req.set_delta_seq_baseline(snapshot.seq);
-  }
-  snapshot.events = supports_logical_tiers_ && peer_pool_ != nullptr
-                        ? peer_pool_->SnapshotOwnedKeysForFullSync()
-                        : SnapshotAllBackendsForFullSync(Backends());
+  full_sync_pending_ = true;  // until the master has it
+  snapshot.seq = hb_last_sent_seq_ = next_bundle_seq_ - 1;
+  req.set_delta_seq_baseline(snapshot.seq);
+  snapshot.events = SnapshotOwnedKeys();
   FillBundle(req.add_bundles(), snapshot, supports_logical_tiers_);
 
   ::umbp::HeartbeatResponse resp;
-  grpc::Status status = SendHeartbeatRpcLocked(req, &resp);
+  const grpc::Status status = SendHeartbeatRpcLocked(req, &resp);
   if (!status.ok()) {
-    MORI_UMBP_WARN("[Client] Full-sync heartbeat failed: error={}", status.error_message());
-    return false;
+    // It may never get through: it is one message with one deadline, however
+    // many keys.  Starting over reports the same keys in bounded pieces.
+    if (status.error_code() != grpc::StatusCode::UNAVAILABLE) reregister_ = start_over_ = true;
+  } else if (!reregister_) {
+    full_sync_pending_ = false;
   }
-  return true;
+  return status;
 }
 
-bool MasterClient::SendDeltaHeartbeatLocked(const std::map<TierType, TierCapacity>& caps,
-                                            const std::map<TierType, uint64_t>& kv_counts) {
-  // Drain every owned-location source (DRAM allocator + SSD manager) and
-  // concat into ONE bundle under ONE monotonic seq — never one seq per source,
-  // which would break ack / seq-gap full-sync recovery.
-  auto new_events = supports_logical_tiers_ && peer_pool_ != nullptr
-                        ? peer_pool_->DrainPendingEvents()
-                        : DrainAllBackends(Backends());
-  if (!new_events.empty()) {
-    std::lock_guard state_lock(hb_state_mutex_);
-    const size_t per_bundle = HeartbeatEventsPerBundle();
-    for (size_t begin = 0; begin < new_events.size(); begin += per_bundle) {
-      const size_t end = std::min(new_events.size(), begin + per_bundle);
-      EventBundle bundle;
-      bundle.seq = next_bundle_seq_++;
-      bundle.events.reserve(end - begin);
-      std::move(new_events.begin() + begin, new_events.begin() + end,
-                std::back_inserter(bundle.events));
-      outbox_.push_back(std::move(bundle));
-    }
-  }
+void MasterClient::LimitBacklogLocked() {
+  size_t owned = 0;
+  for (const auto& [tier, count] : OwnedKeyCountsByTier()) owned += count;
+  auto events = DrainEvents();
+  if (reregister_) return;  // reports what is held by then, not how it came about
+  QueueBundlesLocked(std::move(events));
+  size_t queued = 0;
+  for (const auto& bundle : outbox_) queued += bundle.events.size();
+  if (queued <= owned + HeartbeatEventsPerBundle()) return;
+  outbox_.clear();
+  reregister_ = start_over_ = true;
+}
 
+grpc::Status MasterClient::SendDeltaHeartbeatLocked(bool with_bundles) {
   ::umbp::HeartbeatRequest req;
-  req.set_node_id(config_.node_id);
-  req.set_is_full_sync(false);
-  FillTierCapacities(req.mutable_tier_capacities(), caps);
-  if (supports_logical_tiers_ && peer_pool_ != nullptr) {
-    FillLogicalTierCapacities(req.mutable_logical_tier_capacities(),
-                              peer_pool_->LogicalTierCapacities());
-  }
-  FillTierKvCounts(req.mutable_tier_kv_counts(), kv_counts);
-  {
-    std::lock_guard state_lock(hb_state_mutex_);
+  FillHeartbeatLocked(/*is_full_sync=*/false, &req);
+  if (with_bundles) {
+    // Drain every owned-location source (DRAM allocator + SSD manager) and
+    // concat under ONE monotonic seq — never one seq per source, which would
+    // break ack / seq-gap full-sync recovery.
+    QueueBundlesLocked(DrainEvents());
     size_t added = 0;
     for (const auto& bundle : outbox_) {
       if (bundle.seq <= hb_last_acked_seq_) continue;
       if (added >= HeartbeatMaxBundlesPerRpc()) break;
       FillBundle(req.add_bundles(), bundle, supports_logical_tiers_);
+      hb_last_sent_seq_ = std::max(hb_last_sent_seq_, bundle.seq);
       ++added;
     }
   }
 
   ::umbp::HeartbeatResponse resp;
-  grpc::Status status = SendHeartbeatRpcLocked(req, &resp);
-  if (!status.ok()) {
-    MORI_UMBP_WARN("[Client] Heartbeat failed: node_id={}, error={}", config_.node_id,
-                   status.error_message());
-    return false;
-  }
-
-  if (resp.status() == ::umbp::CLIENT_STATUS_UNKNOWN) {
-    MORI_UMBP_WARN("[Client] Master does not recognize us; re-registering...");
-    registered_ = false;
-    ::umbp::RegisterClientRequest re_req;
-    re_req.set_node_id(config_.node_id);
-    re_req.set_node_address(config_.node_address);
-    re_req.set_peer_address(registered_peer_address_);
-    re_req.set_engine_desc(registered_engine_desc_bytes_.data(),
-                           registered_engine_desc_bytes_.size());
-    // Re-register conservatively until the replacement Master confirms support
-    // for aggregate-tier single-allocation limits.
-    const auto live_backends = Backends();
-    std::map<TierType, TierCapacity> conservative_caps;
-    if (live_backends.empty()) {
-      conservative_caps = registration_capacities_;
-    } else {
-      for (auto* backend : live_backends) {
-        conservative_caps.try_emplace(backend->Tier(), backend->Capacity());
-      }
-    }
-    FillTierCapacities(re_req.mutable_tier_capacities(), conservative_caps);
-    if (supports_logical_tiers_ && peer_pool_ != nullptr) {
-      FillLogicalTierCapacities(re_req.mutable_logical_tier_capacities(),
-                                peer_pool_->LogicalTierCapacities());
-    }
-    for (const auto& tag : config_.tags) re_req.add_tags(tag);
-    re_req.set_peer_driven_eviction(peer_driven_requested_);
-    ::umbp::RegisterClientResponse re_resp;
-    grpc::ClientContext re_ctx;
-    grpc::Status re_status;
-    {
-      ScopedRpcTimer _rpc_timer(this, "RegisterClient");
-      re_status = GetStub(stub_.get())->RegisterClient(&re_ctx, re_req, &re_resp);
-      _rpc_timer.SetStatus(re_status);
-    }
-    if (re_status.ok() || re_status.error_code() == grpc::StatusCode::ALREADY_EXISTS) {
-      supports_max_allocatable_capacity_ =
-          re_status.ok() && re_resp.supports_max_allocatable_bytes();
-      supports_logical_tiers_ = re_status.ok() && re_resp.supports_logical_tiers();
-      supports_peer_driven_eviction_ = re_status.ok() && re_resp.supports_peer_driven_eviction();
-      aggregate_backend_capacities_ =
-          aggregate_backend_capacities_requested_ && supports_max_allocatable_capacity_;
-      registered_ = true;
-      std::lock_guard state_lock(hb_state_mutex_);
-      hb_last_acked_seq_ = 0;
-      full_sync_pending_ = true;
-      MORI_UMBP_INFO("[Client] Re-registered with master after UNKNOWN status");
-      return true;
-    }
-    MORI_UMBP_WARN("[Client] Re-registration failed: {}", re_status.error_message());
-    return false;
-  }
-
+  const grpc::Status status = SendHeartbeatRpcLocked(req, &resp);
   // Recover from a master-reported seq gap within the same tick.
-  if (resp.request_full_sync()) {
-    if (!SendFullSyncHeartbeatLocked(caps, kv_counts)) {
-      std::lock_guard state_lock(hb_state_mutex_);
-      full_sync_pending_ = true;
-      return false;
-    }
-  }
-  return true;
+  if (status.ok() && !reregister_ && resp.request_full_sync()) return SendFullSyncHeartbeatLocked();
+  return status;
 }
 
 grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
@@ -846,30 +980,39 @@ grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
   req.mutable_local_reads()->Reserve(static_cast<int>(reads.size()));
   while (!reads.empty()) req.add_local_reads(std::move(reads.extract(reads.begin()).value()));
   grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(HeartbeatRpcTimeoutMs()));
+  SetHeartbeatDeadline(&ctx);
   grpc::Status status;
   {
     ScopedRpcTimer _rpc_timer(this, "Heartbeat");
     status = GetStub(stub_.get())->Heartbeat(&ctx, req, resp);
     _rpc_timer.SetStatus(status);
   }
-  if (!status.ok()) return status;
-  bool more_pending = false;
-  bool made_progress = false;
-  {
-    std::lock_guard state_lock(hb_state_mutex_);
-    const uint64_t previous_ack = hb_last_acked_seq_;
-    hb_last_acked_seq_ = std::max(hb_last_acked_seq_, resp->acked_seq());
-    made_progress = hb_last_acked_seq_ > previous_ack;
-    while (!outbox_.empty() && outbox_.front().seq <= hb_last_acked_seq_) {
-      outbox_.pop_front();
+  if (!status.ok()) {
+    // One full of keys may miss its deadline at a master that is merely busy.
+    if (status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+        (NoAnswer(status) && req.bundles().empty())) {
+      SetMasterSilent(status);
     }
-    more_pending = !outbox_.empty();
+    return status;
+  }
+  if (resp->status() == ::umbp::CLIENT_STATUS_UNKNOWN) {
+    MORI_UMBP_WARN("[Client] The master has no record of node {}", config_.node_id);
+    reregister_ = true;
+    start_over_ = false;
+    return status;
+  }
+  // Not before it knows this node again: until then it would place this node's
+  // puts elsewhere, or nowhere.
+  master_silent_ = false;
+  const uint64_t previous_ack = hb_last_acked_seq_;
+  // Whatever it says, it has not what was not sent yet, and will find the gap.
+  hb_last_acked_seq_ = std::max(hb_last_acked_seq_, std::min(resp->acked_seq(), hb_last_sent_seq_));
+  while (!outbox_.empty() && outbox_.front().seq <= hb_last_acked_seq_) {
+    outbox_.pop_front();
   }
   // Drain a bounded backlog immediately in consecutive RPCs instead of paying
   // one heartbeat interval per chunk. Each RPC remains independently bounded.
-  if (more_pending && made_progress && heartbeat_running_) {
+  if (!outbox_.empty() && hb_last_acked_seq_ > previous_ack && heartbeat_running_) {
     flush_requested_ = true;
     hb_cv_.notify_one();
   }
@@ -1033,6 +1176,7 @@ void MasterClient::MetricsLoop() {
 }
 
 void MasterClient::FlushMetricsOnce() {
+  if (master_silent_) return;  // they add up until it answers; the report before was lost
   // Let registered providers publish their latest counters/gauges into the
   // pending buffers BEFORE we swap them out.  Runs in the metrics thread (no
   // extra thread); providers are set before the thread starts.
@@ -1114,6 +1258,9 @@ void MasterClient::FlushMetricsOnce() {
 grpc::Status MasterClient::ReportExternalKvBlocks(const std::string& node_id,
                                                   const std::vector<std::string>& hashes,
                                                   TierType tier) {
+  if (external_kv_cleared_ && node_id == config_.node_id) {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the master still has what was cleared");
+  }
   ScopedRpcTimer _rpc_timer(this, "ReportExternalKvBlocks");
   ::umbp::ReportExternalKvBlocksRequest req;
   req.set_node_id(node_id);
@@ -1121,11 +1268,9 @@ grpc::Status MasterClient::ReportExternalKvBlocks(const std::string& node_id,
   for (const auto& hash : hashes) req.add_hashes(hash);
 
   ::umbp::ReportExternalKvBlocksResponse resp;
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(RpcShutdownTimeoutMs()));
-  auto status = GetStub(stub_.get())->ReportExternalKvBlocks(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->ReportExternalKvBlocks(ctx, req, &resp);
+  });
   return status;
 }
 
@@ -1139,11 +1284,9 @@ grpc::Status MasterClient::RevokeExternalKvBlocks(const std::string& node_id,
   for (const auto& hash : hashes) req.add_hashes(hash);
 
   ::umbp::RevokeExternalKvBlocksResponse resp;
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(RpcShutdownTimeoutMs()));
-  auto status = GetStub(stub_.get())->RevokeExternalKvBlocks(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RevokeExternalKvBlocks(ctx, req, &resp);
+  });
   return status;
 }
 
@@ -1155,11 +1298,9 @@ grpc::Status MasterClient::RevokeAllExternalKvBlocksAtTier(const std::string& no
   req.set_tier(ToProtoTier(tier));
 
   ::umbp::RevokeAllExternalKvBlocksAtTierResponse resp;
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(RpcShutdownTimeoutMs()));
-  auto status = GetStub(stub_.get())->RevokeAllExternalKvBlocksAtTier(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RevokeAllExternalKvBlocksAtTier(ctx, req, &resp);
+  });
   return status;
 }
 
@@ -1169,11 +1310,9 @@ grpc::Status MasterClient::RevokeAllExternalKvBlocksForNode(const std::string& n
   req.set_node_id(node_id);
 
   ::umbp::RevokeAllExternalKvBlocksForNodeResponse resp;
-  grpc::ClientContext ctx;
-  ctx.set_deadline(std::chrono::system_clock::now() +
-                   std::chrono::milliseconds(RpcShutdownTimeoutMs()));
-  auto status = GetStub(stub_.get())->RevokeAllExternalKvBlocksForNode(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->RevokeAllExternalKvBlocksForNode(ctx, req, &resp);
+  });
   return status;
 }
 
@@ -1185,9 +1324,9 @@ grpc::Status MasterClient::MatchExternalKv(const std::vector<std::string>& hashe
   for (const auto& h : hashes) req.add_hashes(h);
   req.set_count_as_hit(count_as_hit);
   ::umbp::MatchExternalKvResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->MatchExternalKv(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->MatchExternalKv(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
   if (out_matches != nullptr) {
     for (const auto& m : resp.matches()) {
@@ -1210,9 +1349,9 @@ grpc::Status MasterClient::GetExternalKvHitCounts(
   ::umbp::GetExternalKvHitCountsRequest req;
   for (const auto& h : hashes) req.add_hashes(h);
   ::umbp::GetExternalKvHitCountsResponse resp;
-  grpc::ClientContext ctx;
-  auto status = GetStub(stub_.get())->GetExternalKvHitCounts(&ctx, req, &resp);
-  _rpc_timer.SetStatus(status);
+  const auto status = Call(_rpc_timer, MasterRpcTimeoutMs(), [&](grpc::ClientContext* ctx) {
+    return GetStub(stub_.get())->GetExternalKvHitCounts(ctx, req, &resp);
+  });
   if (!status.ok()) return status;
   if (out_entries != nullptr) {
     out_entries->clear();

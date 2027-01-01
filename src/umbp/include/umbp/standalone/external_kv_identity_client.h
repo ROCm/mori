@@ -21,6 +21,8 @@
 // SOFTWARE.
 #pragma once
 
+#include <grpcpp/support/status.h>
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -54,6 +56,8 @@ class ExternalKvIdentityClient {
   ExternalKvIdentityClient(const ExternalKvIdentityClient&) = delete;
   ExternalKvIdentityClient& operator=(const ExternalKvIdentityClient&) = delete;
 
+  // False only for an incomplete config.  A master that does not answer is asked
+  // again until it does.
   bool Start();
   void Stop();
   const std::string& node_id() const { return config_.node_id; }
@@ -71,17 +75,22 @@ class ExternalKvIdentityClient {
   void UnregisterLocked();
   bool SendHeartbeatOnceLocked();
   void HeartbeatLoop();
+  // A call made while the master does not answer would only wait for its
+  // deadline; the heartbeat thread finds out when it is back.
+  bool Reachable() const { return registered_ && answering_; }
+  bool NoteAnswer(const grpc::Status& status);  // of any call; true for OK
 
   Config config_;
   std::shared_ptr<void> channel_;
   std::unique_ptr<void, void (*)(void*)> stub_;
 
-  std::mutex rpc_mu_;
+  std::mutex rpc_mu_;  // registration, heartbeats and unregistration, one at a time
   std::mutex cv_mu_;
   std::condition_variable cv_;
   std::thread heartbeat_thread_;
   std::atomic<bool> running_{false};
-  bool registered_ = false;
+  std::atomic<bool> registered_{false};
+  std::atomic<bool> answering_{true};  // the last call got an answer
   uint64_t heartbeat_interval_ms_ = 1000;
 };
 

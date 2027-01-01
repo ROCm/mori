@@ -27,11 +27,15 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <msgpack.hpp>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -741,11 +745,13 @@ class AddressEngine final : public TransferEngine {
       return ref.HasHostPtr() ? static_cast<char*>(ref.host_ptr)
                               : reinterpret_cast<char*>(ref.mem.data);
     };
+    if (before_copy) before_copy();
     for (const auto& plan : plans)
       std::memcpy(at(plan.dst) + plan.dst_offsets[0], at(plan.src) + plan.src_offsets[0],
                   plan.sizes[0]);
     return std::make_unique<Done>();
   }
+  std::function<void()> before_copy;
 };
 
 class ReachablePeers final : public PeerDirectory {
@@ -785,8 +791,9 @@ class PeerServiceDirectRanges : public ::testing::Test {
       if (server_->Start(candidate)) port = candidate;
     }
     ASSERT_NE(port, 0);
-    stub_ = ::umbp::UMBPPeer::NewStub(grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
-                                                          grpc::InsecureChannelCredentials()));
+    address_ = "127.0.0.1:" + std::to_string(port);
+    stub_ = ::umbp::UMBPPeer::NewStub(
+        grpc::CreateChannel(address_, grpc::InsecureChannelCredentials()));
     for (size_t i = 0; i < first_.size(); ++i) first_[i] = static_cast<char>(i % 113);
     for (size_t i = 0; i < second_.size(); ++i) second_[i] = static_cast<char>(100 + i % 97);
   }
@@ -869,6 +876,8 @@ class PeerServiceDirectRanges : public ::testing::Test {
   BackendRegistry registry_;
   std::unique_ptr<PeerPool> pool_;
   std::unique_ptr<PeerServiceServer> server_;
+  std::string address_;
+  std::atomic<int64_t> closed_since_{0};
   std::unique_ptr<::umbp::UMBPPeer::Stub> stub_;
   static constexpr size_t kMemory = 1024 * kUnit;
   std::vector<char> first_ = std::vector<char>(kMemory), second_ = std::vector<char>(kMemory);
@@ -1055,6 +1064,196 @@ TEST_F(PeerServiceDirectRanges, ARefusalForAnotherReasonLeavesThePeerAsItWas) {
                 .error_code(),
             grpc::StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(calls, 2u);
+}
+
+// A reader whose connection broke wants its memory back. A push that this peer gets to only
+// after it has said so writes nothing, and the answer waits for the one under way.
+TEST_F(PeerServiceDirectRanges, AReaderThatEndsItsPushesIsWrittenToNoMore) {
+  bool stored = false;
+  ASSERT_TRUE(Store("a", &stored, Hbm(first_), Hbm(second_)).ok());
+  ASSERT_TRUE(stored);
+  std::vector<char> memory(kMemory, 7);
+  const auto push = [&](const std::string& reader, uint64_t number) {
+    std::fill(memory.begin(), memory.end(), 7);
+    ::umbp::BatchPushKeysRequest request;
+    request.set_reader_id(reader);
+    request.set_engine_desc(Engine());
+    request.set_number(number);
+    auto* key = request.add_keys();
+    key->set_key("a");
+    Add(key->mutable_ranges(), 0, 400, 0, Hbm(memory));
+    ::umbp::BatchPushKeysResponse response;
+    grpc::ClientContext context;
+    EXPECT_TRUE(stub_->BatchPushKeys(&context, request, &response).ok());
+    EXPECT_EQ(response.success(0), memory != std::vector<char>(kMemory, 7));
+    return response.success(0);
+  };
+  EXPECT_TRUE(push("reader", 1));
+
+  std::promise<void> entered, release;
+  auto released = release.get_future().share();
+  std::atomic<bool> hold{true};
+  engine_.before_copy = [&] {
+    if (!hold.exchange(false)) return;
+    entered.set_value();
+    released.wait();
+  };
+  auto pushing = std::async(std::launch::async, [&] { return push("reader", 2); });
+  entered.get_future().wait();
+  ::umbp::BatchAbortSlotsRequest end;
+  end.set_reader_id("reader");
+  end.set_pushes_up_to(4);
+  auto ending = std::async(std::launch::async,
+                           [&] { return DirectCopiesEnded(stub_.get(), "", end, &closed_since_); });
+  EXPECT_EQ(ending.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  release.set_value();
+  EXPECT_TRUE(pushing.get());
+  EXPECT_TRUE(ending.get());
+
+  EXPECT_FALSE(push("reader", 3));
+  EXPECT_FALSE(push("reader", 4));
+  EXPECT_TRUE(push("reader", 5));
+  EXPECT_TRUE(push("another reader", 3));
+}
+
+// What an exception leaves behind on the GPU nobody knows.
+TEST_F(PeerServiceDirectRanges, APushThatThrewHasNoKnownEnd) {
+  bool stored = false;
+  ASSERT_TRUE(Store("a", &stored, Hbm(first_), Hbm(second_)).ok());
+  std::vector<char> memory(kMemory, 7);
+  engine_.before_copy = [] { throw std::runtime_error("lost"); };
+  ::umbp::BatchPushKeysRequest request;
+  request.set_reader_id("reader");
+  request.set_engine_desc(Engine());
+  request.set_number(1);
+  auto* key = request.add_keys();
+  key->set_key("a");
+  Add(key->mutable_ranges(), 0, 400, 0, Hbm(memory));
+  ::umbp::BatchPushKeysResponse response;
+  grpc::ClientContext context;
+  EXPECT_FALSE(stub_->BatchPushKeys(&context, request, &response).ok());
+  ::umbp::BatchAbortSlotsRequest end;
+  end.set_pushes_up_to(1);
+  end.set_reader_id("another reader");
+  EXPECT_TRUE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_));
+  end.set_reader_id("reader");
+  EXPECT_FALSE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_));
+  end.set_pushes_up_to(2);  // the next one it loses has an end
+  EXPECT_TRUE(DirectCopiesEnded(stub_.get(), "", end, &closed_since_));
+
+  // An older reader numbers nothing, so that nothing of it is ended.
+  request.set_reader_id("older reader");
+  request.clear_number();
+  grpc::ClientContext first, second;
+  EXPECT_FALSE(stub_->BatchPushKeys(&first, request, &response).ok());
+  engine_.before_copy = nullptr;
+  EXPECT_TRUE(stub_->BatchPushKeys(&second, request, &response).ok());
+  EXPECT_TRUE(response.success(0));
+}
+
+// Others take a port that refuses them for a process that is gone, so a server that stops
+// closes it last.
+TEST_F(PeerServiceDirectRanges, TheServerListensUntilItsCopiesAreOver) {
+  std::promise<void> entered, release;
+  auto released = release.get_future().share();
+  std::atomic<bool> hold{true};
+  engine_.before_copy = [&] {
+    if (!hold.exchange(false)) return;
+    entered.set_value();
+    released.wait();
+  };
+  bool stored = false;
+  auto storing =
+      std::async(std::launch::async, [&] { (void)Store("a", &stored, Hbm(first_), Hbm(second_)); });
+  entered.get_future().wait();
+  auto stopping = std::async(std::launch::async, [&] { server_->Stop(); });
+  EXPECT_EQ(stopping.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+  // It still answers, and soon begins nothing.
+  bool more = true;
+  for (int i = 0; more && i < 200; ++i)
+    EXPECT_TRUE(Store("b" + std::to_string(i), &more, Hbm(first_), Hbm(second_)).ok());
+  EXPECT_FALSE(more);
+  release.set_value();
+  storing.get();
+  stopping.get();
+  EXPECT_TRUE(stored);
+  ::umbp::BatchAbortSlotsRequest end;
+  end.add_slot_ids(1);
+  EXPECT_TRUE(DirectCopiesEnded(stub_.get(), address_, end, &closed_since_));
+}
+
+// What a node learns about the copies of a peer that stopped answering it.
+class PeerThatStopped : public ::testing::Test {
+ protected:
+  struct Service final : ::umbp::UMBPPeer::Service {
+    grpc::Status BatchAbortSlots(grpc::ServerContext*, const ::umbp::BatchAbortSlotsRequest*,
+                                 ::umbp::BatchAbortSlotsResponse* response) override {
+      if (answers_after-- > 0) return grpc::Status(grpc::StatusCode::UNAVAILABLE, "not now");
+      if (!knows_aborts) return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "");
+      if (slot) response->add_success(*slot);
+      response->set_pushes_ended(knows_pushes);
+      return grpc::Status::OK;
+    }
+    std::atomic<int> answers_after{0};
+    std::optional<bool> slot;
+    bool knows_aborts = true, knows_pushes = true;
+  };
+  void SetUp() override {
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service_);
+    server_ = builder.BuildAndStart();
+    address_ = "127.0.0.1:" + std::to_string(port);
+    stub_ = ::umbp::UMBPPeer::NewStub(
+        grpc::CreateChannel(address_, grpc::InsecureChannelCredentials()));
+    end_.set_reader_id("reader");
+    end_.set_pushes_up_to(1);
+  }
+  bool Ended() { return DirectCopiesEnded(stub_.get(), address_, end_, &closed_since_); }
+
+  Service service_;
+  std::unique_ptr<grpc::Server> server_;
+  std::string address_;
+  std::atomic<int64_t> closed_since_{0};
+  std::unique_ptr<::umbp::UMBPPeer::Stub> stub_;
+  ::umbp::BatchAbortSlotsRequest end_;
+};
+
+TEST_F(PeerThatStopped, IsAskedAgainUntilItAnswers) {
+  service_.answers_after = 3;
+  EXPECT_TRUE(Ended());
+}
+
+TEST_F(PeerThatStopped, MayBeCopyingIfItSaysSoOrIsTooOldToKnow) {
+  service_.slot = false;
+  EXPECT_FALSE(Ended());
+  service_.slot = true;
+  EXPECT_TRUE(Ended());
+  service_.knows_pushes = false;
+  EXPECT_FALSE(Ended());
+  end_.clear_pushes_up_to();  // slots end with the abort on an older one as well
+  EXPECT_TRUE(Ended());
+  service_.knows_aborts = false;
+  EXPECT_FALSE(Ended());
+}
+
+TEST_F(PeerThatStopped, CopiesNothingOnceItsProcessIsGone) {
+  server_->Shutdown();
+  server_.reset();
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_TRUE(Ended());
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+  // The next calls have reached nobody.
+  for (int i = 0; i < 20; ++i) EXPECT_TRUE(Ended());
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(4));
+}
+
+// An older one closes its port first when it stops, and copies on.
+TEST_F(PeerThatStopped, MayBeCopyingIfItDoesNotCloseItsPortLast) {
+  server_->Shutdown();
+  server_.reset();
+  EXPECT_FALSE(DirectCopiesEnded(stub_.get(), address_, end_, /*closed_since=*/nullptr));
 }
 
 // Disable SO_REUSEPORT so two peer services cannot silently split requests on a single address.

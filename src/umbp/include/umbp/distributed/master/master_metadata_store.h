@@ -29,7 +29,7 @@
 // through this interface. There is one implementation,
 // InMemoryMasterMetadataStore, so the state lives in the master process and a
 // restarted master starts empty. Block locations and client records come back
-// when the peers re-register and full-sync on their next heartbeat.
+// when the peers, which notice at once, re-register and report their keys.
 // External-KV registrations and hit counts do not: they are lost until the
 // application reports those blocks again (ReportExternalKvBlocks).
 //
@@ -64,9 +64,10 @@
 //      takes a `stale_after` duration so the check and the insert are
 //      one atomic step.
 //
-//   3. EXPIRED rows are KEPT, not erased.
+//   3. EXPIRED rows are KEPT, not erased at once.
 //      ExpireStaleClients flips status ALIVE -> EXPIRED and keeps the
 //      row so a re-registration can replace an EXPIRED record cleanly.
+//      A later pass erases one that nobody came back for.
 //      Consumers must filter on status when counting (use
 //      AliveClientCount).
 //
@@ -123,25 +124,23 @@ namespace mori::umbp {
 // Reader-visible windows:
 //   * ApplyHeartbeat: seq/caps advanced before the events are visible.
 //   * Unregister/Expire: client gone/EXPIRED while its block locations
-//     briefly linger; conversely, since the block wipe runs after
-//     meta_mutex_ is released, a same-node re-register + full_sync inside
-//     the window can have its fresh locations dropped by the late wipe.
+//     briefly linger.
 //   * full_sync: atomic per shard (a key's clear+replay never tears), not
 //     across shards.
 // All benign: a lingering location for a non-ALIVE node is filtered out by
-// GetAlivePeerView (router.cpp), so it never routes to a dead node; the
-// re-register case is mere under-representation (a cache miss a re-put
-// heals). (A same-node heartbeat reorder is unreachable: the client
-// serializes its heartbeats via hb_send_mutex_ and the RPC returns only after
-// apply.)
+// GetAlivePeerView (router.cpp), so it never routes to a dead node. (A node
+// sends one heartbeat at a time. One it gave up on can still be applied next to
+// the ones after it: the sequence numbers sort deltas out, and in each shard a
+// full sync does nothing once a later one has been there.)
 class IMasterMetadataStore {
  public:
   virtual ~IMasterMetadataStore() = default;
 
   // Keys whose last block location went: by a REMOVE, by a full sync that no
   // longer names them, or with a node that unregistered or expired. Called
-  // after the index has lost them, with none of the store's locks held, on
-  // the thread that applied the change; a key removed and added again in one
+  // after the index has lost them, on the thread that applied the change. It
+  // may read the store, but not register, unregister or expire a node, or apply
+  // a heartbeat: those can be waiting for it. A key removed and added again in one
   // heartbeat is named too. Set once, before the store is used. The master's
   // L1 directory hears of the store's drops through this
   // (doc/design-l1-master.md): an implementation that never calls it leaves
@@ -210,10 +209,11 @@ class IMasterMetadataStore {
       const std::map<TierType, TierCapacity>& caps, const std::vector<KvEvent>& events,
       bool is_full_sync, const std::map<std::string, LogicalTierCapacity>& logical_caps = {}) = 0;
 
-  // Mark stale ALIVE clients EXPIRED and remove their external KV entries under the metadata lock.
-  // Then clear their block locations per shard and return the affected node IDs.
+  // Mark stale ALIVE clients EXPIRED, and those in `gone` whatever their last heartbeat, and remove
+  // their external KV entries under the metadata lock. Then clear their block locations per shard
+  // and return the affected node IDs. Rows that expired long before `cutoff` are erased.
   virtual std::vector<std::string> ExpireStaleClients(
-      std::chrono::system_clock::time_point cutoff) = 0;
+      std::chrono::system_clock::time_point cutoff, const std::vector<std::string>& gone = {}) = 0;
 
   // ===================================================================
   // External-KV writes — alive-check + mutation atomic together.

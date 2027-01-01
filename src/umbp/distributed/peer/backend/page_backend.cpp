@@ -433,7 +433,7 @@ AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size
   const uint32_t num_pages = SizeToPages(size, page_size_);
   if (num_pages == 0) return fail(AllocateOutcome::kFailed, "ZERO_SIZE");
 
-  // Block new allocations between ClearLocal() and full-sync ack — any
+  // Block new allocations between ClearLocal() and ClearFullSyncAcked() — any
   // owned key created here would miss the empty snapshot to master.
   if (clear_full_sync_pending_.load(std::memory_order_acquire)) {
     return fail(AllocateOutcome::kFailed, "CLEAR_PENDING");
@@ -787,7 +787,7 @@ bool PageBackend::HasActivePinLocked(const std::string& key) const {
 }
 
 // ---------------------------------------------------------------------------
-//  Clear (distributed clear; gates writes until the full-sync ack)
+//  Clear (distributed clear; gates writes until the full sync is over, acked or not)
 // ---------------------------------------------------------------------------
 
 void PageBackend::ClearLocal() {
@@ -847,7 +847,7 @@ void PageBackend::ClearLocal() {
   pending_events_.clear();
 
   clear_full_sync_pending_.store(true, std::memory_order_release);
-  MORI_UMBP_INFO("[PageBackend] ClearLocal — pending writes will be rejected until ack");
+  MORI_UMBP_INFO("[PageBackend] ClearLocal — writes are rejected until the master was told");
 }
 
 void PageBackend::ClearFullSyncAcked() {

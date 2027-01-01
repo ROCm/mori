@@ -24,8 +24,10 @@
 #include <grpcpp/grpcpp.h>
 
 #include <atomic>
+#include <cstdint>
 #include <string>
 
+#include "umbp_peer.grpc.pb.h"
 #include "umbp_peer.pb.h"
 
 namespace mori::umbp {
@@ -67,5 +69,21 @@ grpc::Status SendDirectRanges(std::atomic<bool>* shares, bool shared, Request* r
   if (status.ok()) *shares = false;
   return status;
 }
+
+// A call that has a peer's GPU copy from or to this node's memory broke off. Waits until
+// no such copy can be under way, or start, any more: `end` names the slots or pushes of
+// the call, and the peer answers it once they are over. A peer that nobody listens for
+// at `address` any more has ended them before it closed the port, or has crashed, and
+// then its GPU gets two seconds for what it had queued. False if that cannot be told:
+// the peer cannot be reached for a minute, does not know itself, or is too old to say.
+// The memory must then stay as it is for good.
+//
+// `closed_since` is the peer's: when its port was first found closed (steady clock, ns),
+// for the caller to set back to 0 when a call gets through. A call that was made after
+// that has reached nobody, and need not wait. Null for a peer whose closed port says
+// nothing (GetPeerInfoResponse.closes_port_last).
+bool DirectCopiesEnded(::umbp::UMBPPeer::Stub* stub, const std::string& address,
+                       const ::umbp::BatchAbortSlotsRequest& end,
+                       std::atomic<int64_t>* closed_since);
 
 }  // namespace mori::umbp

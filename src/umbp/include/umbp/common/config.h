@@ -608,11 +608,14 @@ struct UMBPDistributedConfig {
 // UMBPConfig::standalone_process to make CreateUMBPClient construct a
 // StandaloneProcessClient that talks to an umbp_standalone_server over UDS.
 struct UMBPStandaloneProcessConfig {
-  std::string address;             // e.g. unix:///run/umbp/standalone/node0.grpc.sock
-  bool auto_start = false;         // opt-in fork+exec convenience path
-  int startup_timeout_ms = 30000;  // readiness wait bound for auto_start
-  // Deadline on Exists/BatchExists/BatchExistsConsecutive. A lookup that gets
-  // no answer within it reports a miss. 0 waits for ever.
+  std::string address;      // e.g. unix:///run/umbp/standalone/node0.grpc.sock
+  bool auto_start = false;  // opt-in fork+exec convenience path
+  // How long the client waits for the server when it starts, and later for each thing
+  // the application asks of it that the server takes one after the other: to take the
+  // descriptor of a buffer, or, while it restarts, to register one or to close.
+  int startup_timeout_ms = 30000;
+  // Deadline on Exists/BatchExists/BatchExistsConsecutive and the external-KV
+  // lookups. One that gets no answer within it reports a miss. 0 waits for ever.
   int lookup_timeout_ms = 0;
 
   // Optional distributed identity for external-KV reports routed through a
