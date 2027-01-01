@@ -42,6 +42,14 @@ def rule_name(name: str):
     return (parts[1], parts[2], parts[3]) if parts[3] in RULE else None
 
 
+def class_name(name: str) -> str:
+    """The library's name of a class (`umbp.<pool>.<tag>`) for that or for the settings
+    document's (`<pool>.<tag>`). The two are told apart by their parts, so `umbp.20` is the
+    class 20 of a pool named `umbp`.
+    """
+    return name if name.count(".") == 2 else "umbp." + name
+
+
 def by_pool(values: Mapping[str, object]) -> dict:
     """pool -> its rule values of `values` (`umbp.<pool>.<tag>.<field>`): one table_write() and
     one write a pool, for a change that spans pools. Watermarks are left out (marks_plan takes

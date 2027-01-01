@@ -46,7 +46,7 @@ and mori only; ``mori.umbp`` (the native module) is imported when a command runs
         [--facts JSON]  Use the optimizer with optional SSD accounting facts. Writes on stdout, one
         `apply` object a line, and why on stderr. It reaches no store. --pages: a log of metrics
         pages beside a log of states alone. --protect: classes that keep their rule (the ones a
-        key of another class cannot be used without).
+        key of another class cannot be used without), as umbp.<pool>.<tag> or <pool>.<tag>.
     mori umbp settings [--host 127.0.0.1] [--port 9400] [--admin-key-env NAME | --open-writes]
                        [--metrics-url URL] [--window 3600] [--every 30] [--chain kv] [--tiers ...]
                        [--protect ...] [--top-k 5] [--address ...]
@@ -119,7 +119,8 @@ def _tuning(p) -> None:
     p.add_argument(
         "--protect",
         default="",
-        help="classes that keep their rule, comma-separated (umbp.<pool>.<tag>)",
+        help="classes that keep their rule, comma-separated "
+        "(umbp.<pool>.<tag> or <pool>.<tag>)",
     )
 
 
