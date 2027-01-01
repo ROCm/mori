@@ -531,19 +531,23 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
           if (size == 0) continue;
           const auto latency = path.copy_latency_ns[0] + (first ? path.latency_ns[0] : 0);
           std::optional<Clock::time_point> finish;
+          Reservation copy;
           {
             std::lock_guard<std::mutex> lock(mutex_);
             auto& available = available_[QueueOf(path, device)];
-            finish = Deadline(std::max(previous, available), latency + size * 1e9L / bandwidth);
+            const auto start = std::max(previous, available);
+            finish = Deadline(start, latency + size * 1e9L / bandwidth);
             if (!finish) return std::nullopt;
             available = *finish;
+            Share(index, device, size, available, start, *finish, &copy.shared);
           }
-          WaitUntil(*finish);
-          previous = *finish;  // Model work consumes the initial submit budget.
+          copy.finish = copy.local_finish = *finish;
+          WaitLocal(&copy);
+          previous = copy.finish;  // Model work consumes the initial submit budget.
           first = false;
         }
       }
-      return Reservation{previous, previous};
+      return Reservation{previous, previous, {}};
     }
   }
   // hipFileRead is synchronous per copy; only pure GDS batches share byte service.
@@ -551,16 +555,51 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
     const auto& cost = costs.begin()->second;
     if (!SimulateGds(plans, cost.bytes, cost.copies, submitted)) return std::nullopt;
     const auto completed = Clock::now();
-    return Reservation{completed, completed};
+    return Reservation{completed, completed, {}};
   }
   return ReserveCosts(costs, submitted);
+}
+
+static uint64_t PlaceOfGpu(const SimLinks& links, int gpu) {
+  return gpu >= SimClientGpus::kFirst ? SimClientGpus::PlaceOf(gpu)
+                                      : links.Place(MORI_SIM_GPU, gpu, nullptr);
+}
+
+void SimTransferEngine::Share(size_t path, int gpu, long double bytes,
+                              const Clock::time_point& queue, Clock::time_point start,
+                              Clock::time_point end, std::vector<Shared>* shared) {
+  if (!links_ || !links_->Shares() || !IsHostGpu(path)) return;
+  const uint64_t host = links_->Place(MORI_SIM_HOST, -1, nullptr);
+  const uint64_t device = PlaceOfGpu(*links_, gpu);
+  const bool load = path == 1 || path == 8;
+  mori_sim_transfer_t t{};
+  t.transport = MORI_SIM_PCIE;
+  t.src = load ? host : device;
+  t.dst = load ? device : host;
+  t.bytes = static_cast<uint64_t>(bytes);
+  t.queue = reinterpret_cast<uintptr_t>(&queue);
+  t.traffic_class = -1;
+  if (const uint64_t id = links_->Begin(t, start, end)) shared->push_back({id, end});
+}
+
+void SimTransferEngine::WaitLocal(Reservation* reservation) {
+  WaitUntil(reservation->local_finish);
+  for (auto& copy : reservation->shared) {
+    for (;;) {
+      const auto now = Clock::now();
+      copy.end = links_->Finish(copy.id, copy.end);
+      reservation->local_finish = std::max(reservation->local_finish, copy.end);
+      reservation->finish = std::max(reservation->finish, copy.end);
+      if (copy.end <= now) break;
+      WaitUntil(copy.end);
+    }
+  }
 }
 
 double SimTransferEngine::LinkBandwidth(size_t path, int gpu, double bandwidth) {
   if (!links_ || !IsHostGpu(path)) return bandwidth;
   const uint64_t host = links_->Place(MORI_SIM_HOST, -1, nullptr);
-  const uint64_t device = gpu >= SimClientGpus::kFirst ? SimClientGpus::PlaceOf(gpu)
-                                                       : links_->Place(MORI_SIM_GPU, gpu, nullptr);
+  const uint64_t device = PlaceOfGpu(*links_, gpu);
   const bool load = path == 1 || path == 8;
   std::optional<double> rate;
   if (host != 0 && device != 0) {
@@ -671,6 +710,7 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::ReserveCosts(
   // Charge fixed latency once per path and GPU in this submit batch, independent of page
   // fragmentation.
   std::map<Queue, long double> service_ns, local_service_ns, post_ns;
+  std::vector<std::pair<std::pair<size_t, int>, long double>> local_ns;  // in the order of service
   long double private_ns = 0, local_private_ns = 0;
   const bool ssd_write = costs.count({11, -1}) || costs.count({14, -1});
   for (const auto& [key, cost] : costs) {
@@ -718,6 +758,7 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::ReserveCosts(
     }
     service_ns[queue] += service;
     if (i < 4 || i >= 6) {
+      local_ns.emplace_back(key, service);
       local_private_ns = std::max(local_private_ns, duration);
       local_service_ns[queue] += service;
     }
@@ -726,7 +767,7 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::ReserveCosts(
   auto local_finish = Deadline(submitted, local_private_ns);
   if (!finish || !local_finish) return std::nullopt;
   std::lock_guard<std::mutex> lock(mutex_);
-  std::map<Queue, Clock::time_point> next;
+  std::map<Queue, Clock::time_point> next, begin;
   for (const auto& [queue, service] : service_ns) {
     auto start = std::max(submitted, available_[queue]);
     if (paths_[12] && queue == QueueOf(*paths_[12], -1) && !gds_work_.empty()) {
@@ -749,12 +790,23 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::ReserveCosts(
     }
     const auto completed = Deadline(start, service + post_ns[queue]);
     if (!completed) return std::nullopt;
+    begin[queue] = start;
     next[queue] = *end;  // Other I/O may start while this caller verifies its checksum.
     finish = std::max(*finish, *completed);
   }
   // Commit only after every deadline passed overflow validation.
   for (const auto& [queue, end] : next) available_[queue] = end;
-  return Reservation{*finish, *local_finish};
+  Reservation reservation{*finish, *local_finish, {}};
+  for (const auto& [key, service] : local_ns) {
+    const Queue queue = QueueOf(*paths_[key.first], key.second);
+    const auto end = Deadline(begin[queue], service);
+    if (key.second >= 0) {
+      Share(key.first, key.second, costs.at(key).bytes, available_[queue], begin[queue], *end,
+            &reservation.shared);
+    }
+    begin[queue] = *end;
+  }
+  return reservation;
 }
 
 bool SimTransferEngine::SimulateStorage(bool read, uint64_t size, size_t operations, bool staged) {
@@ -779,9 +831,9 @@ std::unique_ptr<TransferHandle> SimTransferEngine::Submit(std::vector<TransferPl
   const auto submitted = Clock::now();
   if (plans.empty()) return nullptr;
   if (std::none_of(plans.begin(), plans.end(), [](const auto& plan) { return plan.uses_bounce; })) {
-    const auto reservation = Reserve(plans, submitted);
+    auto reservation = Reserve(plans, submitted);
     if (!reservation) return nullptr;
-    WaitUntil(reservation->local_finish);
+    WaitLocal(&*reservation);
     return std::make_unique<SimHandle>(reservation->finish);
   }
   std::vector<TransferPlan> direct, bounced;
@@ -789,9 +841,9 @@ std::unique_ptr<TransferHandle> SimTransferEngine::Submit(std::vector<TransferPl
     if (plan.uses_bounce && plan.dir == TransferDirection::kLocal) return nullptr;
     (plan.uses_bounce ? bounced : direct).push_back(std::move(plan));
   }
-  const auto reservation = Reserve(direct, submitted);
+  auto reservation = Reserve(direct, submitted);
   if (!reservation) return nullptr;
-  WaitUntil(reservation->local_finish);
+  WaitLocal(&*reservation);
   auto handle = std::make_unique<SimHandle>(reservation->finish);
   // Reuse mori-io's submit-direct-first, inline-staging ordering. No payload access.
   for (auto& plan : bounced) {

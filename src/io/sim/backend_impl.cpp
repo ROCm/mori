@@ -42,6 +42,7 @@
 #include <system_error>
 #include <utility>
 
+#include "mori/application/transport/rdma/rdma.hpp"
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
 #include "mori/utils/env_utils.hpp"
@@ -445,6 +446,11 @@ SimBackend::SimBackend(BackendType type, const EngineDesc& self, const IOEngineC
   // Runs this many times faster.
   env::Override("MORI_IO_SIM_TIME_SCALE", timeScale_, ParsePositiveDouble);
   links_ = SimLinks::Get();
+  if (!application::ReadIoTrafficClassDisableEnv()) {  // as the QPs of the RDMA backend
+    auto tc = application::ReadIoTrafficClassEnv();
+    if (!tc) tc = application::ReadRdmaTrafficClassEnv();
+    if (tc) trafficClass_ = *tc;
+  }
 
   if (HasControlPlane()) {
     ctx_ = std::make_unique<application::TCPContext>(engConfig.host, engConfig.port);
@@ -486,6 +492,9 @@ SimBackend::~SimBackend() {
   }
   timerCv_.notify_all();
   if (timerThd_.joinable()) timerThd_.join();
+  for (; !timerQ_.empty(); timerQ_.pop()) {
+    if (links_) links_->Cancel(timerQ_.top().shared);
+  }
 
   serverRunning_.store(false);
   if (serverThd_.joinable()) serverThd_.join();
@@ -669,6 +678,7 @@ FenceResult SimBackend::FenceRemoteEngine(const EngineKey& remote) {
     for (auto& c : kept) timerQ_.push(std::move(c));
   }
   for (auto& c : cancelled) {
+    if (links_) links_->Cancel(c.shared);
     c.peer->inFlight.fetch_sub(1);
     c.status->Update(StatusCode::ERR_RDMA_OP,
                      "peer " + c.peer->desc.key + " was fenced; its connection was shut down");
@@ -891,7 +901,7 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
   }
 
   status->SetCode(StatusCode::IN_PROGRESS);
-  auto deadline = ReserveLink(local, remote, isRead, bytes, sizes.size());
+  Completion done = ReserveLink(local, remote, isRead, bytes, sizes.size());
   if (profile_.postOnHost) {
     // The caller builds and posts the work requests, while the link reserved above moves the bytes.
     // PostTimeScope makes it wait; a call after a wait of its own starts from now again.
@@ -902,7 +912,7 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
                  ToNs((static_cast<double>(sizes.size()) * profile_.perSegment.count() +
                        profile_.perOp.count()) /
                       timeScale_);
-    deadline = std::max(deadline, post.until + ToNs(profile_.latency.count() / timeScale_));
+    done.deadline = std::max(done.deadline, post.until + done.latency);
   }
   {
     std::lock_guard<std::mutex> lock(timerMu_);
@@ -912,10 +922,16 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
       peer->inFlight.fetch_sub(1);
       status->Update(StatusCode::ERR_RDMA_OP,
                      "peer " + peer->desc.key + " was fenced; its connection was shut down");
+      if (links_) links_->Cancel(done.shared);
       return;
     }
-    timerQ_.push(
-        Completion{deadline, timerSeq_++, status, id, std::move(peer), fenceEpoch, connGen});
+    done.seq = timerSeq_++;
+    done.status = status;
+    done.id = id;
+    done.peer = std::move(peer);
+    done.fenceEpoch = fenceEpoch;
+    done.connGen = connGen;
+    timerQ_.push(std::move(done));
   }
   timerCv_.notify_one();
   MORI_IO_TRACE("SimBackend({}) transfer {} {} {} bytes in {} segments to {}",
@@ -923,15 +939,18 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
                 remote.engineKey);
 }
 
+static int Transport(BackendType type) {
+  return type == BackendType::XGMI  ? MORI_SIM_XGMI
+         : type == BackendType::TCP ? MORI_SIM_TCP
+                                    : MORI_SIM_RDMA;
+}
+
 double SimBackend::Bandwidth(const MemoryDesc& local, const MemoryDesc& remote, bool isRead) {
   if (!links_) return profile_.bytesPerNs;
   const uint64_t here = sim::PlaceOf(local), there = sim::PlaceOf(remote);
-  const int transport = type_ == BackendType::XGMI  ? MORI_SIM_XGMI
-                        : type_ == BackendType::TCP ? MORI_SIM_TCP
-                                                    : MORI_SIM_RDMA;
   std::optional<double> rate;
   if (here != 0 && there != 0) {
-    rate = links_->Rate(isRead ? there : here, isRead ? here : there, transport);
+    rate = links_->Rate(isRead ? there : here, isRead ? here : there, Transport(type_));
   }
   if (rate) return profile_.bandwidthGiven ? std::min(profile_.bytesPerNs, *rate) : *rate;
   const auto warn = [&](unsigned reason, const std::string& what) {
@@ -963,9 +982,8 @@ SimBackend::Link SimBackend::LinkOf(const MemoryDesc& local, const MemoryDesc& r
           ""};
 }
 
-std::chrono::steady_clock::time_point SimBackend::ReserveLink(const MemoryDesc& local,
-                                                              const MemoryDesc& remote, bool isRead,
-                                                              size_t bytes, size_t segments) {
+SimBackend::Completion SimBackend::ReserveLink(const MemoryDesc& local, const MemoryDesc& remote,
+                                               bool isRead, size_t bytes, size_t segments) {
   // postOnHost: the per-segment / per-op costs are paid by the caller (Submit), not the link.
   const double postNs =
       profile_.postOnHost
@@ -973,11 +991,36 @@ std::chrono::steady_clock::time_point SimBackend::ReserveLink(const MemoryDesc& 
           : static_cast<double>(segments) * profile_.perSegment.count() + profile_.perOp.count();
   auto busy =
       ToNs((static_cast<double>(bytes) / Bandwidth(local, remote, isRead) + postNs) / timeScale_);
-  auto latency = ToNs(profile_.latency.count() / timeScale_);
+  Completion c{};
+  c.latency = ToNs(profile_.latency.count() / timeScale_);
   std::lock_guard<std::mutex> lock(linkMu_);
   auto& freeAt = linkFreeAt_[LinkOf(local, remote, isRead)];
-  freeAt = std::max(std::chrono::steady_clock::now(), freeAt) + busy;
-  return freeAt + latency;
+  const auto start = std::max(std::chrono::steady_clock::now(), freeAt);
+  freeAt = c.linkEnd = start + busy;
+  c.deadline = c.linkEnd + c.latency;
+  // (Another time scale has no rates that could be shared.)
+  if (links_ && links_->Shares() && timeScale_ == 1.0) {
+    const uint64_t here = sim::PlaceOf(local), there = sim::PlaceOf(remote);
+    mori_sim_transfer_t t{};
+    t.transport = Transport(type_);
+    t.src = isRead ? there : here;
+    t.dst = isRead ? here : there;
+    t.bytes = bytes;
+    t.queue = reinterpret_cast<uintptr_t>(&freeAt);
+    t.read = isRead;
+    t.traffic_class = type_ == BackendType::RDMA ? trafficClass_ : -1;
+    c.shared = links_->Begin(t, start, c.linkEnd);
+  }
+  return c;
+}
+
+bool SimBackend::Later(Completion& c) const {
+  if (c.shared == 0) return false;
+  const auto now = std::chrono::steady_clock::now();
+  c.linkEnd = links_->Finish(c.shared, c.linkEnd);
+  if (c.linkEnd <= now) c.shared = 0;
+  c.deadline = std::max(c.deadline, c.linkEnd + c.latency);
+  return c.shared != 0 || c.deadline > now;
 }
 
 void SimBackend::TimerLoop() {
@@ -996,6 +1039,10 @@ void SimBackend::TimerLoop() {
     }
     Completion c = timerQ_.top();
     timerQ_.pop();
+    if (Later(c)) {
+      timerQ_.push(std::move(c));
+      continue;
+    }
     lock.unlock();
     Complete(c);
     lock.lock();

@@ -453,8 +453,8 @@ transfer alone reaches only about half the link, which the simulator does not re
 
 The catalog gives one bandwidth per backend. To make it depend on which GPU sends to which, set
 `MORI_SIM_LINK_LIB` to a shared library that exports `mori_sim_link_model()`
-([header](https://github.com/ROCm/mori/blob/main/include/mori/utils/sim_link_model.h)). It has two
-functions:
+([header](https://github.com/ROCm/mori/blob/main/include/mori/utils/sim_link_model.h)). Two of
+its functions are required:
 
 - `place`: where memory of this process is, as a number of the library's choice. MORI-IO asks when
   the memory is registered, and the answer travels with its `MemoryDesc`, so each end is placed by
@@ -484,9 +484,25 @@ A transfer then runs at the lower of this rate and the bandwidth from the catalo
 `MORI_IO_SIM_<BACKEND>_BW_GBPS`, or at this rate when neither gives one. The other costs stay those
 of the profile, and so does the backend: an RDMA transfer inside a node asks for the RDMA rate. Set
 the variable on both sides; without a place for one end, or without a path between them, the
-profile's bandwidth is used and a warning names the reason. The rate is that of a transfer alone: the queues above are the only contention.
+profile's bandwidth is used and a warning names the reason. The rate is that of a transfer alone.
 UMBP reads the same variable for its copies between host and GPU, see
 [UMBP simulation](umbp-simulation.md).
+
+Without more, the queues above are the only contention. A library can also let transfers slow each
+other, for example a KV transfer and a UMBP load into the same GPU, which two processes start. It
+then has three more functions:
+
+- `begin`: a transfer starts. It has the two places, the bytes, its queue, and from when to when it
+  holds that queue when it is alone.
+- `finish`: when the transfer is over, as known now. That can be later than its time alone, never
+  earlier, and later transfers can still move it: MORI asks when the transfer is due, and again if
+  the answer is still ahead, at least once a second.
+- `cancel`: the transfer stopped, because its peer was fenced or its engine closed.
+
+MORI holds locks during these calls, so they have to return at once. How the processes of a run share
+this state is up to the library. The times are `CLOCK_MONOTONIC`,
+so they compare across the processes of one host. With `MORI_IO_SIM_TIME_SCALE` other than 1 the
+transfers of MORI-IO stay alone.
 
 ## Profiling MORI-IO with ROCTX Markers
 

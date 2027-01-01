@@ -172,6 +172,10 @@ class SimBackend : public Backend {
     std::shared_ptr<Peer> peer;  // null for XGMI, which has no control plane
     uint64_t fenceEpoch{0};
     uint64_t connGen{0};
+    // On links that others use too (SimLinks::Begin): the end of the bytes can still move.
+    uint64_t shared{0};
+    std::chrono::steady_clock::time_point linkEnd{};
+    std::chrono::nanoseconds latency{0};
     bool operator>(const Completion& o) const {
       return deadline != o.deadline ? deadline > o.deadline : seq > o.seq;
     }
@@ -197,9 +201,11 @@ class SimBackend : public Backend {
   // GB/s of a transfer between these two: the profile's, but not above what the links give.
   // Infinite when nothing limits it.
   double Bandwidth(const MemoryDesc& local, const MemoryDesc& remote, bool isRead);
-  std::chrono::steady_clock::time_point ReserveLink(const MemoryDesc& local,
-                                                    const MemoryDesc& remote, bool isRead,
-                                                    size_t bytes, size_t segments);
+  // The deadline of a transfer, and its part in the shared links.
+  Completion ReserveLink(const MemoryDesc& local, const MemoryDesc& remote, bool isRead,
+                         size_t bytes, size_t segments);
+  // Of a transfer that is due: true when the links hold it longer; its deadline is the new one.
+  bool Later(Completion& c) const;
 
   void TimerLoop();
   void Complete(Completion& c);
@@ -214,6 +220,7 @@ class SimBackend : public Backend {
   bool enableNotification_;
   sim::LinkProfile profile_;
   double timeScale_{1.0};
+  int trafficClass_{-1};
 
   mutable std::mutex peersMu_;
   std::unordered_map<EngineKey, std::shared_ptr<Peer>> peers_;

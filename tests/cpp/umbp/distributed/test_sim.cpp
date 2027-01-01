@@ -35,7 +35,9 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
+#include <sstream>
 #include <thread>
 #include <tuple>
 
@@ -1056,6 +1058,94 @@ TEST_F(SimTest, LinkModelLimitsTheHostLinkOfEachGpu) {
 
   ScopedEnv missing("MORI_SIM_LINK_LIB", "/nonexistent.so");
   EXPECT_THROW(SimTransferEngine(Config().sim.profile_path), std::runtime_error);
+}
+
+TEST_F(SimTest, SharedLinksMoveTheEndOfACopy) {
+  // A library is loaded once per path.
+  const auto lib = dir_ + "/shared_links.so", log = dir_ + "/shared_links.log";
+  std::filesystem::copy_file(TEST_SIM_LINK_LIB, lib);
+  const auto late = "40," + log;  // each copy is over 40 ms later
+  ScopedEnv shared("TEST_SHARED_LINKS", late.c_str());
+  ScopedEnv links("MORI_SIM_LINK_LIB", lib.c_str());
+  constexpr size_t bytes = 100 * kPage;
+  const auto host = TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes);
+  const auto gpu =
+      TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes, MemLoc::GPU, 1);
+  const auto ms = [](Clock::time_point since) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+  };
+  const auto lines = [&](const std::string& what) {
+    std::ifstream in(log);
+    std::vector<std::string> out;
+    for (std::string line; std::getline(in, line);) {
+      if (line.rfind(what, 0) == 0) out.push_back(line);
+    }
+    return out;
+  };
+  for (const char* interleave : {"false", "true"}) {
+    std::filesystem::remove(log);
+    Profile(std::string(R"({"cpu_gpu":{"channel":"load","latency_ns":0,
+        "bandwidth_bytes_per_second":8192000,"interleave_copies":)") +
+            interleave + R"(},"gpu_cpu":{"channel":"store","latency_ns":0,
+        "bandwidth_bytes_per_second":8192000}})");
+    SimTransferEngine engine(Config().sim.profile_path);
+    const auto start = Clock::now();
+    ASSERT_TRUE(engine.Transfer({{host, 0, gpu, 0, bytes, 0}}, nullptr));
+    EXPECT_NEAR(ms(start), 90, 12);
+    ASSERT_TRUE(engine.Transfer({{gpu, 0, host, 0, bytes, 0}}, nullptr));
+    // PCIe from the host (place 100) to GPU 1 (place 2), then back; not reads, no traffic class.
+    const auto begins = lines("begin");
+    ASSERT_EQ(begins.size(), 2u) << interleave;
+    EXPECT_EQ(lines("over").size(), 2u);
+    for (size_t i = 0; i < 2; ++i) {
+      std::istringstream in(begins[i]);
+      std::string word;
+      int64_t id, transport, src, dst, size, queue, from, to, read, tc;
+      in >> word >> id >> transport >> src >> dst >> size >> queue >> from >> to >> read >> tc;
+      EXPECT_EQ(
+          std::make_tuple(transport, src, dst, size, read, tc),
+          std::make_tuple(int64_t{MORI_SIM_PCIE}, int64_t{i == 0 ? 100 : 2},
+                          int64_t{i == 0 ? 2 : 100}, int64_t{bytes}, int64_t{0}, int64_t{-1}));
+      EXPECT_NEAR((to - from) / 1e6, 50, 0.1);
+    }
+  }
+
+  // A copy inside the host uses the same queue: the copy to the GPU has the time after it.
+  std::filesystem::remove(log);
+  Profile(R"({"cpu_cpu":{"channel":"one","latency_ns":0,"bandwidth_bytes_per_second":16384000},
+      "cpu_gpu":{"channel":"one","latency_ns":0,"bandwidth_bytes_per_second":8192000},
+      "gpu_cpu":{"channel":"store","latency_ns":0,"bandwidth_bytes_per_second":8192000}})");
+  {
+    SimTransferEngine engine(Config().sim.profile_path);
+    const auto other = TransferRef::HostBytes(reinterpret_cast<void*>(Buffer(bytes)), bytes);
+    const auto start = Clock::now();
+    ASSERT_TRUE(
+        engine.Transfer({{host, 0, other, 0, bytes, 0}, {host, 0, gpu, 0, bytes, 1}}, nullptr));
+    EXPECT_NEAR(ms(start), 25 + 90, 12);
+    ASSERT_EQ(lines("begin").size(), 1u);
+    std::istringstream in(lines("begin")[0]);
+    std::vector<std::string> words(std::istream_iterator<std::string>(in), {});
+    const auto from = std::stoll(words.at(7)), to = std::stoll(words.at(8));
+    EXPECT_NEAR(from / 1e6 - start.time_since_epoch().count() / 1e6, 25, 5);
+    EXPECT_NEAR((to - from) / 1e6, 50, 0.1);
+  }
+
+  // The ranks of a server: each copy goes to the GPU that its rank placed.
+  std::filesystem::remove(log);
+  auto rank = RankConfig();
+  auto config = Config();
+  config.dram.capacity_bytes = 256 * kPage;
+  standalone::StandaloneServer server(config, rank.standalone_process->address);
+  ASSERT_TRUE(server.Start());
+  rank.sim.trace_path = dir_ + "/shared.jsonl";
+  auto client = CreateUMBPClient(rank);
+  const auto ptr = Buffer(bytes);
+  ASSERT_TRUE(client->RegisterMemory(ptr, bytes, MemLoc::GPU, 1));
+  ASSERT_TRUE(client->Put("shared", ptr, bytes));
+  const auto start = Clock::now();
+  ASSERT_TRUE(client->Get("shared", ptr, bytes));
+  EXPECT_NEAR(ms(start), 95, 20);
+  EXPECT_EQ(lines("begin").size(), 2u);
 }
 
 TEST_F(SimTest, CalibrationOptionsValidateTypesAndPathRestrictions) {
