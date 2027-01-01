@@ -60,7 +60,8 @@ class L1Server {
 };
 
 // Engine-side handle on the service. One per process; calls are blocking and
-// may be issued from any thread.
+// may be issued from any thread. Pools of memory that it attached are detached
+// when it is destroyed.
 class L1Client {
  public:
   // `address` is a gRPC target, e.g. "unix:///run/umbp/standalone/n0.grpc.sock".
