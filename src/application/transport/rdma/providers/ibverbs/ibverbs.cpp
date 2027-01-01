@@ -164,6 +164,7 @@ RdmaEndpoint IBVerbsDeviceContext::CreateRdmaEndpoint(const RdmaEndpointConfig& 
   endpoint.handle.psn = 0;
   endpoint.handle.portId = config.portId;
   endpoint.handle.maxSge = config.maxMsgSge;
+  endpoint.handle.maxRdAtomic = ReadIoQpMaxRdAtomicEnv().value_or(config.maxRdAtomic);
 
   assert(portAttr);
   if (portAttr->link_layer == IBV_LINK_LAYER_INFINIBAND) {
@@ -413,9 +414,9 @@ void IBVerbsDeviceContext::ConnectEndpoint(const RdmaEndpointHandle& local,
   attr.retry_cnt = ReadIoQpRetryCntEnv().value_or(7);
   attr.rnr_retry = ReadIoQpRnrRetryEnv().value_or(7);
   attr.max_rd_atomic = devAttr->orig_attr.max_qp_init_rd_atom;
-  if (std::optional<uint8_t> rdAtomic = ReadIoQpMaxRdAtomicEnv();
-      rdAtomic.has_value() && rdAtomic.value() < attr.max_rd_atomic) {
-    attr.max_rd_atomic = rdAtomic.value();
+  if (const uint8_t rdAtomic = ReadIoQpMaxRdAtomicEnv().value_or(local.maxRdAtomic);
+      rdAtomic != 0 && rdAtomic < attr.max_rd_atomic) {
+    attr.max_rd_atomic = rdAtomic;
   }
   MORI_APP_INFO("ibverbs attr.timeout:{} attr.retry_cnt:{} attr.rnr_retry:{} attr.max_rd_atomic:{}",
                 attr.timeout, attr.retry_cnt, attr.rnr_retry, attr.max_rd_atomic);

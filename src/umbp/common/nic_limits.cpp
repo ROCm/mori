@@ -85,4 +85,10 @@ void WarnIfNicRegionExceedsAinicLimit(std::string_view what, uint64_t bytes, uin
       versions, remedy);
 }
 
+bool AinicMayCutReadsShort() {
+  const auto& firmware = AinicFirmware();
+  return std::any_of(firmware.begin(), firmware.end(),
+                     [](const auto& v) { return !v || application::HasIonicReadIssue(*v); });
+}
+
 }  // namespace mori::umbp

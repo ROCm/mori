@@ -35,6 +35,7 @@
 
 #include "mori/io/backend.hpp"
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/nic_limits.h"
 #include "umbp/distributed/transfer/plan_builder.h"
 
 namespace mori::umbp {
@@ -206,6 +207,20 @@ bool MoriIoEngine::Init() {
   // PopInboundTransferStatus, so a notification SEND per transfer would only cost
   // an SQ slot here, an RQ slot on the peer and a notifPool entry it never frees.
   rdma_cfg.enableNotification = false;
+  if (AinicMayCutReadsShort()) {
+    // A block that a READ brought in part would be kept, and served from then on.  A QP
+    // with one READ at a time is as fast as before if that is four times as large.
+    rdma_cfg.maxRdAtomic = 1;
+    rdma_cfg.chunkBytes = 256 << 10;
+    const int reads = application::ReadIoQpMaxRdAtomicEnv().value_or(1);  // the user's word goes
+    MORI_UMBP_ERROR(
+        "[MoriIoEngine] the AINIC firmware of this host can report an RDMA READ complete without "
+        "all of its data. {} See Known Issues in docs/MORI-IO-GUIDE.md",
+        reads == 1 ? "One READ in flight per QP, as set now, made that very rare in tests, but not "
+                     "impossible on every build."
+                   : "MORI_IO_QP_MAX_RD_ATOMIC is set to " + std::to_string(reads) +
+                         ", which lets it happen: UMBP would use 1.");
+  }
   // UMBP only sets the config defaults above.  All RDMA knobs (qpPerTransfer /
   // postBatchSize / numWorkerThreads / pollCqMode / chunking / numNics / ...)
   // are overridable via MORI_IO_* env in the RDMA backend ctor, shared by every

@@ -582,11 +582,10 @@ and then through `ibv_reg_mr` on 6.16.6 + ionic crashed its node.
 ## Issue 5 — AINIC firmware: retransmitted RDMA READs lose data or fail the QP
 
 **Affects:** MORI-IO RDMA READ transfers, and so UMBP remote reads, on AMD Pollara (AINIC)
-1.117.5 firmware after a-45. Seen on 1.117.5-a-77 (bare metal) and 1.117.5-a-196 (KVM
+1.117.5 firmware. Seen on 1.117.5-a-45 and 1.117.5-a-77 (bare metal) and 1.117.5-a-196 (KVM
 guest, SR-IOV VF). Until a build with the fix is known, treat every later 1.117.5 build as
-affected. A firmware bug: a libibverbs-only test reproduces it without MORI. On 1.117.5-a-45 it
-was seen only when a connection between two live processes failed (`transport retry counter
-exceeded`): READs on it then reported success with packets missing (measured through MORI-IO).
+affected. A firmware bug: a libibverbs-only test reproduces it without MORI. On a-45 it was
+seen only shortly before a connection failed (`transport retry counter exceeded`).
 
 **Symptoms** (only while READs are being retransmitted, i.e. the reader is backpressured):
 
@@ -595,13 +594,13 @@ exceeded`): READs on it then reported success with packets missing (measured thr
   firmware disabled the QP itself: `sudo nicctl show rdma queue-pair --state error
   --detail -j` shows requester_rx `error_disabled_reason_bitmap` 512 (a-77).
 - Byte mismatches with no error at all: whole 4 KiB packets of a READ never written
-  (a-77), or the tail of a READ written up to ~2 s after it completed, occasionally after
+  (a-45, a-77), or the tail of a READ written up to ~2 s after it completed, occasionally after
   the buffer was reused for the next transfer (a-196).
 
 **Detection:**
 
 ```bash
-for d in /sys/class/infiniband/*; do echo "${d##*/} $(cat $d/fw_ver)"; done   # AINIC: 1.117.5-a-N, N > 45
+for d in /sys/class/infiniband/*; do echo "${d##*/} $(cat $d/fw_ver)"; done   # AINIC: 1.117.5-a-N, N >= 45
 grep . /sys/class/infiniband/*/ports/1/hw_counters/{tx_rdma_ack_timeout,req_rx_cqe_err} 2>/dev/null
 ```
 
@@ -609,7 +608,8 @@ Both counters grow while it can happen; without READ timeouts it does not. MORI-
 logs `Known issue: RDMA READ over AINIC firmware ...` once per process at the first READ
 over such firmware.
 
-**Workaround:** `MORI_IO_QP_MAX_RD_ATOMIC=1` (one READ in flight per QP). Effect and cost:
+**Workaround:** `MORI_IO_QP_MAX_RD_ATOMIC=1` (one READ in flight per QP). UMBP uses it by
+itself on a host with such firmware. Effect and cost:
 [Known Issues in the MORI-IO guide](https://github.com/ROCm/mori/blob/main/docs/MORI-IO-GUIDE.md#known-issues).
 
 ---

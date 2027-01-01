@@ -433,7 +433,7 @@ def check_firmware(h):
         if key < fw_key(FW_MIN):
             problems.append(f"{v} is too old for IBGDA (minimum {FW_MIN})")
             env["MORI_ENABLE_HOST_PROXY"] = "1"
-        if key[:3] == (1, 117, 5) and key[3] > 45:
+        if key[:3] == (1, 117, 5) and key[3] >= 45:
             problems.append(f"{v} can mishandle retransmitted RDMA READs (MORI-IO)")
             env["MORI_IO_QP_MAX_RD_ATOMIC"] = "1"
         if virt and key < fw_key(FW_MIN_VM):

@@ -78,6 +78,11 @@ std::optional<IonicFwVersion> ReadIonicFwVersion(const char* dev_name) {
   return ParseIonicFwVersion(buf);
 }
 
+bool HasIonicReadIssue(const IonicFwVersion& fw) {
+  const auto& [major, minor, patch, build] = fw;
+  return major == 1 && minor == 117 && patch == 5 && build >= 45;
+}
+
 /* ---------------------------------------------------------------------------------------------- */
 /*                                        Device Attributes                                       */
 /* ---------------------------------------------------------------------------------------------- */

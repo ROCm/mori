@@ -619,6 +619,7 @@ application::RdmaEndpointConfig RdmaManager::GetRdmaEndpointConfig(int devId) {
   } else {
     epConfig.maxMsgSge = std::min(maxSge, is_ionic ? 2u : 4u);
   }
+  epConfig.maxRdAtomic = config.maxRdAtomic;  // MORI_IO_QP_MAX_RD_ATOMIC overrides it
 
   // Inline capacity for the small notification SEND (NotifMessage). Providers such as
   // bnxt_re reject IBV_SEND_INLINE with ENOMEM unless the QP was created with enough
