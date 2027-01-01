@@ -36,6 +36,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "umbp/distributed/master/external_kv_reports.h"
 #include "umbp/sim/trace.h"
 #include "umbp/standalone/ipc.h"
 #include "umbp/umbp_client.h"
@@ -193,6 +194,11 @@ class StandaloneProcessClient : public IUMBPClient {
   // whose lookups and loads share a client. vLLM's scheduler has its own, with
   // nothing to register, and can find what its workers cannot load for a moment.
   void WatchServer();
+  // Tells the server of the change, or has WatchServer do it later. Whether the master
+  // knows of it.
+  bool ChangeExternalKv(const ExternalKvReports::Change& change);
+  // Whether the server knows of it; `master_knows` if it asks for that.
+  bool SendExternalKv(const ExternalKvReports::Change& change, bool* master_knows = nullptr);
   // Registers everything with the server as it is now.
   bool Attach();
   // Drops a region whose memory the application freed without a word.
@@ -201,7 +207,8 @@ class StandaloneProcessClient : public IUMBPClient {
   // the answer is a restart WatchServer has not noticed yet. Call with op_mutex_
   // held.
   template <typename Method, typename Request, typename Response>
-  grpc::Status CallAttached(Method method, const Request& req, Response& resp);
+  grpc::Status CallAttached(Method method, const Request& req, Response& resp,
+                            bool ends_at_close = false);
   bool Unavailable() const { return closing_ || !attached_; }
 
   // A call the server's death ends. On its own it would end only with the
@@ -229,6 +236,8 @@ class StandaloneProcessClient : public IUMBPClient {
   // op_mutex_ for what no call may overlap. Not taken if Attach() has it for longer than
   // `patience_ms`: it keeps it for as long as the server takes.
   std::unique_lock<std::shared_timed_mutex> LockAlone(int patience_ms);
+
+  ExternalKvReports external_kv_;
 
   std::atomic<bool> attached_{true};
   std::atomic<bool> give_way_{false};  // DeregisterMemory() wants what Attach() has locked

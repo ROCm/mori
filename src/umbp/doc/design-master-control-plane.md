@@ -26,9 +26,10 @@ exercise both peer and master decisions, including named tiers on one medium.
 A new master knows no node and no key. Every node notices the lost
 connection, registers again and reports all it holds, so the view is complete
 again about a second after the master is up, plus the time the reports take.
-Until then a node's keys are found on that node only. External KV
-registrations are not part of the reports: whoever made them has to make them
-again.
+Until then a node's keys are found on that node only. The node also remembers
+the external KV it has registered, since the engine it got that from reports
+nothing but changes. A registration that a sidecar makes for another node is
+not remembered, and has to be made again.
 
 The keys go out as ADDs in bounded bundles, not as a full snapshot. A master
 that just registered a node has nothing for a snapshot to replace, and a
@@ -51,8 +52,8 @@ each node's peer service, which breaks milliseconds after the process has ended.
 The node is expired if the connection then cannot be made again, or once another
 node registers with its address. A node the master cannot reach that way is left
 to its heartbeats. One expired by mistake, for example because it stood still for
-10 s, hears of it with its next heartbeat and reports itself again, but not the
-external KV registered for it.
+10 s, hears of it with its next heartbeat and reports itself again, with the
+external KV it had registered.
 
 A killed process ends only when the kernel has freed its memory, about 20 s per
 TiB of 4 KiB pages, and keeps its connections until then. So the master pings

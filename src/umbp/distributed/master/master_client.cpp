@@ -37,6 +37,7 @@
 #include "umbp/common/connection_watch.h"
 #include "umbp/common/env_time.h"
 #include "umbp/common/grpc_limits.h"
+#include "umbp/distributed/master/external_kv_rpc.h"
 #include "umbp/distributed/master/master_metrics.h"
 #include "umbp/distributed/master/rpc_latency_timer.h"
 #include "umbp/distributed/pool/peer_pool.h"
@@ -315,8 +316,8 @@ grpc::Status MasterClient::ReregisterLocked() {
     if (status.ok()) status = RegisterLocked(caps, logical_caps);
   }
   if (!status.ok()) return status;
-  if (!start_over_) external_kv_cleared_ = false;  // it has none of this node
   reregister_ = start_over_ = register_unanswered_ = false;
+  external_kv_.Lost();
 
   // A master that just registered this node has none of its keys, so there is
   // nothing for a full sync to replace.  They go out as ADDs in bounded bundles
@@ -661,7 +662,7 @@ std::map<TierType, uint64_t> MasterClient::OwnedKeyCountsByTier() const {
 bool MasterClient::ClearFullSync() {
   std::lock_guard send_lock(hb_send_mutex_);
   if (!registered_) return false;
-  external_kv_cleared_ = true;  // what is reported from here on would be revoked below
+  external_kv_.Clear();  // what is reported from here on is told again after the revocation
 
   ::umbp::HeartbeatRequest req;
   FillHeartbeatLocked(/*is_full_sync=*/true, &req);
@@ -688,10 +689,9 @@ bool MasterClient::ClearFullSync() {
   if (!status.ok()) return false;
   if (reregister_ && !start_over_) return true;  // a master that lost this node lost all it held
 
-  auto external_status = RevokeAllExternalKvBlocksForNode(config_.node_id);
-  external_kv_cleared_ = !external_status.ok();
-  if (external_kv_cleared_) {
-    MORI_UMBP_WARN("[Client] Clear external KV revoke failed: {}", external_status.error_message());
+  if (!external_kv_.Restore(
+          [this](const auto& change) { return SendExternalKv(config_.node_id, change).ok(); })) {
+    MORI_UMBP_WARN("[Client] Clear external KV revoke failed; a heartbeat will repeat it");
     return false;
   }
   if (!backends.empty()) {
@@ -780,7 +780,7 @@ void MasterClient::HeartbeatLoop() {
         failing_since.reset();
       }
       retry = kHeartbeatRetry;
-      due = now + interval;
+      due = now + (external_kv_.Stale() ? std::min(retry, interval) : interval);
       continue;
     }
     if (!failing_since.has_value()) failing_since = next_warning = now;
@@ -868,8 +868,14 @@ grpc::Status MasterClient::SendHeartbeatOnce() {
   };
   const grpc::Status status = send();
   heartbeat_failed_ = !status.ok();
-  if (status.ok() && external_kv_cleared_) {
-    external_kv_cleared_ = !RevokeAllExternalKvBlocksForNode(config_.node_id).ok();
+  if (status.ok() && !reregister_) {
+    // The rest after another heartbeat, or the master would take the node for dead.
+    using Clock = std::chrono::steady_clock;
+    const auto until = Clock::now() + std::chrono::milliseconds(heartbeat_interval_ms_ / 2);
+    external_kv_.Restore([&](const auto& change) {
+      return heartbeat_running_ && Clock::now() < until &&
+             SendExternalKv(config_.node_id, change).ok();
+    });
   }
   return status;
 }
@@ -1255,65 +1261,46 @@ void MasterClient::FlushMetricsOnce() {
   }
 }
 
+grpc::Status MasterClient::SendExternalKv(const std::string& node_id,
+                                          const ExternalKvReports::Change& change) {
+  return TellMaster(GetStub(stub_.get()), node_id, change, [&](const char* name, const auto& rpc) {
+    ScopedRpcTimer _rpc_timer(this, name);
+    return Call(_rpc_timer, RpcShutdownTimeoutMs(), rpc);
+  });
+}
+
+grpc::Status MasterClient::ChangeExternalKv(const std::string& node_id,
+                                            const ExternalKvReports::Change& change) {
+  // Without heartbeats nothing would tell it again.
+  if (node_id != config_.node_id || !heartbeat_running_) return SendExternalKv(node_id, change);
+  grpc::Status status(grpc::StatusCode::UNAVAILABLE, "the master hears of it with a heartbeat");
+  const bool arrived = external_kv_.Apply(change, [&](const auto&) {
+    status = SendExternalKv(node_id, change);
+    return status.ok();
+  });
+  if (!arrived) FlushHeartbeat();
+  return status;
+}
+
 grpc::Status MasterClient::ReportExternalKvBlocks(const std::string& node_id,
                                                   const std::vector<std::string>& hashes,
                                                   TierType tier) {
-  if (external_kv_cleared_ && node_id == config_.node_id) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the master still has what was cleared");
-  }
-  ScopedRpcTimer _rpc_timer(this, "ReportExternalKvBlocks");
-  ::umbp::ReportExternalKvBlocksRequest req;
-  req.set_node_id(node_id);
-  req.set_tier(ToProtoTier(tier));
-  for (const auto& hash : hashes) req.add_hashes(hash);
-
-  ::umbp::ReportExternalKvBlocksResponse resp;
-  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
-    return GetStub(stub_.get())->ReportExternalKvBlocks(ctx, req, &resp);
-  });
-  return status;
+  return ChangeExternalKv(node_id, {ExternalKvReports::Change::Kind::kReport, hashes, tier});
 }
 
 grpc::Status MasterClient::RevokeExternalKvBlocks(const std::string& node_id,
                                                   const std::vector<std::string>& hashes,
                                                   TierType tier) {
-  ScopedRpcTimer _rpc_timer(this, "RevokeExternalKvBlocks");
-  ::umbp::RevokeExternalKvBlocksRequest req;
-  req.set_node_id(node_id);
-  req.set_tier(ToProtoTier(tier));
-  for (const auto& hash : hashes) req.add_hashes(hash);
-
-  ::umbp::RevokeExternalKvBlocksResponse resp;
-  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
-    return GetStub(stub_.get())->RevokeExternalKvBlocks(ctx, req, &resp);
-  });
-  return status;
+  return ChangeExternalKv(node_id, {ExternalKvReports::Change::Kind::kRevoke, hashes, tier});
 }
 
 grpc::Status MasterClient::RevokeAllExternalKvBlocksAtTier(const std::string& node_id,
                                                            TierType tier) {
-  ScopedRpcTimer _rpc_timer(this, "RevokeAllExternalKvBlocksAtTier");
-  ::umbp::RevokeAllExternalKvBlocksAtTierRequest req;
-  req.set_node_id(node_id);
-  req.set_tier(ToProtoTier(tier));
-
-  ::umbp::RevokeAllExternalKvBlocksAtTierResponse resp;
-  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
-    return GetStub(stub_.get())->RevokeAllExternalKvBlocksAtTier(ctx, req, &resp);
-  });
-  return status;
+  return ChangeExternalKv(node_id, {ExternalKvReports::Change::Kind::kRevokeTier, {}, tier});
 }
 
 grpc::Status MasterClient::RevokeAllExternalKvBlocksForNode(const std::string& node_id) {
-  ScopedRpcTimer _rpc_timer(this, "RevokeAllExternalKvBlocksForNode");
-  ::umbp::RevokeAllExternalKvBlocksForNodeRequest req;
-  req.set_node_id(node_id);
-
-  ::umbp::RevokeAllExternalKvBlocksForNodeResponse resp;
-  const auto status = Call(_rpc_timer, RpcShutdownTimeoutMs(), [&](grpc::ClientContext* ctx) {
-    return GetStub(stub_.get())->RevokeAllExternalKvBlocksForNode(ctx, req, &resp);
-  });
-  return status;
+  return ChangeExternalKv(node_id, {ExternalKvReports::Change::Kind::kRevokeAll, {}, {}});
 }
 
 grpc::Status MasterClient::MatchExternalKv(const std::vector<std::string>& hashes,

@@ -372,7 +372,7 @@ def test_umbpclient_report_external_kv_blocks_alias_is_visible(master_address):
         assert set(matches[0].hashes_by_tier[UMBPTierType.DRAM]) == set(hashes)
 
 
-def test_umbpclient_master_restart_loses_external_state():
+def test_umbpclient_external_state_outlives_the_master():
     port = _get_free_port()
     address = f"localhost:{port}"
     node_id = "restart-rebind-node"
@@ -398,15 +398,18 @@ def test_umbpclient_master_restart_loses_external_state():
 
             query = UMBPMasterClient(address)
 
-            def external_state_is_gone() -> bool:
+            def external_state_is_back() -> bool:
                 try:
-                    return all(
-                        m.node_id != node_id for m in query.match_external_kv(hashes)
-                    )
+                    matches = query.match_external_kv(hashes)
                 except RuntimeError:
                     return False
+                return [
+                    set(m.hashes_by_tier[UMBPTierType.DRAM])
+                    for m in matches
+                    if m.node_id == node_id
+                ] == [set(hashes)]
 
-            assert _wait_for_predicate(external_state_is_gone)
+            assert _wait_for_predicate(external_state_is_back)
     finally:
         if proc is not None:
             _stop_master_process(proc)

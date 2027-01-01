@@ -345,7 +345,11 @@ class IUMBPClient {
 
   /// Report externally-owned HiCache hashes for this node at the specified
   /// tier. These synchronous RPC-backed placements are advisory for
-  /// MatchExternalKv and are not servable by UMBP ResolveKey.
+  /// MatchExternalKv and are not servable by UMBP ResolveKey. The client
+  /// remembers them and tells them again to a master or a standalone server that
+  /// restarted. false means that the master does not know of the change yet; the
+  /// caller need not repeat it. It never will without a master, or for a
+  /// standalone worker without a worker_node_id. All this goes for the two below.
   virtual bool ReportExternalKvBlocks(const std::vector<std::string>& hashes, TierType tier) = 0;
 
   /// Revoke `hashes` from a single external tier on this node. Other tiers

@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <random>
@@ -493,8 +494,8 @@ void StandaloneProcessClient::EncodeClasses(const KeyClasses& classes, ::umbp::P
 
 template <typename Method, typename Request, typename Response>
 grpc::Status StandaloneProcessClient::CallAttached(Method method, const Request& req,
-                                                   Response& resp) {
-  ServerCall call(*this);
+                                                   Response& resp, bool ends_at_close) {
+  ServerCall call(*this, ends_at_close);
   const grpc::Status status = ((*stub_).*method)(&call.context, req, &resp);
   if (status.ok() && resp.client_unknown()) {
     std::lock_guard<std::mutex> lock(registration_mu_);
@@ -504,8 +505,8 @@ grpc::Status StandaloneProcessClient::CallAttached(Method method, const Request&
   // in the caller's memory, for as long as its NIC queues exist, and another node may
   // still be reading what was to be put there. The caller reuses that memory as soon as
   // it has the answer. Nobody asks for more, so what is under way is over soon.
-  if (status.error_code() == grpc::StatusCode::UNAVAILABLE ||
-      status.error_code() == grpc::StatusCode::CANCELLED) {
+  if (!ends_at_close && (status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+                         status.error_code() == grpc::StatusCode::CANCELLED)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
   }
   return status;
@@ -569,8 +570,16 @@ void StandaloneProcessClient::WatchServer() {
   // all: it would often be this one, which then has to wake the thread whose answer it
   // read. With 8 ranks that cost 5 % of the lookups.
   ConnectionWatch connection(static_cast<grpc::Channel&>(*channel_));
+  std::future<void> restoring;  // not here: a server that hangs could die meanwhile
+  auto next_restore = Clock::now();
   while (!closing_) {
     if (attached_ && !connection.Lost() && !ServerDied()) {
+      if (external_kv_.Stale() && Clock::now() >= next_restore) {
+        restoring = std::async(std::launch::async, [this] {
+          external_kv_.Restore([this](const auto& change) { return SendExternalKv(change); });
+        });
+        next_restore = Clock::now() + kRetry;
+      }
       std::this_thread::sleep_for(kTick);
       continue;
     }
@@ -579,6 +588,7 @@ void StandaloneProcessClient::WatchServer() {
         "[StandaloneProcessClient] the server at {} went away or restarted; nothing is stored or "
         "found until it is back and has this client's memory again",
         address_);
+    external_kv_.Lost();
     const auto since = Clock::now();
     auto next_attempt = since;
     while (!closing_ && !attached_) {
@@ -1561,6 +1571,7 @@ void StandaloneProcessClient::DeregisterMemoryLocked() {
     regions_.clear();
     if (hangs) client_id_.clear();
   }
+  external_kv_.Lost();  // the server forgets the client as well
   for (const auto& region : regions) {
     if (region.kind == RegionKind::kHostShm) {
       HostMemAllocator::ReleaseShmAllocation(region.base);
@@ -1583,44 +1594,59 @@ void StandaloneProcessClient::DeregisterMemory(uintptr_t /*ptr*/) {
   DeregisterMemoryLocked();
 }
 
-bool StandaloneProcessClient::ReportExternalKvBlocks(const std::vector<std::string>& hashes,
-                                                     TierType tier) {
+bool StandaloneProcessClient::SendExternalKv(const ExternalKvReports::Change& change,
+                                             bool* master_knows) {
+  using Kind = ExternalKvReports::Change::Kind;
   if (Unavailable()) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
-  ::umbp::StandaloneExternalKvMutationRequest req;
-  for (const auto& hash : hashes) req.add_hashes(hash);
-  req.set_tier(TierToProto(tier));
-  req.set_client_id(ClientId());
   ::umbp::BoolResponse resp;
-  const grpc::Status status = CallAttached(&Stub::ReportExternalKvBlocks, req, resp);
-  return status.ok() && resp.ok();
+  const auto revoke_tier = [&](TierType tier) {
+    ::umbp::StandaloneExternalKvTierRequest req;
+    req.set_tier(TierToProto(tier));
+    req.set_client_id(ClientId());
+    return CallAttached(&Stub::RevokeAllExternalKvBlocksAtTier, req, resp, /*ends_at_close=*/true)
+               .ok() &&
+           !resp.client_unknown();
+  };
+  bool arrived;
+  if (change.kind == Kind::kRevokeAll) {
+    arrived =
+        revoke_tier(TierType::HBM) && revoke_tier(TierType::DRAM) && revoke_tier(TierType::SSD);
+  } else if (change.kind == Kind::kRevokeTier) {
+    arrived = revoke_tier(change.tier);
+  } else {
+    ::umbp::StandaloneExternalKvMutationRequest req;
+    for (const auto& hash : change.hashes) req.add_hashes(hash);
+    req.set_tier(TierToProto(change.tier));
+    req.set_client_id(ClientId());
+    const auto method = change.kind == Kind::kReport ? &Stub::ReportExternalKvBlocks
+                                                     : &Stub::RevokeExternalKvBlocks;
+    arrived =
+        CallAttached(method, req, resp, /*ends_at_close=*/true).ok() && !resp.client_unknown();
+  }
+  if (master_knows != nullptr) *master_knows = arrived && resp.ok();
+  return arrived;
+}
+
+bool StandaloneProcessClient::ChangeExternalKv(const ExternalKvReports::Change& change) {
+  bool master_knows = false;
+  external_kv_.Apply(change, [&](const auto&) { return SendExternalKv(change, &master_knows); });
+  return master_knows;
+}
+
+bool StandaloneProcessClient::ReportExternalKvBlocks(const std::vector<std::string>& hashes,
+                                                     TierType tier) {
+  return ChangeExternalKv({ExternalKvReports::Change::Kind::kReport, hashes, tier});
 }
 
 bool StandaloneProcessClient::RevokeExternalKvBlocks(const std::vector<std::string>& hashes,
                                                      TierType tier) {
-  if (Unavailable()) return false;
-  std::shared_lock lk(op_mutex_);
-  if (closed_) return false;
-  ::umbp::StandaloneExternalKvMutationRequest req;
-  for (const auto& hash : hashes) req.add_hashes(hash);
-  req.set_tier(TierToProto(tier));
-  req.set_client_id(ClientId());
-  ::umbp::BoolResponse resp;
-  const grpc::Status status = CallAttached(&Stub::RevokeExternalKvBlocks, req, resp);
-  return status.ok() && resp.ok();
+  return ChangeExternalKv({ExternalKvReports::Change::Kind::kRevoke, hashes, tier});
 }
 
 bool StandaloneProcessClient::RevokeAllExternalKvBlocksAtTier(TierType tier) {
-  if (Unavailable()) return false;
-  std::shared_lock lk(op_mutex_);
-  if (closed_) return false;
-  ::umbp::StandaloneExternalKvTierRequest req;
-  req.set_tier(TierToProto(tier));
-  req.set_client_id(ClientId());
-  ::umbp::BoolResponse resp;
-  const grpc::Status status = CallAttached(&Stub::RevokeAllExternalKvBlocksAtTier, req, resp);
-  return status.ok() && resp.ok();
+  return ChangeExternalKv({ExternalKvReports::Change::Kind::kRevokeTier, {}, tier});
 }
 
 std::vector<IUMBPClient::ExternalKvMatch> StandaloneProcessClient::MatchExternalKv(

@@ -35,10 +35,9 @@ robust mutex in memory it shares with each worker. The kernel marks that as soon
 as the process is killed, and the worker then ends every call that still waits
 (`DeathNotice`).
 
-The cache starts empty. External KV reports are not repeated: the worker's
-identity returns with its registration, and what it had reported is still
-there only if the master did not expire it meanwhile. Starting a new server
-is the supervisor's part. A put or get has no client timeout, since the
+The cache starts empty. The external KV a worker has reported is its engine's,
+and outlives the server: the worker remembers it and reports it again. Starting
+a new server is the supervisor's part. A put or get has no client timeout, since the
 server may use the caller's memory until it answers. For the same reason a
 call that the server's death cuts off fails half a second later: remote data the
 server had asked its NIC for can still be on its way.

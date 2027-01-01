@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "umbp/distributed/config.h"
+#include "umbp/distributed/master/external_kv_reports.h"
 #include "umbp/distributed/metrics/metric_sink.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/routing/route_put_strategy.h"
@@ -201,6 +202,7 @@ class MasterClient : public MetricSink {
   bool IsRegistered() const { return registered_; }
 
   // --- External KV block events ---
+  // This node's own are remembered, and told again to a master that lacks them.
   grpc::Status ReportExternalKvBlocks(const std::string& node_id,
                                       const std::vector<std::string>& hashes, TierType tier);
   grpc::Status RevokeExternalKvBlocks(const std::string& node_id,
@@ -289,9 +291,6 @@ class MasterClient : public MetricSink {
   // The last heartbeat failed, so the next one asks before it sends (see
   // SendHeartbeatOnce).
   bool heartbeat_failed_ = false;
-  // The master has not heard yet that ClearFullSync() revoked all external KV. What is
-  // reported before it has would go with it, and is refused.
-  std::atomic<bool> external_kv_cleared_{false};
 
   std::deque<EventBundle> outbox_;
   uint64_t next_bundle_seq_ = 1;
@@ -314,6 +313,10 @@ class MasterClient : public MetricSink {
   // Brings the master up to date with this node, registering it again first
   // when the master has no record of it.
   grpc::Status SendHeartbeatOnce();
+  grpc::Status SendExternalKv(const std::string& node_id, const ExternalKvReports::Change& change);
+  grpc::Status ChangeExternalKv(const std::string& node_id,
+                                const ExternalKvReports::Change& change);
+  ExternalKvReports external_kv_;
   // The "*Locked" suffix means: caller must hold hb_send_mutex_.
   // Registers with the last RegisterSelf's identity and, on OK, adopts what the
   // master says it supports.
