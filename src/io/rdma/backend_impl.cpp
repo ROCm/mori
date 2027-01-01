@@ -412,19 +412,30 @@ std::optional<application::RdmaMemoryRegion> RdmaManager::GetLocalMemory(int dev
   return mTable.at(key);
 }
 
-application::RdmaMemoryRegion RdmaManager::RegisterLocalMemory(int devId, const MemoryDesc& desc) {
+std::optional<application::RdmaMemoryRegion> RdmaManager::RegisterLocalMemory(
+    int devId, const MemoryDesc& desc) {
   std::unique_lock<std::shared_mutex> lock(mu);
   MemoryKey key{devId, desc.id};
   // Once only: a second ibv_reg_mr would replace the first MR in mTable and leak it.
   if (auto it = mTable.find(key); it != mTable.end()) return it->second;
+  if (refusedMemory_.Holds(key, desc.size, RefusedMemory::Clock::now())) return std::nullopt;
   application::RdmaDeviceContext* devCtx = GetOrCreateDeviceContext(devId);
-  mTable[key] = devCtx->RegisterRdmaMemoryRegionAuto(reinterpret_cast<void*>(desc.data), desc.size);
-  return mTable[key];
+  // Memory is registered at its first transfer, and a peer's request can be that transfer:
+  // aborting here would let one buffer the NIC cannot map take down a process that serves others.
+  auto mr = devCtx->TryRegisterRdmaMemoryRegionAuto(reinterpret_cast<void*>(desc.data), desc.size);
+  if (mr.has_value()) {
+    mTable[key] = *mr;
+    refusedMemory_.Registered(key);
+  } else {
+    refusedMemory_.Refused(key, desc.size, RefusedMemory::Clock::now());
+  }
+  return mr;
 }
 
 void RdmaManager::DeregisterLocalMemory(int devId, const MemoryDesc& desc) {
   std::unique_lock<std::shared_mutex> lock(mu);
   MemoryKey key{devId, desc.id};
+  refusedMemory_.Deregistered(key);
   if (mTable.find(key) != mTable.end()) {
     deviceCtxs[devId]->DeregisterRdmaMemoryRegion(reinterpret_cast<void*>(desc.data));
     mTable.erase(key);
@@ -452,6 +463,8 @@ void RdmaManager::DeregisterLocalBuffer(int devId, void* buf) {
 
 void RdmaManager::DeregisterLocalMemory(const MemoryDesc& desc) {
   std::unique_lock<std::shared_mutex> lock(mu);
+  for (int devId = 0; devId < static_cast<int>(deviceCtxs.size()); ++devId)
+    refusedMemory_.Deregistered({devId, desc.id});
   std::vector<MemoryKey> keysToErase;
   keysToErase.reserve(mTable.size());
   for (const auto& [key, _] : mTable) {
@@ -2484,8 +2497,9 @@ void RdmaBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remot
     if (localMrByDev.find(ep.ldevId) == localMrByDev.end()) {
       auto localMr = server->LocalMemoryRegion(ep.ldevId, local.id);
       if (!localMr.has_value()) {
-        throw std::runtime_error("RdmaBackend::CreateSession: local memory " +
-                                 std::to_string(local.id) + " is not registered");
+        throw MemoryRefusedError("RdmaBackend::CreateSession: local memory " +
+                                 std::to_string(local.id) +
+                                 " is not registered, or the NIC refused it (see the log)");
       }
       localMrByDev[ep.ldevId] = *localMr;
     }
@@ -2502,6 +2516,10 @@ void RdmaBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remot
           ss << "RdmaBackend::CreateSession: remote MR size mismatch for engine " << ekey
              << " rdevId=" << ep.rdevId << " memId=" << remote.id << " expected=" << remote.size
              << " got=" << fetchedMr.length;
+          if (fetchedMr.length == 0) {
+            ss << " (not registered there, or its NIC refused it: see the log of that engine)";
+            throw MemoryRefusedError(ss.str());
+          }
           throw std::runtime_error(ss.str());
         }
         remoteMr = fetchedMr;

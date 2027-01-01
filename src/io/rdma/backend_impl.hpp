@@ -97,7 +97,9 @@ class RdmaManager {
 
   // Local memory management APIs
   std::optional<application::RdmaMemoryRegion> GetLocalMemory(int ldevId, MemoryUniqueId);
-  application::RdmaMemoryRegion RegisterLocalMemory(int ldevId, const MemoryDesc& desc);
+  // nullopt when the NIC refuses the memory: that fails the transfer that needed it.
+  std::optional<application::RdmaMemoryRegion> RegisterLocalMemory(int ldevId,
+                                                                   const MemoryDesc& desc);
   void DeregisterLocalMemory(int ldevId, const MemoryDesc& desc);
   void DeregisterLocalMemory(const MemoryDesc& desc);
   // Takes endpoints out of endpointsById_, so the poll loop and the async event handler no
@@ -218,6 +220,7 @@ class RdmaManager {
   std::vector<application::RdmaDeviceContext*> deviceCtxs;
 
   MemoryTable mTable;
+  RefusedMemory refusedMemory_;
   std::unordered_map<EngineKey, RemoteEngineMeta> remotes;
   std::atomic<EndpointId> nextEndpointId_{1};
   std::unordered_map<EndpointId, std::shared_ptr<EndpointRuntime>> endpointsById_;
