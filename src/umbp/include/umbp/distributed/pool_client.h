@@ -201,8 +201,9 @@ class PoolClient {
   // reads reported to the master.  Never contacts another peer.
   size_t BatchTouch(const std::vector<std::string>& keys);
   // Drops every copy of keys the caller will never read again, best effort;
-  // this node only, and only without a master, whose index would still name
-  // the dropped copies.  Returns the keys that had a copy freed.
+  // this node only.  With a master, a heartbeat carries the drops to its
+  // index before this returns, so a put of the same key afterwards writes it.
+  // Returns the keys that had a copy freed.
   size_t BatchRemove(const std::vector<std::string>& keys);
   // Free every local copy of each key and, with a master, the copy on the node that
   // holds it (peer EvictKey).  result[i]: keys[i] had a copy freed.

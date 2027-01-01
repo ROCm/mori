@@ -231,18 +231,46 @@ TEST_F(PeerDrivenEvictionTest, EvictsLocallyUnlessTheModeIsMaster) {
   }
 }
 
-TEST_F(PeerDrivenEvictionTest, BatchRemoveKeepsTheCopiesAMasterIndexes) {
-  // The master's index would still name dropped copies, so with a master the
-  // node keeps them, whichever mode evicts its DRAM.
+TEST_F(PeerDrivenEvictionTest, BatchRemoveDropsTheCopiesAndTellsTheMaster) {
+  // A node drops its own copies in every mode, as its local eviction does, and
+  // the drops reach the master's index before BatchRemove returns.
+  const std::vector<std::string> removed = {Key(0), Key(1)};
   for (const auto mode :
        {PeerEvictionMode::kLocal, PeerEvictionMode::kMasterRanked, PeerEvictionMode::kMaster}) {
     SCOPED_TRACE(::testing::Message() << "mode=" << static_cast<int>(mode));
     auto* node = Start(/*master_supports=*/true, mode);
     ASSERT_NE(node, nullptr);
-    ASSERT_TRUE(PutKeysTheMasterKnows(2));
-    EXPECT_EQ(node->BatchRemove({Key(0), Key(1)}), 0u);
-    EXPECT_TRUE(Dram()->Contains(Key(0)));
-    EXPECT_TRUE(Dram()->Contains(Key(1)));
+    ASSERT_TRUE(PutKeysTheMasterKnows(3));
+    EXPECT_EQ(node->BatchRemove({Key(0), Key(1), Key(9)}), 2u);
+    EXPECT_FALSE(Dram()->Contains(Key(0)));
+    EXPECT_FALSE(Dram()->Contains(Key(1)));
+    EXPECT_TRUE(Dram()->Contains(Key(2)));
+    EXPECT_TRUE(WaitFor(
+        [&] {
+          node->Master().FlushHeartbeat();
+          std::vector<bool> found;
+          return node->Master().BatchLookup(removed, &found).ok() &&
+                 std::none_of(found.begin(), found.end(), [](bool f) { return f; });
+        },
+        std::chrono::seconds(5)))
+        << "the master still names a removed key";
+    std::vector<bool> kept;
+    ASSERT_TRUE(node->Master().BatchLookup({Key(2)}, &kept).ok());
+    EXPECT_EQ(kept, std::vector<bool>{true});
+
+    // Put back at once, with no heartbeat in between: a stale index would
+    // answer "already exists" and the put would write nothing.
+    PutKeys(0, 1);
+    EXPECT_TRUE(Dram()->Contains(Key(0))) << "the put after a removal wrote nothing";
+    EXPECT_TRUE(WaitFor(
+        [&] {
+          node->Master().FlushHeartbeat();
+          std::vector<bool> found;
+          return node->Master().BatchLookup({Key(0)}, &found).ok() &&
+                 found == std::vector<bool>{true};
+        },
+        std::chrono::seconds(5)))
+        << "the master does not name the key put back";
     Stop();
   }
 }
