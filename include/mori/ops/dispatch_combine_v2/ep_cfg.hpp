@@ -277,7 +277,7 @@ struct EpCfg {
   bool cardFwdMark = false;
   bool cardCombine = false;
   bool ll128Dedup = false;
-  bool combineExitBarrier = false;
+  bool waitPeersOut = false;  // dispatch, not LL128: no payload while a peer is still combining
 };
 
 template <typename Self, typename Visit>
@@ -312,7 +312,7 @@ inline void VisitFields(Self& c, const EpCfg& d, Visit&& v) {
   MORI_FIELD(cardFwdMark);
   MORI_FIELD(cardCombine);
   MORI_FIELD(ll128Dedup);
-  MORI_FIELD(combineExitBarrier);
+  MORI_FIELD(waitPeersOut);
 #undef MORI_FIELD
 }
 
@@ -628,7 +628,9 @@ constexpr int EpLl128LandRowBytes(const EpCfg& c) {
 }
 constexpr size_t EpRegionTokOffBytes(const EpCfg&) { return 4; }
 constexpr size_t EpRegionTokOff1250xBytes(const EpCfg& c) {
-  return c.worldSize <= 8 ? 256 + 4 * (size_t)c.worldSize * c.worldSize : EpRegionTokOffBytes(c);
+  // The counts the ranks exchange or, past 8 ranks, waitPeersOut's word a rank.
+  if (c.worldSize <= 8) return 256 + 4 * (size_t)c.worldSize * c.worldSize;
+  return c.waitPeersOut ? 256 + 4 * (size_t)c.worldSize : EpRegionTokOffBytes(c);
 }
 // Two words per source: the count, and the push combine's landing offset.
 constexpr size_t EpRegionRecvNumBytes(const EpCfg& c) { return 8 * (size_t)c.worldSize; }

@@ -70,7 +70,7 @@ struct EpRequest {
   bool cardFwdMark = false;
   bool cardCombine = false;
   bool ll128Dedup = false;
-  bool combineExitBarrier = false;
+  bool waitPeersOut = false;
 };
 
 template <typename Self, typename Visit>
@@ -104,7 +104,7 @@ inline void VisitFields(Self& r, const EpRequest& d, Visit&& v) {
   MORI_FIELD(cardFwdMark);
   MORI_FIELD(cardCombine);
   MORI_FIELD(ll128Dedup);
-  MORI_FIELD(combineExitBarrier);
+  MORI_FIELD(waitPeersOut);
 #undef MORI_FIELD
 }
 
