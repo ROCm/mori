@@ -23,7 +23,7 @@
 
 Implements an asynchronous, CUDA-Graph-safe GPU FSM (``IDLE=0 -> COPYING=1 -> IDLE=0``):
 
-* **Zero staging VRAM**: :meth:`AsyncExpertMigrator.register_layer` exchanges 64-byte
+* **Zero staging VRAM**: :meth:`AsyncEplb.register_layer` exchanges 64-byte
   HIP IPC handles across peers through a symmetric metadata buffer (``704 B`` per rank,
   which also hosts the 64-byte ``drain_ack`` handshake slot).
 * **Direct SDMA weight copy**: ``cco.Sdma.put_ptr`` writes source weight tensors directly
@@ -40,7 +40,7 @@ Implements an asynchronous, CUDA-Graph-safe GPU FSM (``IDLE=0 -> COPYING=1 -> ID
 
 Note on communicator queue freezing:
     CCO fixes ``sdma_num_queue`` on the first ``comm.create_dev_comm`` call that requests
-    SDMA queues. Construct :class:`AsyncExpertMigrator` BEFORE :class:`MegaMoeOp` (which
+    SDMA queues. Construct :class:`AsyncEplb` BEFORE :class:`MegaMoeOp` (which
     requests ``sdma_queue_count = 2``).
 """
 
@@ -76,6 +76,7 @@ from .route_state import (
     RouteState,
     decode_cost_q4,
     fast_eplb_lds_ints,
+    fast_eplb_resolve_id,
     fast_eplb_update_device,
     make_route_state,
 )
@@ -1227,7 +1228,14 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_telemetry: fx.Int64,
         layer_id: fx.Int32,
         arg_num_passes: fx.Int32,
+        arg_route_in_ids: fx.Int64,
+        arg_route_out_ids: fx.Int64,
+        arg_route_state_cur: fx.Int64,
+        route_n_total: fx.Int32,
+        route_topk: fx.Int32,
+        arg_local_counts: fx.Int64,
     ):
+        bid = fx.Int32(fx.block_idx.x)
         tid = fx.Int32(fx.thread_idx.x)
         lane = tid & fx.Int32(63)
         wave_id = tid >> fx.Int32(6)
@@ -1235,214 +1243,203 @@ def _build_fused_lplb_eplb_direct_kernel(
         lds_work_i32 = fx.Int32(fx.ptrtoint(lds.buf.ptr))
         lds_work_i64 = fx.Int64(fx.ptrtoint(lds.buf.ptr))
 
-        st = ptr_buf_tensor(arg_route_state, fx.Int32)
-        mig_seq_t = ptr_buf_tensor(arg_mig_seq, fx.Int32)
-        lms = ptr_buf_tensor(arg_layer_mig_state, fx.Int32)
-        lsig = ptr_buf_tensor(arg_layer_mig_sig, fx.Int64)
-        infl = ptr_buf_tensor(arg_inflight_state, fx.Int32)
-        lms_off = layer_id * fx.Int32(MIG_STATE_WORDS)
-        tel = ptr_buf_tensor(arg_telemetry, fx.Int64)
-
-        is_post_step = arg_num_passes <= fx.Int32(0)
-        post_allow_elect = arg_num_passes == fx.Int32(0)
-        algo_raw = st[fx.Int32(8)]
-        auto_resolved = is_post_step.select(
-            st[fx.Int32(RS_HDR_LAST_ALGO)],
-            fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL),
-        )
-        algo_pre = (algo_raw == fx.Int32(LPLB_ALGO_AUTO)).select(
-            auto_resolved, algo_raw
-        )
-        sbm_raw = st[fx.Int32(12)]
-        last_sbm = st[fx.Int32(RS_HDR_LAST_SBM_Q4)]
-        post_sbm_default = (last_sbm > fx.Int32(0)).select(
-            last_sbm, fx.Int32(default_sbm_q4)
-        )
-        sbm_q4_i32 = (sbm_raw >= fx.Int32(0)).select(
-            sbm_raw,
-            is_post_step.select(post_sbm_default, fx.Int32(default_sbm_q4)),
-        )
-        umask_pre = st[fx.Int32(9)]
-        step_before = st[fx.Int32(7)]
-        is_active = algo_pre != fx.Int32(LPLB_ALGO_OFF)
-        did_lplb_update = (
-            (not is_post_step) & is_active & ((step_before & umask_pre) == fx.Int32(0))
-        )
-        l_state_pre = lms[lms_off + fx.Int32(MIG_F_STATE)]
-        fx.barrier()
-
-        # Fast-path early exit when neither LPLB update nor EPLB work is due.
-        if (
-            (not did_lplb_update)
-            & (not post_allow_elect)
-            & (l_state_pre == fx.Int32(MIG_IDLE))
-        ):
-            if (not is_post_step) & is_active & (tid == fx.Int32(0)):
-                st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
-                st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
-                st[fx.Int32(7)] = step_before + fx.Int32(1)
+        if bid > fx.Int32(0):
+            r_idx = (bid - fx.Int32(1)) * fx.Int32(wg_size) + tid
+            if r_idx < route_n_total:
+                r_in = ptr_buf_tensor(arg_route_in_ids, fx.Int32)
+                r_out = ptr_buf_tensor(arg_route_out_ids, fx.Int32)
+                r_st = ptr_buf_tensor(arg_route_state_cur, fx.Int32)
+                r_out[r_idx] = fast_eplb_resolve_id(
+                    r_st, r_in[r_idx], r_idx // route_topk, rank=rank
+                )
         else:
-            # Phase 1: LPLB route_state_update (skipped in post-step mode).
-            if const_expr(phys_cnt_stride > 0):
-                if did_lplb_update:
-                    fast_eplb_update_device(
-                        tid,
-                        lds_work_i64,
-                        arg_route_state,
-                        npes=ws,
-                        epr=epr,
-                        arg_p2p_phys=arg_p2p_phys,
-                        arg_expected=arg_expected,
-                        phys_cnt_stride=phys_cnt_stride,
-                        pb=wg_size,
-                        slot_direct=slot_direct,
-                        default_sbm=default_sbm,
-                        arg_num_passes=arg_num_passes,
-                    )
-                elif (not is_post_step) & is_active & (tid == fx.Int32(0)):
-                    st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
-                    st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
-                    st[fx.Int32(7)] = step_before + fx.Int32(1)
-            elif (not is_post_step) & is_active & (tid == fx.Int32(0)):
-                st[fx.Int32(RS_HDR_LAST_ALGO)] = algo_pre
-                st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
-                st[fx.Int32(7)] = step_before + fx.Int32(1)
+            st = ptr_buf_tensor(arg_route_state, fx.Int32)
+            mig_seq_t = ptr_buf_tensor(arg_mig_seq, fx.Int32)
+            lms = ptr_buf_tensor(arg_layer_mig_state, fx.Int32)
+            lsig = ptr_buf_tensor(arg_layer_mig_sig, fx.Int64)
+            infl = ptr_buf_tensor(arg_inflight_state, fx.Int32)
+            lms_off = layer_id * fx.Int32(MIG_STATE_WORDS)
+            tel = ptr_buf_tensor(arg_telemetry, fx.Int64)
+
+            cfg_pre = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
+            max_inflight_pre = cfg_pre[fx.Int32(CFG_MAX_INFLIGHT)]
+            is_post_step = arg_num_passes <= fx.Int32(0)
+            post_allow_elect = arg_num_passes == fx.Int32(0)
+            algo_raw = st[fx.Int32(8)]
+            auto_resolved = is_post_step.select(
+                st[fx.Int32(RS_HDR_LAST_ALGO)],
+                fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL),
+            )
+            algo_pre = (algo_raw == fx.Int32(LPLB_ALGO_AUTO)).select(
+                auto_resolved, algo_raw
+            )
+            sbm_raw = st[fx.Int32(12)]
+            last_sbm = st[fx.Int32(RS_HDR_LAST_SBM_Q4)]
+            post_sbm_default = (last_sbm > fx.Int32(0)).select(
+                last_sbm, fx.Int32(default_sbm_q4)
+            )
+            sbm_q4_i32 = (sbm_raw >= fx.Int32(0)).select(
+                sbm_raw,
+                is_post_step.select(post_sbm_default, fx.Int32(default_sbm_q4)),
+            )
+            umask_pre = st[fx.Int32(9)]
+            step_before = st[fx.Int32(7)]
+            lplb_on = algo_pre != fx.Int32(LPLB_ALGO_OFF)
+            eplb_on = max_inflight_pre > fx.Int32(0)
+            is_active = lplb_on | eplb_on
+            ema_only_flag = ((not lplb_on) & eplb_on).select(fx.Int32(1), fx.Int32(0))
+            eff_regime = lplb_on.select(algo_pre, auto_resolved)
+            did_lplb_update = (
+                (not is_post_step)
+                & is_active
+                & ((step_before & umask_pre) == fx.Int32(0))
+            )
+            l_state_pre = lms[lms_off + fx.Int32(MIG_F_STATE)]
             fx.barrier()
 
-            l_state = lms[lms_off + fx.Int32(MIG_F_STATE)]
-            l_commit_step = lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)]
-            step_after = st[fx.Int32(7)]
-            commit_ready = (l_state == fx.Int32(MIG_COPYING)) & (
-                step_after >= l_commit_step
-            )
-
-            if commit_ready:
-                _TRACED_COMMIT(
-                    tid=tid,
-                    dev_comm=dev_comm,
-                    st=st,
-                    lms=lms,
-                    lms_off=lms_off,
-                    lsig=lsig,
-                    infl=infl,
-                    tel=tel,
-                    layer_id=layer_id,
-                    rank=rank,
-                    epr=epr,
-                    queue_id=queue_id,
-                )
+            # Fast-path early exit when neither LPLB update nor EPLB work is due.
+            if (
+                (not did_lplb_update)
+                & (not (post_allow_elect & eplb_on))
+                & (l_state_pre == fx.Int32(MIG_IDLE))
+            ):
+                if (not is_post_step) & is_active & (tid == fx.Int32(0)):
+                    st[fx.Int32(RS_HDR_LAST_ALGO)] = eff_regime
+                    st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
+                    st[fx.Int32(7)] = step_before + fx.Int32(1)
             else:
-                # Phase 3: deterministic election + drain_ack + direct SDMA submission.
-                t0_e = fx.Int64(0)
-                if tid == fx.Int32(0):
-                    t0_e = memrealtime()
-                cfg = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
-                min_ratio_num = cfg[fx.Int32(CFG_MIN_RATIO_NUM)]
-                min_ratio_den = cfg[fx.Int32(CFG_MIN_RATIO_DEN)]
-                commit_delay = cfg[fx.Int32(CFG_COMMIT_DELAY)]
-                skew_num = cfg[fx.Int32(CFG_SKEW_NUM)]
-                skew_den = cfg[fx.Int32(CFG_SKEW_DEN)]
-                min_skew_streak = cfg[fx.Int32(CFG_MIN_SKEW_STREAK)]
-                min_total_ema = cfg[fx.Int32(CFG_MIN_TOTAL_EMA)]
-                cooldown_steps = cfg[fx.Int32(CFG_COOLDOWN_STEPS)]
-                elect_interval = cfg[fx.Int32(CFG_ELECT_INTERVAL)]
-                max_inflight = cfg[fx.Int32(CFG_MAX_INFLIGHT)]
-                cur_inflight = infl[fx.Int32(0)]
-
-                can_elect = (
-                    (did_lplb_update | post_allow_elect)
-                    & (l_state == fx.Int32(MIG_IDLE))
-                    & (cur_inflight < max_inflight)
-                    & (elect_interval >= fx.Int32(1))
-                    & (
-                        post_allow_elect
-                        | ((step_before % elect_interval) == fx.Int32(0))
-                    )
-                )
-                if can_elect:
-                    lg = ptr_buf_tensor(arg_layer_gate, fx.Int32)
-                    lg_base = layer_id * fx.Int32(2)
-                    in_cooldown = step_after < lg[lg_base + fx.Int32(1)]
-                    if in_cooldown & (min_skew_streak >= fx.Int32(1)):
-                        if tid == fx.Int32(0):
-                            lg[lg_base] = fx.Int32(0)
-                    else:
-                        e_log = st[fx.Int32(0)]
-                        max_rep = st[fx.Int32(1)]
-                        lut_off = st[fx.Int32(2)]
-                        l2p_off = st[fx.Int32(3)]
-                        rcnt_off = st[fx.Int32(4)]
-                        ema_off = st[fx.Int32(5)]
-                        multi_off = ema_off + e_log
-                        is_decode = algo_pre == fx.Int32(LPLB_ALGO_DECODE)
-                        sbm_q4_64 = fx.Int64(sbm_q4_i32)
-
-                        (
-                            max_r,
-                            max_rl,
-                            min_r,
-                            _min_rl,
-                            total_ema,
-                            total_raw_ema,
-                        ) = _TRACED_RANK_LOADS(
-                            tid=tid,
-                            lane=lane,
-                            wave_id=wave_id,
-                            st=st,
-                            e_log=e_log,
-                            max_rep=max_rep,
-                            lut_off=lut_off,
-                            l2p_off=l2p_off,
-                            rcnt_off=rcnt_off,
-                            ema_off=ema_off,
-                            is_decode=is_decode,
-                            sbm_q4_64=sbm_q4_64,
-                            lds_work_i32=lds_work_i32,
-                            rwave_off=rwave_off,
-                            rload_off=rload_off,
-                            hot_red_off=hot_red_off,
-                            ws=ws,
+                # Phase 1: optional standalone local_counts publish + LPLB / EMA-only update.
+                if const_expr(phys_cnt_stride > 0):
+                    if did_lplb_update:
+                        if arg_local_counts != fx.Int64(0):
+                            exp_t = ptr_buf_tensor(arg_expected, fx.Int32)
+                            pub_ep = exp_t[fx.Int32(0)] + fx.Int32(1)
+                            fx.barrier()
+                            if tid == fx.Int32(0):
+                                exp_t[fx.Int32(0)] = pub_ep
+                            pub_slot = pub_ep & fx.Int32(15)
+                            pub_base = ptr_buf_tensor(arg_p2p_phys, fx.Int64)[
+                                fx.Int32(rank)
+                            ] + fx.Int64(pub_slot * fx.Int32(phys_cnt_stride))
+                            lc_t = ptr_buf_tensor(arg_local_counts, fx.Int32)
+                            for e_pub in range(tid, fx.Int32(epr), fx.Int32(wg_size)):
+                                e_pub = fx.Int32(e_pub)
+                                comm_ops.store_i64_global_system_monotonic(
+                                    pub_base + fx.Int64(e_pub) * fx.Int64(8),
+                                    (fx.Int64(pub_ep) << fx.Int64(32))
+                                    | (fx.Int64(lc_t[e_pub]) & fx.Int64(0xFFFFFFFF)),
+                                )
+                            fx.rocdl.s_waitcnt(vmcnt=0)
+                            fx.barrier()
+                        fast_eplb_update_device(
+                            tid,
+                            lds_work_i64,
+                            arg_route_state,
+                            npes=ws,
                             epr=epr,
-                            wg_size=wg_size,
-                            num_waves=num_waves,
+                            arg_p2p_phys=arg_p2p_phys,
+                            arg_expected=arg_expected,
+                            phys_cnt_stride=phys_cnt_stride,
+                            pb=wg_size,
+                            slot_direct=slot_direct,
+                            default_sbm=default_sbm,
+                            arg_ema_only=ema_only_flag,
+                            arg_num_passes=arg_num_passes,
                         )
+                    elif (
+                        (not is_post_step)
+                        & (is_active | (l_state_pre != fx.Int32(MIG_IDLE)))
+                        & (tid == fx.Int32(0))
+                    ):
+                        st[fx.Int32(RS_HDR_LAST_ALGO)] = eff_regime
+                        st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
+                        st[fx.Int32(7)] = step_before + fx.Int32(1)
+                elif (
+                    (not is_post_step)
+                    & (is_active | (l_state_pre != fx.Int32(MIG_IDLE)))
+                    & (tid == fx.Int32(0))
+                ):
+                    st[fx.Int32(RS_HDR_LAST_ALGO)] = eff_regime
+                    st[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4_i32
+                    st[fx.Int32(7)] = step_before + fx.Int32(1)
+                fx.barrier()
 
-                        ema_ok = total_raw_ema >= fx.Int64(min_total_ema)
-                        skew_ok = (
-                            (max_rl >= fx.Int64(0))
-                            & (total_ema > fx.Int64(0))
-                            & (
-                                max_rl * fx.Int64(ws) * fx.Int64(skew_den)
-                                >= total_ema * fx.Int64(skew_num)
-                            )
+                l_state = lms[lms_off + fx.Int32(MIG_F_STATE)]
+                l_commit_step = lms[lms_off + fx.Int32(MIG_F_COMMIT_STEP)]
+                step_after = st[fx.Int32(7)]
+                commit_ready = (l_state == fx.Int32(MIG_COPYING)) & (
+                    step_after >= l_commit_step
+                )
+
+                if commit_ready:
+                    _TRACED_COMMIT(
+                        tid=tid,
+                        dev_comm=dev_comm,
+                        st=st,
+                        lms=lms,
+                        lms_off=lms_off,
+                        lsig=lsig,
+                        infl=infl,
+                        tel=tel,
+                        layer_id=layer_id,
+                        rank=rank,
+                        epr=epr,
+                        queue_id=queue_id,
+                    )
+                else:
+                    # Phase 3: deterministic election + drain_ack + direct SDMA submission.
+                    t0_e = fx.Int64(0)
+                    if tid == fx.Int32(0):
+                        t0_e = memrealtime()
+                    cfg = ptr_buf_tensor(arg_policy_cfg, fx.Int32)
+                    min_ratio_num = cfg[fx.Int32(CFG_MIN_RATIO_NUM)]
+                    min_ratio_den = cfg[fx.Int32(CFG_MIN_RATIO_DEN)]
+                    commit_delay = cfg[fx.Int32(CFG_COMMIT_DELAY)]
+                    skew_num = cfg[fx.Int32(CFG_SKEW_NUM)]
+                    skew_den = cfg[fx.Int32(CFG_SKEW_DEN)]
+                    min_skew_streak = cfg[fx.Int32(CFG_MIN_SKEW_STREAK)]
+                    min_total_ema = cfg[fx.Int32(CFG_MIN_TOTAL_EMA)]
+                    cooldown_steps = cfg[fx.Int32(CFG_COOLDOWN_STEPS)]
+                    elect_interval = cfg[fx.Int32(CFG_ELECT_INTERVAL)]
+                    max_inflight = cfg[fx.Int32(CFG_MAX_INFLIGHT)]
+                    cur_inflight = infl[fx.Int32(0)]
+
+                    can_elect = (
+                        (did_lplb_update | post_allow_elect)
+                        & (l_state == fx.Int32(MIG_IDLE))
+                        & (cur_inflight < max_inflight)
+                        & (elect_interval >= fx.Int32(1))
+                        & (
+                            post_allow_elect
+                            | ((step_before % elect_interval) == fx.Int32(0))
                         )
-                        # Dedicated streak_off LDS word avoids aliasing hot_red_off while other waves read.
-                        if tid == fx.Int32(0):
-                            upd_streak = (ema_ok & skew_ok).select(
-                                lg[lg_base] + fx.Int32(1), fx.Int32(0)
-                            )
-                            lg[lg_base] = upd_streak
-                            _lds_store_i32(
-                                lds_work_i32 + fx.Int32(streak_off), upd_streak
-                            )
-                        fx.barrier()
-                        new_streak = _lds_load_i32(lds_work_i32 + fx.Int32(streak_off))
+                    )
+                    if can_elect:
+                        lg = ptr_buf_tensor(arg_layer_gate, fx.Int32)
+                        lg_base = layer_id * fx.Int32(2)
+                        in_cooldown = step_after < lg[lg_base + fx.Int32(1)]
+                        if in_cooldown & (min_skew_streak >= fx.Int32(1)):
+                            if tid == fx.Int32(0):
+                                lg[lg_base] = fx.Int32(0)
+                        else:
+                            e_log = st[fx.Int32(0)]
+                            max_rep = st[fx.Int32(1)]
+                            lut_off = st[fx.Int32(2)]
+                            l2p_off = st[fx.Int32(3)]
+                            rcnt_off = st[fx.Int32(4)]
+                            ema_off = st[fx.Int32(5)]
+                            multi_off = ema_off + e_log
+                            is_decode = eff_regime == fx.Int32(LPLB_ALGO_DECODE)
+                            sbm_q4_64 = fx.Int64(sbm_q4_i32)
 
-                        if (
-                            ema_ok
-                            & skew_ok
-                            & (new_streak >= min_skew_streak)
-                            & (max_r >= fx.Int32(0))
-                        ):
                             (
-                                ratio_ok,
-                                hot_e,
-                                src_pid_best,
-                                vic_e,
-                                vic_rc,
-                                vic_pid,
-                                vic_pos,
-                            ) = _TRACED_ELECT_DIRECT(
+                                max_r,
+                                max_rl,
+                                min_r,
+                                _min_rl,
+                                total_ema,
+                                total_raw_ema,
+                            ) = _TRACED_RANK_LOADS(
                                 tid=tid,
                                 lane=lane,
                                 wave_id=wave_id,
@@ -1455,35 +1452,54 @@ def _build_fused_lplb_eplb_direct_kernel(
                                 ema_off=ema_off,
                                 is_decode=is_decode,
                                 sbm_q4_64=sbm_q4_64,
-                                max_r=max_r,
-                                max_rl=max_rl,
-                                total_ema=total_ema,
-                                min_ratio_num=min_ratio_num,
-                                min_ratio_den=min_ratio_den,
                                 lds_work_i32=lds_work_i32,
+                                rwave_off=rwave_off,
                                 rload_off=rload_off,
                                 hot_red_off=hot_red_off,
-                                vic_red_off=vic_red_off,
                                 ws=ws,
                                 epr=epr,
                                 wg_size=wg_size,
                                 num_waves=num_waves,
                             )
-                            is_swap = fx.Int32(0)
+
+                            ema_ok = total_raw_ema >= fx.Int64(min_total_ema)
+                            skew_ok = (
+                                (max_rl >= fx.Int64(0))
+                                & (total_ema > fx.Int64(0))
+                                & (
+                                    max_rl * fx.Int64(ws) * fx.Int64(skew_den)
+                                    >= total_ema * fx.Int64(skew_num)
+                                )
+                            )
+                            # Dedicated streak_off LDS word avoids aliasing hot_red_off while other waves read.
+                            if tid == fx.Int32(0):
+                                upd_streak = (ema_ok & skew_ok).select(
+                                    lg[lg_base] + fx.Int32(1), fx.Int32(0)
+                                )
+                                lg[lg_base] = upd_streak
+                                _lds_store_i32(
+                                    lds_work_i32 + fx.Int32(streak_off), upd_streak
+                                )
+                            fx.barrier()
+                            new_streak = _lds_load_i32(
+                                lds_work_i32 + fx.Int32(streak_off)
+                            )
+
                             if (
-                                (not ratio_ok)
-                                & (min_r >= fx.Int32(0))
-                                & (min_r != max_r)
+                                ema_ok
+                                & skew_ok
+                                & (new_streak >= min_skew_streak)
+                                & (max_r >= fx.Int32(0))
                             ):
                                 (
-                                    swap_ok,
-                                    s_hot_e,
-                                    s_src_pid,
-                                    s_vic_e,
-                                    s_vic_rc,
-                                    s_vic_pid,
-                                    s_vic_pos,
-                                ) = _TRACED_ELECT_SWAP(
+                                    ratio_ok,
+                                    hot_e,
+                                    src_pid_best,
+                                    vic_e,
+                                    vic_rc,
+                                    vic_pid,
+                                    vic_pos,
+                                ) = _TRACED_ELECT_DIRECT(
                                     tid=tid,
                                     lane=lane,
                                     wave_id=wave_id,
@@ -1494,84 +1510,125 @@ def _build_fused_lplb_eplb_direct_kernel(
                                     l2p_off=l2p_off,
                                     rcnt_off=rcnt_off,
                                     ema_off=ema_off,
+                                    is_decode=is_decode,
+                                    sbm_q4_64=sbm_q4_64,
                                     max_r=max_r,
-                                    min_r=min_r,
+                                    max_rl=max_rl,
+                                    total_ema=total_ema,
                                     min_ratio_num=min_ratio_num,
                                     min_ratio_den=min_ratio_den,
                                     lds_work_i32=lds_work_i32,
-                                    vm_red_off=vm_red_off,
-                                    cold_red_off=cold_red_off,
-                                    r1_red_off=r1_red_off,
-                                    epr=epr,
-                                    wg_size=wg_size,
-                                    num_waves=num_waves,
-                                )
-                                if swap_ok:
-                                    hot_e = s_hot_e
-                                    src_pid_best = s_src_pid
-                                    vic_e = s_vic_e
-                                    vic_rc = s_vic_rc
-                                    vic_pid = s_vic_pid
-                                    vic_pos = s_vic_pos
-                                    ratio_ok = fx.Int32(1) == fx.Int32(1)
-                                    is_swap = fx.Int32(1)
-
-                            if ratio_ok:
-                                sigs = ptr_buf_tensor(arg_sig_counts, fx.Int64)
-                                _TRACED_PUBLISH_SUBMIT(
-                                    tid=tid,
-                                    lane=lane,
-                                    wave_id=wave_id,
-                                    dev_comm=dev_comm,
-                                    st=st,
-                                    e_log=e_log,
-                                    max_rep=max_rep,
-                                    lut_off=lut_off,
-                                    l2p_off=l2p_off,
-                                    rcnt_off=rcnt_off,
-                                    multi_off=multi_off,
-                                    mig_seq_t=mig_seq_t,
-                                    lms=lms,
-                                    lms_off=lms_off,
-                                    lsig=lsig,
-                                    infl=infl,
-                                    sigs=sigs,
-                                    lg=lg,
-                                    lg_base=lg_base,
-                                    tel=tel,
-                                    arg_peer_layer_ptrs=arg_peer_layer_ptrs,
-                                    arg_peer_layer_strides=arg_peer_layer_strides,
-                                    arg_p2p_drain_ack=arg_p2p_drain_ack,
-                                    layer_id=layer_id,
-                                    step_after=step_after,
-                                    commit_delay=commit_delay,
-                                    cooldown_steps=cooldown_steps,
-                                    hot_e=hot_e,
-                                    src_pid_best=src_pid_best,
-                                    vic_e=vic_e,
-                                    vic_rc=vic_rc,
-                                    vic_pid=vic_pid,
-                                    vic_pos=vic_pos,
-                                    is_swap=is_swap,
-                                    lds_work_i32=lds_work_i32,
-                                    multi_cnt_off=multi_cnt_off,
-                                    rank=rank,
+                                    rload_off=rload_off,
+                                    hot_red_off=hot_red_off,
+                                    vic_red_off=vic_red_off,
                                     ws=ws,
                                     epr=epr,
-                                    queue_id=queue_id,
-                                    region_sizes=region_sizes,
                                     wg_size=wg_size,
                                     num_waves=num_waves,
                                 )
+                                is_swap = fx.Int32(0)
+                                if (
+                                    (not ratio_ok)
+                                    & (min_r >= fx.Int32(0))
+                                    & (min_r != max_r)
+                                ):
+                                    (
+                                        swap_ok,
+                                        s_hot_e,
+                                        s_src_pid,
+                                        s_vic_e,
+                                        s_vic_rc,
+                                        s_vic_pid,
+                                        s_vic_pos,
+                                    ) = _TRACED_ELECT_SWAP(
+                                        tid=tid,
+                                        lane=lane,
+                                        wave_id=wave_id,
+                                        st=st,
+                                        e_log=e_log,
+                                        max_rep=max_rep,
+                                        lut_off=lut_off,
+                                        l2p_off=l2p_off,
+                                        rcnt_off=rcnt_off,
+                                        ema_off=ema_off,
+                                        max_r=max_r,
+                                        min_r=min_r,
+                                        min_ratio_num=min_ratio_num,
+                                        min_ratio_den=min_ratio_den,
+                                        lds_work_i32=lds_work_i32,
+                                        vm_red_off=vm_red_off,
+                                        cold_red_off=cold_red_off,
+                                        r1_red_off=r1_red_off,
+                                        epr=epr,
+                                        wg_size=wg_size,
+                                        num_waves=num_waves,
+                                    )
+                                    if swap_ok:
+                                        hot_e = s_hot_e
+                                        src_pid_best = s_src_pid
+                                        vic_e = s_vic_e
+                                        vic_rc = s_vic_rc
+                                        vic_pid = s_vic_pid
+                                        vic_pos = s_vic_pos
+                                        ratio_ok = fx.Int32(1) == fx.Int32(1)
+                                        is_swap = fx.Int32(1)
 
-                if tid == fx.Int32(0):
-                    t1_e = memrealtime()
-                    tel[fx.Int32(TEL_ELECT_CALLS)] = tel[
-                        fx.Int32(TEL_ELECT_CALLS)
-                    ] + fx.Int64(1)
-                    tel[fx.Int32(TEL_ELECT_TICKS)] = tel[fx.Int32(TEL_ELECT_TICKS)] + (
-                        t1_e - t0_e
-                    )
+                                if ratio_ok:
+                                    sigs = ptr_buf_tensor(arg_sig_counts, fx.Int64)
+                                    _TRACED_PUBLISH_SUBMIT(
+                                        tid=tid,
+                                        lane=lane,
+                                        wave_id=wave_id,
+                                        dev_comm=dev_comm,
+                                        st=st,
+                                        e_log=e_log,
+                                        max_rep=max_rep,
+                                        lut_off=lut_off,
+                                        l2p_off=l2p_off,
+                                        rcnt_off=rcnt_off,
+                                        multi_off=multi_off,
+                                        mig_seq_t=mig_seq_t,
+                                        lms=lms,
+                                        lms_off=lms_off,
+                                        lsig=lsig,
+                                        infl=infl,
+                                        sigs=sigs,
+                                        lg=lg,
+                                        lg_base=lg_base,
+                                        tel=tel,
+                                        arg_peer_layer_ptrs=arg_peer_layer_ptrs,
+                                        arg_peer_layer_strides=arg_peer_layer_strides,
+                                        arg_p2p_drain_ack=arg_p2p_drain_ack,
+                                        layer_id=layer_id,
+                                        step_after=step_after,
+                                        commit_delay=commit_delay,
+                                        cooldown_steps=cooldown_steps,
+                                        hot_e=hot_e,
+                                        src_pid_best=src_pid_best,
+                                        vic_e=vic_e,
+                                        vic_rc=vic_rc,
+                                        vic_pid=vic_pid,
+                                        vic_pos=vic_pos,
+                                        is_swap=is_swap,
+                                        lds_work_i32=lds_work_i32,
+                                        multi_cnt_off=multi_cnt_off,
+                                        rank=rank,
+                                        ws=ws,
+                                        epr=epr,
+                                        queue_id=queue_id,
+                                        region_sizes=region_sizes,
+                                        wg_size=wg_size,
+                                        num_waves=num_waves,
+                                    )
+
+                    if tid == fx.Int32(0):
+                        t1_e = memrealtime()
+                        tel[fx.Int32(TEL_ELECT_CALLS)] = tel[
+                            fx.Int32(TEL_ELECT_CALLS)
+                        ] + fx.Int64(1)
+                        tel[fx.Int32(TEL_ELECT_TICKS)] = tel[
+                            fx.Int32(TEL_ELECT_TICKS)
+                        ] + (t1_e - t0_e)
 
     @flyc.jit
     def launch(
@@ -1592,6 +1649,13 @@ def _build_fused_lplb_eplb_direct_kernel(
         arg_telemetry: fx.Int64,
         layer_id: fx.Int32,
         arg_num_passes: fx.Int32,
+        arg_route_in_ids: fx.Int64,
+        arg_route_out_ids: fx.Int64,
+        arg_route_state_cur: fx.Int64,
+        route_n_total: fx.Int32,
+        route_topk: fx.Int32,
+        arg_local_counts: fx.Int64,
+        grid_x: fx.Int32,
         stream: fx.Stream,
     ):
         _fused_direct(
@@ -1612,7 +1676,13 @@ def _build_fused_lplb_eplb_direct_kernel(
             arg_telemetry,
             layer_id,
             arg_num_passes,
-        ).launch(grid=(1, 1, 1), block=(wg_size, 1, 1), stream=stream)
+            arg_route_in_ids,
+            arg_route_out_ids,
+            arg_route_state_cur,
+            route_n_total,
+            route_topk,
+            arg_local_counts,
+        ).launch(grid=(grid_x, 1, 1), block=(wg_size, 1, 1), stream=stream)
 
     return launch
 
@@ -1659,7 +1729,7 @@ def _publish_landed_copy_host(
                 rs.buf[6] = n_multi + 1
 
 
-class AsyncExpertMigrator:
+class AsyncEplb:
     """GPU-initiated zero-staging direct HIP IPC SDMA hot-expert migrator.
 
     Construct before :class:`MegaMoeOp` on the same communicator so CCO allocates
@@ -1671,9 +1741,9 @@ class AsyncExpertMigrator:
         self,
         comm,
         *,
-        world_size: int,
         epr: int,
         num_layers: int,
+        world_size: int | None = None,
         expert_byte_sizes: Sequence[int] | None = None,
         queue_id: int = 2,
         device: torch.device | str | int | None = None,
@@ -1687,18 +1757,19 @@ class AsyncExpertMigrator:
         cooldown_steps: int = 64,
         elect_interval: int = 1,
         max_inflight: int = 8,
+        enabled: bool = True,
+        defer_route: bool = False,
     ) -> None:
-        if world_size < 2:
-            raise ValueError(
-                f"AsyncExpertMigrator requires world_size >= 2, got {world_size}"
-            )
+        ws = int(comm.nranks) if world_size is None else int(world_size)
+        if ws < 2:
+            raise ValueError(f"AsyncEplb requires world_size >= 2, got {ws}")
         if epr < 1 or num_layers < 1:
             raise ValueError(f"epr={epr} and num_layers={num_layers} must be >= 1")
         if queue_id < 0:
             raise ValueError(f"queue_id must be >= 0, got {queue_id}")
 
         self.comm = comm
-        self.world_size = int(world_size)
+        self.world_size = ws
         self.rank = int(comm.rank)
         self.epr = int(epr)
         self.num_layers = int(num_layers)
@@ -1728,7 +1799,7 @@ class AsyncExpertMigrator:
             self.weight_dev_comm.close()
             self.weight_dev_comm = None
             raise RuntimeError(
-                f"AsyncExpertMigrator requires all {self.world_size} ranks in one LSA domain, "
+                f"AsyncEplb requires all {self.world_size} ranks in one LSA domain, "
                 f"got lsa_size={got_lsa}"
             )
         if self.weight_dev_comm.sdma_num_queue <= self.queue_id:
@@ -1737,11 +1808,16 @@ class AsyncExpertMigrator:
             self.weight_dev_comm = None
             raise RuntimeError(
                 f"Communicator only has {got_q} SDMA queues "
-                f"(need > {self.queue_id}). Create AsyncExpertMigrator BEFORE MegaMoeOp."
+                f"(need > {self.queue_id}). Create AsyncEplb BEFORE MegaMoeOp."
             )
 
-        # Symmetric 704-byte metadata window: up to 8 HIP IPC handle records + 64B drain_ack.
-        self._ipc_meta_mem = comm.alloc_mem(_IPC_META_BYTES)
+        # Symmetric metadata window: up to 8 HIP IPC handle records + 64B drain_ack
+        # + 16-slot symmetric phys_cnt ring for one-kernel standalone (unfused MoE) callers.
+        self._phys_cnt_stride = ((self.epr * 8 + 127) // 128) * 128
+        self._phys_cnt_off = ((_IPC_META_BYTES + 127) // 128) * 128
+        self._ipc_meta_mem = comm.alloc_mem(
+            self._phys_cnt_off + 16 * self._phys_cnt_stride
+        )
         self._ipc_meta_win = comm.register_window(
             self._ipc_meta_mem.ptr, self._ipc_meta_mem.size
         )
@@ -1757,6 +1833,12 @@ class AsyncExpertMigrator:
             dtype=torch.int64,
             device=self.device,
         )
+        self._phys_cnt_peers = torch.tensor(
+            [p + self._phys_cnt_off for p in self._ipc_meta_peers],
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._local_epoch = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
         # Monotonic migration sequence counter (never reset by drain()!).
         self.mig_seq = torch.zeros((1,), dtype=torch.int32, device=self.device)
@@ -1785,6 +1867,10 @@ class AsyncExpertMigrator:
         self._registered_ptrs: dict[int, tuple[int, ...]] = {}
         self._registered_tensors: dict[int, tuple[torch.Tensor, ...]] = {}
         self._route_states: dict[int, RouteState] = {}
+        self._max_registered_lid: int = -1
+        self._defer_to_next_route: bool = bool(defer_route)
+        self._pending_fused: dict | None = None
+        self._enabled_max_inflight: int = max(1, int(max_inflight))
         self.set_policy(
             min_ratio_num=min_ratio_num,
             min_ratio_den=min_ratio_den,
@@ -1796,6 +1882,7 @@ class AsyncExpertMigrator:
             cooldown_steps=cooldown_steps,
             elect_interval=elect_interval,
             max_inflight=max_inflight,
+            enabled=enabled,
         )
 
     def _init_regions(self, sizes: tuple[int, ...]) -> None:
@@ -1818,6 +1905,7 @@ class AsyncExpertMigrator:
 
     def _has_inflight(self, lid: int, stream: torch.cuda.Stream | None = None) -> bool:
         st = self._stream(stream)
+        self._flush_pending_fused(st)
         st.synchronize()
         return int(self.layer_mig_state[lid, MIG_F_STATE].item()) != MIG_IDLE
 
@@ -1846,13 +1934,24 @@ class AsyncExpertMigrator:
         cooldown_steps: int | None = None,
         elect_interval: int | None = None,
         max_inflight: int | None = None,
+        enabled: bool | None = None,
+        defer_route: bool | None = None,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Hot-swap GPU-side EPLB policy parameters without kernel recompilation.
 
+        Pass ``enabled=False`` (or ``max_inflight=0``) to disable new EPLB migrations
+        orthogonally from LPLB while allowing any in-flight migrations to commit gracefully.
+        Pass ``defer_route=True`` to merge non-final layer ``L-1``'s fused step (WG 0)
+        into layer ``L``'s route launch (WG 1..G).
+
         Collective across all EP ranks on the forward ``stream``.
         """
         self._check_open()
+        st = self._stream(stream)
+        self._flush_pending_fused(st)
+        if defer_route is not None:
+            self._defer_to_next_route = bool(defer_route)
         cfg = list(self._policy_cfg_host)
         for idx, val in (
             (CFG_MIN_RATIO_NUM, min_ratio_num),
@@ -1868,6 +1967,12 @@ class AsyncExpertMigrator:
         ):
             if val is not None:
                 cfg[idx] = int(val)
+        if cfg[CFG_MAX_INFLIGHT] < 0:
+            raise ValueError(f"max_inflight must be >= 0, got {cfg[CFG_MAX_INFLIGHT]}")
+        if cfg[CFG_MAX_INFLIGHT] > 0:
+            self._enabled_max_inflight = cfg[CFG_MAX_INFLIGHT]
+        if enabled is not None:
+            cfg[CFG_MAX_INFLIGHT] = self._enabled_max_inflight if enabled else 0
         if cfg[CFG_MIN_RATIO_DEN] <= 0 or cfg[CFG_SKEW_DEN] <= 0:
             raise ValueError("min_ratio_den and skew_den must be > 0")
         if cfg[CFG_COMMIT_DELAY] < 1:
@@ -1876,10 +1981,7 @@ class AsyncExpertMigrator:
             raise ValueError(
                 f"elect_interval must be >= 1, got {cfg[CFG_ELECT_INTERVAL]}"
             )
-        if cfg[CFG_MAX_INFLIGHT] < 1:
-            raise ValueError(f"max_inflight must be >= 1, got {cfg[CFG_MAX_INFLIGHT]}")
         self._policy_cfg_host = cfg
-        st = self._stream(stream)
         with torch.cuda.stream(st):
             self.policy_cfg.copy_(
                 torch.tensor(cfg, dtype=torch.int32, device=self.device)
@@ -1887,7 +1989,7 @@ class AsyncExpertMigrator:
 
     def _check_open(self) -> None:
         if self._closed:
-            raise RuntimeError("AsyncExpertMigrator has been closed")
+            raise RuntimeError("AsyncEplb has been closed")
 
     def _stream(self, stream: torch.cuda.Stream | None) -> torch.cuda.Stream:
         return torch.cuda.current_stream(self.device) if stream is None else stream
@@ -1934,6 +2036,7 @@ class AsyncExpertMigrator:
             target_lids = list(range(self.num_layers))
 
         st = self._stream(stream)
+        self._flush_pending_fused(st)
         st.synchronize()
 
         active_lids = [
@@ -2084,6 +2187,60 @@ class AsyncExpertMigrator:
         self._registered_layers.add(lid)
         self._registered_ptrs[lid] = tuple(ptrs)
         self._registered_tensors[lid] = reg_tensors
+        if lid > self._max_registered_lid:
+            self._max_registered_lid = lid
+
+    def _has_pending_fused(self) -> bool:
+        return self._pending_fused is not None
+
+    def _flush_pending_fused(self, stream: torch.cuda.Stream | None = None) -> None:
+        """Execute any deferred previous-layer fused LPLB+EPLB step standalone."""
+        if self._pending_fused is None:
+            return
+        pending, self._pending_fused = self._pending_fused, None
+        self._launch_fused_raw(**pending, stream=stream)
+
+    def _launch_fused_with_route(
+        self,
+        logical_ids: torch.Tensor,
+        cur_route_state: RouteState,
+        *,
+        out: torch.Tensor | None = None,
+        stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        """Run deferred ``_fused_direct(L-1)`` (WG 0) alongside ``fast_eplb_route(L)`` (WG 1..G)."""
+        if (
+            logical_ids.ndim != 2
+            or logical_ids.dtype != torch.int32
+            or not logical_ids.is_contiguous()
+        ):
+            raise ValueError("logical_ids must be a contiguous 2D int32 tensor [T, K]")
+        if not isinstance(cur_route_state, RouteState):
+            raise TypeError(
+                f"cur_route_state must be a RouteState, got {type(cur_route_state).__name__}"
+            )
+        if out is None:
+            out = torch.empty_like(logical_ids)
+        if self._pending_fused is None:
+            from .route_state import fast_eplb_route
+
+            return fast_eplb_route(
+                logical_ids, cur_route_state, rank=self.rank, out=out, stream=stream
+            )
+        pending, self._pending_fused = self._pending_fused, None
+        tokens, topk = int(logical_ids.shape[0]), int(logical_ids.shape[1])
+        n_total = tokens * topk
+        self._launch_fused_raw(
+            **pending,
+            route_in_ptr=logical_ids.data_ptr() if n_total > 0 else 0,
+            route_out_ptr=out.data_ptr() if n_total > 0 else 0,
+            route_state_cur_ptr=cur_route_state.data_ptr() if n_total > 0 else 0,
+            route_n_total=n_total,
+            route_topk=max(topk, 1),
+            grid_x=1 + ((n_total + 255) // 256 if n_total > 0 else 0),
+            stream=stream,
+        )
+        return out
 
     def _get_fused_kernel(
         self, phys_cnt_stride: int, slot_direct: bool, default_sbm: int = 64
@@ -2145,6 +2302,7 @@ class AsyncExpertMigrator:
             (self.num_layers, 2), dtype=torch.int32, device=self.device
         )
         scratch_tel = torch.zeros((TEL_WORDS,), dtype=torch.int64, device=self.device)
+        scratch_cfg = torch.zeros((CFG_WORDS,), dtype=torch.int32, device=self.device)
         exe = self._get_fused_kernel(phys_cnt_stride, slot_direct, default_sbm)
         _run_compiled(
             exe,
@@ -2158,18 +2316,27 @@ class AsyncExpertMigrator:
             fx.Int64(scratch_infl.data_ptr()),
             fx.Int64(scratch_sig.data_ptr()),
             fx.Int64(scratch_lg.data_ptr()),
-            fx.Int64(self.policy_cfg.data_ptr()),
+            fx.Int64(scratch_cfg.data_ptr()),
             fx.Int64(self.peer_layer_ptrs.data_ptr()),
             fx.Int64(self.peer_layer_strides.data_ptr()),
             fx.Int64(self._drain_ack_peers.data_ptr()),
             fx.Int64(scratch_tel.data_ptr()),
             fx.Int32(0),
             fx.Int32(1),
+            fx.Int64(0),
+            fx.Int64(0),
+            fx.Int64(0),
+            fx.Int32(0),
+            fx.Int32(1),
+            fx.Int64(0),
+            fx.Int32(1),
             fx.Stream(st.cuda_stream),
         )
 
-    def warmup_post_step(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Pre-compile the post-step EPLB-only kernel before CUDA Graph capture."""
+    def warmup(
+        self, *, standalone: bool = False, stream: torch.cuda.Stream | None = None
+    ) -> None:
+        """Pre-compile the post-step (and optional standalone ``local_counts``) EPLB kernel."""
         self._warmup_fused(
             phys_cnt_stride=0,
             slot_direct=False,
@@ -2177,15 +2344,35 @@ class AsyncExpertMigrator:
             expected_ptr=0,
             stream=stream,
         )
+        if standalone:
+            self._warmup_fused(
+                phys_cnt_stride=self._phys_cnt_stride,
+                slot_direct=True,
+                p2p_phys_cnt_ptr=self._phys_cnt_peers.data_ptr(),
+                expected_ptr=self._local_epoch.data_ptr(),
+                stream=stream,
+            )
 
     def step_layer(
         self,
         route_state: RouteState,
         *,
+        local_counts: torch.Tensor | None = None,
         allow_elect: bool = True,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        """Run one post-step Async SDMA EPLB tick outside CUDA Graphs."""
+        """Advance one EPLB step on ``route_state``.
+
+        - ``local_counts=None``: post-step Decode tick outside CUDA Graphs.
+        - ``local_counts=int32[epr]``: one-kernel standalone (unfused MoE) publish + LPLB + EPLB.
+        """
+        if local_counts is not None:
+            self._launch_fused_step(
+                route_state,
+                local_counts=local_counts,
+                stream=stream,
+            )
+            return
         self._check_open()
         if not isinstance(route_state, RouteState):
             raise TypeError(
@@ -2196,6 +2383,7 @@ class AsyncExpertMigrator:
         lid = self._validate_layer_id(route_state.layer_id)
         if self._route_states.get(lid) is None:
             self._route_states[lid] = route_state
+        self._flush_pending_fused(stream)
         self._launch_fused_raw(
             route_state,
             layer_id=lid,
@@ -2213,15 +2401,16 @@ class AsyncExpertMigrator:
         route_state: RouteState,
         *,
         layer_id: int | None = None,
-        p2p_phys_cnt_ptr: int,
-        expected_ptr: int,
-        phys_cnt_stride: int,
-        slot_direct: bool,
+        p2p_phys_cnt_ptr: int = 0,
+        expected_ptr: int = 0,
+        phys_cnt_stride: int = 0,
+        slot_direct: bool = True,
+        local_counts: torch.Tensor | None = None,
         default_sbm: int = 64,
         num_passes: int = 1,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        """Launch the single 1-WG fused LPLB + Async SDMA EPLB kernel (internal to MegaMoeOp)."""
+        """Launch the single 1-WG fused LPLB + Async SDMA EPLB kernel."""
         self._check_open()
         raw_lid = route_state.layer_id if layer_id is None else layer_id
         if raw_lid is None:
@@ -2229,8 +2418,25 @@ class AsyncExpertMigrator:
         lid = self._validate_layer_id(raw_lid)
         if self._route_states.get(lid) is None:
             self._route_states[lid] = route_state
-        self._launch_fused_raw(
-            route_state,
+        self._flush_pending_fused(stream)
+        local_counts_ptr = 0
+        if local_counts is not None:
+            if (
+                local_counts.dtype != torch.int32
+                or not local_counts.is_contiguous()
+                or local_counts.numel() < self.epr
+                or local_counts.device != self.device
+            ):
+                raise ValueError(
+                    f"local_counts must be contiguous int32[{self.epr}] on {self.device}"
+                )
+            p2p_phys_cnt_ptr = self._phys_cnt_peers.data_ptr()
+            expected_ptr = self._local_epoch.data_ptr()
+            phys_cnt_stride = self._phys_cnt_stride
+            slot_direct = True
+            local_counts_ptr = local_counts.data_ptr()
+        kw = dict(
+            route_state=route_state,
             layer_id=lid,
             p2p_phys_cnt_ptr=p2p_phys_cnt_ptr,
             expected_ptr=expected_ptr,
@@ -2238,8 +2444,17 @@ class AsyncExpertMigrator:
             slot_direct=slot_direct,
             default_sbm=int(default_sbm),
             num_passes=int(num_passes),
-            stream=stream,
+            local_counts_ptr=local_counts_ptr,
         )
+        last_lid = (
+            self._max_registered_lid
+            if self._max_registered_lid >= 0
+            else (self.num_layers - 1)
+        )
+        if self._defer_to_next_route and last_lid > 0 and lid < last_lid:
+            self._pending_fused = kw
+            return
+        self._launch_fused_raw(**kw, stream=stream)
 
     def _launch_fused_raw(
         self,
@@ -2252,7 +2467,14 @@ class AsyncExpertMigrator:
         slot_direct: bool,
         default_sbm: int,
         num_passes: int,
-        stream: torch.cuda.Stream | None,
+        local_counts_ptr: int = 0,
+        route_in_ptr: int = 0,
+        route_out_ptr: int = 0,
+        route_state_cur_ptr: int = 0,
+        route_n_total: int = 0,
+        route_topk: int = 1,
+        grid_x: int = 1,
+        stream: torch.cuda.Stream | None = None,
     ) -> None:
         assert self.peer_layer_ptrs is not None and self.peer_layer_strides is not None
         st = self._stream(stream)
@@ -2276,6 +2498,13 @@ class AsyncExpertMigrator:
             fx.Int64(self.telemetry.data_ptr()),
             fx.Int32(layer_id),
             fx.Int32(int(num_passes)),
+            fx.Int64(route_in_ptr),
+            fx.Int64(route_out_ptr),
+            fx.Int64(route_state_cur_ptr),
+            fx.Int32(int(route_n_total)),
+            fx.Int32(int(route_topk)),
+            fx.Int64(local_counts_ptr),
+            fx.Int32(int(grid_x)),
             fx.Stream(st.cuda_stream),
         )
 
@@ -2339,8 +2568,12 @@ class AsyncExpertMigrator:
             self.weight_dev_comm.close()
             self.weight_dev_comm = None
 
-    def __enter__(self) -> "AsyncExpertMigrator":
+    def __enter__(self) -> "AsyncEplb":
         return self
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+# Backward-compatible alias.
+AsyncExpertMigrator = AsyncEplb

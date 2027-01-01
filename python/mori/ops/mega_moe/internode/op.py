@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import torch
 
+from .. import route_state as _rs
 from .._vendor.small_node import config as _cfg
 from ..weights import MegaMoeWeights
 from . import decode as _decode
@@ -368,7 +369,7 @@ class MegaMoeInternodeOp:
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
                  max_tokens: int | None = None, shared_x: torch.Tensor | None = None,
-                 shared_out: torch.Tensor | None = None):
+                 shared_out: torch.Tensor | None = None, route: _rs.RouteState | None = None):
         """One layer call on the current stream. ``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]``,
         ``topk_ids`` int32 ``[T, topk]`` (global physical slots, ``-1`` = none), contiguous, on the op's device.
         Returns bf16 ``[T, hidden]``, the top-k weighted sum: ``out`` if given, else a view of the op's buffer.
@@ -392,11 +393,25 @@ class MegaMoeInternodeOp:
         w = self._w if expert_weights is None else self._bind(expert_weights)
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
+        if route is not None:
+            if not isinstance(route, _rs.RouteState):
+                raise TypeError(f"route must be a RouteState, got {type(route).__name__}")
+            if route.world_size != NODE or route.num_physical_experts != NODE * self.epr:
+                raise ValueError(
+                    f"internode per-node route shape ({route.world_size} ranks, {route.num_physical_experts} experts) "
+                    f"must match one node ({NODE} ranks, {NODE * self.epr} experts)"
+                )
+            if route.eplb is not None:
+                if route.layer_id is None:
+                    raise ValueError("route.layer_id is required when route.eplb is set")
+                if getattr(route.eplb, "world_size", NODE) != NODE:
+                    raise ValueError(f"internode per-node eplb requires world_size={NODE}, got {route.eplb.world_size}")
+                route.eplb._validate_layer_weights(route.layer_id, w)
         if out is not None and (out.dtype != torch.bfloat16 or tuple(out.shape) != (t, self.hidden)
                                 or not out.is_contiguous() or out.device != self.device):
             raise ValueError(f"out must be a contiguous bf16 [{t}, {self.hidden}] on {self.device}")
         s2 = self._shared2_args(shared_x, shared_out, t, n, w)
-        y = self._routed(x, topk_weights, topk_ids, t, n, w, out, s2)
+        y = self._routed(x, topk_weights, topk_ids, t, n, w, out, s2, route)
         return y if s2 is None else (y, s2.out)
 
     def _shared2_args(self, sx, so, t, n, w):
@@ -413,17 +428,17 @@ class MegaMoeInternodeOp:
                 raise ValueError(f"{name} must be a contiguous bf16 [{t}, {self.shared2[0]}] on {self.device}")
         return self._sh2.rows(sx, so, w.shared, n)
 
-    def _routed(self, x, topk_weights, topk_ids, t, n, w, out, s2):
+    def _routed(self, x, topk_weights, topk_ids, t, n, w, out, s2, route=None):
         if n == 0:
             return out if out is not None else x.new_empty((0, self.hidden))
         reg = self.regime_of(n)
         if reg == "D":
-            return self._call_d(x, topk_weights, topk_ids, t, n, w, out, s2)
+            return self._call_d(x, topk_weights, topk_ids, t, n, w, out, s2, route)
         y = out if out is not None and t == n else self._y[:n]
         if t < n:
             x, topk_weights, topk_ids = self._padded(x, topk_weights, topk_ids, t, n)
         call = self._call_o if reg == "O" else self._call_p
-        call(x, topk_weights, topk_ids, t, n, w, y, s2)
+        call(x, topk_weights, topk_ids, t, n, w, y, s2, route)
         if out is not None and t < n:
             return out.copy_(y[:t])
         return y[:t]
@@ -438,20 +453,27 @@ class MegaMoeInternodeOp:
         ip[t:].fill_(-1)
         return xp, wp, ip
 
-    def _call_d(self, x, wts, ids, t, n, w, out, s2):
+    def _call_d(self, x, wts, ids, t, n, w, out, s2, route=None):
         if t == 0:
             x, wts, ids = self._dpad
         # t = 0: the shared expert's builds too, with no rows
-        y = self._decode(x, wts, ids, w, n, s2 or (w.shared if self.shared_inter else None), t, out if t else None)
+        y = self._decode(
+            x, wts, ids, w, n, s2 or (w.shared if self.shared_inter else None), t, out if t else None, route=route
+        )
         return y if t else (out if out is not None else y[:0])
 
-    def _node_call(self, x, wts, ids, out, w):
+    def _node_call(self, x, wts, ids, out, w, *, route=None, update_route: bool = True):
         rows = int(x.shape[0])
         node = next(nd for nd in self._nodes if rows <= nd.m_max)
         kw = {} if w is self._w else {"expert_weights": w}
+        if route is not None:
+            kw["route"] = route
+            if not update_route:
+                kw["_update_route"] = False
         node(x, wts, ids, out=out, max_tokens=rows, **kw)
+        return node
 
-    def _call_o(self, x, wts, ids, t, n, w, y, s2):
+    def _call_o(self, x, wts, ids, t, n, w, y, s2, route=None):
         """O (Kimi K3): exchange, the node layer over [own | relayed] rows, return, add."""
         R = self._prefill
         R.scan([n], ids)
@@ -460,13 +482,13 @@ class MegaMoeInternodeOp:
             s2.run(SHARED2_X)
         R.land(0, 0, n, n)
         o2 = R.out2(n)  # its relayed half is what the return sends
-        self._node_call(R.x_in[: 2 * n], R.wts_in[: 2 * n], R.ids_in[: 2 * n], o2, w)
+        self._node_call(R.x_in[: 2 * n], R.wts_in[: 2 * n], R.ids_in[: 2 * n], o2, w, route=route)
         R.give(0, 0, n)
         if s2:
             s2.run(32)
         R.add(0, 0, n, y, o2)
 
-    def _call_p(self, x, wts, ids, t, n, w, y, s2):
+    def _call_p(self, x, wts, ids, t, n, w, y, s2, route=None):
         """P: :func:`pipe_plan`'s steps: the exchange's parts posted at the start, each relayed part returned as it
         finishes, own rows under the return, the shared expert's rows added last."""
         R = self._prefill
@@ -480,6 +502,7 @@ class MegaMoeInternodeOp:
         for j, (a, r) in enumerate(parts):
             R.send(j, a, r, x, wts, ids)
         o = j = 0
+        last_node, node_passes = None, {}
         for k, r in steps:
             if k == "w":
                 if s2:
@@ -488,20 +511,28 @@ class MegaMoeInternodeOp:
                 self._mx.run(x[:t], self._shp[:t], w.shared)
             elif k == "o":
                 own = slice(o, o + r)
-                self._node_call(x[own], wts[own], R.ids_in[own], y[own], w)
+                nd = self._node_call(x[own], wts[own], R.ids_in[own], y[own], w, route=route, update_route=False)
+                last_node = nd
+                node_passes[nd] = node_passes.get(nd, 0) + max(1, -(-r // nd.max_tok))
                 o += r
             else:
                 a, d = parts[j][0], slice(n + parts[j][0], n + parts[j][0] + r)
                 R.land(j, a, r, n)
-                self._node_call(R.x_in[d], R.wts_in[d], R.ids_in[d], R.rb[a : a + r], w)
+                nd = self._node_call(R.x_in[d], R.wts_in[d], R.ids_in[d], R.rb[a : a + r], w, route=route, update_route=False)
+                last_node = nd
+                node_passes[nd] = node_passes.get(nd, 0) + max(1, -(-r // nd.max_tok))
                 R.give(j, a, r)
                 j += 1
         for j, (a, r) in enumerate(parts):
             R.add(j, a, r, y, y, self._shp)
+        if route is not None and last_node is not None:
+            st = torch.cuda.current_stream(self.device)
+            last_node._run_route_state_update(route, False, st, num_passes=node_passes[last_node])
 
     # --- warmup, stats, self-test, lifetime ---------------------------------------------------------------------
 
-    def warmup(self, tokens=None, *, expert_weights=None) -> None:
+    def warmup(self, tokens=None, *, expert_weights=None, route_states=None,
+               use_route_state: bool = False, eplb=None) -> None:
         """Set up and compile the row counts ``tokens`` (the ``max_tokens`` a serving loop passes; default
         ``m_max``): one eager call with a balanced routing for each count and each weight format of the shared expert
         among the layers. ``expert_weights``: a layer's weights, or a list of every layer's, whose calls at these counts
@@ -521,8 +552,17 @@ class MegaMoeInternodeOp:
             sx = x.new_zeros((n, self.shared2[0])) if self.shared2 else None
             for w in first.values():
                 self(x, wts, ids, expert_weights=w, max_tokens=n, shared_x=sx)
-        for w in layers:
-            self._decode.add_layer(w)
+        rs_list = (
+            [None] * len(layers)
+            if route_states is None
+            else (route_states if isinstance(route_states, list) else [route_states] * len(layers))
+        )
+        for w, rs in zip(layers, rs_list):
+            self._decode.add_layer(w, route=rs)
+        if use_route_state or route_states is not None or eplb is not None:
+            self._decode.warmup_route_state(use_route_state=True, eplb=eplb)
+            for nd in self._nodes:
+                nd.warmup(expert_weights=layers[0], use_route_state=True, eplb=eplb)
         torch.cuda.synchronize(dev)
 
     def _check_open(self) -> None:

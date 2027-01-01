@@ -52,6 +52,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ...internode import rail
+from ...route_state import fast_eplb_resolve_id
 from ...internode.rail import (
     ID_UNSET,
     LAND_SPIN,
@@ -147,6 +148,8 @@ class DispatchSlot(IntEnum):
     W2 = 26
     W2_SCALE = 27
     RELAY = 28
+    PHYS_CNT = 29  # 16-slot ring of epoch-tagged int64 received rows per local expert
+    ROUTE_STATE = 30  # per-node 8-rank RouteState buffer pointer (0 = disabled)
 
 
 class Relay(IntEnum):
@@ -444,6 +447,20 @@ def _load_token(s, inp, slot, offset=0):
         return v, relayed & mine & (v == fx.Int32(ID_UNSET))
 
     expert = _node_expert(_landed(rl, load_id), relayed, inp["lo"])
+    rs_ptr = table[fx.Int32(int(S.ROUTE_STATE))]
+
+    @comm_ops.traced
+    def _remap_expert(ex):
+        if rs_ptr != fx.Int64(0):
+            rs_buf = ptr_buf_tensor(rs_ptr, fx.Int32)
+            in_rs = (ex >= fx.Int32(0)) & (ex < rs_buf[fx.Int32(0)])
+            mapped = fast_eplb_resolve_id(
+                rs_buf, in_rs.select(ex, fx.Int32(-1)), tok, rank=inp["rank"]
+            )
+            ex = in_rs.select(mapped, ex)
+        return ex
+
+    expert = _remap_expert(expert)
     valid = mine & (relayed | (tok == own)) & (expert >= fx.Int32(0)) & (expert < fx.Int32(WORLD * s["experts"]))
     dest = valid.select(expert, fx.Int32(0)) // fx.Int32(s["experts"])
     names = dict(row=S.P2P_TOKEN, scale=S.P2P_SCALE, weight=S.P2P_WEIGHT, srcmap=S.P2P_SRCMAP, running=S.P2P_RUNNING)
@@ -791,7 +808,7 @@ def build(*, hidden: int, inter: int, experts: int, topk: int, cap: int, act: st
 
         if (cta > z) & (cta <= fx.Int32(PRODUCERS)):
             inp = dict(table=table, x=in_x, ids=in_ids, wts=in_wts, rows=rows, given=given, lo=expert0,
-                       spread=rows <= fx.Int32(SPREAD_TOKENS))
+                       rank=rank, spread=rows <= fx.Int32(SPREAD_TOKENS))
             _send_tokens(s, inp, cta - fx.Int32(1), rank, epoch)
 
         # --- the plan tables in LDS
@@ -815,10 +832,24 @@ def build(*, hidden: int, inter: int, experts: int, topk: int, cap: int, act: st
                 v = v & fx.Int32(0xFFFF)
             return _i32(fx.Int32(fx.Int64(fx.math.ctpop(rocdl.ballot(T.i64, v <= i)))))
 
+        pc_stride = ((experts * 8 + 127) // 128) * 128
+
+        @comm_ops.traced
+        def publish_phys_cnt(total_rows):
+            if (cta == z) & (lane < fx.Int32(experts)):
+                pc_slot = epoch & fx.Int32(15)
+                pc_base = ptr(S.PHYS_CNT) + fx.Int64(pc_slot * fx.Int32(pc_stride))
+                comm_ops.store_i64_global_system_monotonic(
+                    pc_base + fx.Int64(lane) * fx.Int64(8),
+                    (fx.Int64(epoch) << fx.Int64(32))
+                    | (fx.Int64(total_rows) & fx.Int64(0xFFFFFFFF)),
+                )
+
         def make_plan():
             """The tables from the counts, once every source is done (``cut``: has its first column part in place)."""
             sources(half, epoch - fx.Int32(1 if cut else 0))
             n, _ = _counts(ptr(S.RUNNING) + counts_half, lane, experts, slots)
+            publish_phys_cnt(n)
             tiles = m_tiles(n)
             incl, total = _total(tiles, lane)
             low = _plan_word(total, _total(n, lane)[1], _wave_reduce_max_i32(n, lane))
@@ -845,6 +876,7 @@ def build(*, hidden: int, inter: int, experts: int, topk: int, cap: int, act: st
             sources(half, epoch)
             n, before = _counts(ptr(S.RUNNING) + counts_half + fx.Int64(experts * WORLD * 4), lane, experts, slots, cap)
             own = fx.Int32(fx.ptr_load(entry(ROWS, lane)).ir_value())
+            publish_phys_cnt(own + n)
             incl, total = _total(m_tiles(own % fx.Int32(TILE) + n), lane)
             n1 = value(INCL, fx.Int32(63))
             fx.ptr_store(incl + n1, entry(INCL2, lane))

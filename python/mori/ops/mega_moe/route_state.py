@@ -65,7 +65,7 @@ from ._vendor import comm_ops
 from ._vendor.tensor_shim import _run_compiled, ptr_buf_tensor
 
 if TYPE_CHECKING:
-    from .async_eplb import AsyncExpertMigrator
+    from .async_eplb import AsyncEplb
 
 ROUTE_STATE_HDR = 16
 ROUTE_LUT_SLOTS = 16
@@ -76,6 +76,9 @@ LPLB_ALGO_PREFILL = 0
 LPLB_ALGO_DECODE = 1
 LPLB_ALGO_OFF = 2
 LPLB_ALGO_AUTO = 3
+LPLB_ALGO_EMA_ONLY = (
+    4  # internal: update EMA from phys_cnt without modifying LUT (LPLB=OFF, EPLB=ON)
+)
 
 _ALGO_TO_ID = {
     "prefill": LPLB_ALGO_PREFILL,
@@ -170,14 +173,14 @@ class RouteState:
         l2p_off: int,
         rcnt_off: int,
         ema_off: int,
-        migrator: "AsyncExpertMigrator | None" = None,
+        eplb: "AsyncEplb | None" = None,
         layer_id: int | None = None,
         post_step: bool = False,
     ) -> None:
-        if (migrator is None) != (layer_id is None):
-            raise ValueError("migrator and layer_id must be provided together")
-        if post_step and migrator is None:
-            raise ValueError("post_step=True requires a migrator")
+        if (eplb is None) != (layer_id is None):
+            raise ValueError("eplb and layer_id must be provided together")
+        if post_step and eplb is None:
+            raise ValueError("post_step=True requires eplb")
         self.buf = buf
         self.num_logical_experts = int(num_logical_experts)
         self.num_physical_experts = int(num_physical_experts)
@@ -188,11 +191,11 @@ class RouteState:
         self.rcnt_off = int(rcnt_off)
         self.ema_off = int(ema_off)
         self.multi_off = self.ema_off + self.num_logical_experts
-        self.migrator = migrator
+        self.eplb = eplb
         self.layer_id = None if layer_id is None else int(layer_id)
         self.post_step = bool(post_step)
-        if migrator is not None and self.layer_id is not None:
-            migrator._bind_route_state(self.layer_id, self)
+        if eplb is not None and self.layer_id is not None:
+            eplb._bind_route_state(self.layer_id, self)
 
     @property
     def device(self) -> torch.device:
@@ -318,8 +321,8 @@ class RouteState:
                 f"replica_count shape {tuple(replica_count.shape)} != "
                 f"({self.num_logical_experts},)"
             )
-        if self.migrator is not None:
-            self.migrator.drain(layer_id=self.layer_id, stream=stream)
+        if self.eplb is not None:
+            self.eplb.drain(layer_id=self.layer_id, stream=stream)
 
         def _apply() -> None:
             dev = self.buf.device
@@ -353,13 +356,23 @@ class RouteState:
     def step_layer(
         self,
         *,
+        local_counts: torch.Tensor | None = None,
         allow_elect: bool = True,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        """Advance one post-step Async SDMA EPLB tick on the bound migrator."""
-        if self.migrator is None or self.layer_id is None:
-            raise ValueError("RouteState has no bound migrator")
-        self.migrator.step_layer(self, allow_elect=allow_elect, stream=stream)
+        """Advance one EPLB tick on the bound :class:`AsyncEplb` controller.
+
+        Pass ``local_counts`` (contiguous ``int32[epr]``) for one-kernel standalone
+        (unfused MoE) execution, or omit it for post-step Decode execution.
+        """
+        if self.eplb is None or self.layer_id is None:
+            raise ValueError("RouteState has no bound eplb")
+        self.eplb.step_layer(
+            self,
+            local_counts=local_counts,
+            allow_elect=allow_elect,
+            stream=stream,
+        )
 
 
 def make_route_state(
@@ -369,7 +382,7 @@ def make_route_state(
     world_size: int,
     num_physical_experts: int | None = None,
     policy: LplbPolicy = LplbPolicy(),
-    migrator: "AsyncExpertMigrator | None" = None,
+    eplb: "AsyncEplb | None" = None,
     layer_id: int | None = None,
     post_step: bool = False,
 ) -> "RouteState":
@@ -391,8 +404,8 @@ def make_route_state(
     rc_i32 = replica_count.to(device=device, dtype=torch.int32).contiguous()
 
     if num_physical_experts is None:
-        if migrator is not None:
-            n_phy = int(migrator.world_size * migrator.epr)
+        if eplb is not None:
+            n_phy = int(eplb.world_size * eplb.epr)
         else:
             max_pid = int(l2p_i32.max().item()) if l2p_i32.numel() > 0 else -1
             raw_phy = max(int(rc_i32.sum().item()), max_pid + 1)
@@ -450,7 +463,7 @@ def make_route_state(
         l2p_off=l2p_off,
         rcnt_off=rcnt_off,
         ema_off=ema_off,
-        migrator=migrator,
+        eplb=eplb,
         layer_id=layer_id,
         post_step=post_step,
     )
@@ -463,7 +476,7 @@ def make_route_state_from_phy2log(
     world_size: int,
     max_replicas: int | None = None,
     policy: LplbPolicy = LplbPolicy(),
-    migrator: "AsyncExpertMigrator | None" = None,
+    eplb: "AsyncEplb | None" = None,
     layer_id: int | None = None,
     post_step: bool = False,
 ) -> "RouteState":
@@ -506,7 +519,7 @@ def make_route_state_from_phy2log(
         world_size=world_size,
         num_physical_experts=int(phy2log.shape[0]),
         policy=policy,
-        migrator=migrator,
+        eplb=eplb,
         layer_id=layer_id,
         post_step=post_step,
     )
@@ -1719,6 +1732,45 @@ def _emit_decode_solve(
     return step_sum
 
 
+def _emit_ema_only_update(
+    *,
+    tid,
+    lds_base,
+    buf,
+    rs_e_log,
+    rs_max_rep,
+    rs_l2p_off,
+    rs_rcnt_off,
+    rs_ema_off,
+    ema_shift,
+    o_phys,
+    pb: int,
+):
+    """Update per-logical-expert EMA from ``o_phys`` without touching LUT (EPLB-only mode)."""
+    ema_w = (fx.Int32(1) << ema_shift) - fx.Int32(1)
+    safe_sh = (ema_shift > fx.Int32(0)).select(ema_shift - fx.Int32(1), fx.Int32(0))
+    ema_half = (ema_shift > fx.Int32(0)).select(fx.Int32(1) << safe_sh, fx.Int32(0))
+    for e in range(tid, rs_e_log, fx.Int32(pb)):
+        e = fx.Int32(e)
+        rc = buf[rs_rcnt_off + e]
+        tot = fx.Int32(0)
+        for j in range(fx.Int32(0), rc, fx.Int32(1)):
+            j = fx.Int32(j)
+            pid = buf[rs_l2p_off + e * rs_max_rep + j]
+            if pid >= fx.Int32(0):
+                tot = tot + fx.Int32(
+                    comm_ops.load_i32_lds(
+                        lds_base + fx.Int64(o_phys + pid) * fx.Int64(4)
+                    )
+                )
+        cur_s = tot << fx.Int32(4)
+        old_ema = buf[rs_ema_off + e]
+        new_ema = ((old_ema == fx.Int32(0)) | (ema_shift == fx.Int32(0))).select(
+            cur_s, (old_ema * ema_w + cur_s + ema_half) >> ema_shift
+        )
+        buf[rs_ema_off + e] = new_ema
+
+
 def _emit_device_entry(
     *,
     tid,
@@ -1732,6 +1784,7 @@ def _emit_device_entry(
     pb: int = 256,
     slot_direct: bool = False,
     default_sbm: int = 64,
+    arg_ema_only=None,
     arg_num_passes=None,
 ):
     """Traced device prologue reading policy from ``state[8..13]`` and dispatching solver."""
@@ -1741,10 +1794,12 @@ def _emit_device_entry(
 
     buf = ptr_buf_tensor(arg_state, fx.Int32)
     algo_raw = buf[fx.Int32(8)]
+    path_algo = fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL)
     # Resolve "auto" stored in state[8] using the path that called us (slot_direct => decode)
-    algo = (algo_raw == fx.Int32(LPLB_ALGO_AUTO)).select(
-        fx.Int32(LPLB_ALGO_DECODE if slot_direct else LPLB_ALGO_PREFILL), algo_raw
-    )
+    algo = (algo_raw == fx.Int32(LPLB_ALGO_AUTO)).select(path_algo, algo_raw)
+    if const_expr(arg_ema_only is not None):
+        algo = (arg_ema_only != fx.Int32(0)).select(fx.Int32(LPLB_ALGO_EMA_ONLY), algo)
+    last_algo = (algo == fx.Int32(LPLB_ALGO_EMA_ONLY)).select(path_algo, algo)
     sbm_raw = buf[fx.Int32(12)]
     sbm_q4 = (sbm_raw >= fx.Int32(0)).select(sbm_raw, fx.Int32(DEFAULT_SBM_Q4))
     umask = buf[fx.Int32(9)]
@@ -1756,7 +1811,7 @@ def _emit_device_entry(
     fx.barrier()
     if not do_update:
         if is_active & (tid == fx.Int32(0)):
-            buf[fx.Int32(RS_HDR_LAST_ALGO)] = algo
+            buf[fx.Int32(RS_HDR_LAST_ALGO)] = last_algo
             buf[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4
             buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
     if do_update:
@@ -1852,6 +1907,20 @@ def _emit_device_entry(
                 epr=epr,
                 pb=pb,
             )
+        elif algo == fx.Int32(LPLB_ALGO_EMA_ONLY):
+            _TRACED_EMA_ONLY(
+                tid=tid,
+                lds_base=lds_base,
+                buf=buf,
+                rs_e_log=rs_e_log,
+                rs_max_rep=rs_max_rep,
+                rs_l2p_off=rs_l2p_off,
+                rs_rcnt_off=rs_rcnt_off,
+                rs_ema_off=rs_ema_off,
+                ema_shift=ema_shift,
+                o_phys=o_phys,
+                pb=pb,
+            )
         else:
             _TRACED_PREFILL_SOLVE(
                 tid=tid,
@@ -1882,13 +1951,14 @@ def _emit_device_entry(
             )
 
         if tid == fx.Int32(0):
-            buf[fx.Int32(RS_HDR_LAST_ALGO)] = algo
+            buf[fx.Int32(RS_HDR_LAST_ALGO)] = last_algo
             buf[fx.Int32(RS_HDR_LAST_SBM_Q4)] = sbm_q4
             buf[fx.Int32(7)] = step_cnt + fx.Int32(1)
 
 
 _TRACED_PREFILL_SOLVE = comm_ops.traced(_emit_prefill_solve)
 _TRACED_DECODE_SOLVE = comm_ops.traced(_emit_decode_solve)
+_TRACED_EMA_ONLY = comm_ops.traced(_emit_ema_only_update)
 _TRACED_DEVICE_ENTRY = comm_ops.traced(_emit_device_entry)
 
 
@@ -1905,6 +1975,7 @@ def fast_eplb_update_device(
     pb: int = 256,
     slot_direct: bool = False,
     default_sbm: int = 64,
+    arg_ema_only=None,
     arg_num_passes=None,
 ):
     """Inline FlyDSL device entry reading policy from ``route_state[8..13]``."""
@@ -1920,6 +1991,7 @@ def fast_eplb_update_device(
         pb=pb,
         slot_direct=slot_direct,
         default_sbm=default_sbm,
+        arg_ema_only=arg_ema_only,
         arg_num_passes=arg_num_passes,
     )
 

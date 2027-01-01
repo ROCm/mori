@@ -33,7 +33,7 @@ from .weights import (
 )
 
 _LAZY = {
-    "AsyncExpertMigrator": "async_eplb",
+    "AsyncEplb": "async_eplb",
     "LplbPolicy": "route_state",
     "MegaMoeInternodeOp": "internode.op",
     "MegaMoeOp": "op",
@@ -44,7 +44,7 @@ _LAZY = {
 }
 
 __all__ = [
-    "AsyncExpertMigrator",
+    "AsyncEplb",
     "LplbPolicy",
     "MegaMoeInternodeOp",
     "MegaMoeOp",

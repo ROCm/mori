@@ -39,6 +39,7 @@ import torch
 from flydsl.expr import T, const_expr, range_constexpr, rocdl
 from mori.tensor_utils import from_gpu_ptr
 
+from .. import route_state as _rs
 from .._vendor import comm_ops
 from .._vendor.buffer_ops import (
     buffer_load,
@@ -48,7 +49,7 @@ from .._vendor.buffer_ops import (
 from .._vendor.small_node import config as cfg
 from .._vendor.small_node import kernel as node_kernel
 from .._vendor.small_node.config import CHUNKS, CUT, QPS, WORLD
-from .._vendor.tensor_shim import launcher, start
+from .._vendor.tensor_shim import _run_compiled, launcher, start
 from . import shared as _shared
 from .rail import (
     BLOCK, DRAIN_LAG, PART, SYS_CM, UNIT, WAVE, WT, Rail, at, bf16_add, ccqe_tag, drain, f32_of, gda_of,
@@ -306,6 +307,7 @@ def node_layout(network: str, cap: int) -> dict:
         ("running", 4 * 4 * epr * W),  # halves of two route classes
         ("count_done", 4 * 4 * W), ("comb_inp", max(W * cap, cap * K) * 2 * H),
         ("rs_xdb", 8 * 32),  # the groups' tags
+        ("phys_cnt", 16 * (((epr * 8 + 127) // 128) * 128)),  # 16-slot epoch-tagged received rows per local expert
     ):
         lay[name] = o
         o = _align(o + nb, 256)
@@ -365,9 +367,13 @@ class _Runtime:
             for i, s in enumerate(p2p):
                 t[s] = tables[i].data_ptr()
             for s, r in ((S.RUNNING, "running"), (S.COUNT_DONE, "count_done"), (S.STIDS, "srcmap"), (S.SWEIGHTS, "wts"),
-                         (S.COMB_INP, "comb_inp"), (S.XDB, "rs_xdb")):
+                         (S.COMB_INP, "comb_inp"), (S.XDB, "rs_xdb"), (S.PHYS_CNT, "phys_cnt")):
                 t[s] = base + lay[r]
             t[S.G1_Q], t[S.G1_QS], t[S.OUT] = (v.data_ptr() for v in (d.s1_out, d.s1_osd, d.comb_out))
+            t[S.ROUTE_STATE] = 0
+            self.phys_cnt_stride = ((epr * 8 + 127) // 128) * 128
+            self.p2p_phys_cnt = torch.tensor([p + lay["phys_cnt"] for p in peers], dtype=torch.int64, device=dev)
+            self.epoch_word = own[0]
         except Exception:
             self.close()
             raise
@@ -398,9 +404,10 @@ class Decode:
         self.runtimes: dict = {}
         #: by row count: (runtime, relay descriptor, kernel settings, node kernel)
         self.sets: dict = {}
-        #: dispatch tables by (W2, its scales, row count)
+        #: dispatch tables by (W2, its scales, row count, route_state ptr)
         self.tables: dict = {}
         self._fronts: dict = {}
+        self._route_update: dict = {}
         caps, H = cfg.caps_for(network, self.m_max), net["hidden"]
         try:
             r = CCODevCommRequirements()
@@ -446,22 +453,91 @@ class Decode:
         desc = torch.tensor([words[i] for i in D], dtype=torch.int64, device=self.device)
         kw = cfg.kernel_kwargs(self.network, n)
         self.sets[n] = self.runtimes[cfg.runtime_cap(n)], desc, kw, node_kernel.build(**kw)
-        for key in {k[:2] for k in self.tables}:
-            self._table(key, n)
+        for key in {(k[0], k[1], k[3]) for k in self.tables}:
+            self._table(key[:2], n, key[2])
 
-    def _table(self, key: tuple, n: int) -> None:
+    def _table(self, key: tuple, n: int, rs_ptr: int = 0) -> None:
         rt, desc = self.sets[n][:2]
         S = node_kernel.DispatchSlot
         t = list(rt._template)
-        t[S.W2], t[S.W2_SCALE], t[S.RELAY] = *key, desc.data_ptr()
-        self.tables[(*key, n)] = torch.tensor(t, dtype=torch.int64, device=self.device)
+        t[S.W2], t[S.W2_SCALE], t[S.RELAY], t[S.ROUTE_STATE] = *key, desc.data_ptr(), int(rs_ptr)
+        self.tables[(*key, n, int(rs_ptr))] = torch.tensor(t, dtype=torch.int64, device=self.device)
 
-    def add_layer(self, w) -> None:
+    def add_layer(self, w, route: _rs.RouteState | None = None) -> None:
         """The dispatch tables of layer ``w`` for every row count prepared: a graph may then capture its calls."""
         key = w.w2.data_ptr(), w.w2_scale.data_ptr()
+        rs_ptrs = (0,) if route is None else (0, route.data_ptr())
         for n in self.sets:
-            if (*key, n) not in self.tables:
-                self._table(key, n)
+            for rs_ptr in rs_ptrs:
+                if (*key, n, rs_ptr) not in self.tables:
+                    self._table(key, n, rs_ptr)
+
+    def warmup_route_state(self, *, use_route_state: bool = False, eplb=None) -> None:
+        """Pre-compile per-node 8-rank route_state update and fused EPLB kernels before CUDA Graph capture."""
+        if not (use_route_state or eplb is not None):
+            return
+        st_cur = torch.cuda.current_stream(self.device)
+        n_phys = WORLD * self.epr
+        scratch_rs = _rs.make_route_state(
+            torch.arange(n_phys, dtype=torch.int32, device=self.device).unsqueeze(1),
+            torch.ones(n_phys, dtype=torch.int32, device=self.device),
+            world_size=WORLD,
+            policy=_rs.LplbPolicy(algo="off"),
+        )
+        for rt in self.runtimes.values():
+            stride = rt.phys_cnt_stride
+            ru = self._route_update.get(stride)
+            if ru is None:
+                ru = _rs.compile_route_state_update(
+                    npes=WORLD, epr=self.epr, phys_cnt_stride=stride, slot_direct=True
+                )
+                self._route_update[stride] = ru
+            _run_compiled(
+                ru,
+                fx.Int64(scratch_rs.data_ptr()),
+                fx.Int64(rt.p2p_phys_cnt.data_ptr()),
+                fx.Int64(rt.epoch_word.data_ptr()),
+                fx.Int32(1),
+                fx.Stream(st_cur.cuda_stream),
+            )
+            if eplb is not None:
+                eplb._warmup_fused(
+                    phys_cnt_stride=stride,
+                    slot_direct=True,
+                    p2p_phys_cnt_ptr=rt.p2p_phys_cnt.data_ptr(),
+                    expected_ptr=rt.epoch_word.data_ptr(),
+                    stream=st_cur,
+                )
+        if eplb is not None:
+            eplb.warmup(stream=st_cur)
+
+    def _run_route_state_update(self, rt: _Runtime, route: _rs.RouteState) -> None:
+        st = torch.cuda.current_stream(self.device)
+        if route.eplb is not None and not route.post_step:
+            route.eplb._launch_fused_step(
+                route,
+                p2p_phys_cnt_ptr=rt.p2p_phys_cnt.data_ptr(),
+                expected_ptr=rt.epoch_word.data_ptr(),
+                phys_cnt_stride=rt.phys_cnt_stride,
+                slot_direct=True,
+                num_passes=1,
+                stream=st,
+            )
+            return
+        ru = self._route_update.get(rt.phys_cnt_stride)
+        if ru is None:
+            ru = _rs.compile_route_state_update(
+                npes=WORLD, epr=self.epr, phys_cnt_stride=rt.phys_cnt_stride, slot_direct=True
+            )
+            self._route_update[rt.phys_cnt_stride] = ru
+        _run_compiled(
+            ru,
+            fx.Int64(route.data_ptr()),
+            fx.Int64(rt.p2p_phys_cnt.data_ptr()),
+            fx.Int64(rt.epoch_word.data_ptr()),
+            fx.Int32(1),
+            fx.Stream(st.cuda_stream),
+        )
 
     def _kernel(self, n: int, spec):
         """The node kernel of ``n`` rows, with GEMM1 units of the shared expert where it runs there."""
@@ -472,17 +548,19 @@ class Decode:
             self._fronts[n, spec] = node_kernel.build(**kw, front=spec.roles("k"))
         return self._fronts[n, spec]
 
-    def __call__(self, x, wts, ids, w, n: int, shared=None, shared_rows: int = 0, out=None):
+    def __call__(self, x, wts, ids, w, n: int, shared=None, shared_rows: int = 0, out=None,
+                 route: _rs.RouteState | None = None):
         """One call of ``n`` rows a rank, this rank's ``x`` bf16 [t, H], ``wts`` fp32 and ``ids`` int32 [t, K] (0 < t <=
         n), layer ``w``. ``shared``: the shared expert's weights (or Kimi K3's ``shared.Rows``), run for the first
         ``shared_rows`` rows. Returns bf16 [t, H]: ``out`` or a view of this instance's buffer."""
-        key = w.w2.data_ptr(), w.w2_scale.data_ptr(), n
+        rs_ptr = 0 if route is None else route.data_ptr()
+        key = w.w2.data_ptr(), w.w2_scale.data_ptr(), n, rs_ptr
         if key not in self.tables:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(f"{n} rows or this layer are new: warmup() or one eager call before a graph capture")
             if n not in self.sets:
                 self.prepare(n)
-            self.add_layer(w)
+            self.add_layer(w, route=route)
         R, o, M, t, net = self.rail, self.rail.off, self.m_max, int(x.shape[0]), self.net
         H, K = net["hidden"], net["topk"]
         spec, args = None, {}
@@ -498,6 +576,8 @@ class Decode:
         start(leg, R.dc.ptr, R.wl, o["fx"], R.genx.data_ptr(), R.reqx.data_ptr(), self.cnt[0].data_ptr(), fdesc, n, t,
               *(v.data_ptr() for v in (x, ids, wts, R.xq, R.xs, R.ids, R.wts)), o["xq"] + M * H, o["xs"] + M * H // 32,
               o["ids"] + M * K * 4, o["wtl"], R.lo_peer, R.enode, *sx[1:5], leg.groups + sx[0])
+        if route is not None and route.eplb is not None and route.eplb._has_pending_fused():
+            route.eplb._flush_pending_fused()
         node = self._kernel(n, spec)
         front = sx[1:5] if spec is not None and spec.place == "k" else ()
         start(node, *(v.data_ptr() for v in (rt.rows, rt.scales, w.w1, w.w1_scale, self.s1_out, self.s1_osd, self.tables[key])),
@@ -506,6 +586,8 @@ class Decode:
         leg = build_return(H, rows, spec)
         start(leg, R.dc.ptr, R.wl + o["fr"], R.genr.data_ptr(), R.reqr.data_ptr(), R.reqx.data_ptr(), fdesc, n, t,
               *(v.data_ptr() for v in (R.rb[M:], self.comb_out, y, R.late)), *sr[1:], leg.groups + sr[0])
+        if route is not None:
+            self._run_route_state_update(rt, route)
         return y
 
     def close(self) -> None:
