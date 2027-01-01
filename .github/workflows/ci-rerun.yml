@@ -16,7 +16,10 @@ name: ci-rerun
 # maintainer to approve.
 #
 # When the branch already contains main, nothing needs merging, and this re-runs
-# the PR's latest ci.yml run (which calls ci_cco.yml) instead.
+# the PR's latest ci.yml run (which calls ci_cco.yml) instead. The same happens
+# when the PR and main both changed a workflow file: the merge would write new
+# workflow content, which GitHub refuses to GITHUB_TOKEN (it cannot hold the
+# "workflows" permission). The reply then asks for "Update branch" on the PR page.
 #
 # Adding the ci:full or ci:mi300x label does the same; the scope job reads the
 # PR's labels live, so the run covers every lane, or adds the MI300X lanes.
@@ -109,6 +112,8 @@ jobs:
             }
 
             const label = context.eventName === 'pull_request' ? context.payload.label.name : 'ci-rerun';
+            // Set when GitHub refused the merge because it would rewrite a workflow file.
+            let blocked = '';
             const why = label === 'ci-rerun' ? '' : ` (for \`${label}\`)`;
             const base = pr.base.ref;
             const fork = !pr.head.repo || pr.head.repo.full_name !== `${owner}/${repo}`;
@@ -117,6 +122,9 @@ jobs:
             })).data.workflow_runs[0];
             const held = (run) => run.status === 'action_required' || run.conclusion === 'action_required';
             const links = (runs) => runs.map((r) => `[${r.name}](${r.html_url})`).join(', ');
+            const notMerged = () => `\`/ci-rerun\` could not merge ${base}: this PR and ${base} both changed ` +
+              `\`${blocked}\`, and GitHub does not let a workflow write workflow files. ` +
+              `Click "Update branch" on this page (or merge ${base} and push) to run CI with the current ${base}.`;
             // A merge "Update branch" made as GITHUB_TOKEN. Metadata only: good
             // enough to word a reply, never a reason to approve fork code.
             const ourMerge = (commit, parent) => commit.parents.length === 2 &&
@@ -185,6 +193,10 @@ jobs:
               } catch (e) {
                 const msg = String(e.message || e);
                 if (/no new commits/i.test(msg)) return false;
+                if (/workflows. permission/i.test(msg)) {
+                  blocked = (msg.match(/workflow `([^`]+)`/) || [])[1] || 'a workflow file';
+                  return false;
+                }
                 if (/conflict/i.test(msg)) {
                   await reply(`\`/ci-rerun\`: this branch conflicts with ${base}. ` +
                     `Merge ${base} into it, resolve the conflicts and push.`);
@@ -268,7 +280,8 @@ jobs:
             if (held(ci)) {
               // On a PR from this repo only a bot push is held (e.g. another
               // /ci-rerun's merge), and approving it is safe; a fork waits for a person.
-              await reply([`The branch already has the current ${base}.`, ...await handleHeld(pr.head.sha)].join('\n\n'));
+              await reply([blocked ? notMerged() : `The branch already has the current ${base}.`,
+                ...await handleHeld(pr.head.sha)].join('\n\n'));
               return;
             }
             // A run already going on a merge /ci-rerun made has the current base; a
@@ -300,7 +313,9 @@ jobs:
               rerun.push(links([run]));
             }
 
-            const lines = [`The branch already has the current ${base}; re-running ${rerun.join(' and ')}${why}.`];
+            const lines = [blocked
+              ? `${notMerged()} Meanwhile re-running ${rerun.join(' and ')} on its original merge${why}.`
+              : `The branch already has the current ${base}; re-running ${rerun.join(' and ')}${why}.`];
             if (paired) {
               lines.push('These runs predate CI routing, so the re-run runs every lane; ' +
                 'push a commit to get a run that picks lanes from the changed files.');
