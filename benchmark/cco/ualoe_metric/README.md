@@ -1,14 +1,15 @@
 # Link metrics between two GPUs
 
-Two questions about the link, answered by the two tools here:
+Three questions about the link, one tool for each:
 
 | tool | question |
 |---|---|
 | `ualoe_bw.cpp` | how much of a GPU it costs to *saturate* the link, and at what transfer size that is worth paying |
-| `ualoe_latency.cpp` | what *one* crossing costs, with nothing else in flight |
+| `ualoe_latency.cpp` | how long *one* operation takes until it is acknowledged (a round trip), with nothing else in flight |
+| `ualoe_oneway.cpp` | how long it takes until the *other* GPU has the data, on one host or across two |
 
-Most of this document is about the first; the second is at the end under
-[One-operation latency](#one-operation-latency).
+Most of this document is about the first; the other two are at the end under
+[One-operation latency](#one-operation-latency) and [One-way latency](#one-way-latency).
 
 ## Copy bandwidth: TDM vs CU
 
@@ -317,8 +318,9 @@ to subtract rows across suffixes.
 ## One-operation latency
 
 `ualoe_latency.cpp` answers the other half: not how fast a saturated link runs, but what a single
-crossing costs. One thread, one outstanding operation, each op followed by the wait that matches it,
-so an iteration is issue -> ack rather than an issue rate.
+operation costs. One thread, one outstanding operation, each op followed by the wait that matches it,
+so an iteration is issue -> ack rather than an issue rate. That is a **round trip**: a store is
+acknowledged only after it has reached the peer. For one way use [`ualoe_oneway`](#one-way-latency).
 
 ```bash
 ./ualoe_latency 0 -1        # local baseline: GPU 0 writing its own memory
@@ -334,17 +336,17 @@ Eight modes, because no single one is valid on every architecture:
 | mode | what it measures |
 |---|---|
 | `global_store_b128` / `_b32`, `flat_store`, `buffer_store` | a bare store followed by the store wait |
-| `atomic_add(ret)` | a genuine round trip: the value cannot come back before the peer has answered |
+| `atomic_add(ret)` | a round trip by definition: the value cannot come back before the peer has answered |
 | `atomic_add(noret)` | the same without the return value |
 | `store+sysfence` | store plus a system-scope release |
-| `store+readback` | two crossings, as a check on the others |
+| `store+readback` | two round trips, as a check on the others |
 
 **The bare-store modes are only valid on gfx12.** There `s_wait_storecnt 0` is a real store counter
 and retires on acknowledgement. On gfx9 the equivalent is `s_waitcnt vmcnt(0)`, which retires when
 the store leaves the CU -- so those four rows read the same locally and remotely and their delta is
 meaningless. Use `store+sysfence` or `atomic_add` there; they agree with each other within about 1%,
-and `store+readback` lands at roughly twice their delta, which is the check that they are measuring a
-crossing at all.
+and `store+readback` lands at roughly twice their delta, which is the check that they are measuring
+the link at all.
 
 ### Two clocks
 
@@ -360,3 +362,66 @@ it is assumed to, which is the point of reporting both.
 The constant clock's rate is measured against the host once per run rather than read from
 `hipDeviceAttributeWallClockRate`: that attribute reports 100000 kHz on gfx950 but **0 on gfx1250,
 returning `hipSuccess` either way**, so dividing by it silently yields infinity.
+
+## One-way latency
+
+`ualoe_oneway.cpp` measures from a store on one GPU to the moment the other GPU has the data. The
+receiver polls its own uncached memory and answers with the same message, so half of the exchange is
+one way.
+
+```bash
+./ualoe_oneway                 # every pair of GPUs on this host
+./ualoe_oneway 0 1             # GPU 0 <-> GPU 1
+
+# across two hosts whose GPUs share a UALoE fabric: every pair, printed by the listening one
+./ualoe_oneway listen          # on the first host;  -port=N if 55553 is taken
+./ualoe_oneway connect <ip>    # on the second
+```
+
+| message | how the receiver learns that the data is there |
+|---|---|
+| CU 4 B, the datum is the flag | it waits for the value itself |
+| CU 8 B, datum and flag (LL) | one store carries both |
+| CU 8 B, fence, flag | the datum, a system-scope release, then a flag |
+| CU 4 KB, every word is a flag | 32 threads, each loads its 128 B until all of them are new |
+| TDM 128 B, every word is a flag | the same with 4 B per thread, sent as one tensor store |
+| TDM 4 KB, every word is a flag | as CU 4 KB, sent as one tensor store |
+| TDM 4 KB, wait, flag | a tensor store, `s_wait_tensorcnt 0`, then a flag |
+
+The TDM messages run on gfx1250 only. A message without a separate flag costs one way. With one, the
+flag leaves only after the data is acknowledged, so it costs a round trip more.
+
+8x MI355X, ROCm 7.1.1, all 28 pairs: the median pair and the range, in ns:
+
+| | one GPU | two GPUs |
+|---|---:|---:|
+| CU 4 B, the datum is the flag | 720 (680-760) | 880 (760-900) |
+| CU 8 B, datum and flag (LL) | 760 (680-800) | 920 (800-940) |
+| CU 8 B, fence, flag | 1560 (1420-1600) | 1920 (1660-1960) |
+| CU 4 KB, every word is a flag | 1260 (1240-1260) | 1860 (1540-1920) |
+
+- **A way ends when the receiver has loaded the whole message**, so it contains the poll that finds
+  the message and, after a separate flag, the load of the data.
+- **`one GPU`** is the same exchange between two blocks of one GPU, so the difference is the link:
+  160 ns here. On the same machine a round trip over the link takes 300 ns (`store+sysfence` in
+  `ualoe_latency`, remote minus local).
+- A line with **`TORN`** names a pair and a round in which a separate flag was seen before all of the
+  data was there. That round is left out of the results.
+- Messages take turns over 16 pages, because the latency depends on where in memory they land. The
+  tool also runs for 3 s before it measures, because a GPU that was idle is slower at first.
+
+### Memory across two hosts
+
+Peer access ends at the host, so the two modes set up their memory differently:
+
+- **One host:** `hipExtMallocWithFlags(hipDeviceMallocUncached)` and `hipDeviceEnablePeerAccess`.
+- **Two hosts:** each GPU's memory is a `hipMemCreate` allocation of type
+  `hipMemAllocationTypeUncached`, exported with `hipMemHandleTypeFabric`; the handle and the size of
+  each allocation go over TCP. An imported allocation belongs to the GPU that is current at the
+  import, so every GPU imports each handle for itself and maps it for itself only.
+- If two GPUs cannot connect over the fabric, `hipMemSetAccess` on the other host's memory fails with
+  `invalid argument`; the kernel logs of the two hosts say more.
+- Neither host leaves a run before both kernels have ended, not even when its own failed: memory that
+  goes away while the other host still stores to it is a memory fault over there.
+
+Fabric handles need ROCm 7.14 or later. Without them, `listen` and `connect` say so and exit.
