@@ -242,6 +242,12 @@ umbp_add_grpc_binary(test_umbp_peer_driven_eviction
                      test_peer_driven_eviction.cpp gtest_main)
 add_test(NAME umbp_peer_driven_eviction COMMAND test_umbp_peer_driven_eviction)
 
+# test_umbp_full_sync_parts — a full sync sent as several heartbeats: the
+# master's side, driven by hand against a real master.
+umbp_add_grpc_binary(test_umbp_full_sync_parts test_full_sync_parts.cpp
+                     gtest_main)
+add_test(NAME umbp_full_sync_parts COMMAND test_umbp_full_sync_parts)
+
 # test_umbp_no_master — the distributed client with master_address empty: same
 # data plane, no routing/registration/heartbeat, a local miss is final.  No
 # master is started in that file, so reaching for one hangs or crashes rather

@@ -27,10 +27,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
@@ -268,6 +272,9 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     }
 
     NotePeerDriven(request->node_id(), request->peer_driven_eviction());
+    // The store also takes a stale record the reaper has not expired yet, so
+    // parts gathered from the node's previous process may still be here.
+    ForgetFullSync(request->node_id());
     UpdateClientCountMetric();
     UpdateClientCapacityMetrics(request->node_id(), caps);
     UpdateClientLogicalTierMetrics(request->node_id(), registration.logical_tier_capacities);
@@ -279,6 +286,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     response->set_supports_max_allocatable_bytes(config_.advertise_max_allocatable_bytes);
     response->set_supports_logical_tiers(config_.advertise_logical_tiers);
     response->set_supports_peer_driven_eviction(config_.advertise_peer_driven_eviction);
+    response->set_supports_full_sync_parts(config_.advertise_full_sync_parts);
     return grpc::Status::OK;
   }
 
@@ -287,6 +295,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                                 ::umbp::UnregisterClientResponse* /*response*/) override {
     store_.UnregisterClient(request->node_id());
     NotePeerDriven(request->node_id(), false);
+    ForgetFullSync(request->node_id());
     UpdateClientCountMetric();
     return grpc::Status::OK;
   }
@@ -340,10 +349,18 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       for (const auto& bundle : bundles) {
         for (const auto& ev : bundle.events) events.push_back(ev);
       }
-      auto result = store_.ApplyHeartbeat(request->node_id(), request->delta_seq_baseline(), now,
-                                          caps, events, /*is_full_sync=*/true, logical_caps);
+      const bool in_parts = config_.advertise_full_sync_parts && request->full_sync_epoch() != 0;
+      // A sync in one message replaces whatever parts the node sent before.
+      if (!in_parts) ForgetFullSync(request->node_id());
+      auto result = in_parts
+                        ? ApplyFullSyncPart(*request, now, caps, logical_caps, std::move(events),
+                                            &request_full_sync)
+                        : store_.ApplyHeartbeat(request->node_id(), request->delta_seq_baseline(),
+                                                now, caps, events,
+                                                /*is_full_sync=*/true, logical_caps);
       if (result.status == HeartbeatResult::UNKNOWN) {
         client_status = ClientStatus::UNKNOWN;
+        ForgetFullSync(request->node_id());
       } else {
         acked_seq = result.acked_seq;
       }
@@ -886,7 +903,91 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     eviction_manager_ = eviction_manager;
   }
 
+  // Drops the parts gathered for a node, which then has to start its sync
+  // over.  None of them is applied once this returns.
+  void ForgetFullSync(const std::string& node_id) {
+    std::shared_ptr<FullSyncParts> sync;
+    {
+      std::lock_guard<std::mutex> lock(full_syncs_mutex_);
+      auto it = full_syncs_.find(node_id);
+      if (it == full_syncs_.end()) return;
+      sync = std::move(it->second);
+      full_syncs_.erase(it);
+    }
+    DropFullSync(*sync);
+  }
+
  private:
+  // The parts of one node's full sync (HeartbeatRequest.full_sync_epoch).
+  struct FullSyncParts {
+    explicit FullSyncParts(uint64_t e) : epoch(e) {}
+    const uint64_t epoch;
+    std::mutex mutex;
+    uint32_t next_part = 0;
+    bool applied = false;
+    bool dropped = false;
+    std::vector<KvEvent> events;
+  };
+
+  // A heartbeat may still hold a sync that has left `full_syncs_`.  Taking the
+  // sync's mutex waits for the one that is applying it, and `dropped` stops
+  // the ones that come after.
+  static void DropFullSync(FullSyncParts& sync) {
+    std::lock_guard<std::mutex> lock(sync.mutex);
+    sync.dropped = true;
+    std::vector<KvEvent>().swap(sync.events);
+  }
+
+  // Gathers one part.  The last part applies them all as a single full sync,
+  // so the store replaces the node's locations in one step as it does for a
+  // sync in one message; every other part is a keepalive.  A part repeated
+  // after a lost response is acked again.  A part of an epoch this master is
+  // not gathering, or one past a missing part, sets *restart so the peer
+  // starts the sync over.
+  HeartbeatResult ApplyFullSyncPart(const ::umbp::HeartbeatRequest& request,
+                                    std::chrono::system_clock::time_point now,
+                                    const std::map<TierType, TierCapacity>& caps,
+                                    const std::map<std::string, LogicalTierCapacity>& logical_caps,
+                                    std::vector<KvEvent>&& events, bool* restart) {
+    const std::string& node_id = request.node_id();
+    const uint64_t epoch = request.full_sync_epoch();
+    const uint32_t part = request.full_sync_part();
+    std::shared_ptr<FullSyncParts> sync;
+    std::shared_ptr<FullSyncParts> replaced;
+    {
+      std::lock_guard<std::mutex> lock(full_syncs_mutex_);
+      auto it = full_syncs_.find(node_id);
+      if (part == 0 && (it == full_syncs_.end() || it->second->epoch != epoch)) {
+        if (it != full_syncs_.end()) replaced = std::move(it->second);
+        it = full_syncs_.insert_or_assign(node_id, std::make_shared<FullSyncParts>(epoch)).first;
+      }
+      if (it != full_syncs_.end() && it->second->epoch == epoch) sync = it->second;
+    }
+    if (replaced != nullptr) DropFullSync(*replaced);
+    *restart = sync == nullptr;
+    if (sync != nullptr) {
+      std::lock_guard<std::mutex> lock(sync->mutex);
+      if (!sync->dropped && part == sync->next_part) {
+        sync->events.insert(sync->events.end(), std::make_move_iterator(events.begin()),
+                            std::make_move_iterator(events.end()));
+        ++sync->next_part;
+      }
+      if (sync->dropped || part >= sync->next_part) {
+        *restart = true;
+      } else if (request.full_sync_last_part() && !sync->applied) {
+        auto result = store_.ApplyHeartbeat(node_id, request.delta_seq_baseline(), now, caps,
+                                            sync->events, /*is_full_sync=*/true, logical_caps);
+        // The entry stays so that a resent last part is acked, not applied
+        // again; its buffer is freed here.
+        sync->applied = true;
+        std::vector<KvEvent>().swap(sync->events);
+        return result;
+      }
+    }
+    return store_.ApplyHeartbeat(node_id, /*seq=*/0, now, caps, /*events=*/{},
+                                 /*is_full_sync=*/false, logical_caps);
+  }
+
   void NotePeerDriven(const std::string& node_id, bool peer_driven) {
     if (eviction_manager_ == nullptr || node_id.empty()) return;
     eviction_manager_->SetPeerDriven(node_id,
@@ -965,6 +1066,8 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   ClientRegistryConfig config_;
   mori::metrics::MetricsServer* metrics_ = nullptr;
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
+  std::mutex full_syncs_mutex_;
+  std::unordered_map<std::string, std::shared_ptr<FullSyncParts>> full_syncs_;
 };
 
 namespace {
@@ -1152,6 +1255,7 @@ void MasterServer::ReaperLoop() {
     auto expired = store_->ExpireStaleClients(cutoff);
     for (const auto& node_id : expired) {
       MORI_UMBP_WARN("[Reaper] Expired client: {}", node_id);
+      service_->ForgetFullSync(node_id);
     }
     // An L1 server that went silent is noticed on another one's call; this
     // is for when none calls any more.
