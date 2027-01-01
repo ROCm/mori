@@ -58,7 +58,11 @@ struct MessageRegEndpoint {
   application::RdmaEndpointHandle eph;
   int nicRank{0};
   int railId{-1};  // index in availDevices for rail affinity; -1 = unset (backward compat)
-  MSGPACK_DEFINE(ekey, topo, devId, eph, nicRank, railId);
+  // Sender's RDMA device, netdev and host label, for metrics. Appended: empty from an older peer.
+  std::string ibdev;
+  std::string netdev;
+  std::string metricsHost;
+  MSGPACK_DEFINE(ekey, topo, devId, eph, nicRank, railId, ibdev, netdev, metricsHost);
 };
 
 struct MessageAskMemoryRegion {

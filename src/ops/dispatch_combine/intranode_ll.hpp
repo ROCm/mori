@@ -259,6 +259,9 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
   const size_t hiddenDim = config.HiddenDimSz();
   const int numTokens = args.curRankNumToken;
   const bool hasScales = args.scalesBuf && (config.scaleDim > 0) && (config.scaleTypeSize > 0);
+  EpCall<warpSize> call(args.trafficStats, numRanks, 0, 0, 0, numTokens, nullptr,
+                        EpCallReporter() && warpId == warpNum - 1, laneId);
+  call.Load();
 
   // The generator groups slots by source file, so this file's slots live in
   // IntranodeLlSlot, not IntranodeSlot -- initializing the intranode context
@@ -387,9 +390,7 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
                                           ? kBaseElemsPerWarp
                                           : ((hiddenDim + numCopyWarps - 1) / numCopyWarps);
           const size_t warpElemOffset = (size_t)copyWarpRank * elemsPerWarp;
-          const size_t warpElemCount = (warpElemOffset < hiddenDim)
-                                           ? min(elemsPerWarp, hiddenDim - warpElemOffset)
-                                           : size_t{0};
+          const size_t warpElemCount = core::ShareSize(warpElemOffset, elemsPerWarp, hiddenDim);
 
           if (warpElemCount > 0) {
             const T* srcChunk =
@@ -420,8 +421,10 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
   // ═══════════════════════════════════════════════════════════════════════════
   //  Epilogue: grid barrier → notify peers → wait for incoming tokens
   // ═══════════════════════════════════════════════════════════════════════════
+  call.Settle();
   __syncthreads();
   if (thdId == 0) atomicAdd(args.dispatchGridBarrier, 1);
+  call.Report();  // this block has arrived: nothing else waits for it
 
   MORI_TRACE_NEXT(seq, Slot::DispatchNotifyPeer);
   const int globalWarpIdEpi = blockIdx.x * warpNum + warpId;
@@ -434,6 +437,9 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
       index_t* signalSlot = args.recvTokenNumMemObj->template GetAs<index_t*>(pe) + warpRank;
       shmem::ShmemInt32WaitUntilEquals(signalSlot, 0);
       core::AtomicStoreRelaxedSystem(signalSlot, tokenSignal);
+      EpCallSent(args.trafficStats, numRanks, 0, pe, static_cast<uint64_t>(tokenSignal - 1));
+      if (laneId == 0)
+        EpCallAt(args.trafficStats, numRanks, 0, numRanks, static_cast<uint32_t>(EpCallClock()));
     }
   }
 
@@ -442,15 +448,19 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
   if (globalWarpIdEpi == 0) {
     for (int pe = laneId; pe < numRanks; pe += warpSize) {
       index_t* signalSlot = recvTokenNums + pe;
-      index_t recvCount = shmem::ShmemInt32WaitUntilGreaterThan(signalSlot, 0) - 1;
+      uint32_t at = 0;
+      index_t recvCount = EpCallWait(signalSlot, [](index_t v) { return v > 0; }, at) - 1;
+      EpCallAt(args.trafficStats, numRanks, 0, pe, at);
       core::AtomicStoreRelaxedSystem(signalSlot, 0);
       atomicAdd(args.totalRecvTokenNum, recvCount);
+      EpCallRecv(args.trafficStats, numRanks, 0, pe, static_cast<uint64_t>(recvCount));
 
       args.destPeTokenCounter[pe] = 0;
     }
 
     if (laneId == 0) {
       args.dispTokOffsetMemObj->template GetAs<index_t*>()[0] = 0;
+      EpCallOver(args.trafficStats, numRanks, 0, EpCallClock());
     }
   }
 

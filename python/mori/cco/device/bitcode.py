@@ -181,6 +181,8 @@ def _compile_flags(arch: str) -> "list[str]":
         "-D__HIP_PLATFORM_AMD__",
         "-DHIP_ENABLE_WARP_SYNC_BUILTINS",
         "-DBUILD_CCO_SDMA=1",
+        # The put/get byte counters; a library without metrics hands them no block.
+        "-DMORI_ENABLE_METRICS",
     ]
 
 
@@ -191,11 +193,13 @@ def _key_sources(mori_root: Path) -> "list[Path]":
     share (cco_device_common.hpp)."""
     include = mori_root / "include" / "mori"
     top_level = sorted(p for p in include.glob("*.h*") if p.is_file())
+    counters = include / "metrics" / "traffic_counters.hpp"
     return [
         (mori_root / _WRAPPER).parent,
         include / "cco",
         include / "core",
         include / "utils" / "spin_diag.hpp",
+        counters,
         *top_level,
     ]
 

@@ -31,6 +31,7 @@
 #pragma once
 
 #include "mori/cco/cco.hpp"
+#include "mori/metrics/traffic_counters.hpp"
 
 // GDA (RDMA) device layer pulls in the core RDMA device aggregator (provider
 // primitives + core::RdmaEndpointDevice/WorkQueueHandle/...). Device-only; no
@@ -964,6 +965,14 @@ __device__ inline static uint32_t getAtomicWqeCount(core::atomicType amo_op, uin
   }
 }
 
+// Traffic metrics: the one signal putImpl / putValueImpl posts for the active lanes, counted by
+// one of them.
+__device__ inline static void countSignal(uint64_t* txBytes, int worldSize, int pe) {
+  if (core::GetActiveLaneNum(core::GetActiveLaneMask()) == 0)
+    application::RdmaTrafficCount(txBytes, worldSize, application::kRdmaTrafficAtomic, pe,
+                                  sizeof(uint64_t));
+}
+
 // putImpl - post one warp-aggregated put for the active lanes (all targeting this
 // ep/qpn; the facade groups by QP). Each lane posts its data WQE into a contiguous
 // reservation; the leader posts the shared signal WQE and submits once (per mode).
@@ -1456,6 +1465,8 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::put(int peer, ccoWindow_t dst
     uintptr_t remoteAddr = dstOffset + dstWinDev->ibgdaWin.iovaBias;
 
     ccoIbgdaContext* ibgda = reinterpret_cast<ccoIbgdaContext*>(_gdaHandle);
+    application::RdmaTrafficCount(ibgda->txBytes, comm.worldSize, application::kRdmaTrafficPut,
+                                  worldPeer, bytes);
     int qpIdx = worldPeer * ibgda->numQpPerPe + (contextId % ibgda->numQpPerPe);
     core::RdmaEndpointDevice* ep = &ibgda->endpoints[qpIdx];
     uint32_t qpn = ep->qpn;
@@ -1494,11 +1505,13 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::put(int peer, ccoWindow_t dst
         int lead = __ffsll(static_cast<unsigned long long>(turns)) - 1;
         if (qpIdx != __shfl(qpIdx, lead)) continue;
         needTurn = false;
+        if constexpr (hasSignal) impl::countSignal(ibgda->txBytes, comm.worldSize, worldPeer);
         impl::putImpl<PrvdType, kDeferDoorbell, kCallerOrdered>(
             ep, qpn, localAddr, srcLkey, remoteAddr, dstRkey, bytes, hasSignal, signalRaddr,
             signalRkey, signalOp, signalOpArg);
       }
     } else {
+      if constexpr (hasSignal) impl::countSignal(ibgda->txBytes, comm.worldSize, worldPeer);
       impl::putImpl<PrvdType, kDeferDoorbell, kCallerOrdered>(
           ep, qpn, localAddr, srcLkey, remoteAddr, dstRkey, bytes, hasSignal, signalRaddr,
           signalRkey, signalOp, signalOpArg);
@@ -1534,6 +1547,8 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::putValue(int peer, ccoWindow_
     uintptr_t remoteAddr = dstOffset + dstWinDev->ibgdaWin.iovaBias;
 
     ccoIbgdaContext* ibgda = reinterpret_cast<ccoIbgdaContext*>(_gdaHandle);
+    application::RdmaTrafficCount(ibgda->txBytes, comm.worldSize, application::kRdmaTrafficInline,
+                                  worldPeer, bytes);
     int qpIdx = worldPeer * ibgda->numQpPerPe + (contextId % ibgda->numQpPerPe);
     core::RdmaEndpointDevice* ep = &ibgda->endpoints[qpIdx];
     uint32_t qpn = ep->qpn;
@@ -1570,11 +1585,13 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::putValue(int peer, ccoWindow_
         int lead = __ffsll(static_cast<unsigned long long>(turns)) - 1;
         if (qpIdx != __shfl(qpIdx, lead)) continue;
         needTurn = false;
+        if constexpr (hasSignal) impl::countSignal(ibgda->txBytes, comm.worldSize, worldPeer);
         impl::putValueImpl<PrvdType, T, kDeferDoorbell, kCallerOrdered>(
             ep, qpn, remoteAddr, dstRkey, value, hasSignal, signalRaddr, signalRkey, signalOp,
             signalOpArg, bytes);
       }
     } else {
+      if constexpr (hasSignal) impl::countSignal(ibgda->txBytes, comm.worldSize, worldPeer);
       impl::putValueImpl<PrvdType, T, kDeferDoorbell, kCallerOrdered>(
           ep, qpn, remoteAddr, dstRkey, value, hasSignal, signalRaddr, signalRkey, signalOp,
           signalOpArg, bytes);
@@ -1610,6 +1627,8 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::get(int peer, ccoWindow_t rem
     uintptr_t localAddr = localOffset + localWinDev->ibgdaWin.iovaBias;
 
     ccoIbgdaContext* ibgda = reinterpret_cast<ccoIbgdaContext*>(_gdaHandle);
+    application::RdmaTrafficCount(ibgda->txBytes, comm.worldSize, application::kRdmaTrafficGet,
+                                  worldPeer, bytes);
     int qpIdx = worldPeer * ibgda->numQpPerPe + (contextId % ibgda->numQpPerPe);
     core::RdmaEndpointDevice* ep = &ibgda->endpoints[qpIdx];
     uint32_t qpn = ep->qpn;
@@ -1649,6 +1668,8 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::signal(int peer, RemoteAction
     int worldPeer = resolveWorldPeer<TeamMode>(peer);
 
     ccoIbgdaContext* ibgda = reinterpret_cast<ccoIbgdaContext*>(_gdaHandle);
+    application::RdmaTrafficCount(ibgda->txBytes, comm.worldSize, application::kRdmaTrafficAtomic,
+                                  worldPeer, sizeof(uint64_t));
     int qpIdx = worldPeer * ibgda->numQpPerPe + (contextId % ibgda->numQpPerPe);
     core::RdmaEndpointDevice* ep = &ibgda->endpoints[qpIdx];
     uint32_t qpn = ep->qpn;

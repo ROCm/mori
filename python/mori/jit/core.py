@@ -47,6 +47,7 @@ from mori.jit.config import (
     find_mpi_include,
     get_mori_source_root,
     is_debuginfo_enabled,
+    is_metrics_enabled,
     is_profiler_enabled,
 )
 
@@ -528,6 +529,8 @@ def _tunable_defines() -> list[str]:
     defs: list[str] = []
     if os.environ.get("MORI_ENABLE_HOST_PROXY") == "1":
         defs.append("-DMORI_PROXY_ENABLED")
+    if is_metrics_enabled():
+        defs.append("-DMORI_ENABLE_METRICS")
     return defs
 
 
@@ -711,6 +714,31 @@ def compile_genco(
     return str(hsaco_path)
 
 
+def bitcode_cache_path(*, cov: int = 5) -> Path:
+    """Where the shmem device bitcode of this source tree and environment is cached."""
+    mori_root = get_mori_source_root()
+    if mori_root is None:
+        raise FileNotFoundError(
+            "Cannot JIT compile: mori source tree not found.\n"
+            "JIT requires a source/editable install (pip install -e .)."
+        )
+    source_paths = [
+        mori_root / "src" / "shmem" / "shmem_device_api_wrapper.cpp",
+        mori_root / "include" / "mori" / "shmem",
+        mori_root / "include" / "mori" / "core",
+        mori_root / "include" / "mori" / "metrics" / "traffic_counters.hpp",
+    ]
+    cache_dir = get_cache_dir(
+        detect_build_config().arch,
+        source_paths,
+        detect_nic_type(),
+        profiler=is_profiler_enabled(),
+        cov=cov,
+        ccqe=is_ccqe_enabled(),
+    )
+    return cache_dir / _BC_FILENAME
+
+
 def ensure_bitcode(*, cov: int = 5) -> str:
     """Ensure the shmem device bitcode is compiled and cached. Returns the path.
 
@@ -719,35 +747,14 @@ def ensure_bitcode(*, cov: int = 5) -> str:
 
     Thread/process safe: uses a file-based lock to prevent concurrent builds.
     """
-    mori_root = get_mori_source_root()
-    if mori_root is None:
-        raise FileNotFoundError(
-            "Cannot JIT compile: mori source tree not found.\n"
-            "JIT requires a source/editable install (pip install -e .)."
-        )
-
-    cfg = detect_build_config()
-
-    nic = detect_nic_type()
-    profiler = is_profiler_enabled()
-    ccqe = is_ccqe_enabled()
-    source_paths = [
-        mori_root / "src" / "shmem" / "shmem_device_api_wrapper.cpp",
-        mori_root / "include" / "mori" / "shmem",
-        mori_root / "include" / "mori" / "core",
-    ]
-    cache_dir = get_cache_dir(
-        cfg.arch, source_paths, nic, profiler=profiler, cov=cov, ccqe=ccqe
-    )
-    bc_path = cache_dir / _BC_FILENAME
-
+    bc_path = bitcode_cache_path(cov=cov)
     if bc_path.is_file():
         return str(bc_path)
 
-    lock_path = cache_dir / f".{_BC_FILENAME}.flock"
+    lock_path = bc_path.parent / f".{_BC_FILENAME}.flock"
     with FileBaton(lock_path, wait_for=str(bc_path)) as baton:
         if baton.skipped or bc_path.is_file():
             return str(bc_path)
-        _build_bitcode(cfg, mori_root, bc_path, cov=cov)
+        _build_bitcode(detect_build_config(), get_mori_source_root(), bc_path, cov=cov)
 
     return str(bc_path)

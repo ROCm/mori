@@ -160,7 +160,8 @@ INCLUDES="-I${MORI_DIR} -I${MORI_DIR}/include -I${MORI_DIR}/src"
 MPI_INC=$(mpicc --showme:compile 2>/dev/null | grep -oP '(?<=-I)\S+' | head -1 || true)
 [ -n "$MPI_INC" ] && INCLUDES="$INCLUDES -I${MPI_INC}"
 
-COMMON_FLAGS="--cuda-device-only -emit-llvm --offload-arch=${GPU_ARCH} -fgpu-rdc -mcode-object-version=5 -std=c++17 -O2 -D__HIP_PLATFORM_AMD__ -DHIP_ENABLE_WARP_SYNC_BUILTINS ${NIC_DEFINES}"
+# MORI_ENABLE_METRICS: the put/get byte counters; a library without metrics hands them no block.
+COMMON_FLAGS="--cuda-device-only -emit-llvm --offload-arch=${GPU_ARCH} -fgpu-rdc -mcode-object-version=5 -std=c++17 -O2 -D__HIP_PLATFORM_AMD__ -DHIP_ENABLE_WARP_SYNC_BUILTINS -DMORI_ENABLE_METRICS ${NIC_DEFINES}"
 
 echo "[mori] Compiling wrapper ..."
 $HIPCC -c $COMMON_FLAGS $INCLUDES "$WRAPPER_SRC" -o "$TEMP_DIR/wrapper.bc"

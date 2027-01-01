@@ -39,6 +39,7 @@
 #include <thread>
 
 #include "mori/application/memory/hip_gem_allocator.hpp"
+#include "mori/utils/env_utils.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "mori/utils/sim_links.hpp"
 #include "server_env.h"
@@ -140,14 +141,8 @@ UMBPDeploymentMode BackendModeFromProto(::umbp::StandaloneBackendMode mode) {
   }
 }
 
-bool IsLocalRankZero() {
-  for (const char* name :
-       {"LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_RANK", "SLURM_LOCALID", "MPI_LOCALRANKID"}) {
-    const char* value = std::getenv(name);
-    if (value) return std::atoi(value) == 0;
-  }
-  return true;
-}
+// Also when no launcher exports a rank.
+bool IsLocalRankZero() { return mori::env::LocalRank() <= 0; }
 
 std::string BootstrapLockPath() {
   const char* dir = std::getenv("UMBP_STANDALONE_SHM_DIR");

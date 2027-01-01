@@ -72,6 +72,16 @@ import mori.cco.device.flydsl as cco
 
 from . import flydsl_prims as P
 
+# By name: FlyDSL before 0.5 keys its cache on the functions the kernels' module names.
+from ._call_record_fx import arrived as call_arrived
+from ._call_record_fx import before_counts as call_before_counts
+from ._call_record_fx import block_left as call_block_left
+from ._call_record_fx import combine_arrived
+from ._call_record_fx import counted as call_counted
+from ._call_record_fx import has_early as call_has_early
+from ._call_record_fx import over as call_over
+from ._call_record_fx import report as call_report
+
 from mori.jit.config import detect_wave_size
 from mori.jit.core import _target_arch
 
@@ -86,6 +96,7 @@ _LANE_STRIDE_I32 = WAVE * 4  # one wave of lanes, vec4 (16B) each
 # for memory-level parallelism; gfx9 (WAVE=64) stays at 2.
 _DISP_NSTREAMS = 4 if WAVE == 32 else 2
 _MAIN_STRIDE_I32 = _DISP_NSTREAMS * _LANE_STRIDE_I32
+
 
 # ── dispatch ──────────────────────────────────────────────────────────────
 
@@ -114,6 +125,8 @@ def make_dispatch(
     enable_signal=True,
     replay=False,
     fp4=False,
+    enable_stats=False,
+    sampled_tokens=0,
 ):
     # fp4 (e2m1) packs 2 values per byte, so a token is hidden_dim/2 bytes; dispatch
     # is a pure byte mover (no fp4 decode), matching mori v1's plain-fp4 path.
@@ -141,6 +154,9 @@ def make_dispatch(
         addr_inp_scales: Int64,
         my_lsa_rank: Int32,
         inp_cur_tok: Int32,
+        call_tag: Int32,
+        call_handle: Int32,
+        addr_stats: Int64,
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -148,6 +164,35 @@ def make_dispatch(
         warp = tid >> LOG2_WAVE
         global_warp_id = bid * warp_num_per_block + warp
         global_warp_num = block_num * warp_num_per_block
+        if const_expr(enable_stats):
+            rec_t0 = P.realtime()
+            # The last one: it has no token when there are fewer than blocks.
+            rec_warp = global_warp_id == warp_num_per_block * block_num - 1
+            rec_open = fx.Int32(0)
+            rec_at = fx.Int32(0)
+            rec_end = fx.Int64(0)
+            if const_expr(call_has_early(npes)):
+                if rec_warp:
+                    rec_open, rec_at, rec_end = call_before_counts(
+                        addr_stats, npes, call_handle, lane
+                    )
+
+            def rec_report(early):
+                call_report(
+                    addr_stats,
+                    npes,
+                    0,
+                    inp_cur_tok,
+                    call_tag,
+                    call_handle,
+                    lane,
+                    rec_t0,
+                    sampled_tokens,
+                    experts_per_token,
+                    addr_inp_idx,
+                    early=early,
+                )
+
         work_limit = inp_cur_tok * experts_per_token
 
         window = cco.Window(arena)
@@ -350,12 +395,19 @@ def make_dispatch(
             # token/count stores above are complete before the grid barrier makes
             # them visible to peers (neither gpu.barrier nor HIP __syncthreads waits
             # for vector-memory stores).
+            if const_expr(enable_stats and not call_has_early(npes)):
+                if rec_warp:
+                    rec_report(None)
             P.waitcnt_all()
             fx.barrier()
             if tid == 0:
                 # Write back this XCD's L2; the signal's release covers only block 0's.
                 P.fence_system_release()
                 P.atomic_add_global(fx.Int64(addr_disp_bar), arith.constant(1))
+            if const_expr(enable_stats and call_has_early(npes)):
+                # Its block is done: the end of this dispatch waits for block 0's.
+                if rec_warp:
+                    rec_report((rec_open, rec_at, rec_end))
 
             local_recv_num = fx.Int64(window.lsa_ptr(my_lsa_rank, off_recv_num))
             if global_warp_id == 0:
@@ -373,18 +425,44 @@ def make_dispatch(
                     P.store_i32_system(
                         recv_num_remote_addr, arith.constant(0), signal_value
                     )
+                    if const_expr(enable_stats):
+                        call_counted(
+                            addr_stats, npes, call_handle, dest_pe, signal_value - 1
+                        )
+                        if lane == 0:
+                            call_arrived(addr_stats, npes, 0, npes, P.realtime())
 
             # ── Phase 3: collect per-source counts into total_recv ──
             for src_pe in range(lane, npes, WAVE):
                 if global_warp_id == 0:
                     recv_num_src_addr = local_recv_num + fx.Int64(src_pe) * fx.Int64(4)
-                    signal_value = P.spin_until_gt_i32(recv_num_src_addr, 0)
+                    seen_at = None
+                    if const_expr(enable_stats):
+                        signal_value, seen_at = P.spin_until_gt_i32_at(
+                            recv_num_src_addr, 0
+                        )
+                    else:
+                        signal_value = P.spin_until_gt_i32(recv_num_src_addr, 0)
                     peer_recv_count = signal_value - 1
                     P.store_i32_system(
                         recv_num_src_addr, arith.constant(0), arith.constant(0)
                     )
                     P.atomic_add_global(fx.Int64(addr_total_recv), peer_recv_count)
+                    if const_expr(enable_stats):
+                        call_counted(
+                            addr_stats,
+                            npes,
+                            call_handle,
+                            src_pe + npes,
+                            peer_recv_count,
+                        )
+                        call_arrived(addr_stats, npes, 0, src_pe, seen_at)
                     buffer_store(arith.constant(0), rsrc_dest_ctr, src_pe)
+
+            if const_expr(enable_stats):
+                if global_warp_id == 0:
+                    if lane == 0:
+                        call_over(addr_stats, npes, call_handle)
 
             if global_warp_id == 0:
                 if lane == 0:
@@ -406,6 +484,9 @@ def make_dispatch(
         addr_inp_scales: Int64,
         my_lsa_rank: Int32,
         inp_cur_tok: Int32,
+        call_tag: Int32,
+        call_handle: Int32,
+        addr_stats: Int64,
         stream=fx.Stream(None),
     ):
         ep_dispatch(
@@ -420,6 +501,9 @@ def make_dispatch(
             addr_inp_scales,
             my_lsa_rank,
             inp_cur_tok,
+            call_tag,
+            call_handle,
+            addr_stats,
         ).launch(
             grid=(block_num, 1, 1),
             block=[warp_num_per_block * WAVE, 1, 1],
@@ -605,6 +689,7 @@ def make_combine(
     fp4=False,
     _s3_cache=2,
     _unroll=4,
+    enable_stats=False,
 ):
     assert block_num <= xdb_flag_slots, (
         f"combine block_num {block_num} exceeds xdb_flag_slots {xdb_flag_slots}: "
@@ -628,6 +713,9 @@ def make_combine(
         addr_out_wts: Int64,
         my_lsa_rank: Int32,
         cur_rank_num_token: Int32,
+        call_tag: Int32,
+        call_handle: Int32,
+        addr_stats: Int64,
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -660,6 +748,8 @@ def make_combine(
                     rank
                 ) * fx.Int64(8)
                 P.store_i64_system(xdb_remote, arith.constant(0), phase)
+        if const_expr(enable_stats):
+            rec_t0 = P.realtime()
         # advance this block's private counter for the next call (single writer)
         if tid == 0:
             buffer_store(phase + arith.constant(1, type=T.i64()), rsrc_xdb_flag, bid)
@@ -692,7 +782,25 @@ def make_combine(
                 xdb_peer_slot = fx.Int64(
                     window.lsa_ptr(my_lsa_rank, off_xdb_mem)
                 ) + fx.Int64(p) * fx.Int64(8)
-                P.spin_until_ge_i64(xdb_peer_slot, phase)
+                if const_expr(enable_stats):
+                    came_at = P.spin_until_ge_i64_at(xdb_peer_slot, phase)
+                    if bid == block_num - 1:
+                        combine_arrived(addr_stats, npes, rank, p, came_at)
+                else:
+                    P.spin_until_ge_i64(xdb_peer_slot, phase)
+        if const_expr(enable_stats):
+            # A warp that waits for warp 0's poll.
+            if global_warp_id == warp_num_per_block * block_num - 1:
+                call_report(
+                    addr_stats,
+                    npes,
+                    1,
+                    cur_rank_num_token,
+                    call_tag,
+                    call_handle,
+                    lane,
+                    rec_t0,
+                )
         fx.barrier()
         # No acquire fence needed here: the gather reads peer out_tok via
         # non-temporal loads (cache-bypassing, always fresh from HBM), and the
@@ -878,6 +986,9 @@ def make_combine(
 
             _accum_loop()
 
+        if const_expr(enable_stats):
+            call_block_left(addr_stats, npes, bid, tid, block_num)
+
         # No exit barrier: the per-block monotonic flag needs no reset, and gather
         # does no post-completion work, so kernel retirement (stream-ordered) is
         # the only completion signal the host needs. This removes the former
@@ -894,6 +1005,9 @@ def make_combine(
         addr_out_wts: Int64,
         my_lsa_rank: Int32,
         cur_rank_num_token: Int32,
+        call_tag: Int32,
+        call_handle: Int32,
+        addr_stats: Int64,
         stream=fx.Stream(None),
     ):
         ep_combine(
@@ -906,6 +1020,9 @@ def make_combine(
             addr_out_wts,
             my_lsa_rank,
             cur_rank_num_token,
+            call_tag,
+            call_handle,
+            addr_stats,
         ).launch(
             grid=(block_num, 1, 1),
             block=[warp_num_per_block * WAVE, 1, 1],
@@ -988,6 +1105,7 @@ def make_combine_scatter(
     fp8_blockwise=False,
     quant_group=128,
     _s3_cache=2,
+    enable_stats=False,
 ):
     """Scatter combine (mori useExternalInpBuffer / _nop2p path).
 
@@ -1044,6 +1162,9 @@ def make_combine_scatter(
         addr_out_wts: Int64,
         my_lsa_rank: Int32,
         cur_rank_num_token: Int32,
+        call_tag: Int32,
+        call_handle: Int32,
+        addr_stats: Int64,
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -1057,6 +1178,9 @@ def make_combine_scatter(
         rsrc_tok_map = create_buffer_resource_from_addr(addr_tok_map)
         rsrc_comb_bar = create_buffer_resource_from_addr(addr_comb_bar)
         rsrc_total_recv = create_buffer_resource_from_addr(addr_total_recv)
+
+        if const_expr(enable_stats):
+            rec_t0 = P.realtime()
         rsrc_tis = create_buffer_resource_from_addr(
             fx.Int64(window.lsa_ptr(my_lsa_rank, off_tis))
         )
@@ -1197,7 +1321,23 @@ def make_combine_scatter(
             xdb_slot = fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb_mem)) + fx.Int64(
                 grid_thread_id
             ) * fx.Int64(8)
-            P.spin_until_eq_i64(xdb_slot, xdb_cur_flag)
+            if const_expr(enable_stats):
+                came_at = P.spin_until_eq_i64_at(xdb_slot, xdb_cur_flag)
+                combine_arrived(addr_stats, npes, rank, grid_thread_id, came_at)
+            else:
+                P.spin_until_eq_i64(xdb_slot, xdb_cur_flag)
+        if const_expr(enable_stats):
+            if global_warp_id == warp_num_per_block * block_num - 1:
+                call_report(
+                    addr_stats,
+                    npes,
+                    1,
+                    cur_rank_num_token,
+                    call_tag,
+                    call_handle,
+                    lane,
+                    rec_t0,
+                )
         if bid == 0:
             fx.barrier()
             if tid == 0:
@@ -1349,6 +1489,9 @@ def make_combine_scatter(
 
             _loop()
 
+        if const_expr(enable_stats):
+            call_block_left(addr_stats, npes, bid, tid, block_num)
+
         if global_warp_id == 0:
             if lane == 0:
                 P.spin_until_gt_i32(fx.Int64(addr_comb_bar), 2 * block_num - 1)
@@ -1365,6 +1508,9 @@ def make_combine_scatter(
         addr_out_wts: Int64,
         my_lsa_rank: Int32,
         cur_rank_num_token: Int32,
+        call_tag: Int32,
+        call_handle: Int32,
+        addr_stats: Int64,
         stream=fx.Stream(None),
     ):
         ep_combine_s(
@@ -1377,6 +1523,9 @@ def make_combine_scatter(
             addr_out_wts,
             my_lsa_rank,
             cur_rank_num_token,
+            call_tag,
+            call_handle,
+            addr_stats,
         ).launch(
             grid=(block_num, 1, 1),
             block=[warp_num_per_block * WAVE, 1, 1],

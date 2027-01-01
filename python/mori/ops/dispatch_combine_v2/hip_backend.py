@@ -70,6 +70,7 @@ from typing import NamedTuple
 
 import torch
 
+from mori.metrics import note_uncounted
 from mori.ops import utils as _gpu
 from mori.tensor_utils import from_gpu_ptr
 
@@ -817,6 +818,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self.arena.zero()
 
         if self._v2sdma:
+            self._make_traffic_stats(cfg, comm, "v2_sdma")
             self._dev_comm = self._v2sdma_dev_comm(cfg, comm)
             self._v2sdma_take_queue_offset(cfg)
             self._kernels = self._build_kernels(cfg, self.arena)
@@ -859,6 +861,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 stg_bytes, dtype=torch.uint8, device=dev
             )
 
+        # Before the kernels: the plans are bound to its address. The gfx125x intranode bodies
+        # do not count, so they get no block.
+        self._traffic_stats = None
+        if cfg.async_ll:
+            self._make_traffic_stats(cfg, comm, "async_ll")
+        elif cfg.is_internode:
+            self._make_traffic_stats(cfg, comm, "internode")
+        elif not self._is1250:
+            self._make_traffic_stats(cfg, comm, "intranode")
+        else:
+            note_uncounted("EP v2 on one node on gfx125x", cfg.rank)
         self._kernels = self._build_kernels(cfg, self.arena)
 
         if cfg.is_internode or cfg.async_ll:
@@ -1799,6 +1812,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             interNodeBlocksBarrier=ptr(self.inter_blocks_barrier),
             crossDeviceBarrierFlag=ptr(self.cross_device_flag),
             dispReceiverIdxMap=ptr(self.disp_receiver_idx_map),
+            trafficStats=(
+                0 if self._traffic_stats is None else self._traffic_stats.device_ptr
+            ),
             # The HOST struct, not DevCommHandle.ptr (the device-side copy): the args
             # embed a ccoDevComm by value, so the binding memcpys from host memory.
             devComm=self._dev_comm._dev_comm.host_ptr,
@@ -2374,6 +2390,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 curRankNumToken=num_tokens,
                 dispDestTokIdMap=dest_map.data_ptr(),
                 tokenIndices=0 if indices is None else indices.data_ptr(),
+                callTag=self._call[0],
+                callHandle=self._call[1],
                 inpTokenBuf=input.data_ptr(),
                 weightsBuf=weights_ptr,
                 scalesBuf=(
@@ -2785,6 +2803,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 weights_ptr = 0
             held_indices = getattr(self, "_internode_indices", None)
             indices_ptr = 0 if held_indices is None else held_indices.data_ptr()
+            if phase == "combine":
+                self._note_combine_weights(bool(weights_ptr))
 
             # Static pointers, rdmaBlockNum and replayMode are already bound.
             args = dict(
@@ -2793,6 +2813,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 tokenIndices=indices_ptr,
                 inpTokenBuf=input.data_ptr(),
                 weightsBuf=weights_ptr,
+                callTag=self._call[0],
+                callHandle=self._call[1],
                 scalesBuf=(
                     kwargs["scales"].data_ptr()
                     if kwargs.get("scales") is not None
@@ -3072,7 +3094,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
         def plan(name, leg, replay=0, **geometry):
             p = cb.v2sdma_plan(name)(**self._v2sdma_request(cfg, leg, **geometry))
+            stats = getattr(self, "_traffic_stats", None)
             p.bind(rdmaBlockNum=0, replayMode=replay)
+            if stats is not None:
+                p.bind(trafficStats=stats.device_ptr)
             self._plans.append(p)
             return p
 
@@ -3276,6 +3301,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 weightsBuf=weights_ptr,
                 scalesBuf=0 if scales is None else scales.data_ptr(),
                 segStride=self._v2sdma_hint,
+                callTag=self._call[0],
+                callHandle=self._call[1],
             )
             if not replay:
                 self._v2sdma_round += 1
@@ -3287,6 +3314,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def _v2sdma_combine_fn(self):
         def run(*, input, num_tokens, dest_map, want_weights=False, **_):
             input = self._stage_off_peer_written(input)
+            self._note_combine_weights(want_weights)
             fold = "_fold" if want_weights else ""
             args = dict(
                 curRankNumToken=num_tokens,
@@ -3296,6 +3324,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 weightsBuf=self._v2sdma_fold_source() if want_weights else 0,
                 scalesBuf=0,
                 segStride=self._v2sdma_hint,
+                callTag=self._call[0],
+                callHandle=self._call[1],
             )
             stream = _raw_stream(self._device_index)
             combine = self._v2sdma_combine
@@ -3490,6 +3520,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             plan.bind(rank=cfg.rank)
             self._plans.append(plan)
             combine[_LL_SPEC] = self._wrap_combine(plan, ll=True)
+        stats = getattr(self, "_traffic_stats", None)
+        if stats is not None:
+            for plan in self._plans:
+                plan.bind(traffic_stats=stats.device_ptr)
 
         return KernelSet(
             dispatch=dispatch,
@@ -3906,6 +3940,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 total_recv_token_num=count,
                 grid_barrier=self.dispatch_barrier,
                 num_tokens=num_tokens,
+                call_tag=self._call[0],
+                call_handle=self._call[1],
             )
             if pull:
                 plan.launch(stream=stream, card_pull=0, **args)
@@ -3944,6 +3980,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             own = total_recv is self._recv or total_recv is self._ll_recv
             if clears and not own:
                 total_recv = total_recv.clone()
+            # A scatter row always has the weights in it.
+            self._note_combine_weights(want_weights or self.cfg.is_scatter)
             plan.launch(
                 stream=torch.cuda.current_stream().cuda_stream,
                 inp_token_buf=input,
@@ -3960,6 +3998,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 recv_idx=idx_ptr if recv_idx is None else recv_idx.data_ptr(),
                 num_tokens=num_tokens,
                 pair_size=pair_size,
+                call_tag=self._call[0],
+                call_handle=self._call[1],
             )
 
         return run

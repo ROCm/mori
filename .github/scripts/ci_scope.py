@@ -218,7 +218,13 @@ AREAS = [
         IO_USERS,
         r"^(src|include/mori)/(io|ras)/|^python/mori/io/|^src/pybind/pybind_io\.cpp$",
     ),
-    ("metrics", {"umbp"}, r"^(src|include/mori)/metrics/|^tests/cpp/metrics/"),
+    ("metrics_tests", {"io"}, r"^tests/cpp/metrics/"),
+    # Linked into every library, and in the device code of EP, cco and shmem.
+    (
+        "metrics",
+        ALL,
+        r"^(src|include/mori|python/mori)/metrics/|^src/pybind/pybind_metrics\.cpp$",
+    ),
     (
         "shmem_tests",
         {"shmem"},

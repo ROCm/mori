@@ -1095,7 +1095,8 @@ class EpDispatchCombineTestCase:
         if dispatch_weights is not None:
             check_rows("weights of token", dispatch_weights, all_rank_weights)
         check_rows("indices of token", dispatch_indices, all_rank_indices)
-        check_rows("scales of token", dispatch_scales, all_rank_scales)
+        if dispatch_scales is not None:
+            check_rows("scales of token", dispatch_scales, all_rank_scales)
 
         if self.rank % self.gpu_per_node == 0:
             print(f"Node {self.rank // self.gpu_per_node} Dispatch Pass")

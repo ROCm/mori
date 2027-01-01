@@ -43,6 +43,10 @@
 #pragma once
 
 #include "mori/core/core.hpp"
+#include "mori/metrics/call_record.hpp"
+#ifndef MORI_CALL_SAMPLES
+#define MORI_CALL_SAMPLES 0
+#endif
 // The cfg half only. ep_internode_spec.hpp is host-only -- it pulls in the
 // Compiler, which this TU is the OUTPUT of and must not depend on.
 #include "mori/ops/dispatch_combine_v2/ep_internode_cfg.hpp"
@@ -71,6 +75,21 @@ using index_t = ep_index_t;
 // v1's spelling, now a plain alias: the struct stopped depending on T when
 // inpTokenBuf became void*, matching the intranode EpArgs.
 using EpDispatchCombineArgs = EpInterNodeArgs;
+
+// The traffic counter block of this op; null when statistics are off.
+__device__ __forceinline__ uint64_t* EpInterNodeStats(const EpInterNodeArgs& args) {
+  return reinterpret_cast<uint64_t*>(args.trafficStats);
+}
+
+// Tokens of one RDMA chunk to, and from, the proxy rank `pe`.
+__device__ __forceinline__ void EpInterNodeSentChunk(const EpInterNodeArgs& args, int npes, int pe,
+                                                     uint64_t tokens) {
+  ::mori::moe::EpCallAdd(EpInterNodeStats(args), npes, args.callHandle, pe, tokens);
+}
+__device__ __forceinline__ void EpInterNodeRecvChunk(const EpInterNodeArgs& args, int npes, int pe,
+                                                     uint64_t tokens) {
+  ::mori::moe::EpCallAdd(EpInterNodeStats(args), npes, args.callHandle, npes + pe, tokens);
+}
 
 // v1's common.hpp macro, with the config type swapped and the runtime assert
 // promoted to a static_assert: numExpertPerToken must fit in a ballot.
@@ -307,9 +326,11 @@ __device__ __forceinline__ void EpInterNodeQuiet(const ::mori::cco::ccoDevComm& 
 // transport of its own: the write arrives either by intra-node store or by the
 // NIC, and ShmemInt32WaitUntilGreaterThan was the same system-scope relaxed load
 // in a loop.
-__device__ __forceinline__ void EpInterNodeWaitGt(int32_t* addr, int32_t val) {
-  while (core::AtomicLoadRelaxedSystem(addr) <= val) {
+__device__ __forceinline__ int32_t EpInterNodeWaitGt(int32_t* addr, int32_t val) {
+  int32_t observed;
+  while ((observed = core::AtomicLoadRelaxedSystem(addr)) <= val) {
   }
+  return observed;
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -447,6 +468,25 @@ __device__ __forceinline__ void DispatchWaitPiece(uint64_t* chunkFlag, int nNode
   }
 }
 
+// What a warp copies to the PEs of its own node (XGMI), for the traffic statistics: the kernels
+// take their slots on the destination and keep no count per peer. Lane p counts the node's p-th
+// PE in a register; Flush adds the counts up, once a warp, before it reaches DispatchSync.
+struct LocalSentCount {
+  int tokens = 0;
+
+  __device__ __forceinline__ void Add(int destPe, int gpuPerNode) {
+    tokens += (static_cast<int>(threadIdx.x & (warpSize - 1)) == destPe % gpuPerNode) ? 1 : 0;
+  }
+  __device__ __forceinline__ void Flush(const EpDispatchCombineArgs& args, int npes,
+                                        int gpuPerNode) const {
+    const int lane = threadIdx.x & (warpSize - 1);
+    if (lane >= gpuPerNode) return;
+    ::mori::moe::EpCallAdd(EpInterNodeStats(args), npes, args.callHandle,
+                           args.rank / gpuPerNode * gpuPerNode + lane,
+                           static_cast<uint64_t>(tokens), true);
+  }
+};
+
 template <EpInterNodeKernelCfg kConfig, typename T>
 inline __device__ void DispatchIntraNodeBlock(EpDispatchCombineArgs& args, int tokenId, int expId,
                                               int destPe) {
@@ -524,6 +564,7 @@ inline __device__ void DispatchIntraNode(EpDispatchCombineArgs& args) {
   int tokenPerBlock = (args.curRankNumToken + xgmiBlockNum - 1) / xgmiBlockNum;
   int startTokenIdx = (blockId - blockOffset) * tokenPerBlock;
   int endTokenIdx = std::min(startTokenIdx + tokenPerBlock, args.curRankNumToken);
+  LocalSentCount localSent;
 
   for (int i = warpId; i < (endTokenIdx - startTokenIdx) * config.numExpertPerToken; i += warpNum) {
     index_t tokenId = i / config.numExpertPerToken + startTokenIdx;
@@ -552,8 +593,10 @@ inline __device__ void DispatchIntraNode(EpDispatchCombineArgs& args) {
         continue;
       }
       DispatchIntraNodeBlock<kConfig, T>(args, tokenId, inTokenExpertId, destPe);
+      localSent.Add(destPe, config.gpuPerNode);
     }
   }
+  localSent.Flush(args, npes, config.gpuPerNode);
 }
 
 template <EpInterNodeKernelCfg kConfig, typename T>
@@ -588,6 +631,8 @@ inline __device__ void DispatchInterNodeSend(EpDispatchCombineArgs& args,
       uint64_t num = __popcll(mask);
 
       if (num == 0) continue;
+
+      if (laneId == 0) EpInterNodeSentChunk(args, npes, proxyPe, num);
 
       // atomicAdd runs in both paths so blockFlagCounter stays in sync with cache routing.
       index_t flag = 0;
@@ -720,6 +765,8 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs& args,
               comm, args.reg(args.offNodeRecvTokenNum), myNode * sizeof(uint64_t),
               static_cast<uint64_t>(posted) * warpSize + 1, proxyPe);
         }
+        // The whole chunk is counted, whichever of its tokens are for that node.
+        EpInterNodeSentChunk(args, npes, proxyPe, static_cast<uint64_t>(tokenNum));
       }
 
       bool shouldSend = false;
@@ -754,6 +801,7 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
   uint64_t* chunkFlag = args.reg(args.offChunkFlag)->template GetAs<uint64_t*>();
   uint64_t* nodeRecvTokenNum = args.reg(args.offNodeRecvTokenNum)->template GetAs<uint64_t*>();
   uint8_t* stagingPtr = args.reg(args.offDispatchInp)->template GetAs<uint8_t*>();
+  LocalSentCount localSent;
 
   for (int bid = blockId; bid < numRecvBlock * maxChunkNum * (nNodes - 1);
        bid += args.rdmaBlockNum) {
@@ -778,6 +826,12 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
       }
     }
     thisChunkTokenNum = __shfl(thisChunkTokenNum, 0) - 1;
+
+    // numRecvBlock blocks and all their warps share the chunk: one thread counts it.
+    if (laneId == 0 && warpId == 0 && (bid % numRecvBlock) == 0) {
+      EpInterNodeRecvChunk(args, npes, node * config.gpuPerNode + (myPe % config.gpuPerNode),
+                           thisChunkTokenNum);
+    }
 
     int endTokenIdx = startTokenIdx + thisChunkTokenNum;
 
@@ -834,6 +888,7 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
       for (int e = 0; e < config.numExpertPerToken; e++) {
         if (!__shfl(static_cast<int>(laneValid), e)) continue;
         int destPe = __shfl(lanePe, e);
+        localSent.Add(destPe, config.gpuPerNode);
         index_t destTokId = __shfl(laneDestTokId, e);
         core::WarpCopy<uint8_t, 4>(args.reg(args.offDispatchOut)->template GetAs<uint8_t*>(destPe) +
                                        destTokId * hiddenBytes,
@@ -854,6 +909,7 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
       }
     }
   }
+  localSent.Flush(args, npes, config.gpuPerNode);
 }
 
 // The token count of chunk k from node, polled by lane 0 and broadcast; 0 means the chunk lies
@@ -913,6 +969,7 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
 
   int cachedNode = -1;
   uint64_t cachedNodeFlag = 0;
+  LocalSentCount localSent;
 
   // expert -> token -> node
   const int itemsPerNode = config.MaxNumTokensToSendPerRank() * config.numExpertPerToken;
@@ -931,6 +988,11 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
     if (thisChunkTokenNum == 0) {
       i = LLNextNodeIndex(nodeId, itemsPerNode, globalWarpId, stride);
       continue;
+    }
+    // Every (token, expert) is an iteration of its own: count the chunk at its first.
+    if (laneId == 0 && expertId == 0 && tokenId == startTokenIdx) {
+      EpInterNodeRecvChunk(args, npes, node * config.gpuPerNode + (myPe % config.gpuPerNode),
+                           thisChunkTokenNum);
     }
     int endTokenIdx = startTokenIdx + thisChunkTokenNum;
     if (tokenId >= endTokenIdx) continue;
@@ -959,6 +1021,7 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
       continue;
     }
 
+    localSent.Add(destPe, config.gpuPerNode);
     int destTokId = 0;
     if (laneId == 0) {
       destTokId = atomicAdd(args.reg(args.offDispTokOffset)->template GetAs<index_t*>(destPe), 1);
@@ -986,6 +1049,7 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
           scaleBytes);
     }
   }
+  localSent.Flush(args, npes, config.gpuPerNode);
 }
 
 // v2_ll receive, one token per warp: indices read once, one slot atomic per distinct local PE,
@@ -1007,6 +1071,7 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
 
   int cachedNode = -1;
   uint64_t cachedNodeFlag = 0;
+  LocalSentCount localSent;
 
   const int stride = args.rdmaBlockNum * warpNum;
   for (int i = globalWarpId; i < maxTok * (nNodes - 1); i += stride) {
@@ -1022,6 +1087,11 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
     if (thisChunkTokenNum == 0) {
       i = LLNextNodeIndex(nodeId, maxTok, globalWarpId, stride);
       continue;
+    }
+    // One iteration a token: count the chunk at its first.
+    if (laneId == 0 && tokenId == startTokenIdx) {
+      EpInterNodeRecvChunk(args, npes, node * config.gpuPerNode + (myPe % config.gpuPerNode),
+                           thisChunkTokenNum);
     }
     if (tokenId >= startTokenIdx + static_cast<int>(thisChunkTokenNum)) continue;
     DispatchWaitPiece<kConfig>(chunkFlag, nNodes, maxChunkNum, node, k, tokenId - startTokenIdx,
@@ -1063,6 +1133,7 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
       reps &= reps - 1;
       const int destPe = __shfl(lanePe, j);
       const int dt = __shfl(destTokId, j);
+      localSent.Add(destPe, config.gpuPerNode);
       fwd.Store(args.reg(args.offDispatchOut)->template GetAs<uint8_t*>(destPe) + dt * kH,
                 args.reg(args.offOutIndices)->template GetAs<uint8_t*>(destPe) + dt * kI,
                 args.reg(args.offDispatchOutWeights)->template GetAs<uint8_t*>(destPe) + dt * kW,
@@ -1070,6 +1141,7 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
                        : nullptr);
     }
   }
+  localSent.Flush(args, npes, config.gpuPerNode);
 }
 
 // Wait until this wave's stores have completed (gfx9's vmcnt counts them; gfx12 has storecnt).
@@ -1101,16 +1173,27 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs& args,
       const int nodePeOffset = myNode * config.gpuPerNode;
       index_t* doneFlags = args.reg(args.offRecvTokenNum)->template GetAs<index_t*>();
       if (laneId < config.gpuPerNode) {
-        __hip_atomic_store(
-            args.reg(args.offRecvTokenNum)->template GetAs<index_t*>(nodePeOffset + laneId) + myPe,
-            index_t{1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        // Any value > 0 says done. With traffic statistics it is 1 + the tokens this rank sent
+        // the peer over XGMI (its own and those forwarded for other nodes), 1 without.
+        const int destPe = nodePeOffset + laneId;
+        uint64_t* const stats = EpInterNodeStats(args);
+        const uint64_t sent =
+            stats == nullptr ? 0
+                             : ::mori::moe::EpCallLoad(
+                                   stats + ::mori::moe::EpCallOpen(args.callHandle, npes) + destPe);
+        __hip_atomic_store(args.reg(args.offRecvTokenNum)->template GetAs<index_t*>(destPe) + myPe,
+                           static_cast<index_t>(1 + sent), __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
       }
-      if (laneId == 0)
+      if (laneId == 0) {
         __hip_atomic_store(args.dispatchGridBarrier, 0u, __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_AGENT);
+      }
       if (laneId < config.gpuPerNode) {
         index_t* done = doneFlags + nodePeOffset + laneId;
-        EpInterNodeWaitGt(done, 0);
+        const index_t told = EpInterNodeWaitGt(done, 0);
+        ::mori::moe::EpCallRecv(EpInterNodeStats(args), npes, args.callHandle,
+                                nodePeOffset + laneId, static_cast<uint64_t>(told - 1));
         __hip_atomic_store(done, index_t{0}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
       }
       // Read after every local PE said it is done (the wave reconverges past the waits).
@@ -1120,6 +1203,9 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs& args,
             __hip_atomic_load(slots, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(slots, index_t{0}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         atomicAdd(args.crossDeviceBarrierFlag, 1);
+        if (args.trafficStats != nullptr)
+          ::mori::moe::EpCallOver(EpInterNodeStats(args), npes, args.callHandle,
+                                  ::mori::moe::EpCallClock());
       }
     }
   }
@@ -1141,6 +1227,8 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchInterNodeV2_body(EpDispatchCombineArgs args,
                                            const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  // A dispatch is timed in its last launch.
+  ::mori::moe::EpCallEnd<4> callEnd(EpInterNodeStats(args), npes, 0);
   if (blockId < args.rdmaBlockNum) {
     internode::DispatchInterNodeSend<kConfig, T>(args, comm);
     internode::DispatchInterNodeRecv<kConfig, T>(args);
@@ -1153,6 +1241,12 @@ __device__ void EpDispatchInterNodeV2_body(EpDispatchCombineArgs args,
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchCopyToStaging_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  {  // The last warp of the grid: the first to have no token.
+    ::mori::moe::EpCall<warpSize, kConfig.numExpertPerToken, MORI_CALL_SAMPLES> call(
+        EpInterNodeStats(args), npes, 0, args.callTag, args.callHandle, args.curRankNumToken,
+        args.tokenIndices, globalWarpId == globalWarpNum - 1, laneId);
+    call.Report(true);
+  }
 
   if (args.curRankNumToken == 0) return;
 
@@ -1223,6 +1317,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchInterNodeV2LL_body(EpDispatchCombineArgs args,
                                              const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  ::mori::moe::EpCallEnd<4> callEnd(EpInterNodeStats(args), npes, 0);
   if (blockId < args.rdmaBlockNum) {
     internode::DispatchInterNodeLLSend<kConfig, T>(args, comm);
     if constexpr (ForwardTokenVec16<kConfig, T>::kUsable) {
@@ -1273,7 +1368,7 @@ inline __device__ void CombineSync(EpDispatchCombineArgs& args) {
 // same-node PE that this PE's combine input is in place, and every block waits until each of them
 // has said the same, before it reads their inputs.
 template <EpInterNodeKernelCfg kConfig, typename T>
-inline __device__ void CombineIntraNodeBarrier(EpDispatchCombineArgs& args) {
+inline __device__ void CombineIntraNodeBarrier(EpDispatchCombineArgs& args, bool records = false) {
   DEF_COMMON_VARS;
   if (warpId == 0) {
     uint64_t barrierFlag = 0;
@@ -1287,6 +1382,15 @@ inline __device__ void CombineIntraNodeBarrier(EpDispatchCombineArgs& args) {
             args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>(destPe) + args.rank,
             barrierFlag);
       }
+    }
+    if (records) {
+      ::mori::moe::EpCall<warpSize> call(EpInterNodeStats(args), npes, 1, args.callTag,
+                                         args.callHandle, args.curRankNumToken, nullptr,
+                                         ::mori::moe::EpCallReporter(), laneId);
+      call.Report();
+    }
+    if (laneId < config.gpuPerNode) {
+      const int destPe = myNode * config.gpuPerNode + laneId;
       while (core::AtomicLoadRelaxedSystem(localBarrierPtr + destPe) != barrierFlag) {
       }
     }
@@ -1937,7 +2041,9 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineInterNodeV2_body(EpDispatchCombineArgs args,
                                           const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  internode::CombineIntraNodeBarrier<kConfig, T>(args);
+  internode::CombineIntraNodeBarrier<kConfig, T>(args, true);
+
+  // Combine totals come from the per-peer counts the dispatch before it left.
 
   if (blockId < args.rdmaBlockNum) {
     internode::CombineInterNode<kConfig, T>(args, comm);
@@ -2009,6 +2115,8 @@ __forceinline__ __device__ void EpCombineAllGeneric(EpDispatchCombineArgs& args)
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAll_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  // A combine is timed in its last launch.
+  ::mori::moe::EpCallEnd<4> callEnd(EpInterNodeStats(args), npes, 1);
 
   if (globalWarpId == 0) {
     if (laneId == 0) args.totalRecvTokenNum[0] = 0;
@@ -2022,7 +2130,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineInterNodeV2LL_body(EpDispatchCombineArgs args,
                                             const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  internode::CombineIntraNodeBarrier<kConfig, T>(args);
+  internode::CombineIntraNodeBarrier<kConfig, T>(args, true);
 
   if (blockId < args.rdmaBlockNum) {
     internode::CombineInterNodeLL<kConfig, T>(args, comm);
@@ -2034,6 +2142,7 @@ __device__ void EpCombineInterNodeV2LL_body(EpDispatchCombineArgs args,
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineSync_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  if (globalThdId == 0) ::mori::moe::EpCallBegin(EpInterNodeStats(args));
   internode::CombineSync<kConfig, T>(args);
 }
 

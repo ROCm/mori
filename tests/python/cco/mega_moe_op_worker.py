@@ -1801,6 +1801,62 @@ def case_small_reject(comm):
     }
 
 
+def case_records(op, model, world, plan):
+    """``call_records``: the rows of every local expert, the tokens, the tag and the sampled ids of calls of both paths;
+    and the series they add up to."""
+    from mori import cpp, metrics
+
+    rank, epr = model.rank, model.epr
+    samples, bad, calls, seq, total = cpp.metrics_ep_tokens(), [], [], 0, 0
+    for i, tokens in enumerate(plan):
+        t = tokens if rank else tokens // 2
+        x, ids, wts = model.inputs(
+            rank, t, salt=900 + i, kind="minus1" if i % 2 else "zipf"
+        )
+        op(x, wts, ids, max_tokens=tokens, layer_id=100 + i)
+        calls.append((t, ids))
+    x, ids, wts = model.inputs(rank, 1, salt=899)
+    op(x, wts, ids, max_tokens=1)  # the next call puts the last one together
+    torch.cuda.synchronize()
+    r = op.call_records()
+    for i, (t, ids) in enumerate(calls):
+        rows = torch.bincount(ids[ids >= 0].long(), minlength=epr * world).cpu()
+        dist.all_reduce(rows)
+        rows = rows[rank * epr : (rank + 1) * epr].tolist()
+        total += sum(rows)
+        at = [k for k, layer in enumerate(r["layer"]) if layer == 100 + i]
+        if len(at) != 1:
+            bad.append(f"call {i}: {len(at)} records")
+            continue
+        k = at[0]
+        if r["tokens"][k] != t or not r["us"][k] > 0:
+            bad.append(f"call {i}: tokens {r['tokens'][k]} of {t}, {r['us'][k]} us")
+        if r["rows"][k].tolist() != rows:
+            bad.append(
+                f"call {i}: rows by expert {r['rows'][k].tolist()[:8]} not {rows[:8]}"
+            )
+        mine = {tuple(e) for e in ids.tolist()}
+        if not mine.issuperset(
+            tuple(e) for e in r["experts"][k].tolist()[: min(t, samples)]
+        ):
+            bad.append(f"call {i}: sampled ids")
+        seq = max(seq, int(r["seq"][k]))
+    if any(s <= seq for s in op.call_records(seq)["seq"]):
+        bad.append("since=")
+    value = {
+        s["name"]: s["value"]
+        for s in metrics.series()
+        if s["labels"].get("op") == "mega_moe"
+    }
+    got = value.get("mori_ep_expert_rows_total", 0)
+    if (
+        not total <= got <= total + NET["topk"] * world
+        or value["mori_ep_calls_total"] != len(plan) + 1
+    ):
+        bad.append(f"series {value}, rows {total}")
+    return {"ok": not bad, "bad": bad, "samples": samples}
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument(
@@ -1820,6 +1876,7 @@ def main():
             "spread",
             "shared",
             "shared2",
+            "records",
         ),
         required=True,
     )
@@ -1880,6 +1937,7 @@ def main():
         "fp8rows": SMALL_M_MAX,
         "mixed": MIXED_M_MAX,
         "shared": MIXED_M_MAX,
+        "records": MIXED_M_MAX,
         "shared2": args.m_max,
     }.get(args.case, max(M_PLAN))
     if args.case == "max_tokens":
@@ -1888,7 +1946,7 @@ def main():
         NET.update(STALE_NET, experts=128 * world)
     if args.case == "wide":
         NET.update(WIDE_NET, experts=4 * world)
-    skw = dict(small=None if small else 0)
+    skw = dict(small=None if small or args.case == "records" else 0)
     if args.case == "shared":
         skw["shared_inter"] = NET["shared_inter"]
     elif args.case == "shared2":
@@ -1929,6 +1987,11 @@ def main():
             return _report(results, rank, world)
         if args.case == "wide":
             results.extend(case_wide(comm, model, world).items())
+            return _report(results, rank, world)
+        if args.case == "records":
+            with _make(comm, m_max, expert_weights=model.packed, **skw) as op:
+                plan = (16, 1024, 1, 200, 4096, 512, 8, 2000)
+                results.append(("records", case_records(op, model, world, plan)))
             return _report(results, rank, world)
         if args.case == "spread":
             rows = args.comb_rows or "bf16"

@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import torch
 
+from mori.metrics import note_uncounted
+
 from .._vendor.small_node import config as _cfg
 from ..weights import MegaMoeWeights
 from . import decode as _decode
@@ -210,6 +212,7 @@ class MegaMoeInternodeOp:
             raise ValueError(f"{net}: shared_inter must be {inter}, got {shared_inter}")
         self._plans = {}  # tests: {rows: steps} instead of pipe_plan's
         _check_shape(net, m_max, act, swiglu_limit, swiglu_alpha, situ_beta, situ_linear_beta)
+        note_uncounted("MegaMoE across nodes", rail_comm.rank)
         if node_comm.nranks != NODE or rail_comm.nranks != WORLD:
             raise ValueError(f"needs an 8-rank node communicator and a 16-rank rail one, got "
                              f"{node_comm.nranks} / {rail_comm.nranks}")

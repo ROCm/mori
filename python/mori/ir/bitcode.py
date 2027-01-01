@@ -44,27 +44,9 @@ _cached_paths: dict[int | None, str] = {}
 def _find_jit_cached_bitcode(*, cov: int | None = None) -> str | None:
     """Look for a previously JIT-compiled bitcode in the cache directory."""
     try:
-        from mori.jit.config import (
-            detect_build_config,
-            detect_nic_type,
-            get_mori_source_root,
-        )
+        from mori.jit.core import bitcode_cache_path
 
-        cfg = detect_build_config()
-        nic = detect_nic_type()
-        mori_root = get_mori_source_root()
-        if mori_root is None:
-            return None
-
-        from mori.jit.cache import get_cache_dir
-
-        source_paths = [
-            mori_root / "src" / "shmem" / "shmem_device_api_wrapper.cpp",
-            mori_root / "include" / "mori" / "shmem",
-            mori_root / "include" / "mori" / "core",
-        ]
-        cache_dir = get_cache_dir(cfg.arch, source_paths, nic, cov=cov)
-        bc_path = cache_dir / _BC_FILENAME
+        bc_path = bitcode_cache_path(cov=cov if cov is not None else 5)
         if bc_path.is_file():
             return str(bc_path)
     except Exception:

@@ -61,6 +61,7 @@ import torch
 from mori.tensor_utils import from_gpu_ptr
 from mori.jit.config import detect_wave_size
 
+from . import _call_record
 from .quant_types import (
     QUANT_TYPES,
     is_gfx125x,
@@ -809,6 +810,17 @@ class EpDispatchCombineConfig:
         )
         return tokens + self.num_experts_per_token * 4
 
+    def combine_moved_nbytes(self, weights):
+        """Bytes a token costs combine on the links: its elements in the format they travel in,
+        their scales, and the expert weights when they are folded too."""
+        if (self.is_scatter or self.async_ll) and self.quant_element:
+            elements = self.hidden_dim // (2 if self.quant_element == "fp4" else 1)
+            # an E8M0 byte for 32 elements, or an f32 for 128
+            row = elements + self.hidden_dim // 32
+        else:
+            row = self.combine_token_nbytes
+        return row + (self.num_experts_per_token * 4 if weights else 0)
+
     @property
     def wire_elem_size(self):
         """comb_inp transport element size: 1 byte for fp8_blockwise, else elem_size."""
@@ -1014,7 +1026,15 @@ class EpDispatchRoutingHandle:
         reverse_encode=None,
         recv_maps=None,
         max_num_inp_token_across_ranks=_UNKNOWN_PEAK,
+        call=None,
     ):
+        # For the traffic metrics: (layer_id, number of the open dispatch) of the dispatch that
+        # made this handle; its combine is counted with it.
+        if call is not None and not 0 <= call[1] <= 127:
+            raise ValueError(
+                f"call={call}: pass on the attribute of the dispatch's handle"
+            )
+        self.call = call
         self.disp_dest_tok_id_map = disp_dest_tok_id_map
         self.recv_maps = recv_maps
         self.inter_node_disp_dest_tok_id_map = inter_node_disp_dest_tok_id_map
@@ -1055,14 +1075,18 @@ class EpDispatchRoutingHandle:
         tensors,
         cur_rank_num_token=None,
         max_num_inp_token_across_ranks=_UNKNOWN_PEAK,
+        call=None,
     ):
         """Rebuild a handle from tensors(). Pass cur_rank_num_token (the token count
         of the dispatch that made the tensors) to replay it: replay walks that many
-        rows of the dest map, so it refuses a handle without one."""
+        rows of the dest map, so it refuses a handle without one. Pass call, the handle's
+        attribute, for the traffic metrics to count its combine with the right dispatch.
+        """
         return cls(
             *tensors,
             cur_rank_num_token=cur_rank_num_token,
             max_num_inp_token_across_ranks=max_num_inp_token_across_ranks,
+            call=call,
         )
 
 
@@ -1101,6 +1125,14 @@ class EpDispatchCombineOp:
     _async_pending_dispatch_scales = None
     _async_pending_dispatch_map = None
     _async_pending_combine = None
+
+    # Of the call being launched, for its record: (layer_id, number of the open dispatch; 0: the
+    # op's buffers). And the last number given to a snapshot dispatch.
+    _call = (0, 0)
+    _call_open = 0
+    _unknown_call_warned = False
+    _traffic_stats = None
+    _stats_samples = 0
 
     _snapshot_zeroes_count = False
 
@@ -1423,8 +1455,98 @@ class EpDispatchCombineOp:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        # HIP's free calls do not wait for kernels that are still queued.
+        torch.cuda.synchronize(self.dev)
         self._close_backend()
+        # After the plans: their kernels add to the statistics block.
+        self._traffic_stats = None
         self.arena.close()
+
+    # -- shared: traffic statistics -----------------------------------------
+
+    def _make_traffic_stats(self, cfg, comm, kernel, folds_weights=False):
+        """The counter block this op's kernels add to; None when metrics are off.
+        `folds_weights`: every combine of this backend moves the expert weights."""
+        self._traffic_stats, self._stats_samples = None, 0
+        from mori import cpp as mori_cpp
+
+        if not mori_cpp.metrics_enabled():
+            return None
+        raw = getattr(comm, "_raw", None)
+        peers = raw.pe_identities() if hasattr(raw, "pe_identities") else []
+        topk = cfg.num_experts_per_token
+        self._stats_samples = mori_cpp.metrics_ep_tokens()
+        stats = mori_cpp.EpTrafficStats(
+            rank=cfg.rank,
+            world_size=cfg.world_size,
+            gpu_per_node=cfg.gpu_per_node,
+            impl=f"v2-{self.backend_name}",
+            kernel=kernel,
+            peers=peers,
+            topk=topk,
+            sampled_tokens=self._stats_samples,
+        )
+        if not stats.device_ptr:
+            return None
+        scale = cfg.scale_dim * cfg.scale_type_size
+        # dispatch: the token, its expert ids, its weights, its source slot, its scales
+        stats.set_bytes_per_token(0, cfg.token_nbytes + topk * 4 + topk * 4 + 4 + scale)
+        self._traffic_stats = stats
+        self._stats_folds_weights = None
+        self._note_combine_weights(folds_weights)
+        return stats
+
+    def _note_combine_weights(self, folds):
+        """Tells the statistics whether the combine being launched moves the weights."""
+        if self._traffic_stats is None or folds == self._stats_folds_weights:
+            return
+        self._stats_folds_weights = folds
+        self._traffic_stats.set_bytes_per_token(1, self.cfg.combine_moved_nbytes(folds))
+
+    def call_records(self, since=0):
+        """The latest finished dispatch and combine calls, oldest first, as a dict of numpy
+        columns; ``None`` unless this op counts. ``since``: only calls after this ``seq``.
+
+        A row a call: ``seq``, ``op`` (0 dispatch, 1 combine), ``layer`` (what ``layer_id``
+        said), ``tokens``, ``start_us``, ``us``, ``sent`` and ``recv`` (tokens by peer),
+        ``arrive_us`` (when each peer's data was in, from the start), ``ready_us`` (when this
+        rank's was out; NaN both where the kernels do not note them, across nodes for one) and, with MORI_METRICS_EP_TOKENS=n, ``experts``: the expert ids of n
+        tokens of a dispatch. Reads host memory only, so it may be called at any time; a call is
+        there once the next one has started."""
+        stats = getattr(self, "_traffic_stats", None)
+        if stats is None:
+            return None
+        cfg = self.cfg
+        return _call_record.columns(
+            stats.records(since),
+            cfg.world_size,
+            cfg.num_experts_per_token,
+            self._stats_samples,
+            stats.ticks_per_second,
+        )
+
+    def _warn_unknown_call(self):
+        if self._traffic_stats is not None and not self._unknown_call_warned:
+            self._unknown_call_warned = True
+            logger.warning(
+                "traffic metrics: a combine has a routing handle rebuilt without call=, so it "
+                "is counted with the op's latest dispatch that was not a snapshot"
+            )
+
+    def get_traffic_stats(self):
+        """Cumulative per-peer token counts (int64 tensors by peer rank), call counts
+        and kernel seconds as a dict; ``None`` unless this op counts."""
+        stats = getattr(self, "_traffic_stats", None)
+        if stats is None:
+            return None
+        out = {}
+        for key, value in stats.read().items():
+            if isinstance(value, list):
+                dtype = torch.float64 if key.endswith("seconds") else torch.int64
+                out[key] = torch.tensor(value, dtype=dtype)
+            else:
+                out[key] = value if isinstance(value, float) else int(value)
+        return out
 
     def _close_backend(self):
         """Release backend-owned handles BEFORE the arena goes away. The C++
@@ -1553,6 +1675,7 @@ class EpDispatchCombineOp:
         snapshot=False,
         segment_stride=None,
         max_num_inp_token_across_ranks=None,
+        layer_id=None,
     ):
         """mori-parity dispatch. input [n_tok,hidden], weights [n_tok,topk] f32,
         scales [n_tok,scale_dim] (or None), indices [n_tok,topk] i32. An id < 0
@@ -1596,6 +1719,9 @@ class EpDispatchCombineOp:
         async_ll_recv_layout="segmented"; the returned views then have
         world_size * S rows and total_recv reads world_size * S. See
         EpDispatchCombineConfig.async_ll_recv_layout for the contract.
+
+        layer_id: a number for this dispatch and its combine in call_records(); a replay
+        without one takes that of its handle.
         """
         with self._asyncll_call("dispatch"):
             return self._dispatch_impl(
@@ -1609,6 +1735,7 @@ class EpDispatchCombineOp:
                 snapshot=snapshot,
                 segment_stride=segment_stride,
                 max_num_inp_token_across_ranks=max_num_inp_token_across_ranks,
+                layer_id=layer_id,
             )
 
     def _dispatch_impl(
@@ -1624,6 +1751,7 @@ class EpDispatchCombineOp:
         snapshot=False,
         segment_stride=None,
         max_num_inp_token_across_ranks=None,
+        layer_id=None,
     ):
         """The body of dispatch(), parameterised by which kernel table runs.
 
@@ -1724,6 +1852,12 @@ class EpDispatchCombineOp:
 
         # Last check before the launch, so a refused stride leaves no state behind.
         self._set_segment_stride(segment_stride, n, peak)
+        # For the launch's record: its layer, and which of the open dispatches it is, so that a
+        # combine is matched with its own. 0: the op's buffers.
+        layer, opened = getattr(routing, "call", None) or (0, 0)
+        if snapshot:
+            opened = self._call_open = self._call_open % 127 + 1
+        self._call = (layer if layer_id is None else int(layer_id), opened)
         kern(
             input=input,
             indices=indices,
@@ -1773,6 +1907,7 @@ class EpDispatchCombineOp:
             recv_maps=recv_maps,
             max_num_inp_token_across_ranks=peak,
         )
+        handle.call = self._call
         self._tag_routing_handle(handle)
         return base + (handle,)
 
@@ -1891,6 +2026,9 @@ class EpDispatchCombineOp:
         # No combine_out.zero_(): the kernel reduce-then-stores every token in
         # [0, ct), so the prior contents of the returned slice never leak.
 
+        self._call = getattr(routing, "call", None) or (0, 0)
+        if self._call_open and routing is not None and routing.call is None:
+            self._warn_unknown_call()
         want_weights = weights is not None
         maps = getattr(routing, "recv_maps", None)
         own = {} if maps is None else dict(recv_to_src=maps[0], recv_idx=maps[1])

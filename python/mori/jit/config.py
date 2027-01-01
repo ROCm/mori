@@ -307,6 +307,17 @@ def is_profiler_enabled() -> bool:
     return val.lower() in ("1", "true", "yes", "on")
 
 
+def is_metrics_enabled() -> bool:
+    """Whether metrics are on in this process (never with BUILD_METRICS=OFF). Only then do the
+    JIT kernels get -DMORI_ENABLE_METRICS: with metrics off they carry no counting code.
+    """
+    try:
+        from mori.cpp import metrics_enabled
+    except ImportError:
+        return False
+    return bool(metrics_enabled())
+
+
 def is_debuginfo_enabled() -> bool:
     """Return True if MORI_DEBUG_INFO is set to a truthy value."""
     val = os.environ.get("MORI_DEBUG_INFO", "")

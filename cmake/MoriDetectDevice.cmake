@@ -514,6 +514,11 @@ function(mori_add_device_target target)
     target_compile_definitions(${target} PRIVATE ${MORI_IONIC_CCQE_DEFINE})
   endif()
   target_compile_definitions(${target} PRIVATE HIP_ENABLE_WARP_SYNC_BUILTINS)
+  # RDMA the target's kernels issue counts in mori_gpu_rdma_bytes_total (when
+  # metrics are on).
+  if(MORI_HAS_METRICS)
+    target_compile_definitions(${target} PRIVATE MORI_ENABLE_METRICS)
+  endif()
 
   if(MORI_GPU_ARCH)
     set_target_properties(${target} PROPERTIES HIP_ARCHITECTURES

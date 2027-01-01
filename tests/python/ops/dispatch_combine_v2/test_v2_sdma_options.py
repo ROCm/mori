@@ -1175,6 +1175,8 @@ class V2SdmaLaunchTest(unittest.TestCase):
                         weightsBuf=0,
                         scalesBuf=0,
                         segStride=hint,
+                        callTag=0,
+                        callHandle=0,
                     ),
                 )
         # No segmented rounds; a refused stride leaves the hint.
@@ -1402,6 +1404,8 @@ class V2SdmaLaunchTest(unittest.TestCase):
             weightsBuf=0,
             scalesBuf=0,
             segStride=96,
+            callTag=0,
+            callHandle=0,
         )
         for _, _, stream, args in log:
             self.assertEqual(stream, _STREAM)

@@ -50,6 +50,7 @@
 // SDMA is compiled, so cco.hpp stays self-contained and anvil-free.
 #include "mori/application/transport/sdma/anvil.hpp"
 #endif
+#include "mori/metrics/metrics.hpp"
 #include "mori/utils/env_utils.hpp"
 #include "mori/utils/hip_compat.hpp"
 #include "mori/utils/mori_log.hpp"
@@ -842,7 +843,10 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   // Every peer is LSA-mapped on a single node, so windows need no MR until a FULL DevComm.
   comm->windowMrsEnabled = comm->lsaSize < comm->worldSize;
   // Peers outside the LSA team are reached over RDMA; otherwise only a FULL DevComm opens the NIC.
-  if (comm->lsaSize < comm->worldSize) comm->ctx->EnsureRdmaTransport();
+  if (comm->lsaSize < comm->worldSize) {
+    comm->ctx->EnsureRdmaTransport();
+    comm->ctx->CollectPeIdentities();
+  }
 
   MORI_SHMEM_INFO(
       "ccoCommCreate: rank={}/{} groupId={} flatBase={} perRankSize={} "
@@ -918,6 +922,10 @@ int ccoCommDestroy(ccoComm* comm) {
   comm->allocTable.clear();
 
   if (comm->sdmaDevHandles) HIP_RUNTIME_CHECK(hipFree(comm->sdmaDevHandles));
+
+  // The DevComms that pointed at it are gone by now.
+  delete comm->trafficCounters;
+  comm->trafficCounters = nullptr;
 
   // Release flat VA — sized to match the reservation in ccoCommCreate.
   if (comm->flatBase) {
@@ -2224,7 +2232,8 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     }
   }
 
-  // First FULL DevComm on a single-node comm: back-fill MRs for windows registered without one.
+  // First FULL DevComm on a single-node comm: exchange the identities again, now with the NIC, and
+  // back-fill MRs for windows registered without one.
   // Keyed on the requested GDA type, not the per-rank resolved one, so every rank runs the same
   // collectives (only FULL can resolve to non-NONE when lsaSize == worldSize); the proxy type
   // is already agreed on above.
@@ -2232,6 +2241,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
        proxyConnType == CCO_GDA_CONNECTION_FULL) &&
       !comm->windowMrsEnabled) {
     comm->windowMrsEnabled = true;
+    comm->ctx->CollectPeIdentities();  // the NIC is open now
     for (ccoWindowHost* wh : comm->windows) {
       bool isFabric = false;
       int shareFd = -1;
@@ -2245,6 +2255,17 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
       }
       CcoWindowRegisterMr(comm, wh, isFabric, shareFd, dataOffset);
     }
+  }
+
+  // Traffic counters: one block per comm, sized by the world, shared by its DevComms.
+  ibgda.txBytes = nullptr;
+  if (connType != CCO_GDA_CONNECTION_NONE && mori::metrics::TrafficEnabled() &&
+      comm->ctx->RdmaTransportEnabled()) {
+    if (comm->trafficCounters == nullptr) {
+      comm->trafficCounters =
+          new application::RdmaTrafficCounters("cco", comm->rank, comm->ctx->PeIdentities());
+    }
+    ibgda.txBytes = comm->trafficCounters->DevicePtr();
   }
 
   std::vector<application::RdmaEndpoint> newEps;
@@ -2718,6 +2739,20 @@ int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) {
 
 int ccoBarrierAll(ccoComm* comm) {
   comm->bootNet->Barrier();
+  return 0;
+}
+
+int ccoCommGetPeIdentity(ccoComm* comm, int rank, ccoPeIdentity* out) {
+  if (comm == nullptr || comm->ctx == nullptr || out == nullptr) return -1;
+  const auto& ids = comm->ctx->PeIdentities();
+  if (rank < 0 || rank >= static_cast<int>(ids.size())) return -1;
+  const application::PeIdentity& id = ids[rank];
+  *out = ccoPeIdentity{};
+  snprintf(out->hostname, sizeof(out->hostname), "%s", id.hostname.c_str());
+  out->gpuIndex = id.gpuIndex;
+  snprintf(out->gpuPci, sizeof(out->gpuPci), "%s", id.gpuPci.c_str());
+  snprintf(out->ibdev, sizeof(out->ibdev), "%s", id.ibdev.c_str());
+  snprintf(out->netdev, sizeof(out->netdev), "%s", id.netdev.c_str());
   return 0;
 }
 

@@ -30,6 +30,12 @@ set(MORI_LIB_DIR
     "${_mori_prefix}/lib"
     CACHE PATH "Mori library directory")
 
+# MORI built with traffic metrics: mori_add_device_target() has your kernels
+# count too.
+if(EXISTS "${MORI_LIB_DIR}/libmori_metrics.so")
+  set(MORI_HAS_METRICS ON)
+endif()
+
 # Include device detection helpers
 include("${_mori_cmake_dir}/MoriDetectDevice.cmake")
 

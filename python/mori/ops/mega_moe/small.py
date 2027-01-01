@@ -316,6 +316,7 @@ class SmallPath:
             FC_INP=base + lay["comb_inp"],
             FC_XDB_OFF=self.rank * 8,
             TOK_DONE_OFF=lay["tok_done"] - lay["comb_inp"],
+            CALL_RECORD=op.record[0] if op.record else 0,
             **{slot: t.data_ptr() for slot, t in local.items()},
         )
         table = [0] * K.TABLE_WORDS
@@ -356,6 +357,8 @@ class SmallPath:
                 kw["sh_rec"] = True
             if side:
                 kw.update(side=side[1], side_take=side[2])
+            if self.op.record is not None:
+                kw["record"] = self.op.record[1:]
             self._launchers[key] = compile_small_kernel(**kw)
         return self._launchers[key]
 
@@ -409,6 +412,7 @@ class SmallPath:
         *,
         routed_only: bool = False,
         side=None,
+        layer_id: int = 0,
     ) -> None:
         """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the op),
         weights ``w`` (MegaMoeWeights), the bf16 rows to ``out_ptr`` ([tokens, hidden]). ``routed_only``: without
@@ -447,7 +451,7 @@ class SmallPath:
             fx.Int64(self.table.data_ptr()),
             fx.Int32(tokens),
             *(fx.Int64(t.data_ptr()) for t in ptrs),
-            fx.Int32(self.rank),
+            fx.Int32(self.rank | (layer_id << 8 if self.op.record else 0)),
             *i64,
             fx.Int64(out_ptr),
             fx.Stream(stream.cuda_stream),
