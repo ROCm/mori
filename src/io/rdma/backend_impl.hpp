@@ -150,6 +150,9 @@ class RdmaManager {
   // of queueing onto a dead QP. Returns the number of transfers this call moved
   // to a failed state.
   int FailInFlightTransfers(const QpErrorEvent& event);
+  // The same for one endpoint whose CQ fails to be polled: no completion will end them.
+  // False, with nothing done, if its QP cannot be moved to Error.
+  bool RetireEndpointWithFailedCq(const EpPair& ep, int pollResult);
 
   // Takes every connection to `remoteKey` out of service. Each QP is moved to
   // Error so the peer can no longer write through it, then removed from the route

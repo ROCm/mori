@@ -870,6 +870,26 @@ int RdmaManager::FailInFlightTransfers(const QpErrorEvent& event) {
   return failed;
 }
 
+bool RdmaManager::RetireEndpointWithFailedCq(const EpPair& ep, int pollResult) {
+  // The QP first: callers reuse their buffers once a transfer has failed, and the NIC may
+  // still be at work on them.
+  if (ModifyQpToError(Verbs(), ep.local.ibvHandle.qp) != 0) return false;
+  RecordQpFailed(ep);
+  if (ep.degraded) ep.degraded->store(true, kSqAdmissionOrder);
+  int failed = 0;
+  if (ep.ledger) {
+    failed = ep.ledger->FailAll(StatusCode::ERR_RDMA_OP,
+                                "the connection's completion queue can no longer be read",
+                                ep.sqDepth.get());
+  }
+  NotifySqStateChanged(ep);
+  MORI_IO_ERROR(
+      "polling the CQ of qpn={} (peer {}) failed with {}: failed {} in-flight transfer(s); the "
+      "next one connects anew",
+      ep.local.handle.qpn, ep.remoteEngineKey, pollResult, failed);
+  return true;
+}
+
 FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotVector* released,
                                            CutCause cause) {
   // The caller runs one fence or unfence at a time (RdmaBackend::fenceMu_): a concurrent
@@ -1125,6 +1145,7 @@ NotifManager::FlushDrainStats NotifManager::ProcessOneCqe(
   const EpPair& ep = rt->ep;
   ibv_cq* cq = ep.local.ibvHandle.cq;
   FlushDrainStats flushDrain;
+  if (rt->cqFailed) return flushDrain;
 
   // Resolve notif context locklessly: it is published once at registration and
   // the containing map is node-based, so the cached pointer stays valid. acquire
@@ -1313,6 +1334,10 @@ NotifManager::FlushDrainStats NotifManager::ProcessOneCqe(
       }
     }
   }
+
+  // libionic does this when it meets a completion it cannot place ("wqe is not posted"): it
+  // stays at that one, so every later poll fails too, and prints a line each time.
+  if (n < 0 && rdma != nullptr) rt->cqFailed = rdma->RetireEndpointWithFailedCq(ep, n);
 
   if (!flushDrain.Empty()) {
     MORI_IO_DEBUG("ProcessOneCqe: drain — {} flush errors on eid={} qp_num={}", flushDrain.count,
