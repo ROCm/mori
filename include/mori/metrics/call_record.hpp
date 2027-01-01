@@ -145,8 +145,8 @@ MORI_CALL_FN T EpCallWait(const T* addr, Pred ready, uint32_t& at) {
   } while (__ballot(!seen) != 0);
   return got;
 }
-// The block that reports: not block 0, which has the grid barrier's work on top of its own.
-MORI_CALL_FN bool EpCallReporter() { return blockIdx.x == (gridDim.x > 1 ? 1u : 0u); }
+// The block that reports: the last, which has no token when there are fewer than blocks.
+MORI_CALL_FN bool EpCallReporter() { return blockIdx.x == gridDim.x - 1; }
 
 #ifdef MORI_ENABLE_METRICS
 MORI_CALL_FN uint64_t EpCallLane(uint64_t v, int lane) {
@@ -197,7 +197,8 @@ MORI_CALL_FN void EpCallOver(uint64_t* b, int n, int handle, uint64_t clock) {
 }
 
 // First thing in the kernel body, in every thread; `reports`: one warp of the grid. Then
-// Report() where that warp has nothing to do but wait; a second call does nothing.
+// Report() where that warp has nothing to do but wait; a second call does nothing. Load() as far
+// ahead of it as there is work to overlap: behind the payload one round trip takes 5 us and more.
 template <int kWave, int kTopk = 1, int kSamples = 0>
 struct EpCall {
   static constexpr int kIds = kSamples * kTopk;
@@ -207,6 +208,18 @@ struct EpCall {
   const int n, op, lane, tokens, tag, handle;
   const int* const tokenIndices;
   uint64_t t0;
+
+  // What the arrays hold at `i`: this dispatch or the one a combine returns, the same swapped,
+  // the last combine, the totals; and of the last call either way, when each peer was seen.
+  struct Row {
+    uint64_t open, swapped, back, total0, total1, waited0, waited1;
+    uint32_t at0, at1;
+  };
+  bool loaded = false;
+  uint64_t h, end[2 * kEndRows];
+  Row row;
+  uint32_t own[2];  // when this rank's own part of the last call was out
+  uint32_t ids[kIdRows > 0 ? kIdRows : 1];
 
   MORI_CALL_FN EpCall(uint64_t* block, int worldSize, int theOp, int theTag, int theHandle,
                       int numTokens, const int* ids, bool reports, int laneId)
@@ -221,12 +234,6 @@ struct EpCall {
     if (b != nullptr) t0 = EpCallClock();
   }
 
-  // What the arrays hold at `i`: this dispatch or the one a combine returns, the same swapped,
-  // the last combine, the totals; and of the last call either way, when each peer was seen.
-  struct Row {
-    uint64_t open, swapped, back, total0, total1, waited0, waited1;
-    uint32_t at0, at1;
-  };
   MORI_CALL_FN Row LoadRow(int i) const {
     const uint64_t* const dispatch = b + EpCallOpen(handle, n);
     const uint32_t* const words = reinterpret_cast<const uint32_t*>(b);
@@ -245,28 +252,25 @@ struct EpCall {
   // In a launch behind the first of its call: reports unless an earlier one did.
   MORI_CALL_FN void ReportOnce() {
     if (b == nullptr) return;
-    if (EpCallLane(EpCallLoad(b + lane), kCallBegan) == 0)
+    if (EpCallLane(loaded ? h : EpCallLoad(b + lane), kCallBegan) == 0)
       b = nullptr;
     else
       Report();
   }
 
-  // `clears`: leave the row of this dispatch zeroed, for the EpCallAdd of its later launches.
-  MORI_CALL_FN void Report(bool clears = false) {
+  // Issues every load of Report(), none waiting for another. A dispatch whose blocks may store
+  // its counts before Report() calls Settle() before they can.
+  MORI_CALL_FN void Load() {
     if (b == nullptr) return;
-    // Every load first, none waiting for another: behind the payload one round trip takes 5 us
-    // and more.
-    uint64_t h = EpCallLoad(b + lane);
-    uint64_t end[2 * kEndRows];
+    loaded = true;
+    h = EpCallLoad(b + lane);
 #pragma unroll
     for (int r = 0; r < 2 * kEndRows; ++r)
       end[r] = EpCallLoad(b + EpCallEndAt(0, n) + r * kWave + lane);
-    Row row = LoadRow(lane);
-    uint32_t own[2];  // when this rank's own part of the last call was out
+    row = LoadRow(lane);
     for (int o = 0; o < 2; ++o)
       own[o] = EpCallLoad(reinterpret_cast<uint32_t*>(b) + EpCallSeenAt(o, n) + n);
     // Every (tokens / kSamples)-th token from a start that moves with the clock.
-    uint32_t ids[kIdRows > 0 ? kIdRows : 1];
     if constexpr (kSamples > 0) {
       const unsigned count = static_cast<unsigned>(tokens);
       const unsigned step = count / kSamples > 0 ? count / kSamples : 1;
@@ -281,7 +285,19 @@ struct EpCall {
               EpCallLoad(tokenIndices + static_cast<size_t>(tok) * kTopk + i % kTopk));
       }
     }
+  }
 
+  // Waits for what Load() issued; with more peers than fit one row, reports.
+  MORI_CALL_FN void Settle() {
+    if (b == nullptr) return;
+    if (2 * n > kWave) return Report();
+    asm volatile("" ::"v"(row.open), "v"(row.at0), "v"(own[0]), "v"(end[0]) : "memory");
+  }
+
+  // `clears`: leave the row of this dispatch zeroed, for the EpCallAdd of its later launches.
+  MORI_CALL_FN void Report(bool clears = false) {
+    if (b == nullptr) return;
+    if (!loaded) Load();
     const uint64_t seq = EpCallLane(h, kCallSeq), start = EpCallLane(h, kCallStart);
     const uint64_t began = EpCallLane(h, kCallBegan), gap = EpCallLane(h, kCallGap);
     const int was = static_cast<int>(EpCallLane(h, kCallOp)) & 1;
@@ -378,25 +394,22 @@ struct EpCall {
 };
 
 // In every thread, for the whole kernel body: on the way out one block in kEvery leaves the
-// clock, and the reporting block and the last one, which may have waits of their own. For kernels
+// clock, and the last one, which reports and may have waits of its own. For kernels
 // whose blocks end each on its own. Every thread of a block has to leave
 // the body by the same return.
 template <int kEvery = 8>
 struct EpCallEnd {
-  uint64_t* slot;
-  MORI_CALL_FN EpCallEnd(uint64_t* b, int n, int op) : slot(nullptr) {
+  uint64_t* const b;
+  const int n, op;
+  MORI_CALL_FN EpCallEnd(uint64_t* block, int worldSize, int theOp)
+      : b(block), n(worldSize), op(theOp) {}
+  MORI_CALL_FN ~EpCallEnd() {  // everything here: nothing may stay in a register for the body
     const unsigned block = blockIdx.x;
     const bool lastOne = block == gridDim.x - 1;
-    if (b == nullptr || !(block % kEvery == 0 || block == 1 || lastOne)) return;
-    const unsigned at = lastOne      ? kCallEndSlots - 1
-                        : block == 1 ? kCallEndSlots - 2
-                                     : block / kEvery & (kCallEndSlots - 1);
-    slot = b + EpCallEndAt(op, n) + at;
-  }
-  MORI_CALL_FN ~EpCallEnd() {
-    if (slot == nullptr) return;
+    if (b == nullptr || !(block % kEvery == 0 || lastOne)) return;
     __builtin_amdgcn_s_barrier();
-    if (threadIdx.x == 0) EpCallStore(slot, EpCallClock());
+    const unsigned at = lastOne ? kCallEndSlots - 1 : block / kEvery & (kCallEndSlots - 1);
+    if (threadIdx.x == 0) EpCallStore(b + EpCallEndAt(op, n) + at, EpCallClock());
   }
   EpCallEnd(const EpCallEnd&) = delete;
   EpCallEnd& operator=(const EpCallEnd&) = delete;
@@ -413,6 +426,8 @@ template <int kWave, int kTopk = 1, int kSamples = 0>
 struct EpCall {
   MORI_CALL_FN EpCall(uint64_t*, int, int, int, int, int, const int*, bool, int) {}
   MORI_CALL_FN void ReportOnce() {}
+  MORI_CALL_FN void Load() {}
+  MORI_CALL_FN void Settle() {}
   MORI_CALL_FN void Report(bool = false) {}
 };
 template <int kEvery = 8>

@@ -483,7 +483,8 @@ __device__ void EpDispatchBody(EpArgs args) {
   ::mori::moe::EpCall<kCfg.waveSize, kTopk, MORI_CALL_SAMPLES> call(
       reinterpret_cast<uint64_t*>(args.trafficStats), kCfg.worldSize, 0, args.callTag,
       args.callHandle, args.numTokens, args.tokenIndices,
-      ::mori::moe::EpCallReporter() && warpId == 0, laneId);
+      ::mori::moe::EpCallReporter() && warpId == kCfg.warpPerBlock - 1, laneId);
+  call.Load();
   const unsigned long long win = args.window;
   const int numTokens = args.numTokens;
 
@@ -537,7 +538,6 @@ __device__ void EpDispatchBody(EpArgs args) {
                                 nextSlot);
           EpDispatchWriteMap<kCfg>(args, nextTok, nextDid, nextSlotK, nextSlot);
         }
-        call.Report();  // the copy warps are still at this token
       } else if (kCfg.scaleBytes > 0 && warpId == 1) {
         if constexpr (kCfg.scaleBytes > 0) {
           constexpr int kSrcDw = kCfg.scaleBytes / 4;
@@ -644,8 +644,9 @@ __device__ void EpDispatchBody(EpArgs args) {
     }
   }
 
-  call.Report();  // block 1 had no token
+  call.Settle();
   EpDispatchNotify<kCfg>(args);
+  call.Report();  // this block has arrived: nothing else waits for it
 }
 
 /* ------------------------------------------------------------------------- */
@@ -746,6 +747,7 @@ __device__ void EpCombineBody(EpArgs args) {
       reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, 1, args.callTag, args.callHandle,
       args.numTokens, nullptr, ::mori::moe::EpCallReporter() && warpId == kCfg.warpPerBlock - 1,
       laneId);
+  call.Load();
 
   const unsigned long long win = args.window;
   const unsigned long long flag = args.xdbFlag[0];
@@ -985,6 +987,7 @@ __device__ void EpCombineScatterBody(EpArgs args) {
       reinterpret_cast<uint64_t*>(args.trafficStats), kNpes, 1, args.callTag, args.callHandle,
       args.numTokens, nullptr, ::mori::moe::EpCallReporter() && warpId == kCfg.warpPerBlock - 1,
       laneId);
+  call.Load();
 
   if (globalWarpId == 0) {
     for (int pe = laneId; pe < kNpes; pe += kCfg.waveSize) {

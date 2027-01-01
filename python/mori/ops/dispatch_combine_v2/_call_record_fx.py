@@ -328,17 +328,12 @@ def left(addr, npes, op, slot):
 @traced
 def block_left(addr, npes, bid, tid, block_num, every=8):
     """EpCallEnd of a combine, at the end of the kernel body."""
-    second, last = min(1, block_num - 1), block_num - 1
-    if (bid % every == 0) | (bid == second) | (bid == last):
+    last = block_num - 1
+    if (bid % every == 0) | (bid == last):
         fx.barrier()
         if tid == 0:
-            slot = arith.select(bid == second, fx.Int32(R.END_SLOTS - 2), bid // every)
-            left(
-                addr,
-                npes,
-                1,
-                arith.select(bid == last, fx.Int32(R.END_SLOTS - 1), slot),
-            )
+            slot = arith.select(bid == last, fx.Int32(R.END_SLOTS - 1), bid // every)
+            left(addr, npes, 1, slot)
 
 
 def over(addr, npes, handle):

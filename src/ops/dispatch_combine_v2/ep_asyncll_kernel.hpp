@@ -246,22 +246,37 @@ __device__ __forceinline__ void AsyncLLFirstPass(const EpDispatchCombineArgs& ar
     ::mori::moe::EpCallBegin(reinterpret_cast<uint64_t*>(args.trafficStats));
 }
 template <EpInterNodeKernelCfg kConfig, int kOp>
-__device__ __forceinline__ void AsyncLLReport(const EpDispatchCombineArgs& args) {
+using AsyncLLCall =
+    ::mori::moe::EpCall<warpSize, kConfig.numExpertPerToken, kOp == 0 ? MORI_CALL_SAMPLES : 0>;
+template <EpInterNodeKernelCfg kConfig, int kOp>
+__device__ __forceinline__ AsyncLLCall<kConfig, kOp> AsyncLLOpenCall(
+    const EpDispatchCombineArgs& args) {
   const int warp = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
-  ::mori::moe::EpCall<warpSize, kConfig.numExpertPerToken, kOp == 0 ? MORI_CALL_SAMPLES : 0> call(
-      reinterpret_cast<uint64_t*>(args.trafficStats), kConfig.worldSize, kOp, args.callTag,
-      args.callHandle, args.curRankNumToken, args.tokenIndices,
-      warp == static_cast<int>(gridDim.x * (blockDim.x / warpSize)) - 1,
-      threadIdx.x & (warpSize - 1));
-  call.ReportOnce();
+  return {reinterpret_cast<uint64_t*>(args.trafficStats),
+          kConfig.worldSize,
+          kOp,
+          args.callTag,
+          args.callHandle,
+          args.curRankNumToken,
+          args.tokenIndices,
+          warp == static_cast<int>(gridDim.x * (blockDim.x / warpSize)) - 1,
+          static_cast<int>(threadIdx.x & (warpSize - 1))};
+}
+template <EpInterNodeKernelCfg kConfig, int kOp>
+__device__ __forceinline__ void AsyncLLReport(const EpDispatchCombineArgs& args) {
+  AsyncLLOpenCall<kConfig, kOp>(args).ReportOnce();
 }
 template <EpInterNodeKernelCfg kConfig, int kOp>
 struct AsyncLLLastPass {
+  AsyncLLCall<kConfig, kOp> call;
   ::mori::moe::EpCallEnd<4> end;
   __device__ __forceinline__ explicit AsyncLLLastPass(const EpDispatchCombineArgs& args)
-      : end(reinterpret_cast<uint64_t*>(args.trafficStats), kConfig.worldSize, kOp) {
-    AsyncLLReport<kConfig, kOp>(args);
+      : call(AsyncLLOpenCall<kConfig, kOp>(args)),
+        end(reinterpret_cast<uint64_t*>(args.trafficStats), kConfig.worldSize, kOp) {
+    call.Load();
   }
+  // Behind its share of the rows; every warp of the block leaves the body by the same return.
+  __device__ __forceinline__ ~AsyncLLLastPass() { call.ReportOnce(); }
 };
 
 // The local staging for a value that is about to be SDMA'd out. ccoSdma moves

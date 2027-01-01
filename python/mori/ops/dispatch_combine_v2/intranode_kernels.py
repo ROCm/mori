@@ -166,8 +166,8 @@ def make_dispatch(
         global_warp_num = block_num * warp_num_per_block
         if const_expr(enable_stats):
             rec_t0 = P.realtime()
-            # Not block 0, which has the grid barrier's work on top of its own.
-            rec_warp = global_warp_id == warp_num_per_block * min(1, block_num - 1)
+            # The last one: it has no token when there are fewer than blocks.
+            rec_warp = global_warp_id == warp_num_per_block * block_num - 1
             rec_open = fx.Int32(0)
             rec_at = fx.Int32(0)
             rec_end = fx.Int64(0)
@@ -784,13 +784,13 @@ def make_combine(
                 ) + fx.Int64(p) * fx.Int64(8)
                 if const_expr(enable_stats):
                     came_at = P.spin_until_ge_i64_at(xdb_peer_slot, phase)
-                    if bid == min(1, block_num - 1):
+                    if bid == block_num - 1:
                         combine_arrived(addr_stats, npes, rank, p, came_at)
                 else:
                     P.spin_until_ge_i64(xdb_peer_slot, phase)
         if const_expr(enable_stats):
             # A warp that waits for warp 0's poll.
-            if (bid == min(1, block_num - 1)) & (warp == warp_num_per_block - 1):
+            if global_warp_id == warp_num_per_block * block_num - 1:
                 call_report(
                     addr_stats,
                     npes,
@@ -1327,7 +1327,7 @@ def make_combine_scatter(
             else:
                 P.spin_until_eq_i64(xdb_slot, xdb_cur_flag)
         if const_expr(enable_stats):
-            if global_warp_id == warp_num_per_block * min(1, block_num - 1):
+            if global_warp_id == warp_num_per_block * block_num - 1:
                 call_report(
                     addr_stats,
                     npes,

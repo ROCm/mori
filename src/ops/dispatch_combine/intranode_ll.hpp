@@ -260,7 +260,8 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
   const int numTokens = args.curRankNumToken;
   const bool hasScales = args.scalesBuf && (config.scaleDim > 0) && (config.scaleTypeSize > 0);
   EpCall<warpSize> call(args.trafficStats, numRanks, 0, 0, 0, numTokens, nullptr,
-                        EpCallReporter() && warpId == (hasScales ? 0 : 1), laneId);
+                        EpCallReporter() && warpId == warpNum - 1, laneId);
+  call.Load();
 
   // The generator groups slots by source file, so this file's slots live in
   // IntranodeLlSlot, not IntranodeSlot -- initializing the intranode context
@@ -355,7 +356,6 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
           }
         }
       }
-      if (warpId <= 1) call.Report();  // the copy warps are still at this token
 
       // ── Warp 1: scales for current token ─────────────────────────────
       if (warpId == 1 && hasScales) {
@@ -423,9 +423,10 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
   // ═══════════════════════════════════════════════════════════════════════════
   //  Epilogue: grid barrier → notify peers → wait for incoming tokens
   // ═══════════════════════════════════════════════════════════════════════════
-  call.Report();  // this block had no token
+  call.Settle();
   __syncthreads();
   if (thdId == 0) atomicAdd(args.dispatchGridBarrier, 1);
+  call.Report();  // this block has arrived: nothing else waits for it
 
   MORI_TRACE_NEXT(seq, Slot::DispatchNotifyPeer);
   const int globalWarpIdEpi = blockIdx.x * warpNum + warpId;

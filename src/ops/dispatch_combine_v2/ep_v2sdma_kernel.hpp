@@ -594,6 +594,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   ::mori::moe::EpCall<warpSize, numEpt, MORI_CALL_SAMPLES> call(
       stats, npes, 0, args.callTag, args.callHandle, args.curRankNumToken, args.tokenIndices,
       ::mori::moe::EpCallReporter() && warpId == warpNum - 1, laneId);
+  call.Load();
   __shared__ int waveRows[16], waveRuns[16], waveCount[16];
   __shared__ int passTok[1024];  // per pass row (slot - carry): its token
   __shared__ uint64_t passBase, passBase2, epochFlag;
@@ -1140,6 +1141,7 @@ __device__ void EpV2SdmaCombineSendImpl(EpDispatchCombineArgs args,
                                      kConfig.worldSize, 1, args.callTag, args.callHandle,
                                      args.curRankNumToken, nullptr,
                                      blockId == myPe % blockNum && warpId == 0, laneId);
+  call.Load();
 
   for (int destPe = blockId; destPe < npes; destPe += blockNum) {
     if (warpId != 0) continue;
@@ -1351,6 +1353,7 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       reinterpret_cast<uint64_t*>(args.trafficStats), kConfig.worldSize, 1, args.callTag,
       args.callHandle, args.curRankNumToken, nullptr,
       ::mori::moe::EpCallReporter() && warpId == warpNum - 1, laneId);
+  call.Load();
 
   // The epoch dispatch moved the flag to; nothing in combine moves it.
   const uint32_t tag = static_cast<uint32_t>(args.crossDeviceBarrierFlag[0]) & 0xffffu;
