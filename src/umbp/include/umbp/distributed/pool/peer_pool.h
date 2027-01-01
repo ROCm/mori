@@ -281,6 +281,14 @@ class PeerPool {
   // Reads this peer served, by the logical tier that held the key. Says whether
   // a tier policy is actually keeping hot data where it was supposed to.
   std::map<std::string, uint64_t> TierReadHits() const;
+  // The two above plus the live depth of the transition queue, in one pass:
+  // what the metrics tick samples.  It is one pass rather than three because
+  // the tick needs the pool lock for the totals and the read hits whatever it
+  // does, so taking it once costs nothing extra -- and because three passes
+  // would publish three different instants, which is how a scrape comes to show
+  // an empty queue beside totals that just moved.  The queue's own lock is
+  // taken inside the pool lock, the order every other path here uses.
+  TierTransitionSnapshot TransitionSnapshot() const;
 
   // Background watermark eviction for one backend: at `high` usage, Evict()
   // its coldest keys down to `low`.  A backend with a contiguous need
@@ -447,6 +455,16 @@ class PeerPool {
     bool for_read = false;
     // Retries keep this token. Inline promotions have token zero.
     uint64_t token = 0;
+    // When this attempt went on transition_queue_. The queue's oldest-age gauge
+    // subtracts it from the clock at the sample, so an idle queue's age keeps
+    // climbing. Re-stamped on a retry: the backoff between attempts is not time
+    // the job spent waiting for a worker, and re-stamping is what keeps the
+    // deque ordered by it. Unset for a job that never queued.
+    std::chrono::steady_clock::time_point queued_at{};
+    // What the source medium charged for the key when the job was queued, for
+    // the queued-bytes gauge. Zero when the medium does not say (Holding leaves
+    // charged_bytes at 0) -- the gauge then undercounts rather than guessing.
+    uint64_t bytes = 0;
   };
 
   // What the copy phase needs, resolved while the pool lock is still held.
@@ -458,6 +476,9 @@ class PeerPool {
 
   // False if the key already has a job or the worker is stopping.
   bool EnqueueTransition(TransitionJob job);
+  // What `backend_id` charges for `key`, 0 when it does not say. Requires
+  // operation_mutex_, which is where a job's size is taken before it queues.
+  uint64_t ChargedBytesLocked(const std::string& key, uint32_t backend_id) const;
   bool TransitionQueued(const std::string& key);  // queued or running
   // True for an inline promotion or a job still bound to its original placement.
   bool TransitionCurrent(const TransitionJob& job);
@@ -619,7 +640,7 @@ class PeerPool {
   // Invalidates a resolve plan if a clear completed while it was dispatched.
   uint64_t clear_epoch_ = 0;
 
-  std::mutex transition_mutex_;
+  mutable std::mutex transition_mutex_;
   std::condition_variable transition_cv_;
   std::deque<TransitionJob> transition_queue_;
   // A key can be reused while its previous transition is queued or running.

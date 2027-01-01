@@ -181,6 +181,37 @@
 #define MORI_UMBP_METRIC_CLIENT_TIER_READ_HITS_HELP \
   "Reads served by each logical tier of this client's pool"
 
+// --- Live tier-transition queue -------------------------------------------
+// The counters above say what has happened; none of them says what is waiting.
+// A pool whose transitions all succeed can still be hours behind, and the only
+// sign is depth: jobs on the queue, bytes they stand for, and how long the one
+// at the head has been there.  All gauges, sampled with the counters in one
+// locked reading (PeerPool::TransitionSnapshot) so a scrape never pairs an
+// empty queue with totals that just moved.
+//
+// `running` counts jobs claimed for a copy, which is not the same as copies in
+// flight: the worker claims one job at a time, but a path that claims a whole
+// batch at once (promote-on-read, prefetch) holds the count at the batch's
+// size until the batch ends, running only part of it side by side.  See
+// TierQueueGauges in distributed/types.h for the rest of the bookkeeping.
+
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS "mori_umbp_client_tier_transition_jobs"
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_JOBS_HELP                            \
+  "Tier transitions in flight on this client's pool, by state. queued: waiting for " \
+  "the worker. running: claimed and not yet finished"
+
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUED_BYTES \
+  "mori_umbp_client_tier_transition_queued_bytes"
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUED_BYTES_HELP                         \
+  "Charged bytes of the queued tier transitions, as the source medium measured each key " \
+  "when its job was queued. The running jobs are not counted"
+
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUE_OLDEST \
+  "mori_umbp_client_tier_transition_queue_oldest_seconds"
+#define MORI_UMBP_METRIC_CLIENT_TIER_TRANSITION_QUEUE_OLDEST_HELP                       \
+  "Wait of the longest-waiting job on the transition queue, worked out afresh at each " \
+  "metrics report rather than at the scrape. 0 when the queue is empty"
+
 // --- Local watermark eviction ----------------------------------------------
 // event=round|key|no_candidate|stalled|master_key (LocalEvictionMetrics); bytes
 // freed are in the backend evict series.

@@ -140,6 +140,61 @@ struct TierTransitionMetrics {
   std::map<std::string, uint64_t> write_bytes;  // committed into each target medium
 };
 
+// How much tier-transition work this pool is holding right now, as read at the
+// instant the snapshot is taken.  Gauges, every one of them: they fall back to zero
+// when the queue drains, which is the opposite of what TierTransitionMetrics
+// above does, and reading them with rate() would be meaningless.
+struct TierQueueGauges {
+  // Jobs on the transition queue waiting for the worker.  Disjoint from
+  // `running`: a job is popped off the queue before it runs.
+  uint64_t queued = 0;
+  // Jobs claimed for a copy and not yet finished.  A key enters this count
+  // when a path takes it to copy and leaves it in the same locked step that
+  // records the outcome, so a job the totals have already accounted for is
+  // never still counted here, and one waiting out a retry backoff is in
+  // neither state.  Not the number of copies in flight: the worker claims one
+  // job at a time, but PromoteForRead and Prefetch claim a whole batch under
+  // one lock hold and give it up only once the batch ends, while running at
+  // most kPromoteThreads / kPrefetchThreads of it side by side.  So a
+  // promote-on-read or prefetch batch counts in full until the whole batch
+  // ends, keys whose own copy has already landed included.
+  uint64_t running = 0;
+  // Charged bytes of the `queued` jobs, as each key measured when it was
+  // queued -- and still measures: a key already in the pool is never rewritten
+  // in place (BatchAllocate answers kSuccessAlreadyExists and allocates
+  // nothing), and one that is removed to be re-put at another size goes through
+  // UnbindTransitionLocked, which ends its job's binding.  So for every job
+  // that can still run this is exact.  A job whose placement went stale counts
+  // the charge it was queued with: it is an entry the worker has yet to pop,
+  // and it will move no bytes at all.  The `running` jobs are not in it, and a
+  // medium that reports no charge at all contributes 0: the gauge undercounts
+  // rather than guessing.  There is no `running_bytes` beside it because
+  // migrating_keys_ is a set of keys, with no size to add up.
+  uint64_t queued_bytes = 0;
+  // How long the longest-waiting job on the queue has been there.  Milliseconds
+  // because the metric is published with a scale.  Never stored: worked out
+  // against the clock every time a snapshot is taken, so it keeps growing while
+  // a stuck queue does not move.  That is once per metrics report, not once per
+  // scrape -- the tick that publishes it runs every
+  // UMBP_METRICS_REPORT_INTERVAL_MS (1 s by default) and the master serves what
+  // that tick last reported, so what a scrape reads is at most one publish
+  // interval old.  Zero when the queue is empty.  A retry re-enters the queue,
+  // so its wait starts again from the re-queue.
+  uint64_t queue_oldest_ms = 0;
+};
+
+// One reading of everything the metrics tick publishes about tier transitions.
+// Taken together under the pool lock (and, for the queue, the transition lock
+// inside it) so the cumulative totals and the live depth describe the same
+// instant: sampled separately they tear, and a reader sees combinations that
+// never happened -- a queue of zero next to totals that moved, or running work
+// no total has accounted for yet.
+struct TierTransitionSnapshot {
+  TierTransitionMetrics totals;
+  TierQueueGauges live;
+  std::map<std::string, uint64_t> read_hits;  // PeerPool::TierReadHits
+};
+
 // Local watermark eviction counters; bytes freed are counted by
 // InstrumentedBackend.
 struct LocalEvictionMetrics {

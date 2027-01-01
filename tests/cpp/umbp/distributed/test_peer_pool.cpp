@@ -5409,6 +5409,195 @@ TEST(PeerPoolStaleJobs, ARetryForTheSameObjectStillRuns) {
   }
 }
 
+// --- Live transition-queue gauges (PeerPool::TransitionSnapshot) ------------
+//
+// The gauges answer "how deep is the queue right now", so every case below
+// parks a copy inside the executor with GatedEngine and reads the snapshot
+// while the queue cannot drain.  `running` is the jobs claimed for a copy and
+// not yet finished, which is the worker's one job at a time but a whole batch
+// for the paths that claim one (PromoteForRead, Prefetch).
+
+// Queues `count` demotions of one-page keys, holds the first copy, and hands
+// back the snapshot taken while it is held.  Each Send() names kHostPage, so
+// every queued job carries that charge exactly.
+template <typename Fixture>
+TierTransitionSnapshot QueueDemotionsAndHoldTheFirst(Fixture* t, int count) {
+  for (int i = 0; i < count; ++i) CommitKey(t->pool.get(), "k" + std::to_string(i));
+  for (int i = 0; i < count; ++i) {
+    EXPECT_EQ(t->Send("k" + std::to_string(i), PoolEvictMode::kReclaim),
+              PoolEvictOutcome::kDemotionQueued);
+  }
+  EXPECT_TRUE(t->engine.WaitForHeld(1));
+  return t->pool->TransitionSnapshot();
+}
+
+// The worker claims one job at a time, so on its path `running` is that one
+// job and `queued` is everything still waiting.  With one copy held behind the
+// gate and three more demotions waiting, a count taken off the binding map
+// would say four and nothing would say one.
+TEST(PeerPoolQueueGauges, RunningIsTheClaimedJobAndQueuedIsTheRest) {
+  StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
+  const auto held = QueueDemotionsAndHoldTheFirst(&t, 4);
+  EXPECT_EQ(held.live.running, 1u) << "the worker has claimed one job, the one behind the gate";
+  EXPECT_EQ(held.live.queued, 3u) << "the job being run has left the queue";
+  // The totals come from the same locked reading, so they cannot disagree with
+  // the depth: four jobs were queued, one has been claimed, none has landed.
+  EXPECT_EQ(held.totals.attempted, 1u);
+  EXPECT_EQ(held.totals.succeeded, 0u);
+  EXPECT_EQ(held.live.running + held.live.queued, 4u - held.totals.succeeded);
+
+  t.engine.Release();
+  ASSERT_TRUE(t.Idle());
+  const auto drained = t.pool->TransitionSnapshot();
+  EXPECT_EQ(drained.live.running, 0u) << "a finished job is not still counted as running";
+  EXPECT_EQ(drained.live.queued, 0u);
+  EXPECT_EQ(drained.live.queued_bytes, 0u);
+  EXPECT_EQ(drained.live.queue_oldest_ms, 0u);
+  EXPECT_EQ(drained.totals.succeeded, 4u) << "every job did land; running fell to zero anyway";
+}
+
+// A promotion made for a read never goes on the queue and the worker knows
+// nothing about it, but its bytes are moving: it is running.
+TEST(PeerPoolQueueGauges, PromotionsMadeForAReadRunWithoutEverQueueing) {
+  Tiers<GatedEngine> t;
+  auto tiers = HotColdTiers(PoolOffloadTrigger::kOnEvict);
+  tiers.back().promote_trigger = PoolPromoteTrigger::kOnRead;
+  RegisterPageBackend(&t.registry, &t.engine, "hot", TierType::DRAM, kHostPage, 400);
+  RegisterPageBackend(&t.registry, &t.engine, "cold", TierType::SSD, kHostPage, 400);
+  auto compiled = LogicalTierGraph::Compile(tiers, t.registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  t.pool =
+      std::make_unique<PeerPool>(&t.registry, MakeTieredPlacementPolicy(compiled.graph), &t.engine);
+  t.hot = t.registry.Get("hot");
+  t.hot_id = t.registry.BackendId(t.hot);
+
+  std::vector<std::string> keys;
+  for (int i = 0; i < 3; ++i) {
+    keys.push_back("c" + std::to_string(i));
+    CommitKey(t.pool.get(), keys.back(), "cold");
+  }
+  // BatchResolve promotes on the reader's own thread and parks in the gate.
+  std::thread reader([&] { t.pool->BatchResolve(keys, /*include_descs=*/false); });
+  // Not ASSERT_: returning here would leave `reader` joinable, and its
+  // destructor would call std::terminate and take the whole binary down
+  // instead of failing this one case.  Release() and join() below have to run.
+  EXPECT_TRUE(t.engine.WaitForHeld(3));
+  const auto snap = t.pool->TransitionSnapshot();
+  EXPECT_EQ(snap.live.running, 3u) << "the reader claimed all three keys as one batch";
+  EXPECT_EQ(snap.live.queued, 0u) << "an inline promotion never goes on the queue";
+  EXPECT_EQ(snap.live.queued_bytes, 0u);
+  EXPECT_EQ(snap.live.queue_oldest_ms, 0u) << "an empty queue has no oldest job";
+  t.engine.Release();
+  reader.join();
+  EXPECT_EQ(t.pool->TransitionSnapshot().live.running, 0u);
+}
+
+// The age has to be worked out against the clock at each reading. Cached and
+// refreshed on queue movement, it would freeze exactly when a queue stops
+// moving, which is when it matters.
+TEST(PeerPoolQueueGauges, TheOldestQueuedAgeIsWorkedOutAtEveryReading) {
+  StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
+  const auto first = QueueDemotionsAndHoldTheFirst(&t, 2);
+  ASSERT_EQ(first.live.queued, 1u);
+
+  constexpr auto kStill = std::chrono::milliseconds(200);
+  std::this_thread::sleep_for(kStill);
+  const auto second = t.pool->TransitionSnapshot();
+  ASSERT_EQ(second.live.queued, 1u) << "the queue must not have moved between the two readings";
+  EXPECT_GE(second.live.queue_oldest_ms, first.live.queue_oldest_ms + 150)
+      << "the age stood still across " << kStill.count()
+      << " ms of a motionless queue: it is a stored value, not one worked out at the reading";
+
+  t.engine.Release();
+  ASSERT_TRUE(t.Idle());
+  EXPECT_EQ(t.pool->TransitionSnapshot().live.queue_oldest_ms, 0u)
+      << "an empty queue reports no wait";
+}
+
+// Queued bytes are the waiting jobs' own charges and nothing else: not the
+// running job's, which has left the queue, and not a count of jobs.
+TEST(PeerPoolQueueGauges, QueuedBytesAddUpOnlyTheJobsStillWaiting) {
+  {
+    SCOPED_TRACE("demotions queued by Evict, which names the charge itself");
+    StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
+    const auto held = QueueDemotionsAndHoldTheFirst(&t, 4);
+    ASSERT_EQ(held.live.queued, 3u);
+    EXPECT_EQ(held.live.queued_bytes, 3 * kHostPage);
+    t.engine.Release();
+    EXPECT_TRUE(t.Idle());
+    EXPECT_EQ(t.pool->TransitionSnapshot().live.queued_bytes, 0u);
+  }
+  {
+    // Offloads the watermark scan queues take their charge from the medium
+    // instead, so this covers the other way a job learns its size.
+    SCOPED_TRACE("offloads queued by the watermark scan, charged by the medium");
+    StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kWatermark, 16, 64);
+    t.PutAtOnce("w", 8);  // 8 of 16 pages: over the 0.4 high watermark
+    ASSERT_TRUE(t.engine.WaitForHeld(1));
+    const auto held = t.pool->TransitionSnapshot();
+    ASSERT_GT(held.live.queued, 0u) << "the scan queued nothing to measure";
+    EXPECT_EQ(held.live.queued_bytes, held.live.queued * kHostPage)
+        << "each one-page key is charged one page of the medium that holds it";
+    t.engine.Release();
+    EXPECT_TRUE(t.Idle());
+    EXPECT_EQ(t.pool->TransitionSnapshot().live.queued_bytes, 0u);
+  }
+}
+
+// A medium that frees space a whole file at a time offers a key the dead
+// records of its segment scaled onto it: a segment with 4 of 16 records live
+// offers each of the four a quarter of the file (segment::Index::EvictionOrder,
+// covered by SegmentReclaimTest.EvictionOrderRanksEmptiestAndColdestFirst).
+// That credit is the capacity the eviction pass reclaims by taking the key, and
+// the pass passes it to Evict() as the request's bytes -- but it is several
+// times what the key itself is charged, so the queued job must not size itself
+// by it.  The watermark scan already asks the source (ChargedBytesLocked).
+TEST(PeerPoolQueueGauges, AQueuedDemotionTakesItsSizeFromTheSourceNotTheOfferedCredit) {
+  // Once with the copies landing and once with every copy failing: a demotion
+  // that fails is retried and then dropped, and neither path may leave the
+  // gauge holding the credit it was asked to free.
+  for (const bool copies_fail : {false, true}) {
+    SCOPED_TRACE(copies_fail ? "every copy fails" : "the copies land");
+    StaleJobTiers<GatedEngine> t(PoolOffloadTrigger::kOnEvict, 100, 400);
+    t.pool->SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds(50));
+    t.engine.fail = copies_fail;
+    CommitKey(t.pool.get(), "held");
+    CommitKey(t.pool.get(), "amid_dead_records");
+    // The first demotion parks in the gate, so the second one stays on the
+    // queue where the gauge can be read off it.
+    ASSERT_EQ(t.Send("held", PoolEvictMode::kReclaim), PoolEvictOutcome::kDemotionQueued);
+    ASSERT_TRUE(t.engine.WaitForHeld(1));
+
+    // What a file SSD member offers for a one-page key in a quarter-live segment.
+    constexpr uint64_t kCredit = 4 * kHostPage;
+    ASSERT_EQ(t.hot->GetHolding("amid_dead_records").charged_bytes, kHostPage)
+        << "the medium charges the key one page, whatever it offers to free by taking it";
+    const auto sent = t.pool->Evict({{"amid_dead_records", TierType::DRAM, t.hot_id, kCredit}},
+                                    PoolEvictMode::kReclaim);
+    ASSERT_EQ(sent.size(), 1u);
+    ASSERT_EQ(sent.front().outcome, PoolEvictOutcome::kDemotionQueued);
+
+    const auto snap = t.pool->TransitionSnapshot();
+    ASSERT_EQ(snap.live.queued, 1u) << "the second demotion is no longer waiting";
+    EXPECT_EQ(snap.live.queued_bytes, kHostPage)
+        << "the job sized itself by the offered credit (" << kCredit
+        << ") instead of by what its source charges for the key";
+
+    t.engine.Release();
+    EXPECT_TRUE(t.Idle());
+    const auto drained = t.pool->TransitionSnapshot();
+    EXPECT_EQ(drained.live.queued_bytes, 0u);
+    EXPECT_EQ(drained.live.queued, 0u);
+    if (copies_fail) {
+      EXPECT_GT(drained.totals.failed, 0u) << "the injected copy failure never fired";
+      EXPECT_EQ(drained.totals.succeeded, 0u);
+    } else {
+      EXPECT_EQ(drained.totals.failed, 0u);
+      EXPECT_EQ(drained.totals.succeeded, 2u);
+    }
+  }
+}
+
 // A put's commit publishes the object on its medium and places it afterwards.  A read in
 // between finds the object and places it first, and a reclaim can send it down from there.
 // The entry the commit then meets is of its own object: it stays where it is, with its job.
