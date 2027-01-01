@@ -191,6 +191,17 @@ TEST_F(MasterRestartTest, NewMasterSoonKnowsEveryKeyAgain) {
   }
 }
 
+// Two of them would divide the nodes among themselves.
+TEST_F(MasterRestartTest, SecondMasterOnThePortIsRefused) {
+  StartMaster();
+  MasterServerConfig config;
+  config.listen_address = Address();
+  MasterServer second(std::move(config));
+  EXPECT_THROW(second.Run(), std::runtime_error);
+  Node node(Address(), "node");
+  EXPECT_TRUE(node.client->RegisterSelf({}).ok());
+}
+
 // gRPC's own pause between two attempts to connect has grown to 6 s by then.
 TEST_F(MasterRestartTest, LongOutageDoesNotDelayTheReconnect) {
   StartMaster();

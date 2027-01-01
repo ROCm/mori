@@ -33,13 +33,13 @@ namespace mori::umbp {
 
 // A port of 127.0.0.1 that is the test's own for as long as this lives, so that a
 // server can be stopped and started again on it.  gRPC servers share it, since
-// they set SO_REUSEPORT too; without this a test running in parallel can get it in
-// between.  Connecting to it is refused while no server listens.
+// they set SO_REUSEADDR too and this does not listen; without this a test running in
+// parallel can get it in between.  Connecting to it is refused while no server listens.
 class ReservedPort {
  public:
   ReservedPort() : fd_(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
     const int on = 1;
-    setsockopt(fd_, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
+    setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

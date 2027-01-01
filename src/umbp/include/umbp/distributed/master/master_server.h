@@ -54,6 +54,7 @@ class MasterServer {
   MasterServer(const MasterServer&) = delete;
   MasterServer& operator=(const MasterServer&) = delete;
 
+  // Serves until Shutdown().  Throws std::runtime_error if the address is taken.
   void Run();
   void Shutdown();
 
