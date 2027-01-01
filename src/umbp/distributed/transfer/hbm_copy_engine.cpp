@@ -681,13 +681,12 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
                                                    const std::vector<std::vector<size_t>>& sizes,
                                                    const std::vector<std::vector<size_t>>& offsets,
                                                    int device, double* copy_seconds) {
-  // TODO(Badr): Allow striped restores to use the PagedGather kernel!!
-  if (GatherDisabled().load(std::memory_order_relaxed) || !DeviceGatherEnabled() ||
-      StripedRestoreEnabled() || device < 0)
+  if (GatherDisabled().load(std::memory_order_relaxed) || !DeviceGatherEnabled() || device < 0)
     return std::nullopt;
+  const bool striped = StripedRestoreEnabled();
   const size_t page_size = backend.PageSize();
   // PoolClient already validated these resolved objects and holds their pages.
-  // Build kernel metadata here, translating each page directly to a GPU address.
+  // Validate each page on the destination GPU. Helpers map host addresses on their own GPUs.
   std::vector<size_t> object_page_offsets;
   std::vector<DeviceGatherRange> ranges;
   std::vector<const void*> page_addresses;
@@ -716,7 +715,7 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
       const auto* source = static_cast<const char*>(buffer.host_ptr) + page.page_index * page_size;
       const void* address = HostRegionDeviceAddress(source, page_size, device);
       if (!address || reinterpret_cast<uintptr_t>(address) % 16 != 0) break;
-      page_addresses.push_back(address);
+      page_addresses.push_back(striped ? static_cast<const void*>(source) : address);
     }
     if (page_addresses.size() - first_page != page_end - page_begin) {
       page_addresses.resize(first_page);
@@ -732,6 +731,19 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
   }
   candidates.resize(copied_count);
   if (ranges.empty()) return std::nullopt;
+  if (striped) {
+    auto map_host = [this](const void* ptr, size_t bytes, int helper) {
+      return HostRegionDeviceAddress(ptr, bytes, helper);
+    };
+    const auto started =
+        copy_seconds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool copied = TryStripedRestore(object_page_offsets, page_size, page_addresses, ranges,
+                                          device, map_host, RestoreChunkBytes());
+    if (copy_seconds) *copy_seconds += Seconds(started, std::chrono::steady_clock::now());
+    if (copied) return true;
+    // The scheduler drains failed chunks before the existing path retries.
+    return std::nullopt;
+  }
   ScopedHipDevice device_guard(device);
   if (!device_guard.IsValid()) return std::nullopt;
   const auto started =
