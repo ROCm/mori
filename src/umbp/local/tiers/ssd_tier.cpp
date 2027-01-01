@@ -22,6 +22,8 @@
 #include "umbp/local/tiers/ssd_tier.h"
 
 #include <fcntl.h>
+#include <pthread.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +40,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
@@ -59,6 +63,53 @@ namespace {
 // (0.9 -> 0.7) to a couple of segments' worth of keys.
 constexpr uint64_t kMinSegmentsPerTier = 8;
 
+// The scanner reads only segment_<id>.log files, so the lock file needs no
+// special case anywhere else.
+constexpr char kDirLockFile[] = "umbp_ssd.lock";
+// How long a new tier waits for a previous process that still closes the
+// directory, for example a restart right after a SIGTERM.  Tests shorten it.
+std::atomic<int64_t> dir_lock_wait_ms{10000};
+// Tests only: runs in ~DirLock right after the registry lock is released.
+std::atomic<void (*)()> dir_lock_release_hook{nullptr};
+// Tests only: replaces flock() in LockDir.
+std::atomic<int (*)(int, int)> dir_lock_flock{&::flock};
+
+// The lock fds of the live tiers.  A flock belongs to the open file, and a
+// child that fork() makes shares that file.  The child closes these fds, so
+// that a child that outlives its parent does not keep a directory locked.
+struct LockFds {
+  std::mutex mu;
+  std::unordered_set<int*> fds;  // guarded by mu
+};
+
+LockFds& Locks() {
+  // Never deleted: a tier can close after the static destructors ran.
+  static LockFds* locks = new LockFds;
+  return *locks;
+}
+
+// The library registers the fork handlers when it loads, before the first tier.
+// A fork() skips a handler that another thread registers while the fork runs
+// (glibc 2.36 and later).  A registration at the first tier can thus miss a
+// fork, and the child of that fork keeps the lock.  The value is 0 or an error
+// number.
+//
+// Two narrow cases stay open.  A thread loads the library with dlopen() while
+// another thread forks, and the library makes its first tier before that fork
+// ends.  Or a static initializer in another file makes a tier before this
+// initializer runs (UMBP has no such object).  In both cases the child of the
+// fork keeps the lock.  Linux has no close-on-fork flag, so only a fork handler
+// can close the lock file in the child.
+const int fork_handlers_error =
+    pthread_atfork([] { Locks().mu.lock(); }, [] { Locks().mu.unlock(); },
+                   [] {
+                     for (int* fd : Locks().fds) {
+                       if (*fd >= 0) close(*fd);
+                       *fd = -1;
+                     }
+                     Locks().mu.unlock();
+                   });
+
 template <typename Fn>
 class ScopeExit {
  public:
@@ -73,7 +124,8 @@ class ScopeExit {
 
 }  // namespace
 
-SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config)
+SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
+                 bool discard_existing)
     : TierBackend(StorageTier::LOCAL_SSD),
       dir_(dir),
       capacity_(capacity),
@@ -101,6 +153,8 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
   }
   writer_ = std::make_unique<segment::Writer>(*io_driver_, ssd_config_.verify_crc);
   fs::create_directories(dir_);
+  LockDir();
+  if (discard_existing) UnlinkSegmentFiles();
 
   // The data file is one segment the size of the tier, never rolled.
   segment_size_ = offset_allocator_layout() ? capacity_ : ssd_config_.segment_size_bytes;
@@ -240,6 +294,136 @@ void SSDTier::DropUnparsedTailsLocked() {
     seg.write_offset = seg.scanned_offset;
   }
   index_.RecomputeDiskBytes();
+}
+
+SSDTier::DirLock::~DirLock() {
+  {
+    // The erase and the close are one critical section.  A fork() between
+    // them would give the child an open lock file that its fork handler does
+    // not find, and the child would keep the directory locked.
+    std::lock_guard<std::mutex> lock(Locks().mu);
+    Locks().fds.erase(&fd);
+    if (fd >= 0) close(fd);  // releases the flock
+    fd = -1;
+  }
+  if (auto* hook = dir_lock_release_hook.load()) hook();
+}
+
+void SSDTier::SetDirLockReleaseHookForTest(void (*hook)()) { dir_lock_release_hook.store(hook); }
+
+void SSDTier::SetDirLockFlockForTest(int (*flock_fn)(int fd, int operation)) {
+  dir_lock_flock.store(flock_fn != nullptr ? flock_fn : &::flock);
+}
+
+void SSDTier::SetDirLockWaitForTest(std::chrono::milliseconds wait) {
+  dir_lock_wait_ms.store(wait.count());
+}
+
+// flock() locks belong to the open file, so a second SSDTier on dir_ is refused
+// in this process as well as in another one.
+void SSDTier::LockDir() {
+  const std::string path = dir_ + "/" + kDirLockFile;
+  if (fork_handlers_error != 0) {
+    throw std::runtime_error("[SSDTier] " + dir_ +
+                             ": cannot register the fork handlers of the directory lock: " +
+                             std::strerror(fork_handlers_error));
+  }
+  int open_errno = 0;
+  {
+    // Under the registry lock, so that a fork cannot come between the open and
+    // the registration.  The registration comes first.  If it throws, no lock
+    // file is open.
+    std::lock_guard<std::mutex> lock(Locks().mu);
+    Locks().fds.insert(&dir_lock_.fd);
+    dir_lock_.fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    open_errno = errno;
+  }
+  if (dir_lock_.fd < 0) {
+    throw std::runtime_error("[SSDTier] " + dir_ + ": cannot open lock file " + path + ": " +
+                             std::strerror(open_errno));
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(dir_lock_wait_ms.load());
+  while (dir_lock_flock.load()(dir_lock_.fd, LOCK_EX | LOCK_NB) != 0) {
+    const int err = errno;
+    // The flock() error sets what the tier does (Linux v6.8 references):
+    // * EWOULDBLOCK: another store holds the lock.  Wait.
+    // * EACCES: wait.  SMB reports a lock that another client holds as EACCES
+    //   (fs/smb/client/smb2maperror.c, fs/smb/client/file.c).  An LSM or an ACL
+    //   can also deny the lock.
+    // * EINTR: try again until the deadline.
+    // * ENOLCK, EOPNOTSUPP, ENOSYS, EINVAL: the filesystem or its server cannot
+    //   lock.  Examples are NFSv3 without rpc.statd, an SMB server or a FUSE
+    //   daemon without locks, a kernel without CONFIG_FILE_LOCKING, Lustre with
+    //   noflock, and an NLM server without the protocol version
+    //   (fs/lockd/clntproc.c).  The tier starts without the lock, as a tier did
+    //   before the lock.
+    // * Another error (EIO, ESTALE, ETIMEDOUT, and kernel-internal values that
+    //   NFS can return) stops the startup at once.
+    switch (err) {
+      case EWOULDBLOCK:
+      case EACCES:
+      case EINTR:
+        break;
+      case ENOLCK:
+      case EOPNOTSUPP:
+      case ENOSYS:
+      case EINVAL:
+        MORI_UMBP_WARN(
+            "[SSDTier] {}: cannot lock {} ({}). The tier starts without the lock. It does not "
+            "detect a second store on this directory. The startup of one store can delete the "
+            "segment files of the other store",
+            dir_, path, std::strerror(err));
+        return;
+      default:
+        // strerror() gives only "Unknown error" for a kernel-internal value.
+        throw std::runtime_error("[SSDTier] " + dir_ + ": cannot lock " + path + ": " +
+                                 std::strerror(err) + " (errno " + std::to_string(err) + ")");
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      if (err == EINTR) {
+        throw std::runtime_error("[SSDTier] " + dir_ + ": the lock of " + path +
+                                 " was interrupted (EINTR) until the end of the lock wait");
+      }
+      if (err == EACCES) {
+        throw std::runtime_error(
+            "[SSDTier] " + dir_ + ": the lock of " + path +
+            " failed with EACCES until the end of the lock wait. Another store can hold the "
+            "lock (SMB reports a held lock as EACCES), or access to the lock file is denied "
+            "(an LSM or an ACL)");
+      }
+      throw std::runtime_error("[SSDTier] " + dir_ + ": another UMBP store uses this directory (" +
+                               path +
+                               " is locked). Give each store its own ssd.storage_dir (for "
+                               "example, one for each TP rank), or run one standalone server "
+                               "for each node");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+}
+
+void SSDTier::UnlinkSegmentFiles() {
+  size_t unlinked = 0;
+  for (const auto& entry : fs::directory_iterator(dir_)) {
+    uint64_t id = 0;
+    if (!entry.is_regular_file() ||
+        !segment::ParseFileName(entry.path().filename().string(), &id)) {
+      continue;
+    }
+    std::error_code ec;
+    if (fs::remove(entry.path(), ec)) {
+      ++unlinked;
+    } else if (ec) {
+      // The scan that follows then loads the file, and the caller's discard
+      // clears it with everything else.
+      MORI_UMBP_WARN("[SSDTier] {}: cannot unlink {}: {}", dir_, entry.path().string(),
+                     ec.message());
+    }
+  }
+  if (unlinked > 0) {
+    MORI_UMBP_INFO("[SSDTier] {}: startup discard unlinked {} segment files without a scan", dir_,
+                   unlinked);
+  }
 }
 
 SSDTier::~SSDTier() {

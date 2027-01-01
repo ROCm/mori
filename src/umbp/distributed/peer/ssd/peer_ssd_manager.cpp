@@ -54,7 +54,8 @@ PeerSsdManager::PeerSsdManager(const PeerSsdConfig& cfg) {
   // Explicit backend selection — an unknown value is a configuration error, not
   // a reason to silently fall back to the file backend.
   if (ssd.ssd_backend == "file") {
-    backend_ = MakeFileSsdBackend(ssd);
+    // DiscardLeftoverOnStartup would wipe whatever a scan loads, so skip the scan.
+    backend_ = MakeFileSsdBackend(ssd, /*discard_existing=*/true);
     MORI_UMBP_INFO("[PeerSsdManager] SSDTier ready dir={} capacity={}B", ssd.storage_dir,
                    ssd.capacity_bytes);
     return;
