@@ -235,6 +235,14 @@ struct TransferStatus {
     cv_.notify_all();
   }
 
+  // Fails it for a reason on this side, such as a port of this host that is down: that says
+  // nothing about the remote engine.
+  void FailLocally(enum StatusCode val, const std::string& message) {
+    localFault.store(true, std::memory_order_relaxed);  // Update() publishes it
+    Update(val, message);
+  }
+  bool LocalFault() const { return localFault.load(std::memory_order_relaxed); }
+
   bool Init() { return Code() == StatusCode::INIT; }
   bool InProgress() { return Code() == StatusCode::IN_PROGRESS; }
   bool Succeeded() { return Code() == StatusCode::SUCCESS; }
@@ -315,6 +323,7 @@ struct TransferStatus {
     if (progressCallback) progressCallback();
   }
 
+  std::atomic<bool> localFault{false};
   std::atomic<StatusCode> code{StatusCode::INIT};
   mutable std::mutex msgMu;
   std::string msg;

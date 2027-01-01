@@ -836,7 +836,8 @@ int RunEntry(const Entry& e) {
     if (e.peerFailure.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     Transfer* next = rig.Start(e.op);
     if (e.during == "reject") {
-      during = next->status.Code() == StatusCode::ERR_RDMA_OP;
+      during = next->status.Code() == StatusCode::ERR_RDMA_OP &&
+               (e.peerFailure != "LOCAL_PORT_DOWN" || next->status.LocalFault());
     } else if (e.during == "fail") {
       next->status.WaitFor(kDeadlineMs);
       during = next->status.Failed();

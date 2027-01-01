@@ -278,6 +278,9 @@ struct TransferFailure {
   uint32_t code = 0;
   std::string message;
   std::string endpoint;  // remote engine key, for diagnosis
+  // For a reason that says nothing about the way to the remote end: a port of this side is
+  // down, for example, or a NIC, here or there, does not register the memory.
+  bool refused = false;
 };
 
 // Posted, not-yet-settled work.  OWNS everything Submit referenced — mori-io's

@@ -1970,6 +1970,133 @@ TEST_F(SimClusterTest, FusedRetryStillFetchesEarlierRemoteMiss) {
   EXPECT_EQ(platform->gather_calls, fused_enabled ? 1u : 0u);
 }
 
+// Fails the transfers with other nodes, for a reason on this side or on theirs.
+class FailingTransfers final : public TransferEngine {
+ public:
+  enum Fault { kNone, kHere, kThere };
+  FailingTransfers(std::unique_ptr<TransferEngine> inner, const Fault& fault)
+      : inner_(std::move(inner)), fault_(fault) {}
+  const char* Name() const override { return inner_->Name(); }
+  TransferRef RegisterMemory(void* base, size_t size, MemLoc loc, int device) override {
+    return inner_->RegisterMemory(base, size, loc, device);
+  }
+  void Deregister(const TransferRef& ref) override { inner_->Deregister(ref); }
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return inner_->CanHandle(src, dst);
+  }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t items) const override {
+    return inner_->CreatePlanBuilder(items);
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    if (fault_ == kNone) return inner_->Submit(std::move(plans));
+    struct Failed final : TransferHandle {
+      void Wait(std::vector<TransferFailure>* out) override {
+        if (out != nullptr) out->insert(out->end(), failures.begin(), failures.end());
+      }
+      std::vector<TransferFailure> failures;
+    };
+    auto handle = std::make_unique<Failed>();
+    for (const auto& plan : plans) {
+      handle->failures.emplace_back();
+      handle->failures.back().tags = plan.tags;
+      handle->failures.back().refused = fault_ == kHere;
+    }
+    return handle;
+  }
+
+ private:
+  std::unique_ptr<TransferEngine> inner_;
+  const Fault& fault_;
+};
+
+class FailingPlatform final : public FusedRetryPlatform {
+ public:
+  using FusedRetryPlatform::FusedRetryPlatform;
+  Engines CreateTransferEngine(const PoolClientConfig& config,
+                               const std::vector<BackendInstanceConfig>& backends) override {
+    auto engines = FusedRetryPlatform::CreateTransferEngine(config, backends);
+    engines.transfer = std::make_unique<FailingTransfers>(std::move(engines.transfer), fault);
+    return engines;
+  }
+  FailingTransfers::Fault fault = FailingTransfers::kNone;
+};
+
+// One of its NICs is down, say: another engine's reads from the same node may work. A node
+// is left out only once two reads in a row have failed that this side did not refuse.
+TEST_F(SimClusterTest, AFailedReadLeavesOutItsKeyAndTheSecondTheNode) {
+  auto owner = Client(Node("owner"), false);  // the only node when they are put
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, 64 * kPage));
+  const std::vector<std::string> keys = {"a", "b", "c", "d"};
+  for (const auto& key : keys) ASSERT_TRUE(owner->Put(key, ptr_, kPage));
+  ASSERT_TRUE(owner->Flush());
+  auto platform = std::make_shared<FailingPlatform>(Node("reader").sim);
+  auto reader = Pool("reader", /*recache=*/false, platform);
+  using Found = std::vector<bool>;
+  ASSERT_TRUE(Await([&] { return reader->BatchExists(keys) == Found{true, true, true, true}; }));
+  auto* buffer = reinterpret_cast<void*>(ptr_);
+
+  // Neither is left out for good, so a machine that stands still for long shows nothing.
+  auto since = Clock::now();
+  const auto expect = [&](const Found& found, Clock::duration within) {
+    const auto is = reader->BatchExists(keys);
+    if (Clock::now() - since < within) EXPECT_EQ(is, found);
+  };
+
+  platform->fault = FailingTransfers::kHere;
+  EXPECT_FALSE(reader->Get("a", buffer, kPage));
+  EXPECT_FALSE(reader->Get("a", buffer, kPage));
+  expect({false, true, true, true}, UnreadableKeys::kPause);
+
+  platform->fault = FailingTransfers::kThere;
+  EXPECT_FALSE(reader->Get("b", buffer, kPage));
+  expect({false, false, true, true}, UnreadableKeys::kPause);
+  platform->fault = FailingTransfers::kNone;
+  EXPECT_TRUE(reader->Get("c", buffer, kPage));
+  platform->fault = FailingTransfers::kThere;
+  EXPECT_FALSE(reader->Get("c", buffer, kPage));
+  expect({false, false, false, true}, UnreadableKeys::kPause);
+  since = Clock::now();
+  EXPECT_FALSE(reader->Get("c", buffer, kPage));
+  expect({false, false, false, false}, UnreadablePeers::kFirstPause);
+}
+
+// A put goes to the node with the most room, but not again and again if that cannot be reached.
+TEST_F(SimClusterTest, PutsGoElsewhereOnceTheyFailedToReachANode) {
+  auto large = Client(Node("large", 64), false), small = Client(Node("small", 32), false);
+  auto platform = std::make_shared<FailingPlatform>(Node("writer").sim);
+  auto config = Node("writer", 1);
+  PoolClientConfig pc;
+  pc.sim = config.sim;
+  pc.master_config = config.distributed->master_config;
+  pc.auto_peer_service_port = true;
+  pc.dram.buffer_sizes = {kPage};  // holds nothing of two pages itself
+  pc.dram_page_size = kPage;
+  PoolClient writer(pc, platform);
+  ASSERT_TRUE(writer.Init());
+  auto* buffer = reinterpret_cast<void*>(ptr_);
+  ASSERT_TRUE(writer.RegisterMemory(buffer, 64 * kPage));
+  ASSERT_TRUE(Await([&] { return writer.Put("first", buffer, 2 * kPage); }));
+  // Two failures that are not in a row change nothing.
+  int number = 0;
+  const auto put = [&](FailingTransfers::Fault fault) {
+    platform->fault = fault;
+    return writer.Put("key" + std::to_string(++number), buffer, 2 * kPage);
+  };
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_FALSE(put(FailingTransfers::kThere));
+    EXPECT_TRUE(put(FailingTransfers::kNone));
+  }
+  EXPECT_FALSE(put(FailingTransfers::kThere));
+  const auto since = Clock::now();
+  EXPECT_FALSE(put(FailingTransfers::kThere));
+  EXPECT_TRUE(put(FailingTransfers::kNone));
+  if (Clock::now() - since > UnreadablePeers::kFirstPause) GTEST_SKIP() << "too slow a machine";
+  small->RegisterMemory(ptr_, 64 * kPage);
+  large->Close();
+  EXPECT_TRUE(small->Get("key" + std::to_string(number), ptr_, 2 * kPage));
+  EXPECT_FALSE(small->Get("key2", ptr_, 2 * kPage));
+}
+
 TEST_P(SimClusterApiTest, PublicShareAndRangedOffloadRunRealControlRpcs) {
   auto owner = Client(Node("owner", 64), GetParam());
   ASSERT_TRUE(owner->RegisterMemory(ptr_, 64 * kPage));
@@ -2066,6 +2193,8 @@ TEST_F(SimClusterTest, NodeThatNoLongerAnswersIsMissedNotWaitedFor) {
   const auto start = Clock::now();
   EXPECT_FALSE(reader->Get("key1", ptr_, kPage));
   EXPECT_LT(Clock::now() - start, 10s);
+  // Nor is an engine told to load it again before the master has noticed.
+  EXPECT_FALSE(reader->Exists("key1"));
   EXPECT_TRUE(Await([&] { return !reader->Exists("key1"); }, 10s));
   kill(owner.pid, SIGCONT);
   EXPECT_TRUE(Await([&] { return reader->Get("key1", ptr_, kPage); }, 10s));
