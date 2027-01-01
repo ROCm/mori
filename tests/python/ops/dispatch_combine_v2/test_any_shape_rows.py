@@ -21,8 +21,12 @@
 # SOFTWARE.
 """A gfx1250 shape no tuning table lists runs its world size's row, not the default."""
 
-import pytest
+import types
 
+import pytest
+import torch
+
+from mori.ops.dispatch_combine_v2 import EpDispatchCombineConfig
 from mori.ops.dispatch_combine_v2 import hip_tuning_configs as tc
 
 QUANTS = ("none", "fp4_blockwise_1x32", "fp8_blockwise_1x32")
@@ -254,3 +258,23 @@ def test_strict_parts_do_not_borrow_the_row(strict):
     assert tc.bf16_push(4, 4096, 8) is None
     for table in tables():
         assert all(key[2] is not None for key in table.get("gfx1250-strict", {}))
+
+
+@pytest.mark.parametrize("world", [4, 8, 16])
+def test_where_the_combine_has_the_exit_barrier(gfx1250, world):
+    # Whole cards: past the 8 ranks the dispatch's count exchange aligns. Half cards: always.
+    hb = pytest.importorskip("mori.ops.dispatch_combine_v2.hip_backend")
+    cfg = EpDispatchCombineConfig(
+        rank=0,
+        world_size=world,
+        hidden_dim=7168,
+        max_num_inp_token_per_rank=4096,
+        num_experts_per_rank=32,
+        num_experts_per_token=6,
+        data_type=torch.bfloat16,
+    )
+    op = types.SimpleNamespace(
+        _is1250=True, _card=None, _ll128_geom=None, _scale_i32=lambda cfg: 0
+    )
+    _, comb = hb.EpDispatchCombineOpHip._plan_requests(op, cfg)
+    assert comb.get("combine_exit_barrier", False) == (world > 8 or tc.split_card())
