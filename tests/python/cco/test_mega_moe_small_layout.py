@@ -188,7 +188,7 @@ def test_settings_are_kernel_keywords():
     )
     op = {
         *("act", "swiglu_limit", "swiglu_alpha", "situ_betas", "bf16_rows"),
-        *("peer_off", "sh_rec", "side", "side_take"),
+        *("peer_off", "sh_rec", "side", "side_take", "record"),
     }
     args = {a.arg for a in fn.args.args + fn.args.kwonlyargs} - op
     for shared, table in enumerate((C.ROUTED, C.SHARED)):

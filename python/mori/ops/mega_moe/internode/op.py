@@ -194,7 +194,6 @@ class MegaMoeInternodeOp:
         experts (:func:`~mori.ops.mega_moe.preshuffle_weights`), read in place; ``None``: every call passes them. ``act``
         and its parameters: the network's (checked). ``shared_inter``, ``shared_hidden``: with the layer's shared expert,
         weights ``expert_weights.shared`` (:func:`~mori.ops.mega_moe.preshuffle_shared_weights`)."""
-        note_uncounted("MegaMoE", rail_comm.rank)
         self._closed = True
         self._decode = self._prefill = None
         self._nodes = []
@@ -213,6 +212,7 @@ class MegaMoeInternodeOp:
             raise ValueError(f"{net}: shared_inter must be {inter}, got {shared_inter}")
         self._plans = {}  # tests: {rows: steps} instead of pipe_plan's
         _check_shape(net, m_max, act, swiglu_limit, swiglu_alpha, situ_beta, situ_linear_beta)
+        note_uncounted("MegaMoE across nodes", rail_comm.rank)
         if node_comm.nranks != NODE or rail_comm.nranks != WORLD:
             raise ValueError(f"needs an 8-rank node communicator and a 16-rank rail one, got "
                              f"{node_comm.nranks} / {rail_comm.nranks}")
