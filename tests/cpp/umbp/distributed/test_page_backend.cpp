@@ -1195,6 +1195,35 @@ TEST(PageBackend, ClearLocalSweepRespectsTtl) {
   }
 }
 
+// Every call waits for the lock that the sweep holds, so what it costs must not grow with
+// the square of what a clear left: 100,000 pages took it 13 s then.
+TEST(PageBackend, SweepAfterAClearOfManyLeasedKeysIsShort) {
+  constexpr size_t kKeys = 100000;
+  PageBackend::TierConfig cfg;
+  cfg.buffer_sizes = {kPageSize * kKeys};
+  cfg.buffer_descs = {{0xA0, 0xA1}};
+  PageBackend a(TierType::DRAM, kPageSize, cfg, std::chrono::seconds{30});
+  std::vector<std::string> keys;
+  std::vector<AllocateRequest> puts;
+  for (size_t i = 0; i < kKeys; ++i) {
+    keys.push_back("key-" + std::to_string(i));
+    puts.push_back({keys.back(), kPageSize});
+  }
+  const auto slots = a.BatchAllocate(puts);
+  std::vector<CommitRequest> commits;
+  for (size_t i = 0; i < kKeys; ++i) commits.push_back({slots[i].slot_id, keys[i]});
+  for (const auto& done : a.BatchCommit(commits)) ASSERT_TRUE(done.success);
+  a.Lease(keys, std::chrono::seconds{2});
+  a.ClearLocal();
+  ASSERT_EQ(a.Capacity().available_bytes, 0u);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{2100});
+  const auto begin = std::chrono::steady_clock::now();
+  a.RunReaperOnceForTest();
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds{5});
+  EXPECT_EQ(a.Capacity().available_bytes, a.Capacity().total_bytes);
+}
+
 // ---- OwnedKeyCount -----------------------------------------------------------
 
 TEST(PageBackend, OwnedKeyCountTracksCommitsAndEvicts) {
