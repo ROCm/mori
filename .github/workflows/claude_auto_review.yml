@@ -244,6 +244,11 @@ jobs:
             Read `.claude/skills/review-mori-pr/TRIAGE.md` and return the triage it
             describes as your final structured output. It covers the PR as it stands
             now, on a re-review too, and counts every inline finding that is still open.
+
+            The structured output ends the run: whatever is not posted by then is lost.
+            Produce it exactly once, as the last action, after Steps 1 to 3 are complete.
+            Never produce it earlier, never with placeholder text, and never in the same
+            message as another tool call.
           claude_args: |
             --allowedTools "Skill,Task,mcp__github_inline_comment__create_inline_comment,Bash(gh *),Bash(git *),Bash(jq *),Bash(head *),Bash(grep *),Read,Grep,Glob" --mcp-config ${{ steps.mcp.outputs.file }}
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string"},"what_it_does":{"type":"string"},"areas":{"type":"string"},"effort":{"type":"string","enum":["low","medium","high"]},"effort_reason":{"type":"string"},"risks":{"type":"array","items":{"type":"string"}},"look_first":{"type":"array","items":{"type":"string"}},"not_checked":{"type":"array","items":{"type":"string"}}},"required":["verdict","what_it_does","areas","effort","effort_reason","risks","look_first","not_checked"],"additionalProperties":false}'
@@ -280,6 +285,17 @@ jobs:
             low|medium|high) ;;
             *) echo "::warning::no usable triage in the review output; nothing posted"; exit 0 ;;
           esac
+          # A triage written before the review was done: the model ended the run early,
+          # so no finding was posted either. Fail the job and leave the PR's comment and
+          # label as they were, rather than post it as a review.
+          if jq -e '[.verdict, .what_it_does, .areas, .effort_reason]
+                    | any(. == null or test("placeholder"; "i") or (gsub("\\s"; "") | length) < 8)' \
+               <<<"$TRIAGE" >/dev/null; then
+            echo "::error::the review ended before it was complete (placeholder triage); nothing posted. Comment /claude-review to run it again."
+            jq -n '{body: "The Claude review ended before it was complete, so it posted no findings. Comment `/claude-review` to run it again."}' \
+              | gh api -X POST "repos/$REPO/issues/$PR/comments" --input - >/dev/null || true
+            exit 1
+          fi
 
           pr_json="$(gh api "repos/$REPO/pulls/$PR")"
           # Review threads this bot opened, by resolved state. GraphQL reports a
