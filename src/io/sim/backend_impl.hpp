@@ -46,7 +46,7 @@
 namespace mori {
 namespace io {
 
-// Hardware-free stand-ins for the RDMA / TCP / XGMI backends (MORI_IO_SIM_ENABLE=1).
+// Hardware-free stand-ins for the RDMA / TCP / XGMI / FABRIC backends (MORI_IO_SIM_ENABLE=1).
 // Registration, routing, sessions, the TCP control plane and notifications run
 // for real; only the data movement is replaced by a modelled delay.
 namespace sim {
@@ -143,6 +143,7 @@ class SimBackend : public Backend {
   FenceResult FenceRemoteEngine(const EngineKey& remote) override;
   bool UnfenceRemoteEngine(const EngineKey& remote) override;
   bool CanHandle(const MemoryDesc& local, const MemoryDesc& remote) const override;
+  std::string RejectReason(const MemoryDesc& local, const MemoryDesc& remote) const override;
 
   void Submit(const MemoryDesc& local, const SizeVec& localOffsets, const MemoryDesc& remote,
               const SizeVec& remoteOffsets, const SizeVec& sizes, TransferStatus* status,
@@ -169,7 +170,7 @@ class SimBackend : public Backend {
     uint64_t seq;
     TransferStatus* status;
     TransferUniqueId id;
-    std::shared_ptr<Peer> peer;  // null for XGMI, which has no control plane
+    std::shared_ptr<Peer> peer;  // null without a control plane (XGMI, FABRIC)
     uint64_t fenceEpoch{0};
     uint64_t connGen{0};
     bool operator>(const Completion& o) const {
@@ -177,7 +178,10 @@ class SimBackend : public Backend {
     }
   };
 
-  bool HasControlPlane() const { return type_ != BackendType::XGMI; }
+  // XGMI and FABRIC copy with the GPU: one-sided, no connection to the peer.
+  bool HasControlPlane() const {
+    return type_ != BackendType::XGMI && type_ != BackendType::FABRIC;
+  }
   bool IsFenced(const EngineKey& remote) const;
   bool IsSameNode(const EngineKey& remote) const;
   std::shared_ptr<Peer> GetPeer(const EngineKey& remote) const;

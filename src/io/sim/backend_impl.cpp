@@ -32,6 +32,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -72,6 +73,7 @@ std::optional<BackendType> ParseSimBackendType(const char* raw) {
   if (EqualsIgnoreCase(raw, "rdma")) return BackendType::RDMA;
   if (EqualsIgnoreCase(raw, "tcp")) return BackendType::TCP;
   if (EqualsIgnoreCase(raw, "xgmi")) return BackendType::XGMI;
+  if (EqualsIgnoreCase(raw, "fabric")) return BackendType::FABRIC;
   return std::nullopt;
 }
 
@@ -223,8 +225,10 @@ struct ProfileEntry {
   bool postOnHost{false};
 };
 
-// XGMI timing belongs to a GPU, RDMA and TCP timing to a NIC.
-std::string HardwareKey(const std::string& backend) { return backend == "xgmi" ? "gpu" : "nic"; }
+// XGMI and FABRIC timing belong to a GPU, RDMA and TCP timing to a NIC.
+std::string HardwareKey(const std::string& backend) {
+  return backend == "xgmi" || backend == "fabric" ? "gpu" : "nic";
+}
 
 // (backend, GPU or NIC name) -> timing.
 using Catalog = std::map<std::pair<std::string, std::string>, ProfileEntry>;
@@ -239,9 +243,9 @@ void AddToCatalog(Catalog& catalog, const std::vector<yaml::FlatMap>& entries,
     const std::string where = source + ": entry " + std::to_string(i + 1);
     yaml::CheckKeys(e, kCatalogKeys, where);
     std::string backend = yaml::GetString(e, "backend");
-    if (backend != "rdma" && backend != "tcp" && backend != "xgmi") {
-      throw std::runtime_error(where + ": backend must be rdma, tcp or xgmi, got '" + backend +
-                               "'");
+    if (backend != "rdma" && backend != "tcp" && backend != "xgmi" && backend != "fabric") {
+      throw std::runtime_error(where + ": backend must be rdma, tcp, xgmi or fabric, got '" +
+                               backend + "'");
     }
     const std::string key = HardwareKey(backend);
     const std::string otherKey = key == "gpu" ? "nic" : "gpu";
@@ -296,12 +300,14 @@ std::string KnownHardware(const Catalog& catalog, const std::string& key) {
 
 LinkProfile LoadLinkProfile(BackendType type) {
   // Uncalibrated guesses, for hardware the catalog does not have: a 400G RoCE NIC, kernel TCP on
-  // a 100G NIC, one MI3xx XGMI link.
+  // a 100G NIC, one MI3xx XGMI link, an MI455X over UALink.
   ProfileEntry p{45.0, 5.0, 20.0, 0.0, -1, -1, ""};
   if (type == BackendType::TCP) {
     p = {10.0, 30.0, 200.0, 0.0, -1, -1, ""};
   } else if (type == BackendType::XGMI) {
     p = {50.0, 10.0, 0.0, 0.0, -1, -1, ""};
+  } else if (type == BackendType::FABRIC) {
+    p = {500.0, 60.0, 150.0, 0.0, -1, -1, ""};
   }
   LinkProfile out;
 
@@ -439,8 +445,9 @@ SimBackend::SimBackend(BackendType type, const EngineDesc& self, const IOEngineC
                        bool enableNotification)
     : type_(type),
       self_(self),
-      // XGMI never notifies the remote side, matching XgmiBackend.
-      enableNotification_(enableNotification && type != BackendType::XGMI),
+      // XGMI and FABRIC never notify the remote side, matching XgmiBackend and FabricBackend.
+      enableNotification_(enableNotification && type != BackendType::XGMI &&
+                          type != BackendType::FABRIC),
       profile_(sim::LoadLinkProfile(type)) {
   // Runs this many times faster.
   env::Override("MORI_IO_SIM_TIME_SCALE", timeScale_, ParsePositiveDouble);
@@ -547,6 +554,14 @@ std::vector<std::shared_ptr<SimBackend::Peer>> SimBackend::PeerIncarnations(
 }
 
 void SimBackend::RegisterMemory(MemoryDesc& desc) {
+  if (type_ == BackendType::FABRIC && desc.loc == MemoryLocationType::GPU) {
+    // What FabricBackend fills in for a fabric allocation. Every simulated GPU is in one vPOD and
+    // every simulated GPU allocation can be exported; the handle only says so.
+    std::snprintf(desc.fabricHandle.data(), desc.fabricHandle.size(), "sim:%s:%llu",
+                  self_.key.substr(0, 32).c_str(), static_cast<unsigned long long>(desc.id));
+    desc.vpodId = 1;
+    desc.fabricAllocSize = desc.size;
+  }
   std::lock_guard<std::mutex> lock(memsMu_);
   mems_[desc.id] = desc;
   // As XgmiBackend, which only handles GPU memory.
@@ -688,7 +703,15 @@ bool SimBackend::IsFenced(const EngineKey& remote) const {
   return fencedPeers_.count(remote) != 0;
 }
 
+std::string SimBackend::RejectReason(const MemoryDesc& local, const MemoryDesc& remote) const {
+  return CanHandle(local, remote) ? "" : "not reachable in the simulation";
+}
+
 bool SimBackend::CanHandle(const MemoryDesc& local, const MemoryDesc& remote) const {
+  if (type_ == BackendType::FABRIC) {
+    return local.loc == MemoryLocationType::GPU && remote.loc == MemoryLocationType::GPU &&
+           remote.fabricHandle[0] != 0;
+  }
   if (type_ == BackendType::XGMI) {
     return local.loc == MemoryLocationType::GPU && remote.loc == MemoryLocationType::GPU &&
            IsSameNode(remote.engineKey);
@@ -924,7 +947,8 @@ void SimBackend::Submit(const MemoryDesc& local, const SizeVec& localOffsets,
 }
 
 double SimBackend::Bandwidth(const MemoryDesc& local, const MemoryDesc& remote, bool isRead) {
-  if (!links_) return profile_.bytesPerNs;
+  // The link model has no transport for the scale-up fabric: the catalog entry is its rate.
+  if (!links_ || type_ == BackendType::FABRIC) return profile_.bytesPerNs;
   const uint64_t here = sim::PlaceOf(local), there = sim::PlaceOf(remote);
   const int transport = type_ == BackendType::XGMI  ? MORI_SIM_XGMI
                         : type_ == BackendType::TCP ? MORI_SIM_TCP

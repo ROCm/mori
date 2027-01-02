@@ -46,6 +46,7 @@
 #include "src/io/fabric/hsa_agents.hpp"
 #include "src/io/fabric/sdma_completion.hpp"
 #include "src/io/fabric/sdma_copy.hpp"
+#include "src/io/sim/backend_impl.hpp"
 
 namespace mori {
 namespace io {
@@ -229,6 +230,7 @@ void ArmSdmaTransferCompletion(TransferStatus* status, std::unique_ptr<fabric::S
 struct FabricAllocation {
   hipMemGenericAllocationHandle_t handle{};
   size_t size{0};
+  bool plain{false};  // simulated: a plain device allocation
 };
 std::mutex g_fabricAllocMu;
 std::unordered_map<void*, FabricAllocation> g_fabricAllocs;
@@ -246,6 +248,18 @@ void* FabricMalloc(size_t size, int device) {
   if (hipSetDevice(device) != hipSuccess) {
     MORI_IO_WARN("FABRIC: FabricMalloc failed to set device {}", device);
     return nullptr;
+  }
+
+  if (sim::IsEnabled()) {
+    // A simulated GPU exports nothing; the simulated backend needs no handle.
+    void* ptr = nullptr;
+    if (hipError_t err = hipMalloc(&ptr, size); err != hipSuccess) {
+      MORI_IO_WARN("FABRIC: FabricMalloc hipMalloc failed: {}", hipGetErrorString(err));
+      return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_fabricAllocMu);
+    g_fabricAllocs[ptr] = {{}, size, true};
+    return ptr;
   }
 
   hipMemAllocationProp prop = {};
@@ -300,7 +314,7 @@ void* FabricMalloc(size_t size, int device) {
 
   {
     std::lock_guard<std::mutex> lock(g_fabricAllocMu);
-    g_fabricAllocs[ptr] = {handle, aligned};
+    g_fabricAllocs[ptr] = {handle, aligned, false};
   }
   MORI_IO_TRACE("FABRIC: FabricMalloc device={} size={} aligned={} ptr={}", device, size, aligned,
                 ptr);
@@ -319,6 +333,10 @@ void FabricFree(void* ptr) {
     }
     alloc = it->second;
     g_fabricAllocs.erase(it);
+  }
+  if (alloc.plain) {
+    (void)hipFree(ptr);
+    return;
   }
   (void)hipMemUnmap(ptr, alloc.size);
   (void)hipMemRelease(alloc.handle);

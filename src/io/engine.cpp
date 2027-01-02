@@ -374,9 +374,11 @@ void IOEngine::CreateBackendLocked(BackendType type, const BackendConfig& beConf
 
 void IOEngine::CreateSimBackend(BackendType requested, const BackendConfig& beConfig) {
   BackendType type = sim::ResolveBackendType(requested);
-  if (type != BackendType::RDMA && type != BackendType::TCP && type != BackendType::XGMI) {
-    throw std::runtime_error("MORI_IO_SIM_ENABLE supports RDMA, TCP and XGMI backends, not " +
-                             sim::BackendTypeName(type));
+  if (type != BackendType::RDMA && type != BackendType::TCP && type != BackendType::XGMI &&
+      type != BackendType::FABRIC) {
+    throw std::runtime_error(
+        "MORI_IO_SIM_ENABLE supports RDMA, TCP, XGMI and FABRIC backends, not " +
+        sim::BackendTypeName(type));
   }
   if (backends.find(type) != backends.end()) {
     MORI_IO_WARN("Simulated backend type {} already exists, skip duplicate creation",
@@ -385,7 +387,8 @@ void IOEngine::CreateSimBackend(BackendType requested, const BackendConfig& beCo
   }
   // Both serve their control plane on the engine port, so one engine can only have one of them.
   for (BackendType other : {BackendType::RDMA, BackendType::TCP}) {
-    if (type != BackendType::XGMI && other != type && backends.count(other) != 0) {
+    if (type != BackendType::XGMI && type != BackendType::FABRIC && other != type &&
+        backends.count(other) != 0) {
       throw std::runtime_error("Simulated " + sim::BackendTypeName(type) +
                                " cannot be added to an engine that has simulated " +
                                sim::BackendTypeName(other) +

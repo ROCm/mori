@@ -370,7 +370,7 @@ It happens only when READs are retransmitted, that is when the reader is backpre
 ## Simulation Mode
 
 With `MORI_IO_SIM_ENABLE=1`, MORI-IO runs without GPUs or NICs: `create_backend` builds a
-simulated RDMA, TCP or XGMI backend. Engines, routing, sessions, transfer status, a TCP
+simulated RDMA, TCP, XGMI or FABRIC backend. Engines, routing, sessions, transfer status, a TCP
 control plane (remote memory check, notifications, peer failure) all run for real; no bytes
 move, and each transfer completes after a modelled delay. This lets a GPU-free simulator run
 real inference processes, for example sglang PD disaggregation, through their MORI-IO code.
@@ -382,6 +382,8 @@ engine queue on a link in order. The link is
 - over RDMA the NIC of the local memory, writes and reads on their own: one per GPU, and one per
   NUMA node for host memory;
 - over XGMI the one from the source GPU to the destination GPU, for writes and reads alike;
+- over FABRIC the one of the local GPU, writes and reads on their own. Every simulated GPU is in
+  one vPOD, and `fabric_alloc` returns plain device memory;
 - over TCP the NIC of the host, writes and reads on their own.
 
 GPUs are told apart by their number on the node: a simulated engine maps its ordinals through
@@ -398,20 +400,20 @@ for example a prefill engine that posts KV chunks between forward passes.
 | Setting | Description |
 |---------|-------------|
 | `MORI_IO_SIM_ENABLE` | `1` to simulate. |
-| `MORI_IO_SIM_BACKEND` | `tcp` or `xgmi`: simulate an RDMA request as that backend. TCP exists only in simulation. |
-| `MORI_IO_SIM_GPU` | The GPU whose catalog entry times XGMI, for example `mi355x`. |
+| `MORI_IO_SIM_BACKEND` | `tcp`, `xgmi` or `fabric`: simulate an RDMA request as that backend. TCP exists only in simulation. |
+| `MORI_IO_SIM_GPU` | The GPU whose catalog entries time XGMI and FABRIC, for example `mi355x`. |
 | `MORI_IO_SIM_NIC` | The NIC whose catalog entries time RDMA and TCP, for example `pollara400`. |
 | `MORI_IO_SIM_CATALOG` | Catalog file(s) to read, comma-separated. An entry replaces an earlier one for the same backend and GPU or NIC. |
-| `MORI_IO_SIM_<RDMA\|TCP\|XGMI>_{BW_GBPS,LATENCY_US,SEGMENT_NS,OP_US,POST_ON_HOST}` | Override one value. |
+| `MORI_IO_SIM_<RDMA\|TCP\|XGMI\|FABRIC>_{BW_GBPS,LATENCY_US,SEGMENT_NS,OP_US,POST_ON_HOST}` | Override one value. |
 | `MORI_IO_SIM_TIME_SCALE` | Divide every delay by this factor. |
 | `MORI_NODE_ID` | Node identity for XGMI's same-node check, to simulate several nodes on one host. |
 | `MORI_SIM_LINK_LIB` | A library with the links of the simulated hardware, see [Link model](#link-model). |
 
 The timing of each backend comes from a catalog of measured hardware, a flat YAML file read
 when a simulated backend is created. The wheel ships one as `mori/io/sim_catalog.yaml`
-([source](https://github.com/ROCm/mori/blob/main/python/mori/io/sim_catalog.yaml)). XGMI
-entries are per GPU and RDMA and TCP entries per NIC, since the numbers change with each
-generation:
+([source](https://github.com/ROCm/mori/blob/main/python/mori/io/sim_catalog.yaml)). XGMI and
+FABRIC entries are per GPU and RDMA and TCP entries per NIC, since the numbers change with each
+generation (it has none for FABRIC yet: give your own, or the values one by one):
 
 ```yaml
 - backend: xgmi

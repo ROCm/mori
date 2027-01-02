@@ -60,6 +60,7 @@ PROFILES = {
     "RDMA": {"BW_GBPS": 45, "LATENCY_US": 5, "SEGMENT_NS": 20, "OP_US": 0},
     "TCP": {"BW_GBPS": 10, "LATENCY_US": 30, "SEGMENT_NS": 200, "OP_US": 0},
     "XGMI": {"BW_GBPS": 50, "LATENCY_US": 10, "SEGMENT_NS": 0, "OP_US": 0},
+    "FABRIC": {"BW_GBPS": 100, "LATENCY_US": 50, "SEGMENT_NS": 100, "OP_US": 0},
 }
 
 
@@ -461,6 +462,39 @@ def test_xgmi_only_for_same_node_gpu_pairs(sim_env):
         assert_close_ms(ms, model_ms(256 * MiB, 45, 5, 1, 20))
 
 
+def test_fabric_moves_gpu_memory_between_nodes(sim_env):
+    """A FABRIC-only engine, as an inference engine makes it: every simulated
+    GPU allocation has a fabric handle, and a peer is reached without a
+    control plane, by what it registered."""
+    from mori.io import FabricBackendConfig
+
+    engines = []
+    for name in ("a", "b"):
+        engine = IOEngine(f"fabric-{name}", IOEngineConfig("127.0.0.1", 0))
+        engine.create_backend(BackendType.FABRIC, FabricBackendConfig(4, 4))
+        engines.append(engine)
+    a, b = engines
+    local = a.register_memory(FAKE_PTR, 64 * MiB, 0, MemoryLocationType.GPU)
+    remote = b.register_memory(FAKE_PTR, 64 * MiB, 0, MemoryLocationType.GPU)
+    host = b.register_memory(FAKE_PTR, MiB, -1, MemoryLocationType.CPU)
+    assert remote.fabric_handle and remote.vpod_id == local.vpod_id
+    assert not host.fabric_handle
+    a.register_remote_engine(EngineDesc.unpack(b.get_engine_desc().pack()))
+    remote = MemoryDesc.unpack(remote.pack())
+
+    session = a.create_session(local, remote)
+    assert session is not None and session.alive()
+    start = time.perf_counter()
+    status = session.batch_write(
+        [0, 32 * MiB], [0, 32 * MiB], [10 * MiB] * 2, session.allocate_transfer_uid()
+    )
+    status.Wait()
+    took_us = (time.perf_counter() - start) * 1e6
+    assert status.Succeeded()
+    assert 250 < took_us < 1250  # 20 MiB at 100 GB/s, 50 us, two segments
+    assert a.create_session(local, MemoryDesc.unpack(host.pack())) is None
+
+
 def test_time_scale(sim_env):
     sim_env.setenv("MORI_IO_SIM_TIME_SCALE", "10")
     a, b = make_engine("pf"), make_engine("dc")
@@ -819,7 +853,7 @@ def test_catalogs_layer_and_variables_win(sim_env, tmp_path):
             entry("xgmi", "g", 1, extra="  nic: n\n"),
             "a xgmi entry names a gpu, not a nic",
         ),
-        (entry("nvlink", "n", 1), "backend must be rdma, tcp or xgmi"),
+        (entry("nvlink", "n", 1), "backend must be rdma, tcp, xgmi or fabric"),
         (entry("rdma", "n", "fast"), "bandwidth_gbps must be a number"),
         (entry("rdma", "n", 0), "bandwidth must be positive"),
         (entry("rdma", "n", 1, extra="  per_op_ns: 3\n"), "unknown field 'per_op_ns'"),

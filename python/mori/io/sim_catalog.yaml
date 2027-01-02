@@ -1,4 +1,4 @@
-# MORI-IO simulation catalog: link timing for each GPU (XGMI) and each NIC (RDMA, TCP).
+# MORI-IO simulation catalog: link timing for each GPU (XGMI, FABRIC) and each NIC (RDMA, TCP).
 # Read at run time from the files in MORI_IO_SIM_CATALOG; MORI_IO_SIM_GPU and MORI_IO_SIM_NIC
 # pick the entries by name. This file ships in the wheel as mori/io/sim_catalog.yaml.
 #
