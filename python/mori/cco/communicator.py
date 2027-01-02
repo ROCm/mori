@@ -27,8 +27,12 @@
 
 from __future__ import annotations
 
+import pickle
+import struct
 import weakref
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
 
 import mori.cco.cco as _cco
 
@@ -351,9 +355,8 @@ class DevCommHandle(CCOResource):
     def sdma_num_queue(self) -> int:
         """SDMA queues per peer this communicator actually connected.
 
-        Not the requested count: queues belong to the communicator, and the
-        first device communicator on it that asks for queues fixes their count;
-        later ones, including those asking for 0, report and use that count.
+        Not the requested count: queues belong to the communicator, which keeps
+        the largest count asked for when this device communicator was created.
         It is 0 when no device communicator on the communicator has asked
         (``sdma_queue_count`` 0), and also -- with a logged error but no
         failure -- when the library was built BUILD_CCO_SDMA=OFF,
@@ -380,6 +383,26 @@ class DevCommHandle(CCOResource):
         )
 
 
+_FAULTS = {
+    _cco.COMM_TIMEOUT: "timeout",
+    _cco.COMM_ABORTED: "aborted",
+    _cco.COMM_NETWORK: "network",
+}
+
+
+@dataclass(frozen=True)
+class CommFault:
+    """Why a rank's kernels stopped waiting: its first wait that gave up."""
+
+    kind: str  # "timeout", "aborted", or "network": the NIC reported a failed operation
+    peer: int | None  # the rank it waited for; None: not one rank
+    where: str  # which wait, up to 8 characters named by the op
+
+    def __str__(self) -> str:
+        peer = "" if self.peer is None else f" for rank {self.peer}"
+        return f"wait {self.where!r}{peer} ended by {self.kind}"
+
+
 # ── Communicator ──────────────────────────────────────────────────────────────
 
 
@@ -395,6 +418,8 @@ class Communicator:
         self._nranks: int | None = None
         # The same bytes on every rank of this communicator, and on no other live one.
         self._uid: bytes = b""
+        #: How many times skip_ranks() was called. Ops refuse routing from before.
+        self.skip_epoch = 0
 
     @staticmethod
     def get_unique_id() -> UniqueId:
@@ -508,6 +533,56 @@ class Communicator:
     def barrier(self) -> None:
         self._check_valid("barrier")
         _cco.barrier_all(self._raw)
+
+    def exchange(self, obj: Any) -> list[Any]:
+        """Every rank's ``obj``, in rank order. Collective, on the host."""
+        self._check_valid("exchange")
+        data, n = pickle.dumps(obj), self.nranks
+        sizes = struct.unpack(
+            f"{n}q", _cco.all_gather(self._raw, struct.pack("q", len(data)), n)
+        )
+        width = max(sizes)
+        rows = _cco.all_gather(self._raw, data.ljust(width, b"\0"), n)
+        return [pickle.loads(rows[r * width :][: sizes[r]]) for r in range(n)]
+
+    # ── bounded waits (MORI-CCO-GUIDE.md §5); all local to this rank ──
+
+    def set_wait_timeout(self, seconds: float | None) -> None:
+        """Limit every single wait for a peer in this rank's kernels; None or 0: no limit,
+        the default. Kernels already queued follow it too."""
+        self._check_valid("set_wait_timeout")
+        _cco.comm_set_wait_timeout(self._raw, seconds or 0)
+
+    def abort(self) -> None:
+        """End the running and later waits of this rank, until :meth:`clear_fault`. Makes no HIP
+        call, so any thread may call it while a kernel hangs."""
+        self._check_valid("abort")
+        _cco.comm_abort(self._raw)
+
+    @property
+    def fault(self) -> CommFault | None:
+        """The first wait of this rank that gave up, or None. Read it after the kernels in
+        question have finished. No HIP call."""
+        self._check_valid("get fault")
+        found = _cco.comm_get_fault(self._raw)
+        if found is None:
+            return None
+        code, peer, where = found
+        return CommFault(_FAULTS[code], None if peer < 0 else peer, where)
+
+    def skip_ranks(self, ranks) -> None:
+        """Let ops that support it (``op.can_skip_ranks``) go on without ``ranks``, which are
+        gone: nothing is sent to them or awaited from them. Every other rank makes the same call
+        with its kernels finished, then resets its ops. ``()`` takes everyone back."""
+        self._check_valid("skip_ranks")
+        _cco.comm_skip_ranks(self._raw, ranks)
+        self.skip_epoch += 1
+
+    def clear_fault(self) -> None:
+        """Forget a fault or an abort, once this rank's kernels have finished and the ops have
+        reset their state."""
+        self._check_valid("clear_fault")
+        _cco.comm_clear_fault(self._raw)
 
     def __repr__(self) -> str:
         if not self.is_valid:

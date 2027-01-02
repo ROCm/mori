@@ -95,9 +95,7 @@ class AgGemmGfx1250Op:
     moves nothing. The signal counters it waits on (one per source) are its own: they are
     in the signal pool of the device communicator the op creates, which only this op's
     puts signal, so other ops on the same communicator (on the same queue too) do not
-    move them. The queues are the communicator's: the first device communicator that asks
-    for queues fixes their count, so on a communicator shared with ``GemmAgGfx1250Op``'s
-    ``sdma`` or ``split`` transport, which needs more, build that op first.
+    move them.
     """
 
     def __init__(self, comm, *, n: int, k: int, m_max: int, buckets=None):

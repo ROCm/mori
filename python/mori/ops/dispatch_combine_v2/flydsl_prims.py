@@ -208,39 +208,6 @@ def _spin(addr_i64, keep_waiting):
     return fx.Int32(loop.results[0])
 
 
-def _spin64(addr_i64, keep_waiting):
-    """i64 analogue of _spin (volatile monotonic loads)."""
-    i64 = T.i64
-    first = load_i64_acquire(addr_i64)
-    loop = scf.WhileOp([i64], [_unwrap(first)])
-    cond = ir.Block.create_at_start(loop.before, [i64])
-    body = ir.Block.create_at_start(loop.after, [i64])
-    with ir.InsertionPoint(cond):
-        cur = fx.Int64(cond.arguments[0])
-        scf.ConditionOp(_unwrap(keep_waiting(cur)), [cond.arguments[0]])
-    with ir.InsertionPoint(body):
-        nxt = load_i64_acquire(addr_i64)
-        scf.YieldOp([_unwrap(nxt)])
-    return fx.Int64(loop.results[0])
-
-
-def spin_until_eq_i64(addr_i64, val):
-    """Spin until *addr (i64) == val."""
-    return _spin64(addr_i64, lambda cur: cur != fx.Int64(val))
-
-
-def spin_until_ge_i64(addr_i64, val):
-    """Spin until *addr (i64) >= val (signed).
-
-    For a MONOTONIC cross-device flag this is deadlock-safe under lapping: if a
-    faster peer overwrites the slot with a higher call count before a slow rank
-    reads it, `>=` still passes (whereas `==` would spin forever). It only
-    releases early when the peer is *ahead* — the safe direction for a
-    wait-for-peer barrier.
-    """
-    return _spin64(addr_i64, lambda cur: cur < fx.Int64(val))
-
-
 def spin_until_eq_i32(addr_i64, val):
     """Spin until *addr == val."""
     return _spin(addr_i64, lambda cur: cur != fx.Int32(val))

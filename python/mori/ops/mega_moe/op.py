@@ -319,8 +319,7 @@ class MegaMoeOp:
 
     SDMA queues: the op creates two device communicators that ask for two SDMA queues per peer, one on each
     engine of the peer's link. Large calls on some layouts return rows over both; with one
-    queue, or both on one engine (a driver that needs ``MORI_SDMA_ALIGN_DEVICE_DOORBELL=1``), they use one. A
-    communicator's queue count is fixed by the first device communicator that asks for queues.
+    queue, or both on one engine (a driver that needs ``MORI_SDMA_ALIGN_DEVICE_DOORBELL=1``), they use one.
     """
 
     # fmt: off

@@ -472,7 +472,8 @@ TransportType Context::DefaultPolicyResolve(const PeerCapabilities& cap, bool is
 /* ------------------------------------------------------------------------ */
 
 void Context::EnsureSdmaTransport(int requestedChannels) {
-  if (sdmaSetupDone) return;
+  // anvil adds only the missing queues, so a larger count later is a cheap top-up.
+  if (sdmaSetupDone && requestedChannels <= sdmaChannels_) return;
 
   // anvil global init: do it lazily here rather than at Context construction
   // so processes that never touch SDMA don't pay for it. This is also where

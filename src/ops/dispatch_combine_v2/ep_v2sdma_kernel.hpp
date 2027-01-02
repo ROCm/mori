@@ -527,14 +527,33 @@ __device__ __forceinline__ void SyncLoadIds(const index_t* row, index_t (&ids)[K
   for (int k = 0; k < K; ++k) ids[k] = row[k];
 }
 
-// Wait for a count trigger of this round (8-bit epoch tag, nonzero count); returns it.
-__device__ __forceinline__ uint32_t SyncAwaitTrigger(uint32_t* word, uint32_t tag) {
-  uint32_t v;
-  while (((v = __hip_atomic_load(word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) >> 24) !=
-             tag ||
-         (v & 0xffffu) == 0)
+// The waits, bounded as in ep_internode_kernel.hpp: a rank that has given up sends nothing more.
+constexpr uint64_t kWaitCount = ::mori::cco::ccoWaitTag("ep.count");  // a peer's row count
+constexpr uint64_t kWaitComb = ::mori::cco::ccoWaitTag("ep.comb");    // a peer's results
+constexpr uint64_t kWaitGrid = ::mori::cco::ccoWaitTag("ep.grid");    // this grid's other blocks
+constexpr uint64_t kWaitMark = ::mori::cco::ccoWaitTag("ep.mark");    // our copies to a peer
+
+// Spins with a sleep between polls; `ready` as in ccoWaitUntil.
+template <typename Ready>
+__device__ __forceinline__ bool Await(const EpDispatchCombineArgs& args, uint64_t where, int peer,
+                                      Ready&& ready) {
+  return ::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), where, peer, [&] {
+    if (ready()) return true;
     __builtin_amdgcn_s_sleep(1);
-  return v;
+    return false;
+  });
+}
+
+// Wait for `peer`'s count trigger of this round (8-bit epoch tag, nonzero count); returns it. If
+// the wait gave up: the trigger of a peer with no rows.
+__device__ __forceinline__ uint32_t SyncAwaitTrigger(const EpDispatchCombineArgs& args,
+                                                     uint32_t* word, uint32_t tag, int peer) {
+  uint32_t v = 0;
+  const bool arrived = Await(args, kWaitCount, peer, [&] {
+    v = __hip_atomic_load(word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return (v >> 24) == tag && (v & 0xffffu) != 0;
+  });
+  return arrived ? v : (tag << 24) | 1u;
 }
 
 #ifndef MORI_V2SDMA_KMAX
@@ -583,6 +602,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   // The exit ticket counts 2 grid arrivals in 8 bits, the received rows in 24.
   static_assert(kConfig.worldSize <= 64, "ticket arrivals fit 8 bits");
   DEF_COMMON_VARS;
+  const uint64_t loaded = EpInterNodeLoadLive(args);
   constexpr int numEpt = kConfig.numExpertPerToken;
   constexpr uint64_t kPkt = ::mori::cco::CCO_SDMA_COPY_BYTES;
   // A receive cap below the send capacity can refuse rows.
@@ -594,6 +614,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   __shared__ int passTok[1024];  // per pass row (slot - carry): its token
   __shared__ uint64_t passBase, passBase2, epochFlag;
   __shared__ uint32_t rowBase, rowCount;  // this rank's rows in p's output: first, accepted
+  __shared__ int gone;                    // this rank has given up: known past the first barrier
 
   const int p = blockId;
   const int peer = p - args.lsaBase;
@@ -650,6 +671,13 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
     rowBase = 0;  // a rank with no tokens never reserves
     rowCount = 0;
   }
+  // The block decides as one (EpInterNodeBlockLiveAtStart), at a barrier it has anyway.
+  auto decide = [&]() {
+    if (thdId == 0) gone = loaded == ~uint64_t{0};
+  };
+  auto quit = [&]() {
+    if (thdId == 0) args.totalRecvTokenNum[0] = 0;
+  };
 
   // Count this rank's tokens for p before the first placement (it needs the base). Up to blockDim
   // tokens pass 0 counts them; from COOP_MIN each block counts its share for every peer into
@@ -681,7 +709,9 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
       mine += __popcll(__ballot(hit));
     }
     if (laneId == 0) waveCount[warpId] = mine;
+    decide();
     __syncthreads();
+    if (gone) return quit();
     for (int w = 0; w < warpNum; ++w) want += waveCount[w];
   } else {
     const int share = (tokens + gridDim.x - 1) / gridDim.x;
@@ -718,19 +748,24 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
         if (perPeer[d]) atomicAdd(args.destPeTokenCounter + d, static_cast<index_t>(perPeer[d]));
       __threadfence();
     }
+    decide();
     __syncthreads();
+    if (gone) return quit();
     if (thdId == 0) {
       __hip_atomic_fetch_add(args.dispatchGridBarrier, 1u, __ATOMIC_RELEASE,
                              __HIP_MEMORY_SCOPE_AGENT);
-      while (
-          (__hip_atomic_load(args.dispatchGridBarrier, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) &
-           0xffu) < gridDim.x)
-        __builtin_amdgcn_s_sleep(1);
+      const bool all = v2sdma::Await(args, v2sdma::kWaitGrid, -1, [&] {
+        const uint32_t here =
+            __hip_atomic_load(args.dispatchGridBarrier, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        return (here & 0xffu) >= gridDim.x;
+      });
+      if (!all) gone = 1;  // the count is short
       waveCount[0] = __hip_atomic_load(args.destPeTokenCounter + p, __ATOMIC_RELAXED,
                                        __HIP_MEMORY_SCOPE_AGENT);
       args.destPeTokenCounter[p] = 0;  // every block added before it arrived
     }
     __syncthreads();
+    if (gone) return quit();
     want = waveCount[0];
   }
   // Thread 0 reserves; the base is read (the round trip waited for) only at the first placement.
@@ -772,6 +807,11 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   // trigger in one doorbell. posted: that post went out.
   bool onePost = false, posted = false;
   const int nf = 1 + (args.weightsBuf != nullptr) + (args.scalesBuf != nullptr && scaleBytes > 0);
+  if (tokens == 0) {  // no pass below, so no barrier yet
+    decide();
+    __syncthreads();
+    if (gone) return quit();
+  }
   int carry = 0;  // p's tokens before this pass
   for (int base = 0, width = early ? thdNum : warpSize; base < tokens;
        base += width, width = thdNum) {
@@ -802,7 +842,9 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
     }
     const unsigned long long members = __ballot(first >= 0);
     if (laneId == 0) waveRows[warpId] = __popcll(members);
+    if (base == 0) decide();
     __syncthreads();
+    if (gone) return quit();
     int slot = carry + __popcll(members & below), total = 0;
     for (int w = 0; w < warpNum; ++w) {
       if (w < warpId) slot += waveRows[w];
@@ -1066,8 +1108,9 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
     if (laneId == 0 && marked) {
       const uint32_t* mark = reinterpret_cast<const uint32_t*>(words + v2sdma::MarkSlot(config, p));
       const uint32_t want = static_cast<uint32_t>(flag + 1);
-      while (__hip_atomic_load(mark, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != want)
-        __builtin_amdgcn_s_sleep(1);
+      v2sdma::Await(args, v2sdma::kWaitMark, p, [&] {
+        return __hip_atomic_load(mark, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == want;
+      });
     } else if (laneId == 0) {
       sdma.quietQueue<::mori::cco::ccoCoopThread>(peer, q);
       sdma.quietQueue<::mori::cco::ccoCoopThread>(peer, q2);
@@ -1080,10 +1123,10 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   uint32_t* const fields = reinterpret_cast<uint32_t*>(words + v2sdma::SyncTrigger2Slot(config, p));
   const uint32_t tag = static_cast<uint32_t>(flag + 1) & 0xffu;
   // p's count: FIELDQ's on q2 with the fields, else q's behind the runs. Own rows: known here.
-  const uint32_t got = self ? 0u : v2sdma::SyncAwaitTrigger(fq ? fields : trigger, tag);
-  if (dq && !fq) v2sdma::SyncAwaitTrigger(fields, tag);  // and p's second queue's runs
+  const uint32_t got = self ? 0u : v2sdma::SyncAwaitTrigger(args, fq ? fields : trigger, tag, p);
+  if (dq && !fq) v2sdma::SyncAwaitTrigger(args, fields, tag, p);  // and p's second queue's runs
   // The rest of p's rows: q's runs (FIELDQ), the loopback copy (own rows).
-  if (fq || self) v2sdma::SyncAwaitTrigger(trigger, tag);
+  if (fq || self) v2sdma::SyncAwaitTrigger(args, trigger, tag, p);
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   // Cleared: only some rounds write it, and an 8-bit tag would match one 256 rounds back. p
   // writes the next one only after this round's combine reply, so after this kernel.
@@ -1117,6 +1160,7 @@ template <EpInterNodeKernelCfg kConfig, typename T, bool kFold>
 __device__ void EpV2SdmaCombineSendImpl(EpDispatchCombineArgs args,
                                         const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  const uint64_t live = EpInterNodeLoadLive(args);
   ::mori::cco::ccoSdma sdma{comm};
   const uint8_t* words = args.reg(args.offSendCount)->template GetAs<uint8_t*>();
   const uint64_t flag = args.crossDeviceBarrierFlag[0];
@@ -1140,6 +1184,7 @@ __device__ void EpV2SdmaCombineSendImpl(EpDispatchCombineArgs args,
         *reinterpret_cast<const uint64_t*>(words + v2sdma::RowsSlot(config, destPe));
     const uint64_t first =
         *reinterpret_cast<const uint64_t*>(words + v2sdma::ReserveBaseSlot(config, destPe));
+    if (!EpInterNodeLive(live)) continue;
     uint8_t* src =
         const_cast<uint8_t*>(static_cast<const uint8_t*>(args.inpTokenBuf)) + first * hiddenBytes;
     [[maybe_unused]] uint8_t* wts = nullptr;
@@ -1297,9 +1342,10 @@ __device__ void EpV2SdmaCombineRecvImpl(EpDispatchCombineArgs args,
   if (globalWarpId < items) load(globalWarpId, item);
   if (warpId == 0) {
     if (laneId < npes) {
-      while (__hip_atomic_load(barrier + laneId, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) !=
-             flag)
-        __builtin_amdgcn_s_sleep(1);
+      v2sdma::Await(args, v2sdma::kWaitComb, laneId, [&] {
+        return __hip_atomic_load(barrier + laneId, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) ==
+               flag;
+      });
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
@@ -1321,6 +1367,7 @@ template <EpInterNodeKernelCfg kConfig, typename T, bool kFold>
 __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
                                           const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  const uint64_t live = EpInterNodeLoadLive(args);
   constexpr int kTopk = kConfig.numExpertPerToken;
   constexpr uint64_t kMaxCopy = ::mori::cco::CCO_SDMA_MAX_COPY_BYTES;
 
@@ -1358,6 +1405,7 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       const int peer = b - args.lsaBase;
       const int q = v2sdma::QueueForPe(comm, b, args.sdmaQueueOffset);
       ::mori::cco::ccoSdmaQueueDeviceHandle* qh = sdma.queueHandle(peer, q);
+      if (!EpInterNodeLive(live)) continue;
       const bool mine = laneId < chunks;
       const int lo = mine ? v2sdma::SyncChunkBound(n, laneId) : 0;
       const int hi = mine ? v2sdma::SyncChunkBound(n, laneId + 1) : 0;
@@ -1444,6 +1492,7 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       if (laneId == 0) sq.publish();
     }
   }
+  if (!EpInterNodeLive(live)) return;
   // Items: the pair receive's first split, at most SPLIT elements so a round spans fewer tokens.
   const int tokens = args.curRankNumToken;
   const int dim = static_cast<int>(hiddenDim);
@@ -1476,14 +1525,13 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
         need = max(need, static_cast<uint32_t>(SlotIdFromSendBufSlotOffset(config, ids[j]) + 1));
     }
     if (__ballot(seen < need) != 0) {
-      for (;;) {
-        if (seen < need) {
+      if (seen < need) {
+        v2sdma::Await(args, v2sdma::kWaitComb, laneId, [&] {
           const uint32_t v =
               __hip_atomic_load(progress + laneId, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
           seen = max(seen, (v >> 16) == tag ? v & 0xffffu : 0u);
-        }
-        if (__ballot(seen < need) == 0) break;
-        __builtin_amdgcn_s_sleep(1);
+          return seen >= need;
+        });
       }
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     }
@@ -1522,11 +1570,10 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       if (b == myPe) continue;
       const int q = v2sdma::QueueForPe(comm, b, args.sdmaQueueOffset);
       sdma.quietQueue<::mori::cco::ccoCoopThread>(b - args.lsaBase, q);
-      uint32_t v;
-      while (((v = __hip_atomic_load(progress + b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) >>
-              16) != tag ||
-             (v & 0xffffu) != v2sdma::kSyncDone)
-        __builtin_amdgcn_s_sleep(1);
+      v2sdma::Await(args, v2sdma::kWaitComb, b, [&] {
+        return __hip_atomic_load(progress + b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) ==
+               ((tag << 16) | v2sdma::kSyncDone);
+      });
     }
     // A pair round's send writes only the epoch's low half, so leave the slots at this epoch.
     uint64_t* barrier = args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>();

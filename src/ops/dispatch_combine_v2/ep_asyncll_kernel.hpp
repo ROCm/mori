@@ -177,6 +177,38 @@ namespace ops {
 namespace v2 {
 namespace asyncll {
 
+// The receive passes' waits, bounded as in ep_internode_kernel.hpp. A source that did not
+// announce itself reads as 0 rows, and every pass that writes to a peer returns at once after a
+// wait has given up (EpInterNodeLive).
+constexpr uint64_t kWaitCount = ::mori::cco::ccoWaitTag("ep.count");  // a peer's row count
+constexpr uint64_t kWaitComb = ::mori::cco::ccoWaitTag("ep.comb");    // a peer's results
+constexpr uint64_t kWaitGrid = ::mori::cco::ccoWaitTag("ep.grid");    // part 0 of this grid
+
+// The count `peer` announced, biased by one; 0 if the wait gave up. kSleep: s_sleep per poll.
+template <int kSleep = 1>
+__device__ __forceinline__ uint64_t AwaitCount(const EpDispatchCombineArgs& args,
+                                               const uint64_t* slot, int peer) {
+  uint64_t announced = 0;
+  ::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), kWaitCount, peer, [&] {
+    announced = core::AtomicLoadRelaxedSystem(const_cast<uint64_t*>(slot));
+    if (announced != 0) return true;
+    if constexpr (kSleep > 0) __builtin_amdgcn_s_sleep(kSleep);
+    return false;
+  });
+  return announced;
+}
+
+// Until `peer` has raised this round's epoch.
+template <int kSleep = 1>
+__device__ __forceinline__ void AwaitEpoch(const EpDispatchCombineArgs& args, const uint64_t* slot,
+                                           uint64_t flag, int peer) {
+  ::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), kWaitComb, peer, [&] {
+    if (core::AtomicLoadRelaxedSystem(const_cast<uint64_t*>(slot)) == flag) return true;
+    if constexpr (kSleep > 0) __builtin_amdgcn_s_sleep(kSleep);
+    return false;
+  });
+}
+
 // The host resolves this protocol per op and carries it in every Plan's cfg.
 // LSA and multi-node configurations retain the original protocol.
 template <EpInterNodeKernelCfg kConfig>
@@ -1099,9 +1131,7 @@ __device__ __forceinline__ void ReserveFinalize(const EpDispatchCombineArgs& arg
   if (lane < npes) {
     uint64_t* slot = reinterpret_cast<uint64_t*>(recvCounts + RecvCountSlot(lane));
     if constexpr (kWait) {
-      while ((announced = __hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) ==
-             0)
-        __builtin_amdgcn_s_sleep(1);
+      announced = AwaitCount(args, slot, lane);
     } else {
       announced = __hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
@@ -1110,15 +1140,15 @@ __device__ __forceinline__ void ReserveFinalize(const EpDispatchCombineArgs& arg
   const uint32_t epoch = __hip_atomic_load(reinterpret_cast<uint32_t*>(args.crossDeviceBarrierFlag),
                                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   uint64_t n = 0;
+  bool ok = true;
   if (lane < npes) {
     const uint64_t mode = core::AtomicLoadRelaxedSystem(
         reinterpret_cast<uint64_t*>(words + SegStrideSlot(config, lane)));
     uint64_t base = mode & (kReserveModeBit - 1);
     // Biased by one; 0 (no count) reads as an empty range.
     n = announced ? announced - 1 : 0;
-    const bool ok = static_cast<uint32_t>(mode >> 32) == epoch + 1u &&
-                    (mode & kReserveModeBit) != 0 &&
-                    base + n <= static_cast<uint64_t>(config.MaxNumTokensToRecv());
+    ok = static_cast<uint32_t>(mode >> 32) == epoch + 1u && (mode & kReserveModeBit) != 0 &&
+         base + n <= static_cast<uint64_t>(config.MaxNumTokensToRecv());
     if (!ok) {
       SegCountError(args, config, SegErrMismatch);
       n = 0;
@@ -1132,8 +1162,10 @@ __device__ __forceinline__ void ReserveFinalize(const EpDispatchCombineArgs& arg
   }
   uint64_t total = n;
   for (int off = warpSize / 2; off > 0; off >>= 1) total += __shfl_xor(total, off);
+  // Without every source's rows there are holes, and nothing counts as received.
+  const bool whole = __ballot(lane < npes && (!ok || announced == 0)) == 0;
   if (lane == 0) {
-    args.totalRecvTokenNum[0] = static_cast<index_t>(total);
+    args.totalRecvTokenNum[0] = whole ? static_cast<index_t>(total) : 0;
     __hip_atomic_store(reinterpret_cast<uint32_t*>(words + ReserveCounterSlot(config)), 0u,
                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     args.dispatchGridBarrier[0] = 0;
@@ -1464,10 +1496,15 @@ __device__ __forceinline__ bool DirectPostRows(
 }
 
 // Compact reserve: a part's wait for part 0's reservation of this round (tag, then the place word).
-__device__ __forceinline__ uint64_t ReserveAwait(uint32_t* tagWord, uint64_t* placeWord,
+// If it gave up: an earlier round's, which is inside the output too; the step does not count.
+__device__ __forceinline__ uint64_t ReserveAwait(const EpDispatchCombineArgs& args,
+                                                 uint32_t* tagWord, uint64_t* placeWord,
                                                  uint32_t tag) {
-  while (__hip_atomic_load(tagWord, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != tag)
+  ::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), kWaitGrid, -1, [&] {
+    if (__hip_atomic_load(tagWord, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == tag) return true;
     __builtin_amdgcn_s_sleep(1);
+    return false;
+  });
   return __hip_atomic_load(placeWord, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 
@@ -1536,7 +1573,7 @@ __device__ __forceinline__ bool ReservePostRows(const EpDispatchCombineArgs& arg
         publish(ok ? pending : 0u, ok);
         placed = (static_cast<uint64_t>(ok ? pending : 0u) << 32) | ok;
       } else {
-        placed = ReserveAwait(tagWord(), placeWord(), tag());
+        placed = ReserveAwait(args, tagWord(), placeWord(), tag());
       }
     }
     __syncthreads();
@@ -1573,7 +1610,7 @@ __device__ __forceinline__ bool ReservePostRows(const EpDispatchCombineArgs& arg
         if (shared) publish(base, want);
         return base;
       }
-      return ReserveAwait(tagWord(), placeWord(), tag()) >> 32;
+      return ReserveAwait(args, tagWord(), placeWord(), tag()) >> 32;
     };
     auto post = [&](auto split) {
       auto oneTail = [&]() {
@@ -1913,6 +1950,7 @@ __device__ void EpDispatchAsyncLLSendCopy_body(EpDispatchCombineArgs args) {
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchAsyncLLSendCopyLsa_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  if (!EpInterNodeLiveAtStart(args)) return;
 
   // Unconditional, not gated on having tokens: a rank handed none still has to
   // publish its zero or every peer waits on it forever.
@@ -1993,6 +2031,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchAsyncLLSendTransfer_body(EpDispatchCombineArgs args,
                                                    const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  if (!EpInterNodeLiveAtStart(args)) return;
   ::mori::cco::ccoSdma sdma{comm};
 
   // One issuing warp per destination: warp 0 of the block that owns the PE. More
@@ -2150,6 +2189,7 @@ __device__ void EpDispatchAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
     // Early notifications were already placed after their payloads by SendTransfer.
     // Keep local completion: incoming ready words do not prove our sources are free.
     if constexpr (asyncll::EarlyNotify<kConfig>) continue;
+    if (!EpInterNodeLive(args)) continue;
     if (laneId != 0) continue;
 
     const uint8_t* sendCount = args.reg(args.offSendCount)->template GetAs<const uint8_t*>();
@@ -2185,8 +2225,7 @@ __device__ void EpDispatchAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
   if (blockId == 0 && warpId == 0 && laneId < npes) {
     const uint64_t* slot =
         reinterpret_cast<const uint64_t*>(recvCounts + asyncll::RecvCountSlot(laneId));
-    while (core::AtomicLoadRelaxedSystem(const_cast<uint64_t*>(slot)) == 0) {
-    }
+    asyncll::AwaitCount<0>(args, slot, laneId);
   }
 }
 
@@ -2215,10 +2254,13 @@ __device__ void EpDispatchAsyncLLRecvCopy_body(EpDispatchCombineArgs args) {
 
   const uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<const uint8_t*>();
 
-  uint64_t myPeTokens = 0;
+  // Once a wait has given up there are no rows: a count may be an earlier step's, and its rows half
+  // overwritten by a late peer.
+  const uint64_t loaded = EpInterNodeLoadLive(args);
+  uint64_t announced = 0;
   if (laneId < npes)
-    myPeTokens =
-        *reinterpret_cast<const uint64_t*>(recvCounts + asyncll::RecvCountSlot(laneId)) - 1;
+    announced = *reinterpret_cast<const uint64_t*>(recvCounts + asyncll::RecvCountSlot(laneId));
+  const uint64_t myPeTokens = EpInterNodeLive(loaded) && announced != 0 ? announced - 1 : 0;
 
   uint64_t inclusive = myPeTokens;
   for (int offset = 1; offset < npes; offset <<= 1) {
@@ -2487,6 +2529,7 @@ __device__ __forceinline__ LsaShare LsaShareFor(int globalWarpId, int globalWarp
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchAsyncLLSendTransferLsa_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  if (!EpInterNodeLiveAtStart(args)) return;
 
   // Publish this rank's counts into the local staging word, as the SDMA variant
   // does. RecvTransfer is still what hands them to the peers.
@@ -2541,7 +2584,7 @@ __device__ void EpDispatchAsyncLLRecvTransferLsa_body(EpDispatchCombineArgs args
     const uint64_t countValue =
         *reinterpret_cast<const uint64_t*>(sendCount + asyncll::SendCountSlot(destPe));
     const bool sameNode = (destPe / config.gpuPerNode == myNode);
-    if (destPe == myPe || sameNode) {
+    if ((destPe == myPe || sameNode) && !::mori::cco::ccoCommTripped(EpInterNodeCtl(args))) {
       uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<uint8_t*>(destPe);
       core::AtomicStoreRelaxedSystem(
           reinterpret_cast<uint64_t*>(recvCounts + asyncll::RecvCountSlot(myPe)), countValue);
@@ -2554,14 +2597,14 @@ __device__ void EpDispatchAsyncLLRecvTransferLsa_body(EpDispatchCombineArgs args
   if (blockId == 0 && warpId == 0 && laneId < npes) {
     const uint64_t* slot =
         reinterpret_cast<const uint64_t*>(recvCounts + asyncll::RecvCountSlot(laneId));
-    while (core::AtomicLoadRelaxedSystem(const_cast<uint64_t*>(slot)) == 0) {
-    }
+    asyncll::AwaitCount<0>(args, slot, laneId);
   }
 }
 
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAsyncLLSendTransferLsa_body(EpDispatchCombineArgs args) {
   DEF_COMMON_VARS;
+  if (!EpInterNodeLiveAtStart(args)) return;
 
   const uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<const uint8_t*>();
 
@@ -2609,7 +2652,8 @@ __device__ void EpCombineAsyncLLRecvTransferLsa_body(EpDispatchCombineArgs args)
   // epoch here is already ordered behind them.
   if (globalWarpId == 0 && laneId < npes) {
     const int destPe = laneId;
-    if (destPe == myPe || destPe / config.gpuPerNode == myNode) {
+    if ((destPe == myPe || destPe / config.gpuPerNode == myNode) &&
+        !::mori::cco::ccoCommTripped(EpInterNodeCtl(args))) {
       // All warps finished reading these counts in SendTransferLsa. Re-arm this
       // peer's slot BEFORE allowing it to start the next dispatch: if we clear
       // after the epoch wait, a faster peer can already have written its next
@@ -2626,9 +2670,8 @@ __device__ void EpCombineAsyncLLRecvTransferLsa_body(EpDispatchCombineArgs args)
 
   if (blockId == 0 && warpId == 0 && laneId < npes) {
     uint64_t* barrier = args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>();
-    while (__hip_atomic_load(barrier + laneId, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) !=
-           flag) {
-    }
+    asyncll::AwaitEpoch<0>(args, barrier + laneId, flag, laneId);
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
 }
 
@@ -2689,6 +2732,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAsyncLLSendTransfer_body(EpDispatchCombineArgs args,
                                                   const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  if (!EpInterNodeLiveAtStart(args)) return;
   ::mori::cco::ccoSdma sdma{comm};
   // One combine row on the wire: hiddenBytes, or the quantized row.
   constexpr size_t rowBytes = asyncll::CombineRowBytes<kConfig, T>();
@@ -2898,6 +2942,7 @@ __device__ void EpCombineAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
     }
 
     if constexpr (asyncll::EarlyNotify<kConfig>) continue;
+    if (!EpInterNodeLive(args)) continue;
     if (laneId != 0) continue;
 
     uint8_t* sendFlags = args.reg(args.offSendCount)->template GetAs<uint8_t*>();
@@ -2936,8 +2981,7 @@ __device__ void EpCombineAsyncLLRecvTransfer_body(EpDispatchCombineArgs args,
 
   if (blockId == 0 && warpId == 0 && laneId < npes) {
     uint64_t* barrier = args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>();
-    while (core::AtomicLoadRelaxedSystem(barrier + laneId) != flag) {
-    }
+    asyncll::AwaitEpoch<0>(args, barrier + laneId, flag, laneId);
   }
 }
 
@@ -3273,6 +3317,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args,
                                                       const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  if (!EpInterNodeBlockLiveAtStart(args)) return;
   const int stride = asyncll::SegStrideOf(args, config);
   const asyncll::SegLayout layout = asyncll::SegLayoutOf(config, hiddenBytes);
   uint8_t* words = args.reg(args.offSendCount)->template GetAs<uint8_t*>();
@@ -3470,11 +3515,12 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
     // Reloaded rather than kept live across the row posting, which needs every register.
     uint64_t tailBase = 0;
     if constexpr (kReserve)
-      tailBase = asyncll::ReserveAwait(
-                     reinterpret_cast<uint32_t*>(words + asyncll::ReserveTagSlot(config, destPe)),
-                     reinterpret_cast<uint64_t*>(words + asyncll::ReservePlaceSlot(config, destPe)),
-                     static_cast<uint32_t>(args.crossDeviceBarrierFlag[0]) + 1u) >>
-                 32;
+      tailBase =
+          asyncll::ReserveAwait(
+              args, reinterpret_cast<uint32_t*>(words + asyncll::ReserveTagSlot(config, destPe)),
+              reinterpret_cast<uint64_t*>(words + asyncll::ReservePlaceSlot(config, destPe)),
+              static_cast<uint32_t>(args.crossDeviceBarrierFlag[0]) + 1u) >>
+          32;
     // Compact reserve: own rows go out like a peer's, on the loopback queue.
     if (destPe == myPe && !kReserve) {
       if (laneId == 0) {
@@ -3590,9 +3636,7 @@ __device__ __forceinline__ void EpDispatchAsyncLLRecvFinalizeSegTrim_body(
     if (laneId < npes) {
       uint64_t* slot = reinterpret_cast<uint64_t*>(recvCounts + asyncll::RecvCountSlot(laneId));
       if constexpr (kWait) {
-        while ((announced = __hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) ==
-               0)
-          __builtin_amdgcn_s_sleep(1);
+        announced = asyncll::AwaitCount(args, slot, laneId);
       } else {
         announced = *slot;
       }
@@ -3776,6 +3820,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args,
                                                      const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
+  if (!EpInterNodeLiveAtStart(args)) return;
   ::mori::cco::ccoSdma sdma{comm};
   const int stride = asyncll::SegStrideOf(args, config);
   uint8_t* recvCounts = args.reg(args.offRecvTokenNum)->template GetAs<uint8_t*>();
@@ -4057,9 +4102,7 @@ __device__ void EpCombineAsyncLLRecvCopySegTrim_body(EpDispatchCombineArgs args,
   if (globalWarpId < items) load(globalWarpId, item);
   if (warpId == 0) {
     if (laneId < npes) {
-      while (__hip_atomic_load(barrier + laneId, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) !=
-             flag)
-        __builtin_amdgcn_s_sleep(1);
+      asyncll::AwaitEpoch(args, barrier + laneId, flag, laneId);
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
@@ -4080,8 +4123,7 @@ __device__ void EpDispatchAsyncLLRecvCopyFused_body(EpDispatchCombineArgs args,
     if (lane < kConfig.worldSize) {
       uint8_t* counts = args.reg(args.offRecvTokenNum)->template GetAs<uint8_t*>();
       uint64_t* slot = reinterpret_cast<uint64_t*>(counts + asyncll::RecvCountSlot(lane));
-      while (__hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 0)
-        __builtin_amdgcn_s_sleep(1);
+      asyncll::AwaitCount(args, slot, lane);
     }
     // Pair the successful system-scope observations with an acquire before
     // handing the ready data to every consumer wave in this block.
@@ -4110,8 +4152,7 @@ __device__ void EpCombineAsyncLLRecvCopyFused_body(EpDispatchCombineArgs args,
   if (threadIdx.x < warpSize) {
     if (lane < kConfig.worldSize) {
       uint64_t* barrier = args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>();
-      while (__hip_atomic_load(barrier + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != flag)
-        __builtin_amdgcn_s_sleep(1);
+      asyncll::AwaitEpoch(args, barrier + lane, flag, lane);
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
@@ -4139,8 +4180,7 @@ __device__ void EpDispatchAsyncLLRecvFinalizeSegFused_body(EpDispatchCombineArgs
     if (lane < kConfig.worldSize) {
       uint8_t* counts = args.reg(args.offRecvTokenNum)->template GetAs<uint8_t*>();
       uint64_t* slot = reinterpret_cast<uint64_t*>(counts + asyncll::RecvCountSlot(lane));
-      while (__hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 0)
-        __builtin_amdgcn_s_sleep(1);
+      asyncll::AwaitCount(args, slot, lane);
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
@@ -4161,8 +4201,7 @@ __device__ void EpCombineAsyncLLRecvCopySegFused_body(EpDispatchCombineArgs args
   if (threadIdx.x < warpSize) {
     if (lane < kConfig.worldSize) {
       uint64_t* barrier = args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>();
-      while (__hip_atomic_load(barrier + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != flag)
-        __builtin_amdgcn_s_sleep(1);
+      asyncll::AwaitEpoch(args, barrier + lane, flag, lane);
     }
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }

@@ -207,11 +207,7 @@ def case_stress(op, rank, world, n, k, quant, m, calls):
 
 
 def case_reject(comm, n, k):
-    """What the constructor must refuse rather than return wrong bytes from.
-
-    The communicator's first dev-comm fixes its SDMA queue count (one here, or
-    none with SDMA off); a later request for more only logs.
-    """
+    """What the constructor must refuse rather than return wrong bytes from."""
     reqs = CCODevCommRequirements()
     reqs.gda_connection_type = GDA_CONNECTION_NONE
     reqs.gda_signal_count = 0
@@ -242,6 +238,7 @@ def case_reject(comm, n, k):
         "fenced": verdict(k=k, fence="leader", peer_uncached=False),
         "one_queue": verdict(k=k, sdma_queues=1),
         "two_queues": verdict(k=k, sdma_queues=2),
+        "nine_queues": verdict(k=k, sdma_queues=9),
         # bf16: a ragged shard is fine, a shard that is not whole 128-column
         # granules or K below two 64-wide steps is not.
         "bf16_ragged": verdict(k=k, quant="bf16", n=BF16_N),

@@ -33,6 +33,7 @@
 #include <thread>
 
 #include "mori/utils/mori_log.hpp"
+#include "src/application/bootstrap/bootstrap_timeout.hpp"
 
 namespace mori {
 namespace application {
@@ -198,7 +199,7 @@ int LocalBootstrapNetwork::SendFD(int socket_fd, int fd) {
   memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
   msg.msg_controllen = cmsg->cmsg_len;
 
-  if (sendmsg(socket_fd, &msg, 0) < 0) {
+  if (sendmsg(socket_fd, &msg, MSG_NOSIGNAL) < 0) {
     return -1;
   }
   return 0;
@@ -315,6 +316,7 @@ bool LocalBootstrapNetwork::ExchangeFileDescriptors(const std::vector<int>& loca
       return false;
     }
 
+    BoundSocketIo(server_fd);
     serverFds[peer] = server_fd;
   }
 
@@ -328,13 +330,17 @@ bool LocalBootstrapNetwork::ExchangeFileDescriptors(const std::vector<int>& loca
       // Act as server (socket already bound+listening from phase 1).
       int server_fd = serverFds[peer];
 
-      int client_fd = accept(server_fd, NULL, NULL);
+      int client_fd;
+      do {
+        client_fd = accept(server_fd, NULL, NULL);
+      } while (client_fd < 0 && errno == EINTR);
       if (client_fd < 0) {
         MORI_APP_ERROR("Rank {} failed to accept connection from peer {}: {}", localRank, peer,
                        strerror(errno));
         closeServerFds();
         return false;
       }
+      BoundSocketIo(client_fd);
 
       // Send our FDs
       for (size_t i = 0; i < numFds; ++i) {
@@ -383,6 +389,7 @@ bool LocalBootstrapNetwork::ExchangeFileDescriptors(const std::vector<int>& loca
         closeServerFds();
         return false;
       }
+      BoundSocketIo(client_fd);
 
       struct sockaddr_un addr;
       memset(&addr, 0, sizeof(addr));

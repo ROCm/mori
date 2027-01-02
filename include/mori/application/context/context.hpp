@@ -166,10 +166,9 @@ class Context {
   // initializes the SDMA queues if any peer was resolved to SDMA.
   void BuildInitialEndpoints();
 
-  // Idempotent setup of anvil SDMA queues for all canSDMA peers. No-op if
-  // already set up or if no peer has canSDMA capability. requestedChannels is
-  // the SDMA channels per GPU pair (0 = MORI_SDMA_NUM_CHANNELS env default); the
-  // first call per Context fixes the count, query SdmaChannels() for it.
+  // Setup of anvil SDMA queues for all canSDMA peers. requestedChannels is the
+  // SDMA channels per GPU pair (0 = MORI_SDMA_NUM_CHANNELS env default). A later
+  // call only acts when it asks for more; query SdmaChannels() for the count.
   void EnsureSdmaTransport(int requestedChannels = 0);
 
   // SDMA channels per pair connected by EnsureSdmaTransport (0 if never set up).

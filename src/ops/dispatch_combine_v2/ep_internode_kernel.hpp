@@ -303,14 +303,47 @@ __device__ __forceinline__ void EpInterNodeQuiet(const ::mori::cco::ccoDevComm& 
   gda.template flush<::mori::cco::CCO_TEAM_WORLD>(pe, ::mori::cco::ccoCoopWarp{});
 }
 
-// Spin on a local symmetric slot until a peer publishes a positive value. No
-// transport of its own: the write arrives either by intra-node store or by the
-// NIC, and ShmemInt32WaitUntilGreaterThan was the same system-scope relaxed load
-// in a loop.
-__device__ __forceinline__ void EpInterNodeWaitGt(int32_t* addr, int32_t val) {
-  while (core::AtomicLoadRelaxedSystem(addr) <= val) {
-  }
+// Waits for a peer are bounded (ccoWaitUntil). After one gives up, or the NIC reports an error,
+// this rank's kernels skip what is left: they send nothing, relay nothing and report zero received
+// tokens. A step counts only if no rank gave up. The QPs may hold work that
+// never completes, so the op has to be built again; reset() is not enough.
+__device__ __forceinline__ ::mori::cco::ccoCommCtl* EpInterNodeCtl(
+    const EpDispatchCombineArgs& args) {
+  using Window = const __attribute__((address_space(4))) ::mori::cco::ccoWindowDevice*;
+  return reinterpret_cast<Window>(args.window)->ctl;
 }
+
+// Whether this rank may still send. The same on every lane of the warp.
+__device__ __forceinline__ bool EpInterNodeLive(const EpDispatchCombineArgs& args) {
+  return __ballot(::mori::cco::ccoCommTripped(EpInterNodeCtl(args))) == 0;
+}
+// The same for the start of a kernel, by one cached load. In two halves, so that a kernel's own
+// first loads can be under way while it waits for this one.
+__device__ __forceinline__ uint64_t EpInterNodeLoadLive(const EpDispatchCombineArgs& args) {
+  return ::mori::cco::ccoCommSkippedAtStart(EpInterNodeCtl(args));
+}
+__device__ __forceinline__ bool EpInterNodeLive(uint64_t loaded) {
+  return __ballot(loaded == ~uint64_t{0}) == 0;
+}
+__device__ __forceinline__ bool EpInterNodeLiveAtStart(const EpDispatchCombineArgs& args) {
+  return EpInterNodeLive(EpInterNodeLoadLive(args));
+}
+// The same for a whole block, whose warps share LDS: a wait of another kernel or block can give up
+// between two warps' loads, and a warp that left alone would leave its share of the LDS unset.
+__device__ __forceinline__ bool EpInterNodeBlockLiveAtStart(const EpDispatchCombineArgs& args) {
+  alignas(16) __shared__ int live[4];  // 16 B, as in CombineIntraNodeBarrier
+  if (threadIdx.x == 0) live[0] = EpInterNodeLoadLive(args) != ~uint64_t{0};
+  __syncthreads();
+  return live[0] != 0;
+}
+
+// The waits, by the name a fault reports.
+constexpr uint64_t kEpWaitChunk = ::mori::cco::ccoWaitTag("ep.chunk");  // a remote node's tokens
+constexpr uint64_t kEpWaitPiece = ::mori::cco::ccoWaitTag("ep.piece");  // the rest of a chunk
+constexpr uint64_t kEpWaitDone = ::mori::cco::ccoWaitTag("ep.done");    // a local PE forwarded all
+constexpr uint64_t kEpWaitComb = ::mori::cco::ccoWaitTag("ep.comb");    // a local PE is at combine
+constexpr uint64_t kEpWaitRelay = ::mori::cco::ccoWaitTag("ep.relay");  // a remote node's results
+constexpr uint64_t kEpWaitGrid = ::mori::cco::ccoWaitTag("ep.grid");    // this grid's last warp
 
 /* ---------------------------------------------------------------------------------------------- */
 /*                                   EpDispatchInterNodeV2                                  */
@@ -428,23 +461,30 @@ __device__ __forceinline__ uint64_t DispatchPieceTag(uint64_t* dispatchNumber) {
   return core::AtomicLoadRelaxed(dispatchNumber) + 1;
 }
 
-// A received token past its chunk's piece 0 waits for its own piece's flag.
+// A received token past its chunk's piece 0 waits for its own piece's flag. False on every lane:
+// it gave up, and the token is not there.
 template <EpInterNodeKernelCfg kConfig>
-__device__ __forceinline__ void DispatchWaitPiece(uint64_t* chunkFlag, int nNodes, int maxChunkNum,
+__device__ __forceinline__ bool DispatchWaitPiece(::mori::cco::ccoCommCtl* ctl, int peer,
+                                                  uint64_t* chunkFlag, int nNodes, int maxChunkNum,
                                                   int node, int chunk, int tokenInChunk,
                                                   uint64_t chunkTokens, uint64_t* dispatchNumber) {
   if constexpr (kConfig.noRdmaAtomics) {
-    if (tokenInChunk < kDispatchPieceMinTokens) return;  // always in piece 0
+    if (tokenInChunk < kDispatchPieceMinTokens) return true;  // always in piece 0
     const int piece = tokenInChunk / DispatchPieceTokens<kConfig>(static_cast<int>(chunkTokens));
-    if (piece == 0) return;
+    if (piece == 0) return true;
+    bool gaveUp = false;
     if ((threadIdx.x & (warpSize - 1)) == 0) {
       const uint64_t tag = DispatchPieceTag(dispatchNumber);
       uint64_t* flag = chunkFlag + DispatchPieceFlagSlot(nNodes, maxChunkNum, node, chunk, piece);
-      while (core::AtomicLoadRelaxedSystem(flag) != tag) {
+      gaveUp = !::mori::cco::ccoWaitUntil(ctl, kEpWaitPiece, peer, [&] {
+        if (core::AtomicLoadRelaxedSystem(flag) == tag) return true;
         __builtin_amdgcn_s_sleep(1);
-      }
+        return false;
+      });
     }
+    return __ballot(gaveUp) == 0;
   }
+  return true;
 }
 
 template <EpInterNodeKernelCfg kConfig, typename T>
@@ -766,16 +806,19 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
     uint64_t thisChunkTokenNum = 0;
     index_t nodeFlag = 0;
     if (laneId == 0) {
-      while (1) {
+      const int peer = node * config.gpuPerNode + (myPe % config.gpuPerNode);
+      const bool arrived = ::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), kEpWaitChunk, peer, [&] {
         thisChunkTokenNum = core::AtomicLoadRelaxedSystem(&chunkFlag[node * maxChunkNum + k]);
-        if (thisChunkTokenNum > 0) break;
+        if (thisChunkTokenNum > 0) return true;
 
         nodeFlag = core::AtomicLoadRelaxedSystem(&nodeRecvTokenNum[node]);
         if ((nodeFlag > 0) && (startTokenIdx >= (nodeFlag - 1))) {
           thisChunkTokenNum = 1;
-          break;
+          return true;
         }
-      }
+        return false;
+      });
+      if (!arrived) thisChunkTokenNum = 1;  // no token
     }
     thisChunkTokenNum = __shfl(thisChunkTokenNum, 0) - 1;
 
@@ -863,8 +906,10 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
 // never get a flag. Numbering the slots any other way would make this drop tokens silently.
 // nodeRecvTokenNum[node] does not change again this round once seen non-zero, so it is cached,
 // one node at a time: a warp walks the nodes in order. kSleep spaces out the waiting warps' loads.
+// Also 0 if it gave up, so the caller goes through the rest without a token.
 template <int kSleep>
-__device__ __forceinline__ uint64_t PollLLChunk(uint64_t* chunkFlag, uint64_t* nodeRecvTokenNum,
+__device__ __forceinline__ uint64_t PollLLChunk(::mori::cco::ccoCommCtl* ctl, int peer,
+                                                uint64_t* chunkFlag, uint64_t* nodeRecvTokenNum,
                                                 int maxChunkNum, int node, int k, int& cachedNode,
                                                 uint64_t& cachedNodeFlag) {
   const int startTokenIdx = k * warpSize;
@@ -874,17 +919,19 @@ __device__ __forceinline__ uint64_t PollLLChunk(uint64_t* chunkFlag, uint64_t* n
       cachedNode = node;
       cachedNodeFlag = 0;
     }
-    while (true) {
+    const bool arrived = ::mori::cco::ccoWaitUntil(ctl, kEpWaitChunk, peer, [&] {
       if ((cachedNodeFlag > 0) && (startTokenIdx >= (cachedNodeFlag - 1))) {
         chunkTokenNum = 1;
-        break;
+        return true;
       }
       chunkTokenNum = core::AtomicLoadRelaxedSystem(&chunkFlag[node * maxChunkNum + k]);
-      if (chunkTokenNum > 0) break;
+      if (chunkTokenNum > 0) return true;
       if (cachedNodeFlag == 0)
         cachedNodeFlag = core::AtomicLoadRelaxedSystem(&nodeRecvTokenNum[node]);
       if constexpr (kSleep > 0) __builtin_amdgcn_s_sleep(kSleep);
-    }
+      return false;
+    });
+    if (!arrived) chunkTokenNum = 1;
   }
   return __shfl(chunkTokenNum, 0) - 1;
 }
@@ -913,6 +960,7 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
 
   int cachedNode = -1;
   uint64_t cachedNodeFlag = 0;
+  ::mori::cco::ccoCommCtl* const ctl = EpInterNodeCtl(args);
 
   // expert -> token -> node
   const int itemsPerNode = config.MaxNumTokensToSendPerRank() * config.numExpertPerToken;
@@ -926,16 +974,20 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
     int k = tokenId / warpSize;
     int startTokenIdx = k * warpSize;
 
-    const uint64_t thisChunkTokenNum = PollLLChunk<0>(chunkFlag, nodeRecvTokenNum, maxChunkNum,
-                                                      node, k, cachedNode, cachedNodeFlag);
+    const int peer = node * config.gpuPerNode + (myPe % config.gpuPerNode);
+    const uint64_t thisChunkTokenNum = PollLLChunk<0>(
+        ctl, peer, chunkFlag, nodeRecvTokenNum, maxChunkNum, node, k, cachedNode, cachedNodeFlag);
     if (thisChunkTokenNum == 0) {
       i = LLNextNodeIndex(nodeId, itemsPerNode, globalWarpId, stride);
       continue;
     }
     int endTokenIdx = startTokenIdx + thisChunkTokenNum;
     if (tokenId >= endTokenIdx) continue;
-    DispatchWaitPiece<kConfig>(chunkFlag, nNodes, maxChunkNum, node, k, tokenId - startTokenIdx,
-                               thisChunkTokenNum, args.crossDeviceBarrierFlag);
+    if (!DispatchWaitPiece<kConfig>(ctl, peer, chunkFlag, nNodes, maxChunkNum, node, k,
+                                    tokenId - startTokenIdx, thisChunkTokenNum,
+                                    args.crossDeviceBarrierFlag)) {
+      return;
+    }
 
     int globalTokenId = SendBufSlotOffset(config, node, tokenId);
     index_t* indices =
@@ -1007,6 +1059,7 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
 
   int cachedNode = -1;
   uint64_t cachedNodeFlag = 0;
+  ::mori::cco::ccoCommCtl* const ctl = EpInterNodeCtl(args);
 
   const int stride = args.rdmaBlockNum * warpNum;
   for (int i = globalWarpId; i < maxTok * (nNodes - 1); i += stride) {
@@ -1017,15 +1070,19 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
     int startTokenIdx = k * warpSize;
 
     // Most of the warps wait here.
-    const uint64_t thisChunkTokenNum = PollLLChunk<4>(chunkFlag, nodeRecvTokenNum, maxChunkNum,
-                                                      node, k, cachedNode, cachedNodeFlag);
+    const int peer = node * config.gpuPerNode + (myPe % config.gpuPerNode);
+    const uint64_t thisChunkTokenNum = PollLLChunk<4>(
+        ctl, peer, chunkFlag, nodeRecvTokenNum, maxChunkNum, node, k, cachedNode, cachedNodeFlag);
     if (thisChunkTokenNum == 0) {
       i = LLNextNodeIndex(nodeId, maxTok, globalWarpId, stride);
       continue;
     }
     if (tokenId >= startTokenIdx + static_cast<int>(thisChunkTokenNum)) continue;
-    DispatchWaitPiece<kConfig>(chunkFlag, nNodes, maxChunkNum, node, k, tokenId - startTokenIdx,
-                               thisChunkTokenNum, args.crossDeviceBarrierFlag);
+    if (!DispatchWaitPiece<kConfig>(ctl, peer, chunkFlag, nNodes, maxChunkNum, node, k,
+                                    tokenId - startTokenIdx, thisChunkTokenNum,
+                                    args.crossDeviceBarrierFlag)) {
+      return;
+    }
 
     const int globalTokenId = SendBufSlotOffset(config, node, tokenId);
     const uint8_t* slot = stagingPtr + globalTokenId * xferBytes;
@@ -1100,7 +1157,9 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs& args,
     if ((finishedBlock + 1) == blockNum) {
       const int nodePeOffset = myNode * config.gpuPerNode;
       index_t* doneFlags = args.reg(args.offRecvTokenNum)->template GetAs<index_t*>();
-      if (laneId < config.gpuPerNode) {
+      const bool live = EpInterNodeLive(args);
+      bool dead = !live;
+      if (live && laneId < config.gpuPerNode) {
         __hip_atomic_store(
             args.reg(args.offRecvTokenNum)->template GetAs<index_t*>(nodePeOffset + laneId) + myPe,
             index_t{1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -1110,14 +1169,19 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs& args,
                            __HIP_MEMORY_SCOPE_AGENT);
       if (laneId < config.gpuPerNode) {
         index_t* done = doneFlags + nodePeOffset + laneId;
-        EpInterNodeWaitGt(done, 0);
-        __hip_atomic_store(done, index_t{0}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), kEpWaitDone, nodePeOffset + laneId,
+                                      [&] { return core::AtomicLoadRelaxedSystem(done) > 0; })) {
+          __hip_atomic_store(done, index_t{0}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        } else {
+          dead = true;
+        }
       }
+      dead = __ballot(dead) != 0;
       // Read after every local PE said it is done (the wave reconverges past the waits).
       if (laneId == 0) {
         index_t* slots = args.reg(args.offDispTokOffset)->template GetAs<index_t*>();
-        args.totalRecvTokenNum[0] =
-            __hip_atomic_load(slots, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const index_t total = __hip_atomic_load(slots, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        args.totalRecvTokenNum[0] = dead ? 0 : total;
         __hip_atomic_store(slots, index_t{0}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         atomicAdd(args.crossDeviceBarrierFlag, 1);
       }
@@ -1141,7 +1205,9 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchInterNodeV2_body(EpDispatchCombineArgs args,
                                            const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  if (blockId < args.rdmaBlockNum) {
+  if (!EpInterNodeLiveAtStart(args)) {
+    // nothing to send, and no peer to hear from
+  } else if (blockId < args.rdmaBlockNum) {
     internode::DispatchInterNodeSend<kConfig, T>(args, comm);
     internode::DispatchInterNodeRecv<kConfig, T>(args);
   } else {
@@ -1223,7 +1289,9 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpDispatchInterNodeV2LL_body(EpDispatchCombineArgs args,
                                              const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  if (blockId < args.rdmaBlockNum) {
+  if (!EpInterNodeLiveAtStart(args)) {
+    // nothing to send, and no peer to hear from
+  } else if (blockId < args.rdmaBlockNum) {
     internode::DispatchInterNodeLLSend<kConfig, T>(args, comm);
     if constexpr (ForwardTokenVec16<kConfig, T>::kUsable) {
       internode::DispatchInterNodeLLRecvTok<kConfig, T>(args);
@@ -1271,27 +1339,36 @@ inline __device__ void CombineSync(EpDispatchCombineArgs& args) {
 
 // The combine's intra-node barrier, at the start of the combine pass: block 0 tells each
 // same-node PE that this PE's combine input is in place, and every block waits until each of them
-// has said the same, before it reads their inputs.
+// has said the same, before it reads their inputs. False on every thread of the block: it gave up.
 template <EpInterNodeKernelCfg kConfig, typename T>
-inline __device__ void CombineIntraNodeBarrier(EpDispatchCombineArgs& args) {
+inline __device__ bool CombineIntraNodeBarrier(EpDispatchCombineArgs& args) {
   DEF_COMMON_VARS;
+  alignas(16) __shared__ int gaveUp[4];  // 16 B, so the kernels' dynamic LDS stays aligned
   if (warpId == 0) {
+    const bool live = EpInterNodeLiveAtStart(args);
+    bool dead = !live;
     uint64_t barrierFlag = 0;
     if (laneId == 0) barrierFlag = core::AtomicLoadRelaxed(args.crossDeviceBarrierFlag);
     barrierFlag = __shfl(barrierFlag, 0);
     uint64_t* localBarrierPtr = args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>();
     if (laneId < config.gpuPerNode) {
       const int destPe = myNode * config.gpuPerNode + laneId;
-      if (blockId == 0) {
+      if (blockId == 0 && live) {
         core::AtomicStoreRelaxedSystem(
             args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>(destPe) + args.rank,
             barrierFlag);
       }
-      while (core::AtomicLoadRelaxedSystem(localBarrierPtr + destPe) != barrierFlag) {
+      if (!::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), kEpWaitComb, destPe, [&] {
+            return core::AtomicLoadRelaxedSystem(localBarrierPtr + destPe) == barrierFlag;
+          })) {
+        dead = true;
       }
     }
+    dead = __ballot(dead) != 0;
+    if (laneId == 0) gaveUp[0] = dead;
   }
   __syncthreads();
+  return !gaveUp[0];
 }
 
 // The value a combine adds on QP qpId; see kCombineBarrierMarkerTotal.
@@ -1352,9 +1429,12 @@ inline __device__ void CombineInterNodeBarrier(EpDispatchCombineArgs& args,
   auto proxyPeOf = [&](int p) {
     return ((myNode + 1 + p / kQps) % nNodes) * config.gpuPerNode + (myPe % config.gpuPerNode);
   };
-  while (__hip_atomic_load(&args.interNodeBlocksBarrier[1], __ATOMIC_RELAXED,
-                           __HIP_MEMORY_SCOPE_AGENT) != epoch) {
-  }
+  ::mori::cco::ccoCommCtl* const ctl = EpInterNodeCtl(args);
+  ::mori::cco::ccoWaitUntil(ctl, kEpWaitGrid, -1, [&] {
+    return __hip_atomic_load(&args.interNodeBlocksBarrier[1], __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT) == epoch;
+  });
+  if (::mori::cco::ccoCommTripped(ctl)) return;  // the results sent so far may not be whole
   // Every pair this warp owns is posted before any is waited on: a peer's mark can sit behind
   // its own wait on a third node, so post-then-wait per pair deadlocks around the ring.
   for (int p = globalWarpId; p < pairs; p += stride) {
@@ -1372,15 +1452,16 @@ inline __device__ void CombineInterNodeBarrier(EpDispatchCombineArgs& args,
     if constexpr (kConfig.noRdmaAtomics) {
       // A peer cannot write round r+1 before this rank leaves round r, so each slot is exactly
       // barrierFlag; == turns a desync into a hang instead of an early, silent pass.
-      while (core::AtomicLoadRelaxedSystem(localBarrierPtr +
-                                           CombineBarrierQpSlot<kConfig>(proxyPeOf(p), p % kQps)) !=
-             barrierFlag) {
-      }
+      const uint64_t* slot =
+          localBarrierPtr + CombineBarrierQpSlot<kConfig>(proxyPeOf(p), p % kQps);
+      ::mori::cco::ccoWaitUntil(ctl, kEpWaitRelay, proxyPeOf(p),
+                                [&] { return core::AtomicLoadRelaxedSystem(slot) == barrierFlag; });
     } else if (p % kQps == 0) {
       // One wait per peer, for the sum of every QP's marker.
-      while (core::AtomicLoadRelaxedSystem(localBarrierPtr + proxyPeOf(p)) !=
-             (barrierFlag * kCombineBarrierMarkerTotal)) {
-      }
+      ::mori::cco::ccoWaitUntil(ctl, kEpWaitRelay, proxyPeOf(p), [&] {
+        return core::AtomicLoadRelaxedSystem(localBarrierPtr + proxyPeOf(p)) ==
+               barrierFlag * kCombineBarrierMarkerTotal;
+      });
     }
   }
 }
@@ -1765,8 +1846,10 @@ __forceinline__ __device__ void CombineInterNodeTyped(EpDispatchCombineArgs& arg
   // next round.
   CombineInterNodeBarrier<kConfig, T>(args, comm, [&] {
     if ((laneId < nNodes) && (laneId != myNode)) {
-      while (core::AtomicLoadRelaxedSystem(nodeRecvTokenNum + laneId) == 0) {
-      }
+      const int peer = laneId * config.gpuPerNode + (myPe % config.gpuPerNode);
+      ::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), kEpWaitChunk, peer, [&] {
+        return core::AtomicLoadRelaxedSystem(nodeRecvTokenNum + laneId) != 0;
+      });
     }
   });
 }
@@ -1797,9 +1880,13 @@ __forceinline__ __device__ void CombineInterNodeLLTyped(EpDispatchCombineArgs& a
     // unpublished, whereas one is the completed empty-node sentinel.
     uint64_t nodeCount = 0;
     if (laneId == 0) {
-      do {
-        nodeCount = core::AtomicLoadRelaxedSystem(&nodeRecvTokenNum[node]);
-      } while (nodeCount == 0);
+      const int peer = node * config.gpuPerNode + (myPe % config.gpuPerNode);
+      if (!::mori::cco::ccoWaitUntil(EpInterNodeCtl(args), kEpWaitChunk, peer, [&] {
+            nodeCount = core::AtomicLoadRelaxedSystem(&nodeRecvTokenNum[node]);
+            return nodeCount != 0;
+          })) {
+        nodeCount = 1;  // no token
+      }
     }
     nodeCount = __shfl(nodeCount, 0) - 1;
     if (nodeCount == 0) continue;
@@ -1937,7 +2024,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineInterNodeV2_body(EpDispatchCombineArgs args,
                                           const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  internode::CombineIntraNodeBarrier<kConfig, T>(args);
+  if (!internode::CombineIntraNodeBarrier<kConfig, T>(args)) return;
 
   if (blockId < args.rdmaBlockNum) {
     internode::CombineInterNode<kConfig, T>(args, comm);
@@ -2015,6 +2102,7 @@ __device__ void EpCombineAll_body(EpDispatchCombineArgs args) {
     if (laneId < nNodes) args.blockFlagCounter[laneId] = 0;
   }
   if (args.curRankNumToken == 0) return;
+  if (!EpInterNodeLiveAtStart(args)) return;  // the maps it reads may not have been written
   combine_all_impl::EpCombineAllGeneric<kConfig, T>(args);
 }
 
@@ -2022,7 +2110,7 @@ template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpCombineInterNodeV2LL_body(EpDispatchCombineArgs args,
                                             const ::mori::cco::ccoDevComm& comm) {
   DEF_COMMON_VARS;
-  internode::CombineIntraNodeBarrier<kConfig, T>(args);
+  if (!internode::CombineIntraNodeBarrier<kConfig, T>(args)) return;
 
   if (blockId < args.rdmaBlockNum) {
     internode::CombineInterNodeLL<kConfig, T>(args, comm);

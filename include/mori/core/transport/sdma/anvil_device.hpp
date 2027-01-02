@@ -142,7 +142,11 @@ __device__ __forceinline__ SDMA_PKT_POLL_REGMEM CreatePollMemPacket(HSAuint64* a
   packet.HEADER_UNION.mem_poll = 1;
   packet.HEADER_UNION.func = func;
 
-  packet.ADDR_LO_UNION.addr_31_0 = (uint32_t)((uintptr_t)addr);
+  uint32_t lo = (uint32_t)((uintptr_t)addr);
+#if !defined(MORI_GFX125X)
+  if (lo == 0) lo = 1;  // gfx950 faults on 0 (a 4 GiB boundary); gfx9 ignores the two lowest bits
+#endif
+  packet.ADDR_LO_UNION.addr_31_0 = lo;
   packet.ADDR_HI_UNION.addr_63_32 = (uint32_t)((uintptr_t)addr >> 32);
   packet.VALUE_UNION.value = value;
   packet.MASK_UNION.mask = mask;

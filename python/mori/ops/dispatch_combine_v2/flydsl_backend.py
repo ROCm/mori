@@ -31,6 +31,7 @@ import itertools
 import torch
 
 import flydsl.expr as fx
+from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.jit.core import _target_arch
 from mori.tensor_utils import from_gpu_ptr
 
@@ -259,54 +260,60 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
         )
         # (block, warp) -> compiled dispatch / combine kernel.
         self._dispatch_variants = {
-            (b, w): make_dispatch(
-                block_num=b, warp_num_per_block=w, **self._dispatch_kwargs
+            (b, w): PinnedLaunch(
+                make_dispatch(
+                    block_num=b, warp_num_per_block=w, **self._dispatch_kwargs
+                )
             )
             for (b, w) in dispatch_specs
         }
         self._dispatch_replay_variants_raw = {}  # lazily compiled per (block, warp)
         if cfg.is_scatter:
             self._combine_variants = {
-                (b, w): make_combine_scatter(
-                    rank=cfg.rank,
-                    npes=cfg.world_size,
-                    experts_per_token=topk,
-                    hidden_dim=hidden_dim,
-                    hidden_elem_size=elem_size,
-                    max_tok_per_rank=max_tok_per_rank,
-                    max_recv=recv_cap,
-                    block_num=b,
-                    warp_num_per_block=w,
-                    off_out_tok=arena.offset("out_tok"),
-                    off_comb_inp=arena.offset("comb_inp"),
-                    off_tis=arena.offset("recv_to_src_token"),
-                    off_xdb_mem=arena.offset("cross_device_barrier"),
-                    off_out_wts=arena.offset("out_wts"),
-                    off_comb_wts=arena.offset("comb_wts"),
-                    off_comb_scales=(
-                        arena.offset("comb_scales") if cfg.fp8_blockwise else 0
-                    ),
-                    fp8_blockwise=cfg.fp8_blockwise,
-                    quant_group=cfg.quant_group,
+                (b, w): PinnedLaunch(
+                    make_combine_scatter(
+                        rank=cfg.rank,
+                        npes=cfg.world_size,
+                        experts_per_token=topk,
+                        hidden_dim=hidden_dim,
+                        hidden_elem_size=elem_size,
+                        max_tok_per_rank=max_tok_per_rank,
+                        max_recv=recv_cap,
+                        block_num=b,
+                        warp_num_per_block=w,
+                        off_out_tok=arena.offset("out_tok"),
+                        off_comb_inp=arena.offset("comb_inp"),
+                        off_tis=arena.offset("recv_to_src_token"),
+                        off_xdb_mem=arena.offset("cross_device_barrier"),
+                        off_out_wts=arena.offset("out_wts"),
+                        off_comb_wts=arena.offset("comb_wts"),
+                        off_comb_scales=(
+                            arena.offset("comb_scales") if cfg.fp8_blockwise else 0
+                        ),
+                        fp8_blockwise=cfg.fp8_blockwise,
+                        quant_group=cfg.quant_group,
+                    )
                 )
                 for (b, w) in combine_specs
             }
         else:
             self._combine_variants = {
-                (b, w): make_combine(
-                    rank=cfg.rank,
-                    npes=cfg.world_size,
-                    experts_per_token=topk,
-                    hidden_dim=hidden_dim,
-                    hidden_elem_size=cfg.combine_elem_size,
-                    max_tok_per_rank=max_tok_per_rank,
-                    max_recv=recv_cap,
-                    block_num=b,
-                    warp_num_per_block=w,
-                    off_out_tok=arena.offset("out_tok"),
-                    off_xdb_mem=arena.offset("cross_device_barrier"),
-                    off_out_wts=arena.offset("out_wts"),
-                    fp4=(cfg.combine_dtype == torch.float4_e2m1fn_x2),
+                (b, w): PinnedLaunch(
+                    make_combine(
+                        rank=cfg.rank,
+                        npes=cfg.world_size,
+                        experts_per_token=topk,
+                        hidden_dim=hidden_dim,
+                        hidden_elem_size=cfg.combine_elem_size,
+                        max_tok_per_rank=max_tok_per_rank,
+                        max_recv=recv_cap,
+                        block_num=b,
+                        warp_num_per_block=w,
+                        off_out_tok=arena.offset("out_tok"),
+                        off_xdb_mem=arena.offset("cross_device_barrier"),
+                        off_out_wts=arena.offset("out_wts"),
+                        fp4=(cfg.combine_dtype == torch.float4_e2m1fn_x2),
+                    )
                 )
                 for (b, w) in combine_specs
             }
@@ -315,36 +322,42 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             # before the packed buffers are sized in the configured dtype
             assert elem_size == 2, "StdMoE convert path is bf16-only"
         self._alloc_local_buffers(cfg)
-        self._local_expert_count = make_local_expert_count(
-            rank=cfg.rank,
-            experts_per_rank=cfg.num_experts_per_rank,
-            experts_per_token=topk,
-            block_num=cfg.dispatch_block_num,
-            warp_num_per_block=cfg.warp_num_per_block,
+        self._local_expert_count = PinnedLaunch(
+            make_local_expert_count(
+                rank=cfg.rank,
+                experts_per_rank=cfg.num_experts_per_rank,
+                experts_per_token=topk,
+                block_num=cfg.dispatch_block_num,
+                warp_num_per_block=cfg.warp_num_per_block,
+            )
         )
 
         if cfg.enable_std_moe:
             experts_per_rank = cfg.num_experts_per_rank
             max_tok_per_expert = self._max_tok_per_expert
-            self._convert_dispatch = make_convert_dispatch_output(
-                rank=cfg.rank,
-                experts_per_rank=experts_per_rank,
-                experts_per_token=topk,
-                hidden_dim=hidden_dim,
-                hidden_elem_size=elem_size,
-                max_tok_per_expert=max_tok_per_expert,
-                block_num=cfg.dispatch_block_num,
-                warp_num_per_block=cfg.warp_num_per_block,
+            self._convert_dispatch = PinnedLaunch(
+                make_convert_dispatch_output(
+                    rank=cfg.rank,
+                    experts_per_rank=experts_per_rank,
+                    experts_per_token=topk,
+                    hidden_dim=hidden_dim,
+                    hidden_elem_size=elem_size,
+                    max_tok_per_expert=max_tok_per_expert,
+                    block_num=cfg.dispatch_block_num,
+                    warp_num_per_block=cfg.warp_num_per_block,
+                )
             )
-            self._convert_combine = make_convert_combine_input(
-                rank=cfg.rank,
-                experts_per_rank=experts_per_rank,
-                experts_per_token=topk,
-                hidden_dim=hidden_dim,
-                hidden_elem_size=elem_size,
-                max_tok_per_expert=max_tok_per_expert,
-                block_num=cfg.combine_block_num,
-                warp_num_per_block=cfg.combine_warp_num_per_block,
+            self._convert_combine = PinnedLaunch(
+                make_convert_combine_input(
+                    rank=cfg.rank,
+                    experts_per_rank=experts_per_rank,
+                    experts_per_token=topk,
+                    hidden_dim=hidden_dim,
+                    hidden_elem_size=elem_size,
+                    max_tok_per_expert=max_tok_per_expert,
+                    block_num=cfg.combine_block_num,
+                    warp_num_per_block=cfg.combine_warp_num_per_block,
+                )
             )
         self._kernels = KernelSet(
             dispatch={
@@ -453,7 +466,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             self.packed_count.data_ptr(),
             self.packed_src.data_ptr(),
             self.slot_map.data_ptr(),
-            fx.Stream(torch.cuda.current_stream()),
+            stream=fx.Stream(torch.cuda.current_stream()),
         )
 
     def _run_convert_combine(self, *, total_recv):
@@ -464,7 +477,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             total_recv.data_ptr(),
             self.packed_x.data_ptr(),
             self.slot_map.data_ptr(),
-            fx.Stream(torch.cuda.current_stream()),
+            stream=fx.Stream(torch.cuda.current_stream()),
         )
 
     def recv_weights(self):
@@ -507,12 +520,15 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             if replay:
                 kern = self._dispatch_replay_variants_raw.get(spec)
                 if kern is None:
-                    kern = self._dispatch_replay_variants_raw[spec] = make_dispatch(
-                        replay=True,
-                        block_num=spec[0],
-                        warp_num_per_block=spec[1],
-                        **self._dispatch_kwargs,
+                    kern = PinnedLaunch(
+                        make_dispatch(
+                            replay=True,
+                            block_num=spec[0],
+                            warp_num_per_block=spec[1],
+                            **self._dispatch_kwargs,
+                        )
                     )
+                    self._dispatch_replay_variants_raw[spec] = kern
             else:
                 kern = self._dispatch_variants[spec]
             kern(
@@ -531,7 +547,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                 ),
                 self.cfg.rank,
                 num_tokens,
-                fx.Stream(torch.cuda.current_stream()),
+                stream=fx.Stream(torch.cuda.current_stream()),
             )
 
         return run
@@ -551,7 +567,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                 self.combine_out_weights.data_ptr(),
                 self.cfg.rank,
                 num_tokens,
-                fx.Stream(torch.cuda.current_stream()),
+                stream=fx.Stream(torch.cuda.current_stream()),
             )
 
         return run
@@ -561,5 +577,5 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             self.arena.local_ptr("out_idx"),
             total_recv.data_ptr(),
             out.data_ptr(),
-            fx.Stream(torch.cuda.current_stream()),
+            stream=fx.Stream(torch.cuda.current_stream()),
         )

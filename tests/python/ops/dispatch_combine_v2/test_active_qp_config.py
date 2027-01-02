@@ -276,6 +276,7 @@ def build(monkeypatch, cfg):
     monkeypatch.setattr(plan_api, "make_launch_group", lambda plans: tuple(plans))
     op = object.__new__(EpDispatchCombineOpHip)
     op.cfg = cfg
+    op.comm = SimpleNamespace(rank=0, exchange=lambda mine: [mine] * cfg.world_size)
     op._selectable_active_qps = tuple(cfg.active_qp_counts or ())
     op._active_qps_override = None
     op._multi_processor_count = 80

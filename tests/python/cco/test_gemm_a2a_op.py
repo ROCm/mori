@@ -364,14 +364,15 @@ def test_without_the_credit_the_race_is_real(mode, cases):
 
 @requires_world
 def test_constructor_refuses_what_would_return_wrong_bytes():
-    """K below two K blocks, and more SDMA queues than the communicator has: both
+    """K below two K blocks, and more SDMA queues than a GPU pair can have: both
     used to construct fine and return relL2 ~1.0 on every rank. waves=4 is
     bf16's only, and takes A and B under 2^31 elements each."""
     for r in _run("--case", "reject"):
         assert r["queues_on_comm"] == 1, r
         assert r["k128"].startswith("rejected: ValueError"), r
         assert r["one_queue"] == "accepted", r
-        assert r["two_queues"].startswith("rejected: RuntimeError"), r
+        assert r["two_queues"] == "accepted", r  # the communicator adds one
+        assert r["nine_queues"].startswith("rejected: RuntimeError"), r
         assert r["bf16_ragged"] == "accepted", r
         assert r["bf16_n_not_granules"].startswith("rejected: ValueError"), r
         assert r["bf16_k64"].startswith("rejected: ValueError"), r

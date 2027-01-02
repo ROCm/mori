@@ -141,8 +141,6 @@ is the `per_rank_vmm` one instance needs. Pass what the constructor gets
 on the communicator.
 
 The op creates two device communicators that ask for two SDMA queues per peer.
-A communicator's queue count is fixed by the first device communicator that
-asks for queues, so create an operator that needs more queues before this one.
 
 ## 4. Weights
 

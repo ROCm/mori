@@ -178,7 +178,8 @@ AREAS = [
         {"cco"},
         r"^tests/(cpp|python)/cco/|^examples/cco|^benchmark/cco/"
         r"|^tools/run_cco_(tests|proxy_internode)\.sh$"
-        r"|^(src|tests/python)/allocator/|^python/mori/ops/sdma_allgather/",
+        r"|^(src|tests/python)/allocator/|^python/mori/ops/sdma_allgather/"
+        r"|^(python/mori|tests/python)/group/",
     ),
     (
         "cco",

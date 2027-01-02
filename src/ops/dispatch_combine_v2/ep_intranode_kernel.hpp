@@ -27,9 +27,17 @@
 // `memObj->GetAs<T*>(pe)` became EpPeer<T>(), `GetAs<T*>()` became EpLocal<T>(),
 // both offsets into one cco window. The algorithm is unchanged.
 //
-// mori/shmem is deliberately not included: its WaitUntil* helpers are plain spin
-// loops, reproduced here as EpWaitEq/EpWaitGt, so this TU carries no device
-// globals and needs no per-module init.
+// mori/shmem is deliberately not included, so this TU carries no device globals and
+// needs no per-module init.
+//
+// Waits for a peer are bounded (ccoWaitUntil). After one gives up, this rank writes to
+// no peer: it claims no slot, copies no token and raises no signal, and it reports zero
+// received tokens. A step counts only if no rank gave up. Waits for
+// blocks of the same grid stay plain: a block arrives before it waits for a peer.
+//
+// Ranks the host has skipped (ccoCommSkipRanks) are left out one by one: a slot routed
+// to such a rank is dropped, and nobody signals it or waits for it. Both cases are one
+// mask, `skip` below: bit r says to leave rank r alone.
 
 #pragma once
 
@@ -88,22 +96,30 @@ __device__ __forceinline__ T* EpLocal(EpWinC win, unsigned long long off) {
                               static_cast<size_t>(off));
 }
 
-// Spin helpers. SYSTEM scope is load-bearing: the dispatch notify loop spins on
-// a *peer's* signal word, and AGENT scope there hangs.
+// SYSTEM scope is load-bearing: the dispatch notify loop spins on a *peer's* signal
+// word, and AGENT scope there hangs.
 template <typename T>
-__device__ __forceinline__ void EpWaitEq(T* addr, T val) {
-  while (__hip_atomic_load(addr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != val) {
-  }
+__device__ __forceinline__ T EpPoll(T* addr) {
+  return __hip_atomic_load(addr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 template <typename T>
-__device__ __forceinline__ T EpWaitGt(T* addr, T val) {
-  T got;
-  do {
-    got = __hip_atomic_load(addr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-  } while (got <= val);
-  return got;
+__device__ __forceinline__ void EpWaitEq(T* addr, T val) {
+  while (EpPoll(addr) != val) {
+  }
 }
+
+// The bounded waits of dispatch and combine, by the name a fault reports.
+constexpr uint64_t kEpWaitDrain = ::mori::cco::ccoWaitTag("ep.drain");  // peer took my last count
+constexpr uint64_t kEpWaitCount = ::mori::cco::ccoWaitTag("ep.count");  // peer's token count
+constexpr uint64_t kEpWaitComb = ::mori::cco::ccoWaitTag("ep.comb");    // peer reached combine
+
+__device__ __forceinline__ ::mori::cco::ccoCommCtl* EpCtl(unsigned long long win) {
+  return reinterpret_cast<EpWinConstPtr>(win)->ctl;
+}
+
+// Past 64 ranks only the all-ones mask of a wait that gave up occurs.
+__device__ __forceinline__ bool EpSkips(uint64_t skip, int pe) { return (skip >> (pe & 63)) & 1; }
 
 // (pe, localTokId) <-> flat index. The stride must be at least every PUBLISHED
 // slot index, NOT the per-rank send capacity; dispatch publishes slots below
@@ -185,7 +201,7 @@ struct EpMultiWarpIter {
 //   * the warp that waits is whichever block got here first, not block 0, which
 //     may arrive early and then spin for the whole of everyone else's work.
 template <EpCfg kCfg>
-__device__ __forceinline__ void EpDispatchNotify(EpArgs args) {
+__device__ __forceinline__ void EpDispatchNotify(EpArgs args, uint64_t skip) {
   constexpr int kNpes = kCfg.worldSize;
   constexpr unsigned kNoTicket = ~0u;
   const int myPe = args.rank;
@@ -193,6 +209,7 @@ __device__ __forceinline__ void EpDispatchNotify(EpArgs args) {
   const int laneId = threadIdx.x & (kCfg.waveSize - 1);
   const int warpId = thdId / kCfg.waveSize;
   const unsigned long long win = args.window;
+  ::mori::cco::ccoCommCtl* const ctl = EpCtl(win);
 
   // A block's peer stores must be COMPLETE and WRITTEN BACK before it arrives, as
   // the gfx125x body releases before its own arrival. __syncthreads() does not wait
@@ -215,7 +232,11 @@ __device__ __forceinline__ void EpDispatchNotify(EpArgs args) {
   unsigned drainTicket = kNoTicket;
   if (isFirstArriver) {
     for (int destPe = laneId; destPe < kNpes; destPe += kCfg.waveSize) {
-      EpWaitEq(EpPeer<int>(win, destPe, args.offRecvNum) + myPe, 0);
+      // A skipped rank's memory may be gone: poll our own instead.
+      const int pollPe = EpSkips(skip, destPe) ? myPe : destPe;
+      const int* slot = EpPeer<int>(win, pollPe, args.offRecvNum) + myPe;
+      ::mori::cco::ccoWaitUntil(ctl, kEpWaitDrain, destPe,
+                                [&] { return EpPoll(slot) == 0 || EpSkips(skip, destPe); });
     }
     if (laneId == 0) drainTicket = atomicAdd(args.gridBarrier, 1u);
     drainTicket = (unsigned)__shfl((int)drainTicket, 0);
@@ -230,13 +251,16 @@ __device__ __forceinline__ void EpDispatchNotify(EpArgs args) {
     // invalidate -- is bought for nothing. Hoisted out of the loop, which wide EP
     // multi-iterates.
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t skipNow = ::mori::cco::ccoCommSkipped(ctl);  // the wait above may have given up
     for (int destPe = laneId; destPe < kNpes; destPe += kCfg.waveSize) {
       // +1 so a zero-token destination still sees a distinct "signal arrived".
       const int numTokenSignal = __hip_atomic_load(args.destPeTokenCounter + destPe,
                                                    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) +
                                  1;
-      __hip_atomic_store(EpPeer<int>(win, destPe, args.offRecvNum) + myPe, numTokenSignal,
-                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      if (!EpSkips(skipNow, destPe)) {
+        __hip_atomic_store(EpPeer<int>(win, destPe, args.offRecvNum) + myPe, numTokenSignal,
+                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      }
       // Cleared here, by the warp that just read it: the inbound loop below runs on
       // the first arriver, which may reach it before this warp has read the sum.
       args.destPeTokenCounter[destPe] = 0;
@@ -250,18 +274,27 @@ __device__ __forceinline__ void EpDispatchNotify(EpArgs args) {
   // tickets are what break that cycle.
   if (isFirstArriver) {
     int myRecv = 0;
+    bool dead = EpSkips(skip, myPe);  // only a wait that gave up skips this rank itself
     int* recvTokenNums = EpLocal<int>(win, args.offRecvNum);
     for (int srcPe = laneId; srcPe < kNpes; srcPe += kCfg.waveSize) {
+      if (EpSkips(skip, srcPe)) continue;
       int* signal = recvTokenNums + srcPe;
-      myRecv += EpWaitGt(signal, 0) - 1;
-      __hip_atomic_store(signal, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      int got = 0;
+      if (::mori::cco::ccoWaitUntil(ctl, kEpWaitCount, srcPe,
+                                    [&] { return (got = EpPoll(signal)) > 0; })) {
+        myRecv += got - 1;
+        __hip_atomic_store(signal, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      } else {
+        dead = true;
+      }
     }
     // One store instead of an atomicAdd a source -- and the total no longer depends
     // on the body having zeroed it, which block 0 did and block 0 is not necessarily
     // the warp that lands here.
     for (int off = kCfg.waveSize / 2; off > 0; off >>= 1) myRecv += __shfl_down(myRecv, off);
+    const bool anyDead = __ballot(dead) != 0;
     if (laneId == 0) {
-      *args.totalRecvTokenNum = myRecv;
+      *args.totalRecvTokenNum = anyDead ? 0 : myRecv;
       EpLocal<int>(win, args.offTokOff)[0] = 0;
     }
   }
@@ -311,6 +344,7 @@ __device__ __forceinline__ P* EpReadLanePtr(P* ptr, int srcLane) {
 // rank owns the copy, as in the portable body.
 template <EpCfg kCfg>
 __device__ __forceinline__ void EpDispatchComputeRoute(const EpArgs& args, int tokenId,
+                                                       uint64_t skip,
                                                        EpRoute<EpMaxDests(kCfg)>& route,
                                                        int& didAlloc, int& slotForMe, int& mySlot) {
   constexpr int kTopk = kCfg.numExpertPerToken;
@@ -323,7 +357,7 @@ __device__ __forceinline__ void EpDispatchComputeRoute(const EpArgs& args, int t
   if (laneId < kTopk) {
     const int expert = args.tokenIndices[tokenId * kTopk + laneId];
     const int pe = expert >= 0 ? expert / kCfg.numExpertPerRank : -1;
-    targetPe = pe < kNpes ? pe : -1;
+    targetPe = pe >= 0 && pe < kNpes && !EpSkips(skip, pe) ? pe : -1;
   }
 
   slotForMe = -1;
@@ -366,6 +400,7 @@ __device__ __forceinline__ void EpDispatchComputeRoute(const EpArgs& args, int t
 // distinct destinations the route wants.
 template <EpCfg kCfg>
 __device__ __forceinline__ void EpDispatchReplayRoute(const EpArgs& args, int tokenId,
+                                                      uint64_t skip,
                                                       EpRoute<EpMaxDests(kCfg)>& route,
                                                       int& didAlloc, int& destPe, int& mySlot) {
   constexpr int kTopk = kCfg.numExpertPerToken;
@@ -379,7 +414,7 @@ __device__ __forceinline__ void EpDispatchReplayRoute(const EpArgs& args, int to
   if (laneId < kTopk) {
     const int flat = args.dispDestTokIdMap[tokenId * kTopk + laneId];
     const int pe = EpPeFromFlat<kCfg>(flat);
-    if (flat >= 0 && pe < kNpes) {
+    if (flat >= 0 && pe < kNpes && !EpSkips(skip, pe)) {
       didAlloc = 1;
       destPe = pe;
       mySlot = EpLocalTokFromFlat<kCfg>(flat);
@@ -422,13 +457,13 @@ __device__ __forceinline__ void EpDispatchWriteMap(const EpArgs& args, int token
 // the map slot to write in the first and the decoded rank in the second; EpDispatchWriteMap
 // reads it the same way.
 template <EpCfg kCfg>
-__device__ __forceinline__ void EpDispatchRoute(const EpArgs& args, int tokenId,
+__device__ __forceinline__ void EpDispatchRoute(const EpArgs& args, int tokenId, uint64_t skip,
                                                 EpRoute<EpMaxDests(kCfg)>& route, int& didAlloc,
                                                 int& slotForMe, int& mySlot) {
   if constexpr (kCfg.replay) {
-    EpDispatchReplayRoute<kCfg>(args, tokenId, route, didAlloc, slotForMe, mySlot);
+    EpDispatchReplayRoute<kCfg>(args, tokenId, skip, route, didAlloc, slotForMe, mySlot);
   } else {
-    EpDispatchComputeRoute<kCfg>(args, tokenId, route, didAlloc, slotForMe, mySlot);
+    EpDispatchComputeRoute<kCfg>(args, tokenId, skip, route, didAlloc, slotForMe, mySlot);
   }
 }
 
@@ -462,6 +497,7 @@ __device__ void EpDispatchBody(EpArgs args) {
   const int rowBegin = EpRowBegin(kCfg, copyWarp);
   const size_t laneOff = static_cast<size_t>(laneId) * 16;
   Vec pre[kChunk];
+  const uint64_t skip = warpId == 0 ? ::mori::cco::ccoCommSkippedAtStart(EpCtl(win)) : 0;
 
   if (args.tokenIndices && args.inpTokenBuf) {
     // Prologue: warp 0 routes the first token this block owns -- a remote atomic a
@@ -474,7 +510,7 @@ __device__ void EpDispatchBody(EpArgs args) {
     // with no more tokens than blocks -- this prologue IS the kernel.
     int nextDid = 0, nextSlotK = -1, nextSlot = 0;
     if (warpId == 0 && blockIdx.x < numTokens) {
-      EpDispatchRoute<kCfg>(args, blockIdx.x, routeBuf[0], nextDid, nextSlotK, nextSlot);
+      EpDispatchRoute<kCfg>(args, blockIdx.x, skip, routeBuf[0], nextDid, nextSlotK, nextSlot);
     } else if (warpId >= kCtrl && blockIdx.x < numTokens && rowCount > 0) {
       const uint8_t* src = reinterpret_cast<const uint8_t*>(args.inpTokenBuf) +
                            static_cast<size_t>(blockIdx.x) * kTokBytes +
@@ -499,7 +535,7 @@ __device__ void EpDispatchBody(EpArgs args) {
       if (warpId == 0) {
         const int nextTok = tokenIdx + gridDim.x;
         if (nextTok < numTokens) {
-          EpDispatchRoute<kCfg>(args, nextTok, routeBuf[1 - pingPong], nextDid, nextSlotK,
+          EpDispatchRoute<kCfg>(args, nextTok, skip, routeBuf[1 - pingPong], nextDid, nextSlotK,
                                 nextSlot);
           EpDispatchWriteMap<kCfg>(args, nextTok, nextDid, nextSlotK, nextSlot);
         }
@@ -609,7 +645,7 @@ __device__ void EpDispatchBody(EpArgs args) {
     }
   }
 
-  EpDispatchNotify<kCfg>(args);
+  EpDispatchNotify<kCfg>(args, skip);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -619,11 +655,13 @@ __device__ void EpDispatchBody(EpArgs args) {
 // published to every peer's slot and awaited locally. The epoch comes from a
 // host-owned counter so it never repeats across launches.
 template <EpCfg kCfg>
-__device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long long flag) {
+__device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long long flag,
+                                                     uint64_t skip) {
   constexpr int kNpes = kCfg.worldSize;
   const int thdId = threadIdx.x;
   const int globalThdId = blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned long long win = args.window;
+  ::mori::cco::ccoCommCtl* const ctl = EpCtl(win);
 
   __syncthreads();
   // Release THIS block's staging writes before announcing arrival. v1 calls this
@@ -641,8 +679,10 @@ __device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long 
       __hip_atomic_store(args.gridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 
       __threadfence_system();
-      __hip_atomic_store(EpPeer<unsigned long long>(win, globalThdId, args.offXdb) + args.rank,
-                         flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      if (!EpSkips(skip, globalThdId)) {
+        __hip_atomic_store(EpPeer<unsigned long long>(win, globalThdId, args.offXdb) + args.rank,
+                           flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      }
     }
   } else {
     // Wide path: last-arrival resets to avoid the inter-block race where a late
@@ -657,8 +697,10 @@ __device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long 
 
     if (globalThdId < kNpes) {
       __threadfence_system();
-      __hip_atomic_store(EpPeer<unsigned long long>(win, globalThdId, args.offXdb) + args.rank,
-                         flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      if (!EpSkips(skip, globalThdId)) {
+        __hip_atomic_store(EpPeer<unsigned long long>(win, globalThdId, args.offXdb) + args.rank,
+                           flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      }
     }
   }
 
@@ -666,9 +708,9 @@ __device__ __forceinline__ void EpCrossDeviceBarrier(EpArgs args, unsigned long 
 
   unsigned long long* localBarrier = EpLocal<unsigned long long>(win, args.offXdb);
   if (thdId < kNpes) {
-    while (__hip_atomic_load(localBarrier + thdId, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) !=
-           flag) {
-    }
+    ::mori::cco::ccoWaitUntil(ctl, kEpWaitComb, thdId, [&] {
+      return EpPoll(localBarrier + thdId) == flag || EpSkips(skip, thdId);
+    });
     __threadfence_system();
   }
   __syncthreads();
@@ -692,6 +734,7 @@ __device__ void EpCombineBody(EpArgs args) {
 
   const unsigned long long win = args.window;
   const unsigned long long flag = args.xdbFlag[0];
+  const uint64_t skip = threadIdx.x < kNpes ? ::mori::cco::ccoCommSkippedAtStart(EpCtl(win)) : 0;
   const int totalRecv = args.totalRecvTokenNum[0];
 
   // Stage the post-expert tokens into the arena so peers can gather them --
@@ -706,7 +749,7 @@ __device__ void EpCombineBody(EpArgs args) {
     }
   }
 
-  EpCrossDeviceBarrier<kCfg>(args, flag);
+  EpCrossDeviceBarrier<kCfg>(args, flag, skip);
 
   if (args.numTokens == 0) return;
 
@@ -920,6 +963,7 @@ __device__ void EpCombineScatterBody(EpArgs args) {
 
   const unsigned long long win = args.window;
   const unsigned long long flag = args.xdbFlag[0];
+  const uint64_t skip = threadIdx.x < kNpes ? ::mori::cco::ccoCommSkippedAtStart(EpCtl(win)) : 0;
   const int totalRecv = args.totalRecvTokenNum[0];
   const T* const inp = reinterpret_cast<const T*>(args.inpTokenBuf);
   int* const recvToSrc = EpLocal<int>(win, args.offRecvToSrc);
@@ -960,7 +1004,7 @@ __device__ void EpCombineScatterBody(EpArgs args) {
     }
   }
 
-  EpCrossDeviceBarrier<kCfg>(args, flag);
+  EpCrossDeviceBarrier<kCfg>(args, flag, skip);
 
   if (args.numTokens == 0) return;
 

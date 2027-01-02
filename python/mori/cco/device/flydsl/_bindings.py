@@ -155,6 +155,11 @@ cco_lsa_win_base = _binding("lsa_win_base")
 cco_lsa_stride = _binding("lsa_stride")
 cco_local_ptr = _binding("local_ptr")
 cco_system_fence = _binding("system_fence")
+# Bounded waits on a communicator (ccoWaitUntil).
+cco_wait_i32 = _binding("wait_i32")
+cco_wait_i64 = _binding("wait_i64")
+cco_comm_tripped = _binding("comm_tripped")
+cco_comm_skipped = _binding("comm_skipped")
 
 # ── compute-communication fusion hooks ──
 

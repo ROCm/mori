@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -57,6 +58,18 @@
 #include "cco_lsa_grouping.hpp"
 #include "cco_proxy_engine.hpp"
 
+// In this file a failed HIP call throws, where the shared macro calls exit(): a process whose group
+// lost a member goes on, and Python sees a RuntimeError.
+#undef HIP_RUNTIME_CHECK
+#define HIP_RUNTIME_CHECK(stmt)                                                                 \
+  do {                                                                                          \
+    const hipError_t hipResult = (stmt);                                                        \
+    if (hipResult != hipSuccess) {                                                              \
+      (void)hipGetLastError();                                                                  \
+      throw std::runtime_error(std::string("cco: " #stmt ": ") + hipGetErrorString(hipResult)); \
+    }                                                                                           \
+  } while (0)
+
 namespace mori {
 namespace cco {
 
@@ -82,8 +95,8 @@ struct vmmProcessLock {
 void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
   if (!asked) return;
   MORI_SHMEM_ERROR(
-      "no SDMA queues will be created ({}; sdmaQueueCount={}): every ccoSdma put "
-      "on this comm will move no bytes",
+      "no SDMA queues will be added ({}; sdmaQueueCount={}): a ccoSdma put on a "
+      "queue this comm does not have moves no bytes",
       why, requestedChannels);
 }
 
@@ -166,31 +179,24 @@ int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
 }
 #endif  // BUILD_CCO_SDMA
 
+// Gives comm at least requestedChannels SDMA queues per peer; it already has them if an earlier
+// DevComm asked for as many. Collective. On any failure the comm keeps the queues it had.
 void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
-#if BUILD_CCO_SDMA
-  // Idempotent: the first DevComm that asks fixes the channel count; later ones,
-  // including those that ask for 0, reuse it. Every rank has queues or none does,
-  // so all ranks return here together.
-  if (comm->sdmaDevHandles != nullptr) {
-    int want = std::min(requestedChannels, anvil::kMaxSdmaChannelsPerPair);
-    if (want > 0 && want != comm->sdmaNumQueue) {
-      MORI_SHMEM_WARN("sdmaQueueCount {} ignored; comm already has {}", requestedChannels,
-                      comm->sdmaNumQueue);
-    }
-    return;
-  }
-#endif  // BUILD_CCO_SDMA
-
   // Only an explicit count creates queues; MORI_ENABLE_SDMA just permits them.
   // Idle queues still cost: each KFD sdma_<gpu_id> read scans their registers.
+#if BUILD_CCO_SDMA
+  const int asked = std::clamp(requestedChannels, 0, anvil::kMaxSdmaChannelsPerPair);
+#else
   const int asked = std::max(requestedChannels, 0);
+#endif
+  const int have = comm->sdmaNumQueue;
   std::vector<ccoSdmaQueueDeviceHandle*> slots;
   std::string why;
   int built = 0;
   bool paired = false;
-  if (asked > 0) {
+  if (asked > have) {
 #if BUILD_CCO_SDMA
-    built = ccoSdmaCollectSlots(comm, asked, slots, paired, why);
+    built = ccoSdmaCollectSlots(comm, requestedChannels, slots, paired, why);
 #else
     why = "this mori was built BUILD_CCO_SDMA=OFF";
 #endif
@@ -198,7 +204,7 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
 
   // Gathered before any rank acts on its request, so all ranks run this one collective. They must
   // end with the same count: the signal pool sizes the symmetric resource window, and a missing
-  // slot faults the first put to its peer. Any disagreement leaves every rank with none.
+  // slot faults the first put to its peer. Any disagreement leaves every rank with what it had.
   struct Count {
     int asked, built, paired;
   } mine{asked, built, paired ? 1 : 0};
@@ -213,22 +219,24 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
             " queues per peer, this rank " + std::to_string(built);
     }
   }
-  comm->sdmaNumQueue = 0;
   if (!why.empty()) {
     ccoSdmaReportNoQueues(true, requestedChannels, why.c_str());
     return;
   }
-  if (built == 0) return;  // no rank asked
+  if (built == 0) return;  // no rank asked for more
 
+  ccoSdmaQueueDeviceHandle** table = nullptr;
   const size_t bytes = slots.size() * sizeof(slots[0]);
-  HIP_RUNTIME_CHECK(hipMalloc(&comm->sdmaDevHandles, bytes));
-  HIP_RUNTIME_CHECK(hipMemcpy(comm->sdmaDevHandles, slots.data(), bytes, hipMemcpyHostToDevice));
+  HIP_RUNTIME_CHECK(hipMalloc(&table, bytes));
+  HIP_RUNTIME_CHECK(hipMemcpy(table, slots.data(), bytes, hipMemcpyHostToDevice));
+  if (comm->sdmaDevHandles) comm->sdmaOldHandles.push_back(comm->sdmaDevHandles);
+  comm->sdmaDevHandles = table;
   comm->sdmaNumQueue = built;
   // Kernels pick a peer's queue by it on both ends, so it holds only if every rank is paired.
   comm->sdmaPairedEngines = true;
   for (const Count& c : all) comm->sdmaPairedEngines = comm->sdmaPairedEngines && c.paired;
-  MORI_SHMEM_INFO("SDMA queues q and q ^ 1 on different engines: {} (this rank {})",
-                  comm->sdmaPairedEngines ? "every rank" : "not on every rank", paired);
+  MORI_SHMEM_INFO("SDMA queues per peer: {}; q and q ^ 1 on different engines: {} (this rank {})",
+                  built, comm->sdmaPairedEngines ? "every rank" : "not on every rank", paired);
 }
 }  // namespace
 
@@ -386,7 +394,18 @@ int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank, size_t perR
   application::UniqueId appUid;
   std::memcpy(&appUid, &uniqueId, sizeof(appUid));
   auto* boot = new application::SocketBootstrapNetwork(appUid, rank, nRanks);
-  return ccoCommCreateImpl(boot, perRankVmmSize, outComm);
+  *outComm = nullptr;
+  try {
+    return ccoCommCreateImpl(boot, perRankVmmSize, outComm);
+  } catch (...) {  // a bootstrap step failed: close the sockets, so no peer waits on them
+    ccoComm* comm = *outComm;
+    *outComm = nullptr;
+    if (comm) delete comm->ctx;
+    boot->Finalize();
+    delete boot;
+    delete comm;
+    throw;
+  }
 }
 
 // The LSA team is always the contiguous rank range [myNodeStart, myNodeStart+
@@ -831,6 +850,13 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   // HeapVAManager's invariants.
   comm->vaManager.reset(new application::HeapVAManager(LocalSlotBase(comm), perRankVmmSize, 0));
 
+  HIP_RUNTIME_CHECK(hipHostMalloc(&comm->fault, sizeof(*comm->fault), hipHostMallocCoherent));
+  std::memset(comm->fault, 0, sizeof(*comm->fault));
+  ccoCommCtl ctl = {};
+  ctl.host = comm->fault;
+  HIP_RUNTIME_CHECK(hipMalloc(&comm->ctl, sizeof(ctl)));
+  HIP_RUNTIME_CHECK(hipMemcpy(comm->ctl, &ctl, sizeof(ctl), hipMemcpyHostToDevice));
+
   // SDMA queues are set up in ccoDevCommCreate, where reqs.sdmaQueueCount is
   // known; sdmaNumQueue stays 0 until then.
 
@@ -854,6 +880,66 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
 }
 
 int ccoCommLsaSize(const ccoComm* comm) { return comm ? comm->lsaSize : -1; }
+
+/* ========================================================================== */
+/*                              Bounded waits                                 */
+/* ========================================================================== */
+
+int ccoCommSetWaitTimeout(ccoComm* comm, double seconds) {
+  constexpr double kMaxSeconds = 1e9;
+  if (!comm || !(seconds >= 0) || seconds > kMaxSeconds) return -1;
+  uint64_t ticks = static_cast<uint64_t>(seconds * CCO_STEADY_HZ);
+  if (seconds > 0 && ticks == 0) ticks = 1;
+  const uint32_t handled = 1;
+  hipError_t err = hipMemcpy(&comm->ctl->handled, &handled, sizeof(handled), hipMemcpyHostToDevice);
+  if (err == hipSuccess) {
+    err = hipMemcpy(&comm->ctl->timeoutTicks, &ticks, sizeof(ticks), hipMemcpyHostToDevice);
+  }
+  if (err != hipSuccess) MORI_SHMEM_ERROR("ccoCommSetWaitTimeout: {}", hipGetErrorString(err));
+  return err == hipSuccess ? 0 : -1;
+}
+
+int ccoCommAbort(ccoComm* comm) {
+  if (!comm) return -1;
+  __atomic_store_n(&comm->fault->abort, 1u, __ATOMIC_RELEASE);
+  return 0;
+}
+
+int ccoCommGetFault(ccoComm* comm, ccoCommFault* fault) {
+  if (!comm || !fault) return -1;
+  *fault = ccoCommFault{};
+  const uint32_t code = __atomic_load_n(&comm->fault->code, __ATOMIC_ACQUIRE);
+  if (code == CCO_COMM_OK) return 0;
+  fault->code = static_cast<int>(code);
+  fault->peer = comm->fault->peer;
+  for (int i = 0; i < 8; ++i) {
+    fault->where[i] = static_cast<char>(comm->fault->where >> (8 * i));
+  }
+  return 1;
+}
+
+int ccoCommSkipRanks(ccoComm* comm, const uint64_t ranks[2]) {
+  if (!comm || !ranks || comm->rank >= 128 || (ranks[comm->rank / 64] >> (comm->rank % 64)) & 1) {
+    return -1;
+  }
+  const hipError_t err =
+      hipMemcpy(comm->ctl->skipped, ranks, sizeof(comm->ctl->skipped), hipMemcpyHostToDevice);
+  if (err != hipSuccess) MORI_SHMEM_ERROR("ccoCommSkipRanks: {}", hipGetErrorString(err));
+  return err == hipSuccess ? 0 : -1;
+}
+
+int ccoCommClearFault(ccoComm* comm) {
+  if (!comm) return -1;
+  const uint32_t zero = 0;
+  const hipError_t err = hipMemcpy(&comm->ctl->tripped, &zero, sizeof(zero), hipMemcpyHostToDevice);
+  if (err != hipSuccess) {
+    MORI_SHMEM_ERROR("ccoCommClearFault: {}", hipGetErrorString(err));
+    return -1;
+  }
+  __atomic_store_n(&comm->fault->abort, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&comm->fault->code, 0u, __ATOMIC_RELEASE);
+  return 0;
+}
 
 /* ========================================================================== */
 /*                             ccoCommDestroy                              */
@@ -918,12 +1004,21 @@ int ccoCommDestroy(ccoComm* comm) {
   comm->allocTable.clear();
 
   if (comm->sdmaDevHandles) HIP_RUNTIME_CHECK(hipFree(comm->sdmaDevHandles));
+  for (auto** table : comm->sdmaOldHandles) HIP_RUNTIME_CHECK(hipFree(table));
+  if (comm->ctl) HIP_RUNTIME_CHECK(hipFree(comm->ctl));
+  if (comm->fault) HIP_RUNTIME_CHECK(hipHostFree(comm->fault));
 
   // Release flat VA — sized to match the reservation in ccoCommCreate.
   if (comm->flatBase) {
     size_t totalVaSize = static_cast<size_t>(comm->lsaSize) * comm->perRankSize;
     vmmProcessLock vmmLock;
-    HIP_RUNTIME_CHECK(hipMemAddressFree(comm->flatBase, totalVaSize));
+    // Not fatal: after a creation that failed half way a mapping may be left, which costs only
+    // address space, and a process that outlives its communicator must not exit over it.
+    const hipError_t err = hipMemAddressFree(comm->flatBase, totalVaSize);
+    if (err != hipSuccess) {
+      MORI_SHMEM_ERROR("ccoCommDestroy: hipMemAddressFree: {}", hipGetErrorString(err));
+      (void)hipGetLastError();
+    }
   }
 
   // The context frees the GPU-side RDMA rings, which are uncached memory too.
@@ -1428,7 +1523,7 @@ static void CcoWindowRegisterMr(ccoComm* comm, ccoWindowHost* wh, bool isFabric,
             "CcoWindowRegisterMr: dma-buf export failed for fabric window (ptr={} size={}); GDA "
             "addresses windows by offset and needs an iova=0 MR",
             wh->localPtr, wh->size);
-        std::abort();
+        throw std::runtime_error("cco: dma-buf export of a fabric window failed");
       }
       mr = rdmaDevCtx->RegisterRdmaMemoryRegionDmabufIova0(wh->localPtr, wh->size, fabricFd,
                                                            dmabufOffset);
@@ -1784,6 +1879,7 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   hostShadow.stride4G = static_cast<uint32_t>(comm->perRankSize >> 32);
   hostShadow.lsaRank = comm->lsaRank;
   hostShadow.ibgdaWin.peerRkeys = peerRkeys_gpu;
+  hostShadow.ctl = comm->ctl;
 
   ccoWindowDevice* devPtr = nullptr;
   HIP_RUNTIME_CHECK(hipMalloc(&devPtr, sizeof(ccoWindowDevice)));
@@ -1796,8 +1892,6 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   wh->peerRkeys_gpu = peerRkeys_gpu;
   wh->peerImportedHandles = std::move(p2pImportedHandles);
 
-  if (comm->windowMrsEnabled) CcoWindowRegisterMr(comm, wh, useFabric, meta.shareFd, dataOffset);
-
   // Publish into the per-comm window table (drives findWindow lookups).
   ccoComm::WindowTableEntry tableEntry;
   tableEntry.base = reinterpret_cast<uintptr_t>(localPtr);
@@ -1805,6 +1899,15 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   tableEntry.devPtr = devPtr;
   comm->windowTableEntries.push_back(tableEntry);
   comm->windows.push_back(wh);
+
+  if (comm->windowMrsEnabled) {
+    try {
+      CcoWindowRegisterMr(comm, wh, useFabric, meta.shareFd, dataOffset);
+    } catch (...) {  // its collective failed: a peer is lost
+      (void)ccoWindowDeregister(comm, devPtr);
+      throw;
+    }
+  }
 
   *outWin = devPtr;
 
@@ -2266,6 +2369,8 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
       epsHost[i].wqHandle = newEps[i].wqHandle;
       epsHost[i].cqHandle = newEps[i].cqHandle;
       epsHost[i].atomicIbuf = newEps[i].atomicIbuf;
+      epsHost[i].waitCtl = comm->ctl;
+      epsHost[i].peer = static_cast<int32_t>(i / numQpPerPe);
       // Cache the GDA provider from the first connected endpoint (empty peer
       // slots keep vendorId==Unknown) as an informational parameter on the comm.
       if (comm->providerType == CCO_PROVIDER_UNKNOWN) {
@@ -2427,7 +2532,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     HIP_RUNTIME_CHECK(hipMemcpy(&hostShadow.resourceWindow_inlined, resourceWindow,
                                 sizeof(ccoWindowDevice), hipMemcpyDeviceToHost));
   }
-  hostShadow.resourceWindow = resourceWindow;
+  hostShadow.resourceWindow_inlined.ctl = comm->ctl;
 
   // ccoProxy engine: agreed on above, so every rank with queues gets here.
   if (proxyReq.queues > 0) {
@@ -2663,17 +2768,14 @@ int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) {
   // DevCommCreate. WindowDeregister handles MR deregister, peer-VA unmap,
   // imported handle release, and frees the GPU ccoWindowDevice. MemFree
   // then releases the physical pages and returns the slot to vaManager.
-  // Look up the wh->localPtr before Deregister erases the entry.
-  if (hostShadow.resourceWindow && comm) {
-    void* resourceWindowLocalPtr = nullptr;
-    for (auto* wh : comm->windows) {
-      if (wh && wh->devPtr == hostShadow.resourceWindow) {
-        resourceWindowLocalPtr = wh->localPtr;
-        break;
-      }
+  if (const auto& rw = hostShadow.resourceWindow_inlined; rw.winBase && comm) {
+    void* const localPtr = rw.winBase + static_cast<size_t>(rw.lsaRank) * comm->perRankSize;
+    auto it = std::find_if(comm->windows.begin(), comm->windows.end(),
+                           [&](const ccoWindowHost* wh) { return wh && wh->localPtr == localPtr; });
+    if (it != comm->windows.end()) {
+      (void)ccoWindowDeregister(comm, (*it)->devPtr);
+      (void)ccoMemFree(comm, localPtr);
     }
-    (void)ccoWindowDeregister(comm, hostShadow.resourceWindow);
-    if (resourceWindowLocalPtr) (void)ccoMemFree(comm, resourceWindowLocalPtr);
   }
 
   // QP endpoints array. signalBuf/Shadows/counterBuf are sub-pointers into
@@ -2718,6 +2820,12 @@ int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) {
 
 int ccoBarrierAll(ccoComm* comm) {
   comm->bootNet->Barrier();
+  return 0;
+}
+
+int ccoAllgather(ccoComm* comm, const void* mine, void* all, size_t bytes) {
+  if (!comm || !mine || !all) return -1;
+  comm->bootNet->Allgather(const_cast<void*>(mine), all, bytes);
   return 0;
 }
 

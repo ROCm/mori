@@ -44,28 +44,19 @@
 #include <thread>
 
 #include "mori/utils/mori_log.hpp"
+#include "src/application/bootstrap/bootstrap_timeout.hpp"
 
 namespace mori {
 namespace application {
 
 namespace {
-// Per-step bootstrap rendezvous budget (ms). Default 300 s (the old fixed
-// ~10 s was too tight when the root is slow to accept()); override with
-// MORI_BOOTSTRAP_TIMEOUT (seconds).
-int BootstrapTimeoutMs() {
-  static const int kMs = [] {
-    constexpr int kMaxSecs = std::numeric_limits<int>::max() / 1000;
-    int secs = 300;
-    if (const char* s = std::getenv("MORI_BOOTSTRAP_TIMEOUT")) {
-      try {
-        int v = std::stoi(s);
-        if (v > 0) secs = std::min(v, kMaxSecs);
-      } catch (...) {
-      }
-    }
-    return secs * 1000;
-  }();
-  return kMs;
+// Reports a send or recv that ran out of time; any other failure is the caller's to report.
+void LogIfTimedOut(int rank, const char* what) {
+  if (!SocketIoTimedOut()) return;
+  MORI_APP_ERROR(
+      "Rank {}: bootstrap {} made no progress for {} s: a peer is stuck or late "
+      "(MORI_BOOTSTRAP_IO_TIMEOUT sets the limit)",
+      rank, what, BootstrapIoTimeoutMs() / 1000);
 }
 
 // The kernel cuts every listen queue to net.core.somaxconn (4096 since Linux 5.4, 128 before).
@@ -117,9 +108,7 @@ void SocketBootstrapNetwork::Initialize() {
   initialized_ = true;
 }
 
-void SocketBootstrapNetwork::Finalize() {
-  if (!initialized_) return;
-
+void SocketBootstrapNetwork::Finalize() {  // also after an Initialize() that threw
   CloseSocket(listen_socket_);
   CloseSocket(ring_send_socket_);
   CloseSocket(ring_recv_socket_);
@@ -127,6 +116,16 @@ void SocketBootstrapNetwork::Finalize() {
   CleanupUnexpectedConnections();
 
   initialized_ = false;
+}
+
+void SocketBootstrapNetwork::Fail(const char* what) {
+  // What a late peer still sends would be read by the next collective as its own, so there is no
+  // next one. A peer that waits for this rank sees the sockets close.
+  const bool before = broken_;
+  broken_ = true;
+  Finalize();
+  throw std::runtime_error(std::string(what) + " operation failed" +
+                           (before ? ": an earlier one on this bootstrap network did" : ""));
 }
 
 UniqueId SocketBootstrapNetwork::GenerateUniqueId() {
@@ -600,6 +599,7 @@ bool SocketBootstrapNetwork::ConnectSocket(Socket& sock, const SocketAddress& ad
 
   // Restore blocking mode
   fcntl(sock.fd, F_SETFL, flags);
+  BoundSocketIo(sock.fd);
 
   return true;
 }
@@ -615,7 +615,13 @@ bool SocketBootstrapNetwork::AcceptSocket(Socket& listen_sock, Socket& client_so
     struct pollfd pfd;
     pfd.fd = listen_sock.fd;
     pfd.events = POLLIN;
-    int ret = poll(&pfd, 1, timeout_ms);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    int ret;
+    do {  // a signal handler may interrupt poll
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+      ret = poll(&pfd, 1, std::max(0, static_cast<int>(left.count())));
+    } while (ret < 0 && errno == EINTR);
     if (ret <= 0) {
       // timeout (0) or error (-1)
       if (ret == 0) {
@@ -634,6 +640,7 @@ bool SocketBootstrapNetwork::AcceptSocket(Socket& listen_sock, Socket& client_so
     return false;
   }
 
+  BoundSocketIo(client_sock.fd);
   client_sock.addr_len = addr_len;
   client_sock.state = SocketStateConnected;
   client_sock.magic = listen_sock.magic;
@@ -656,9 +663,10 @@ bool SocketBootstrapNetwork::SendData(Socket& sock, const void* data, size_t siz
   size_t bytes_sent = 0;
 
   while (bytes_sent < size) {
-    ssize_t result = send(sock.fd, buffer + bytes_sent, size - bytes_sent, 0);
+    ssize_t result = send(sock.fd, buffer + bytes_sent, size - bytes_sent, MSG_NOSIGNAL);
     if (result < 0) {
       if (errno == EINTR) continue;
+      LogIfTimedOut(localRank, "send");
       return false;
     }
     if (result == 0) return false;
@@ -678,6 +686,7 @@ bool SocketBootstrapNetwork::ReceiveData(Socket& sock, void* data, size_t size) 
     ssize_t result = recv(sock.fd, buffer + bytes_received, size - bytes_received, 0);
     if (result < 0) {
       if (errno == EINTR) continue;
+      LogIfTimedOut(localRank, "receive");
       return false;
     }
     if (result == 0) return false;
@@ -996,7 +1005,7 @@ bool SocketBootstrapNetwork::ReceiveMessage(int peer, int tag, void* data, size_
   // Wait for new connections
   while (true) {
     Socket client_sock;
-    if (!AcceptSocket(listen_socket_, client_sock)) {
+    if (!AcceptSocket(listen_socket_, client_sock, BootstrapIoTimeoutMs())) {
       return false;
     }
 
@@ -1080,9 +1089,7 @@ void SocketBootstrapNetwork::CleanupUnexpectedConnections() {
 }
 
 void SocketBootstrapNetwork::Allgather(void* sendbuf, void* recvbuf, size_t sendcount) {
-  if (!AllgatherImpl(sendbuf, recvbuf, sendcount)) {
-    throw std::runtime_error("Allgather operation failed");
-  }
+  if (broken_ || !AllgatherImpl(sendbuf, recvbuf, sendcount)) Fail("Allgather");
 }
 
 bool SocketBootstrapNetwork::AllgatherImpl(const void* sendbuf, void* recvbuf, size_t sendcount) {
@@ -1117,9 +1124,7 @@ bool SocketBootstrapNetwork::AllgatherImpl(const void* sendbuf, void* recvbuf, s
 }
 
 void SocketBootstrapNetwork::AllToAll(void* sendbuf, void* recvbuf, size_t sendcount) {
-  if (!AllToAllImpl(sendbuf, recvbuf, sendcount)) {
-    throw std::runtime_error("AllToAll operation failed");
-  }
+  if (broken_ || !AllToAllImpl(sendbuf, recvbuf, sendcount)) Fail("AllToAll");
 }
 
 bool SocketBootstrapNetwork::AllToAllImpl(const void* sendbuf, void* recvbuf, size_t sendcount) {
@@ -1173,9 +1178,7 @@ bool SocketBootstrapNetwork::AllToAllImpl(const void* sendbuf, void* recvbuf, si
 }
 
 void SocketBootstrapNetwork::Barrier() {
-  if (!BarrierImpl()) {
-    throw std::runtime_error("Barrier operation failed");
-  }
+  if (broken_ || !BarrierImpl()) Fail("Barrier");
 }
 
 bool SocketBootstrapNetwork::BarrierImpl() {

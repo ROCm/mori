@@ -310,6 +310,34 @@ struct ccoIbgdaWin {
   uint32_t iovaBias;  // MR iova of window offset 0: the import's data offset (0 otherwise)
 };
 
+// What a communicator's bounded waits share with the host (ccoWaitUntil below). Pinned host memory.
+struct ccoCommFaultRecord {
+  uint32_t abort;  // host to kernels: give up
+  uint32_t code;   // kernels to host: ccoCommFaultCode, written after the fields below
+  int32_t peer;
+  uint32_t reserved;
+  uint64_t where;  // ccoWaitTag of the wait
+};
+
+// One per communicator, in device memory; every window of the communicator points at it.
+struct ccoCommCtl {
+  uint32_t tripped;       // set by the first wait that gives up; cleared by ccoCommClearFault only
+  uint32_t handled;       // the host looks at faults (ccoCommSetWaitTimeout was called)
+  uint64_t skipped[2];    // bit r: rank r is gone, ops go on without it (ccoCommSkipRanks)
+  uint64_t timeoutTicks;  // of CCO_STEADY_HZ; 0 = no limit
+  ccoCommFaultRecord* host;
+};
+// __builtin_readsteadycounter's rate on every supported GPU.
+static constexpr uint64_t CCO_STEADY_HZ = 100000000;
+
+// Up to 8 characters naming a wait, as the integer ccoCommFault::where is decoded from.
+constexpr uint64_t ccoWaitTag(const char* name) {
+  uint64_t tag = 0;
+  for (int i = 0; i < 8 && name[i]; ++i)
+    tag |= static_cast<uint64_t>(static_cast<unsigned char>(name[i])) << (8 * i);
+  return tag;
+}
+
 struct ccoWindowDevice {
   // LSA flat-VA addressing (intra-node only). winBase is the window's slot in
   // the LSA-sized flat VA reservation. Peer addressing uses LSA rank, not
@@ -323,6 +351,8 @@ struct ccoWindowDevice {
 
   // GDA / IBGDA. raddr=dstOff+iovaBias, laddr=srcOff+iovaBias, rkey=peerRkeys[worldRank].
   ccoIbgdaWin ibgdaWin;
+
+  ccoCommCtl* ctl;  // the communicator's
 
   // SDMA signal pool lives on ccoDevComm::sdma (per-DevComm, not per-window).
   // Kernels consume signals via devComm->sdma.signalBuf indexed by (lsaPeer, queueId).
@@ -442,8 +472,8 @@ struct ccoDevComm {
   // signal/shadows/counter pool). In the LSA flat VA, addressed via the standard
   // formula: peer_va = winBase + peerLsa*stride4G<<32 + offset; raddr = offset,
   // rkey = peerRkeys[peer].
-  ccoWindowDevice* resourceWindow;         // GPU pointer into windowTable (host bookkeeping)
-  ccoWindowDevice resourceWindow_inlined;  // inlined snapshot; kernels read from cmem directly
+  // A snapshot, so kernels read it from cmem directly. Without resources only its ctl is set.
+  ccoWindowDevice resourceWindow_inlined;
 
   // IBGDA context (QP + signal + counter). No QPs when gdaConnType==NONE;
   // signal slots also exist when proxy.connType != NONE.
@@ -792,6 +822,94 @@ __device__ inline void* ccoGetLocalPtr(ccoWindow_t win, size_t offset = 0) {
   return win->winBase + ((static_cast<uint64_t>(win->lsaRank) * win->stride4G) << 32) + offset;
 }
 
+/* ── Bounded waits ─────────────────────────────────────────────────────────── */
+
+// Whether a wait of this rank has given up since the last ccoCommClearFault. If so, a kernel must
+// not write to a peer: the peer may still be reading what an earlier kernel sent.
+__device__ inline bool ccoCommTripped(const ccoCommCtl* ctl) {
+  return __hip_atomic_load(impl::global(&ctl->tripped), __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM) != 0;
+}
+
+// The ranks among the first 64 this rank must neither write to nor wait for: those the host has
+// skipped, or all of them, itself included, once a wait has given up.
+__device__ inline uint64_t ccoCommSkipped(const ccoCommCtl* ctl) {
+  const uint64_t skipped = __hip_atomic_load(impl::global(&ctl->skipped[0]), __ATOMIC_RELAXED,
+                                             __HIP_MEMORY_SCOPE_SYSTEM);
+  return ccoCommTripped(ctl) ? ~uint64_t{0} : skipped;
+}
+
+// The same for the start of a kernel: one cached load, which sees what the host and earlier kernels
+// did, but not a wait of this kernel that gives up on another XCD meanwhile.
+__device__ inline uint64_t ccoCommSkippedAtStart(const ccoCommCtl* ctl) {
+  static_assert(offsetof(ccoCommCtl, tripped) == 0 && offsetof(ccoCommCtl, skipped) == 8,
+                "tripped and skipped[0] are read in one load");
+  using Head = uint64_t __attribute__((ext_vector_type(2)));
+  const Head head = *reinterpret_cast<const Head*>(impl::global(ctl));
+  return static_cast<uint32_t>(head.x) != 0 ? ~uint64_t{0} : head.y;
+}
+
+namespace impl {
+// Ends every wait of this rank. The first caller's reason is the one the host sees.
+__device__ inline void trip(ccoCommCtl* ctl, uint32_t code, uint64_t where, int peer) {
+  if (__hip_atomic_exchange(global(&ctl->tripped), 1u, __ATOMIC_RELAXED,
+                            __HIP_MEMORY_SCOPE_SYSTEM) != 0) {
+    return;
+  }
+  auto host = global(ctl->host);
+  host->peer = peer;
+  host->where = where;
+  __hip_atomic_store(&host->code, code, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// The slow half of ccoWaitUntil: what a wait checks once it has spun for a while.
+struct WaitLimit {
+  static constexpr int kSpins = 256;                            // between two checks
+  static constexpr uint64_t kAbortPoll = CCO_STEADY_HZ / 1000;  // host memory: once a ms
+  static constexpr uint64_t kMaxStep = CCO_STEADY_HZ / 50;      // as in TimeoutClock
+  uint64_t last = 0;  // so the first check, a step beyond kMaxStep, starts the clock
+  uint64_t elapsed = 0;
+  uint64_t polled = 0;
+
+  __device__ inline bool giveUp(ccoCommCtl* ctl, uint64_t where, int peer) {
+    if (ccoCommTripped(ctl)) return true;
+    const uint64_t now = __builtin_readsteadycounter();
+    if (now > last && now - last < kMaxStep) elapsed += now - last;
+    last = now;
+    const uint64_t limit =
+        __hip_atomic_load(global(&ctl->timeoutTicks), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    uint32_t code = 0;
+    if (limit != 0 && elapsed >= limit) {
+      code = 1;  // CCO_COMM_TIMEOUT
+    } else if (elapsed - polled >= kAbortPoll) {
+      polled = elapsed;
+      if (__hip_atomic_load(global(&ctl->host->abort), __ATOMIC_RELAXED,
+                            __HIP_MEMORY_SCOPE_SYSTEM) != 0) {
+        code = 2;  // CCO_COMM_ABORTED
+      }
+    }
+    if (code == 0) return false;
+    trip(ctl, code, where, peer);
+    return true;
+  }
+};
+}  // namespace impl
+
+// Spins until cond() is true. Returns false if it gave up instead: past ccoCommSetWaitTimeout's
+// limit, after ccoCommAbort, or because another wait of this rank already had. The caller then
+// finishes without writing to a peer. What the kernels produced counts only if no rank gave up.
+// `where` (ccoWaitTag) and `peer`, the rank waited for or -1, go to ccoCommGetFault.
+template <typename Cond>
+__device__ inline bool ccoWaitUntil(ccoCommCtl* ctl, uint64_t where, int peer, Cond&& cond) {
+  impl::WaitLimit limit;
+  do {
+    for (int i = 0; i < impl::WaitLimit::kSpins; ++i) {
+      if (cond()) return true;
+    }
+  } while (!limit.giveUp(ctl, where, peer));
+  return false;
+}
+
 template <typename Coop>
 __device__ inline ccoLsaBarrierSession<Coop>::ccoLsaBarrierSession(Coop coop, ccoDevComm_t comm,
                                                                    ccoTeam_t team,
@@ -860,19 +978,21 @@ __device__ inline int ccoLsaBarrierSession<Coop>::waitInternal(Coop, uint64_t ti
   for (int i = this->coop.thread_rank(); i < nranks - 1; i += this->coop.size()) {
     int peer = i + ((i >= myRank) ? 1 : 0);
     uint32_t* slot = this->ucInbox(myRank, peer);
-
-    while (true) {
+    auto arrived = [&] {
       uint32_t got =
           __hip_atomic_load(impl::global(slot), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+      return (got - (uint32_t)(this->epoch + 1)) <= ((uint32_t)-1 >> 1);
+    };
 
-      if ((got - (uint32_t)(this->epoch + 1)) <= ((uint32_t)-1 >> 1)) break;
-
-      if constexpr (EnableTimeout) {
+    if constexpr (EnableTimeout) {
+      while (!arrived()) {
         if (clk.expired(timeoutCycles)) {
           ret = 1;
           goto done;
         }
       }
+    } else {
+      ccoWaitUntil(this->comm->resourceWindow_inlined.ctl, ccoWaitTag("barrier"), peer, arrived);
     }
   }
 
@@ -984,13 +1104,19 @@ struct ccoComm {
   // Informational host-side parameter — GDA dispatch is compile-time per-NIC.
   ccoProviderType providerType{CCO_PROVIDER_UNKNOWN};
 
-  // SDMA queue handles (per-comm, sized lsaSize * sdmaNumQueue, indexed by lsaRank).
+  // SDMA queue handles (sized lsaSize * sdmaNumQueue, indexed by lsaRank). A DevComm that asks
+  // for more queues gets a larger table; earlier DevComms keep theirs (sdmaOldHandles).
   // gfx1250: from this GPU's queue pool, a queue per slot until the pool is full. Elsewhere a
   // peer on another host of the LSA team shares this GPU's loopback queues.
   ccoSdmaQueueDeviceHandle** sdmaDevHandles{nullptr};
+  std::vector<ccoSdmaQueueDeviceHandle**> sdmaOldHandles;
   int sdmaNumQueue{0};
   // On every rank, each peer's queues q and q ^ 1 (q even) sit on different engines.
   bool sdmaPairedEngines{false};
+
+  // Bounded waits: the block every window points at, and its host half.
+  ccoCommCtl* ctl{nullptr};
+  ccoCommFaultRecord* fault{nullptr};
 
   struct AllocMeta {
     hipMemGenericAllocationHandle_t physHandle;
@@ -1180,8 +1306,47 @@ int ccoDevCommGetError(ccoComm* comm, const ccoDevComm* devComm, ccoDevCommError
 ccoDevComm* ccoDevCommCopyToDevice(const ccoDevComm* host);
 void ccoDevCommFreeDeviceCopy(ccoDevComm* devicePtr);
 
+// ── Bounded waits ──
+//
+// By default a kernel waiting for a peer waits forever. With a limit it gives up, and so does every
+// later wait of this rank's kernels on the communicator, until ccoCommClearFault. All of this is
+// local: the ranks agree on what to do next by other means. A kernel's waits are bounded if it
+// uses ccoWaitUntil; MORI-CCO-GUIDE.md §5 lists the ops that do.
+enum ccoCommFaultCode {
+  CCO_COMM_OK = 0,
+  CCO_COMM_TIMEOUT = 1,  // a wait passed the limit
+  CCO_COMM_ABORTED = 2,  // a wait ended by ccoCommAbort
+  CCO_COMM_NETWORK = 3,  // the NIC reported a failed operation
+};
+struct ccoCommFault {
+  int code;       // ccoCommFaultCode
+  int peer;       // the rank it waited for, as the op numbers ranks; -1 = not one rank
+  char where[9];  // which wait
+};
+// Limit for each single wait; 0 = none (the default). Applies to kernels already running too. Do
+// not call it while a kernel hangs: it is a HIP copy. Calling it, whatever the limit, also tells
+// the kernels that the host looks at faults: a failed NIC operation then is one, where it stops
+// the program otherwise.
+int ccoCommSetWaitTimeout(ccoComm* comm, double seconds);
+// Ends the running and later waits of this rank within about a ms. No HIP call: safe from any
+// thread, also while a kernel hangs.
+int ccoCommAbort(ccoComm* comm);
+// 1 = a wait gave up (*fault filled with the first one), 0 = none, -1 = bad arguments. No HIP
+// call. Exact once the kernels in question have finished.
+int ccoCommGetFault(ccoComm* comm, ccoCommFault* fault);
+// Ops that support it (MORI-CCO-GUIDE.md §2) go on without the ranks whose bits are set in
+// ranks[r / 64]: nothing is sent to them or awaited from them. Replaces the set before. Local:
+// every remaining rank makes the same call, with none of its kernels on comm queued or running, and
+// the ops reset their state before they run again.
+int ccoCommSkipRanks(ccoComm* comm, const uint64_t ranks[2]);
+// Forgets a fault or an abort. Call it with none of this rank's kernels on comm queued or
+// running, and after the ops have reset their own state.
+int ccoCommClearFault(ccoComm* comm);
+
 // ── Host barrier ──
 int ccoBarrierAll(ccoComm* comm);
+// Every rank's `bytes` bytes at `mine`, in rank order, into `all` (nRanks * bytes). On the host.
+int ccoAllgather(ccoComm* comm, const void* mine, void* all, size_t bytes);
 
 }  // namespace cco
 }  // namespace mori
@@ -2062,13 +2227,24 @@ __device__ __forceinline__ ccoSdmaRect ccoSdma2DPiece(const ccoSdmaRect& r, uint
 constexpr uint32_t CCO_SDMA_POLL_INTERVAL = 10;
 constexpr uint32_t CCO_SDMA_POLL_RETRY_FOREVER = 0xFFF;
 
+// Low half of a poll address. gfx950 faults on one with 32 zero low bits (a 4 GiB boundary); gfx9
+// ignores the two lowest bits, so 1 names the same dword.
+inline __device__ uint32_t ccoSdmaPollAddrLo(const void* addr) {
+  const uint32_t lo = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(addr));
+#if defined(CCO_GFX125X)
+  return lo;
+#else
+  return lo != 0 ? lo : 1u;
+#endif
+}
+
 inline __device__ void ccoSdmaWritePoll(uint32_t* queueBuf, uint64_t at, const void* addr,
                                         uint32_t value, uint32_t mask, uint32_t func) {
   CCO_SDMA_PKT_POLL_REGMEM pkt = {};
   pkt.HEADER_UNION.op = CCO_SDMA_OP_POLL_REGMEM;
   pkt.HEADER_UNION.mem_poll = 1;
   pkt.HEADER_UNION.func = func;
-  pkt.ADDR_LO = (uint32_t)(uintptr_t)addr;
+  pkt.ADDR_LO = ccoSdmaPollAddrLo(addr);
   pkt.ADDR_HI = (uint32_t)((uintptr_t)addr >> 32);
   pkt.VALUE = value;
   pkt.MASK = mask;
@@ -2660,8 +2836,10 @@ inline __device__ void ccoSdmaKickQueue(const ccoSdmaQueueDeviceHandle& handle) 
 
 // Local completion: wait until the engine has consumed everything the CU
 // published on this queue (rptr >= committedWptr). Independent of signals, so it
-// works whatever a put's signal targets (local / peer / none).
-inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle) {
+// works whatever a put's signal targets (local / peer / none). With `ctl` the wait
+// is bounded: an engine that waits for a dead peer's word never drains.
+inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle,
+                                         ccoCommCtl* ctl = nullptr, int peer = -1) {
   // Mask the ownership bit: a commit may hold it right now, and target is a
   // snapshot taken outside the loop below -- keeping the bit would leave rptr
   // chasing a value near 2^63 forever. The masked value is the last published
@@ -2684,7 +2862,13 @@ inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle) {
   uint64_t seen =
       __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   uint64_t since = __builtin_readsteadycounter();
+  impl::WaitLimit limit;
+  int turns = 0;
   while (seen < target) {
+    if (++turns == impl::WaitLimit::kSpins) {
+      turns = 0;
+      if (ctl != nullptr && limit.giveUp(ctl, ccoWaitTag("sdma"), peer)) return;
+    }
     __builtin_amdgcn_s_sleep(1);
     const uint64_t r =
         __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -3163,7 +3347,7 @@ struct ccoSdma {
     for (uint32_t q = static_cast<uint32_t>(coop.thread_rank()); q < n;
          q += static_cast<uint32_t>(coop.size())) {
       ccoSdmaQueueDeviceHandle handle = ccoSdmaLoadQueueHandle(s.deviceHandles + peer * n + q);
-      ccoSdmaDrainQueue(handle);
+      ccoSdmaDrainQueue(handle, comm.resourceWindow_inlined.ctl, peer);
     }
     coop.sync();  // completion visible to the whole group before returning
   }
@@ -3224,7 +3408,7 @@ struct ccoSdma {
     if (queueId >= 0 && static_cast<uint32_t>(queueId) < n && coop.thread_rank() == 0) {
       ccoSdmaQueueDeviceHandle handle =
           ccoSdmaLoadQueueHandle(s.deviceHandles + peer * n + queueId);
-      ccoSdmaDrainQueue(handle);
+      ccoSdmaDrainQueue(handle, comm.resourceWindow_inlined.ctl, peer);
     }
     coop.sync();
   }
@@ -3248,10 +3432,14 @@ struct ccoSdma {
     }
     HSAuint64* slot =
         s.signalBuf + (static_cast<uint32_t>(srcRank) * n + static_cast<uint32_t>(queueId));
-    while (__hip_atomic_load(impl::global(slot), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) <
-           expected) {
+    ccoWaitUntil(comm.resourceWindow_inlined.ctl, ccoWaitTag("sdma-sig"), srcRank, [&] {
+      if (__hip_atomic_load(impl::global(slot), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) >=
+          expected) {
+        return true;
+      }
       __builtin_amdgcn_s_sleep(2);
-    }
+      return false;
+    });
   }
 
   // signalSlot: the counter waitSignal polls, for callers that poll it

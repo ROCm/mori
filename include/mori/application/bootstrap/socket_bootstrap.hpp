@@ -176,7 +176,10 @@ class SocketBootstrapNetwork : public BootstrapNetwork {
 
  private:
   UniqueId unique_id_;
+  [[noreturn]] void Fail(const char* what);
+
   bool initialized_;
+  bool broken_ = false;  // a collective failed: there will be no other
 
   // Socket infrastructure
   Socket listen_socket_;

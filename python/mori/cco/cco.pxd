@@ -109,7 +109,6 @@ cdef extern from "mori/cco/cco.hpp" namespace "mori::cco":
         void* flatBase
         size_t perRankSize
         ccoWindowTableNode* windowTable
-        ccoWindowDevice* resourceWindow
         ccoWindowDevice resourceWindow_inlined
         ccoIbgdaContext ibgda
         ccoLsaBarrierHandle lsaBarrier
@@ -118,35 +117,50 @@ cdef extern from "mori/cco/cco.hpp" namespace "mori::cco":
         ccoGdaBarrierHandle hybridRailGdaBarrier
         ccoSdmaContext sdma
 
-    int ccoGetUniqueId(ccoUniqueId* uniqueId) nogil
+    int ccoGetUniqueId(ccoUniqueId* uniqueId) except + nogil
     int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank,
-                      size_t perRankVmmSize, ccoComm** outComm) nogil
-    int ccoCommDestroy(ccoComm* comm) nogil
+                      size_t perRankVmmSize, ccoComm** outComm) except + nogil
+    int ccoCommDestroy(ccoComm* comm) except + nogil
     int ccoCommLsaSize(const ccoComm* comm) nogil
-    int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) nogil
+    int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) except + nogil
     ctypedef enum ccoMemType:
         CCO_MEM_DEFAULT
         CCO_MEM_CACHED
         CCO_MEM_UNCACHED
 
-    int ccoMemAllocEx(ccoComm* comm, size_t size, ccoMemType type, void** outPtr) nogil
-    int ccoMemIsUncached(ccoComm* comm, const void* ptr, cbool* uncached) nogil
+    int ccoMemAllocEx(ccoComm* comm, size_t size, ccoMemType type, void** outPtr) except + nogil
+    int ccoMemIsUncached(ccoComm* comm, const void* ptr, cbool* uncached) except + nogil
     int ccoWindowUncached() nogil
-    int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** outPtr) nogil
-    int ccoMemFree(ccoComm* comm, void* ptr) nogil
+    int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** outPtr) except + nogil
+    int ccoMemFree(ccoComm* comm, void* ptr) except + nogil
     int ccoWindowRegister(ccoComm* comm, size_t size,
-                          ccoWindow_t* outWin, void** outLocalPtr) nogil
+                          ccoWindow_t* outWin, void** outLocalPtr) except + nogil
     int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size,
-                          ccoWindow_t* outWin) nogil
+                          ccoWindow_t* outWin) except + nogil
     int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size,
-                          ccoWindow_t* outWin, void** outLocalPtr) nogil
-    int ccoWindowDeregister(ccoComm* comm, ccoWindow_t win) nogil
+                          ccoWindow_t* outWin, void** outLocalPtr) except + nogil
+    int ccoWindowDeregister(ccoComm* comm, ccoWindow_t win) except + nogil
     int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs,
-                         ccoDevComm* outDevComm) nogil
-    int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) nogil
-    ccoDevComm* ccoDevCommCopyToDevice(const ccoDevComm* host) nogil
-    void ccoDevCommFreeDeviceCopy(ccoDevComm* devicePtr) nogil
-    int ccoBarrierAll(ccoComm* comm) nogil
+                         ccoDevComm* outDevComm) except + nogil
+    int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) except + nogil
+    ccoDevComm* ccoDevCommCopyToDevice(const ccoDevComm* host) except + nogil
+    void ccoDevCommFreeDeviceCopy(ccoDevComm* devicePtr) except + nogil
+    ctypedef enum ccoCommFaultCode:
+        CCO_COMM_OK
+        CCO_COMM_TIMEOUT
+        CCO_COMM_ABORTED
+        CCO_COMM_NETWORK
+    cdef struct ccoCommFault:
+        int code
+        int peer
+        char where[9]
+    int ccoCommSetWaitTimeout(ccoComm* comm, double seconds) nogil
+    int ccoCommAbort(ccoComm* comm) nogil
+    int ccoCommGetFault(ccoComm* comm, ccoCommFault* fault) nogil
+    int ccoCommClearFault(ccoComm* comm) nogil
+    int ccoCommSkipRanks(ccoComm* comm, const uint64_t* ranks) nogil
+    int ccoBarrierAll(ccoComm* comm) except + nogil
+    int ccoAllgather(ccoComm* comm, const void* mine, void* all, size_t bytes) except + nogil
 
 
 cdef class UniqueId:
