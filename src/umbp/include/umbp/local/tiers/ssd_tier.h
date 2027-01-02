@@ -161,6 +161,10 @@ class SSDTier : public TierBackend {
   bool ShouldSyncOnWrite() const {
     return ssd_config_.durability.mode == UMBPDurabilityMode::Strict;
   }
+  // See UMBPSsdConfig::prefix_once.
+  bool PrefixOnce() const {
+    return ssd_config_.prefix_once && offset_allocator_layout() && !ShouldSyncOnWrite();
+  }
   int SegmentOpenFlags() const;
   // Empirical check that this directory's filesystem supports O_DIRECT at
   // kRecordAlign: opens a probe file, writes and reads back one aligned block.
