@@ -173,6 +173,12 @@ AREAS = [
         rf"^python/mori/ops/{FUSED_OPS}/|^tests/python/cco/(test_)?({FUSED_OPS}|flydsl_ar|triton_fused)"
         r"|^tests/python/cco/bench_runs\.py$|^benchmark/cco/flydsl/|^python/mori/ir/flydsl/",
     ),
+    # The SGLang plugin on the fused ops; its test runs in the fused job.
+    (
+        "fused",
+        {"fused"},
+        r"^(python/mori|tests/python|benchmark)/integrations/",
+    ),
     (
         "cco_tests",
         {"cco"},

@@ -43,3 +43,8 @@ ainic-netmon = "mori.netmon_entry:main"
 ainic-netmon-report = "mori.netmon_entry:report_main"
 ainic-netmon-import = "mori.netmon_entry:import_main"
 xgmi-netmon = "mori.xgmi_netmon_entry:main"
+
+# SGLang Diffusion loads these in every worker; mori_h3 registers nothing unless
+# MORI_H3_FUSED=1 (python/mori/integrations/sglang/minimax_h3.py).
+[project.entry-points."sglang.multimodal_gen.plugins"]
+mori_h3 = "mori.integrations.sglang.minimax_h3:sglang_plugin"

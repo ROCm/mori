@@ -38,6 +38,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    All-to-all + GEMM <fused-a2a-gemm>
    Dispatch + MoE + combine <fused-mega-moe>
    Attaching your own GEMM <fused-hooks>
+   MiniMax-H3 in SGLang <fused-sglang-minimax-h3>
    Tests and benchmarks <fused-tests-and-benchmarks>
 
 .. toctree::
