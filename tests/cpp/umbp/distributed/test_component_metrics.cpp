@@ -318,6 +318,31 @@ TEST_F(InstrumentedBackendMetrics, RangedResolveCountsTheSliceNotTheObject) {
   EXPECT_DOUBLE_EQ(Bytes("resolve"), 512.0 + 8192.0);
 }
 
+// SGLang's packed draft layer sits at the far end of each object, so layer
+// group 0 reads both ends: its covering window is the whole object, but only
+// its ranges' bytes count, on any medium (this one is DRAM).
+TEST_F(InstrumentedBackendMetrics, RangedResolveOfBothEndsCountsOnlyTheirBytes) {
+  PutKey("k", 8192);
+  const std::vector<ObjectExtent> ends = {ReadExtent({1024, 1024}, {0, 7168})};
+  ASSERT_EQ(ends[0].length, 8192u);
+  ASSERT_EQ(ends[0].ranged_bytes, 2048u);
+  backend_->BatchResolve({"k"}, false, false, ResolveReader::kLocal, &ends);
+  Publish();
+  EXPECT_DOUBLE_EQ(Bytes("resolve"), 2048.0);
+}
+
+// A remote reader's extent (and PushToReader's) names no window, only what its
+// ranges add up to: the medium serves the whole object, so that is what counts.
+TEST_F(InstrumentedBackendMetrics, AnExtentWithNoWindowCountsTheWholeObject) {
+  PutKey("k", 8192);
+  ObjectExtent taken;
+  taken.ranged_bytes = 512;
+  const std::vector<ObjectExtent> extents = {taken};
+  backend_->BatchResolve({"k"}, false, false, ResolveReader::kRemote, &extents);
+  Publish();
+  EXPECT_DOUBLE_EQ(Bytes("resolve"), 8192.0);
+}
+
 TEST_F(InstrumentedBackendMetrics, LabelsCarryTheMediumSoOnePanelShowsThemAll) {
   // The medium must appear as a LABEL VALUE and never inside a metric name —
   // that is what lets one panel render every backend.
