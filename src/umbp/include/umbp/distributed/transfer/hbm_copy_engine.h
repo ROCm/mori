@@ -89,7 +89,7 @@ class HbmCopyEngine final : public TransferEngine {
                                       const std::vector<std::vector<void*>>& dsts,
                                       const std::vector<std::vector<size_t>>& sizes,
                                       const std::vector<std::vector<size_t>>& offsets, int device,
-                                      double* copy_seconds = nullptr);
+                                      size_t destination_count = 1, double* copy_seconds = nullptr);
 
   // Both endpoints addressable in this process, at least one of them GPU.
   //

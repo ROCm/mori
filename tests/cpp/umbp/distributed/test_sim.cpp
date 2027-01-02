@@ -1372,7 +1372,7 @@ class FusedRetryPlatform : public PoolPlatform {
                                       const std::vector<ResolvedEntry>&,
                                       const std::vector<std::vector<void*>>&,
                                       const std::vector<std::vector<size_t>>&,
-                                      const std::vector<std::vector<size_t>>&, int,
+                                      const std::vector<std::vector<size_t>>&, int, size_t,
                                       double*) override {
     EXPECT_EQ(candidates, std::vector<size_t>{2});  // Only the retried key remains.
     ++gather_calls;

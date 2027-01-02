@@ -36,10 +36,13 @@ struct DeviceGatherFragment {
 
 // Requested ranges, not expanded page fragments.
 struct DeviceGatherRange {
-  void* dst;
+  void* dst;  // Existing single-destination path; ignored when destinations is set.
   size_t object;
   size_t offset;
   size_t bytes;
+  void* const* destinations = nullptr;  // When set, replaces dst with equal destinations.
+  size_t destination_count = 1;
+  size_t destination_offset = 0;  // Byte offset when the scheduler splits a range.
 };
 
 // object_page_offsets indexes each object's first entry in pages.

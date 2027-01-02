@@ -44,6 +44,8 @@ constexpr unsigned kThreadsPerBlock = 256;
 constexpr unsigned kMaxBlocksPerFragment = 8;
 
 constexpr size_t kVectorBytes = 16;
+constexpr bool Single = false;
+constexpr bool Multi = true;
 
 // A block copies its slice of one fragment. Fragments are independent, so the
 // grid is flat: blockIdx.x / blocks_per_fragment picks the fragment and the
@@ -72,35 +74,58 @@ __global__ void GatherFragmentsKernel(const DeviceGatherFragment* __restrict__ f
   for (size_t i = index; i < fragment.bytes; i += stride) dst[i] = src[i];
 }
 
-// One range per group of blocks. Each thread resolves its own page directly;
+template <bool IsMulti>
+__device__ __forceinline__ char* GatherDestination(const DeviceGatherRange& range, size_t d) {
+  if constexpr (IsMulti)
+    return static_cast<char*>(range.destinations[d]) + range.destination_offset;
+  else
+    return static_cast<char*>(range.dst);
+}
+
+template <typename Value, bool IsMulti>
+__device__ __forceinline__ void CopyPagedRange(const DeviceGatherRange& range, size_t first_page,
+                                               size_t page_size, const void* const* pages,
+                                               size_t index, size_t stride) {
+  for (size_t i = index; i < range.bytes / sizeof(Value); i += stride) {
+    const size_t offset = range.offset + i * sizeof(Value);
+    const auto* src =
+        static_cast<const char*>(pages[first_page + offset / page_size]) + offset % page_size;
+    const Value value = *reinterpret_cast<const Value*>(src);
+    if constexpr (IsMulti) {
+      for (size_t d = 0; d < range.destination_count; ++d)
+        reinterpret_cast<Value*>(GatherDestination<Multi>(range, d))[i] = value;
+    } else {
+      reinterpret_cast<Value*>(GatherDestination<Single>(range, 0))[i] = value;
+    }
+  }
+}
+
+// One range per group of blocks. Each thread resolves its own page directly.
 __global__ void GatherPagedRangesKernel(const size_t* object_page_offsets, size_t page_size,
-                                       const void* const* pages,
-                                       const DeviceGatherRange* ranges, unsigned blocks_per_range) {
+                                        const void* const* pages, const DeviceGatherRange* ranges,
+                                        unsigned blocks_per_range) {
   const auto range = ranges[blockIdx.x / blocks_per_range];
   const size_t first_page = object_page_offsets[range.object];
-  char* __restrict__ dst = static_cast<char*>(range.dst);
 
   const size_t slice = blockIdx.x % blocks_per_range;
   const size_t index = slice * blockDim.x + threadIdx.x;
   const size_t stride = static_cast<size_t>(blocks_per_range) * blockDim.x;
 
-  const uintptr_t mask = reinterpret_cast<uintptr_t>(dst) | range.offset | range.bytes | page_size;
+  uintptr_t mask = range.offset | range.bytes | page_size;
+  const bool is_multi = range.destinations != nullptr;
+  for (size_t d = 0; d < (is_multi ? range.destination_count : 1); ++d)
+    mask |= reinterpret_cast<uintptr_t>(is_multi ? GatherDestination<Multi>(range, d)
+                                                 : GatherDestination<Single>(range, d));
   if ((mask & (kVectorBytes - 1)) == 0) {
-    uint4* __restrict__ dst_vector = reinterpret_cast<uint4*>(dst);
-    const size_t count = range.bytes / kVectorBytes;
-    for (size_t i = index; i < count; i += stride) {
-      const size_t offset = range.offset + i * kVectorBytes;
-      const auto* src = static_cast<const char*>(pages[first_page + offset / page_size])
-                        + offset % page_size;
-      dst_vector[i] = *reinterpret_cast<const uint4*>(src);
-    }
-    return;
-  }
-  for (size_t i = index; i < range.bytes; i += stride) {
-    const size_t offset = range.offset + i;
-    const auto* src = static_cast<const char*>(pages[first_page + offset / page_size])
-                      + offset % page_size;
-    dst[i] = *src;
+    if (is_multi)
+      CopyPagedRange<uint4, Multi>(range, first_page, page_size, pages, index, stride);
+    else
+      CopyPagedRange<uint4, Single>(range, first_page, page_size, pages, index, stride);
+  } else {
+    if (is_multi)
+      CopyPagedRange<char, Multi>(range, first_page, page_size, pages, index, stride);
+    else
+      CopyPagedRange<char, Single>(range, first_page, page_size, pages, index, stride);
   }
 }
 
@@ -139,8 +164,9 @@ DescriptorStaging* StagingFor(hipStream_t stream, int device_id, size_t count) {
   DeviceGatherFragment* device = nullptr;
   hipError_t status = hipHostMalloc(reinterpret_cast<void**>(&host), bytes, hipHostMallocDefault);
   if (status != hipSuccess) {
-    MORI_UMBP_ERROR("[DeviceGather] hipHostMalloc for {} gather descriptors failed on device {}: {}",
-                    capacity, device_id, hipGetErrorString(status));
+    MORI_UMBP_ERROR(
+        "[DeviceGather] hipHostMalloc for {} gather descriptors failed on device {}: {}", capacity,
+        device_id, hipGetErrorString(status));
     (void)hipGetLastError();
     return nullptr;
   }
@@ -220,10 +246,10 @@ bool LaunchDeviceGather(const DeviceGatherFragment* fragments, size_t count, int
   return true;
 }
 
-bool LaunchDevicePagedGather(const size_t* object_page_offsets, size_t object_count, size_t page_size,
-                            const void* const* pages, size_t page_count,
-                            const DeviceGatherRange* ranges, size_t range_count,
-                            int device_id, hipStream_t stream) {
+bool LaunchDevicePagedGather(const size_t* object_page_offsets, size_t object_count,
+                             size_t page_size, const void* const* pages, size_t page_count,
+                             const DeviceGatherRange* ranges, size_t range_count, int device_id,
+                             hipStream_t stream) {
   if (range_count == 0) return true;
   size_t max_bytes = 0;
   for (size_t i = 0; i < range_count; ++i) max_bytes = std::max(max_bytes, ranges[i].bytes);
@@ -234,15 +260,28 @@ bool LaunchDevicePagedGather(const size_t* object_page_offsets, size_t object_co
   const size_t offset_bytes = object_count * sizeof(size_t);
   const size_t page_bytes = page_count * sizeof(void*);
   const size_t range_bytes = range_count * sizeof(DeviceGatherRange);
-  const size_t bytes = offset_bytes + page_bytes + range_bytes;
-  auto* staging = StagingFor(stream, device_id,
-                             (bytes + sizeof(DeviceGatherFragment) - 1) / sizeof(DeviceGatherFragment));
+  size_t destination_bytes = 0;
+  for (size_t i = 0; i < range_count; ++i)
+    if (ranges[i].destinations) destination_bytes += ranges[i].destination_count * sizeof(void*);
+  const size_t bytes = offset_bytes + page_bytes + range_bytes + destination_bytes;
+  auto* staging = StagingFor(
+      stream, device_id, (bytes + sizeof(DeviceGatherFragment) - 1) / sizeof(DeviceGatherFragment));
   if (!staging) return false;
   auto* host = reinterpret_cast<char*>(staging->host);
   auto* device = reinterpret_cast<char*>(staging->device);
   std::memcpy(host, object_page_offsets, offset_bytes);
   std::memcpy(host + offset_bytes, pages, page_bytes);
   std::memcpy(host + offset_bytes + page_bytes, ranges, range_bytes);
+  auto* uploaded_ranges = reinterpret_cast<DeviceGatherRange*>(host + offset_bytes + page_bytes);
+  size_t destination_offset = offset_bytes + page_bytes + range_bytes;
+  for (size_t i = 0; i < range_count; ++i) {
+    if (!ranges[i].destinations) continue;
+    const size_t count_bytes = ranges[i].destination_count * sizeof(void*);
+    if (count_bytes == 0) continue;
+    std::memcpy(host + destination_offset, ranges[i].destinations, count_bytes);
+    uploaded_ranges[i].destinations = reinterpret_cast<void* const*>(device + destination_offset);
+    destination_offset += count_bytes;
+  }
   hipError_t status = hipMemcpyAsync(device, host, bytes, hipMemcpyHostToDevice, stream);
   if (status != hipSuccess) {
     MORI_UMBP_ERROR("[DeviceGather] paged descriptor upload failed on device {}: {}", device_id,
@@ -251,9 +290,8 @@ bool LaunchDevicePagedGather(const size_t* object_page_offsets, size_t object_co
     return false;
   }
   hipLaunchKernelGGL(GatherPagedRangesKernel, dim3(static_cast<unsigned>(range_count) * blocks),
-                     dim3(kThreadsPerBlock), 0, stream,
-                     reinterpret_cast<const size_t*>(device), page_size,
-                     reinterpret_cast<const void* const*>(device + offset_bytes),
+                     dim3(kThreadsPerBlock), 0, stream, reinterpret_cast<const size_t*>(device),
+                     page_size, reinterpret_cast<const void* const*>(device + offset_bytes),
                      reinterpret_cast<const DeviceGatherRange*>(device + offset_bytes + page_bytes),
                      blocks);
   status = hipGetLastError();

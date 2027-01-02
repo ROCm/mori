@@ -110,7 +110,12 @@ add_test(NAME umbp_tags_real_master
 
 add_executable(test_umbp_restore_scheduler test_restore_scheduler.cpp)
 target_link_libraries(test_umbp_restore_scheduler PRIVATE umbp_common gtest_main)
-add_test(NAME umbp_restore_scheduler COMMAND test_umbp_restore_scheduler)
+# The process-wide scheduler takes its chunk size from the first restore.
+add_test(NAME umbp_restore_scheduler COMMAND test_umbp_restore_scheduler
+         --gtest_filter=-RestoreScheduler.PagedRestoreWritesAllDestinations)
+add_test(NAME umbp_restore_scheduler_multi_destination
+         COMMAND test_umbp_restore_scheduler
+                 --gtest_filter=RestoreScheduler.PagedRestoreWritesAllDestinations)
 # The scheduler cannot start with every GPU hidden; the restore must be declined.
 add_test(NAME umbp_restore_scheduler_no_gpu
          COMMAND test_umbp_restore_scheduler
@@ -254,8 +259,15 @@ add_test(NAME umbp_no_master COMMAND test_umbp_no_master)
 # the scratch arena, range validation, and GPU caller buffers.
 umbp_add_grpc_binary(test_umbp_pool_client_ranges
                      test_pool_client_ranges.cpp gtest_main)
+# Each fixture opens RDMA contexts. Keep the multi-destination cases in a
+# separate process so they don't exhaust the existing range suite's resources.
+set(multi_destination_cases
+    "PoolClientRangesTest.GpuMultiDestinationRangesPreserveBytesAndFailures:PoolClientRangesTest.MultiGpuRangesEnablePeerAccessWithoutHelpers")
 add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges
-         --gtest_filter=-PoolClientRangesUnit.*)
+         --gtest_filter=-PoolClientRangesUnit.*:${multi_destination_cases})
+add_test(NAME umbp_pool_client_ranges_multi_destination COMMAND test_umbp_pool_client_ranges
+         --gtest_filter=${multi_destination_cases})
+set_tests_properties(umbp_pool_client_ranges_multi_destination PROPERTIES LABELS "integration")
 add_test(NAME umbp_pool_client_ranges_unit COMMAND test_umbp_pool_client_ranges
          --gtest_filter=PoolClientRangesUnit.*)
 set_tests_properties(umbp_pool_client_ranges_unit PROPERTIES
@@ -272,6 +284,14 @@ set_tests_properties(umbp_pool_client_ranges_fused PROPERTIES
 umbp_add_grpc_binary(test_umbp_cache_remote_range_fetches
                      test_cache_remote_range_fetches.cpp gtest_main)
 add_test(NAME umbp_cache_remote_range_fetches COMMAND test_umbp_cache_remote_range_fetches)
+
+# Fresh process: no earlier scheduler or D2D test may have enabled peer access.
+add_test(NAME umbp_pool_client_ranges_multi_gpu_direct
+         COMMAND test_umbp_pool_client_ranges
+                 --gtest_filter=PoolClientRangesTest.MultiGpuRangesEnablePeerAccessWithoutHelpers)
+set_tests_properties(umbp_pool_client_ranges_multi_gpu_direct PROPERTIES
+                     ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1;UMBP_HBM_RESTORE_SCHEDULER=off"
+                     LABELS "integration")
 
 # test_umbp_ssd_ranged_io — ranged multi-buffer I/O on an SSD-medium node
 # (doc/design-ssd-ranged-io.md, D0): the capability flag now turning on the

@@ -328,20 +328,41 @@ For standalone mode set it on the UMBP server, not just the Python client.
 
 The kernel requires one DRAM backend, a common page size, complete local
 hits, registered destinations on one GPU, and kernel-addressable host pages.
-Helpers must be off (`UMBP_HBM_RESTORE_SCHEDULER=off`). Objects with a page
-that cannot be addressed by the kernel (for example, across host-registration
-pieces) use the existing path; eligible objects in the batch still use fused
-gather. Other unsupported batches use the existing path. An execution failure
-is reported as a failed restore, not retried as an unsupported batch. CPU
+With `UMBP_HBM_RESTORE_SCHEDULER=round_robin`, helper GPUs run the paged
+gather kernel and write directly to the destination GPU. With the scheduler
+off, the destination GPU runs the kernel. Objects with a page that cannot
+be addressed by the kernel (for example, across host-registration pieces)
+use the existing path; eligible objects in the batch still use fused gather.
+Unsupported batches also use the existing path. If a striped attempt fails,
+the scheduler drains outstanding chunks before fallback. A direct kernel
+execution failure is reported as a failed restore without retry. CPU
 validation, object resolution, and source-page lifetime holds remain in place
 through kernel completion.
 When both fused gather and `UMBP_HBM_COPY_HSA` are enabled, eligible restores
 use fused gather first and are not counted in the HBM copy-engine path statistics.
 
-If stream synchronization fails, the failed stream is discarded and the same
+If direct gather stream synchronization fails, the failed stream is discarded and the same
 process-wide failure latch used by the existing gather kernel is set. Subsequent
 restores skip both gather kernels and use the existing copy fallback.
 
+### Multi-destination restores
+
+The in-process `batch_get_ranges_into_ptr_many(keys, ptrs, destination_count,
+sizes, src_offsets)` API reads each local DRAM range once and writes each value
+directly to all of its equal GPU destinations. Each object's address list is
+packed in range order: `[range0 destinations, range1 destinations, ...]`.
+Use nested lists or aligned, C-contiguous uint64 NumPy arrays. For arrays,
+`ptrs` has shape `(keys, ranges * destination_count)`; `sizes` and `src_offsets`
+each have shape `(keys, ranges)` or a shared `(ranges,)` row.
+All ranges in a call have `destination_count` destinations; use separate calls
+for different counts. MoRI does not exchange peer handles or know about TP.
+It uses the paged kernel and the configured helper scheduler; no intermediate
+KV payload buffer or subsequent all-gather is used. All destinations must be
+registered and retained until the synchronous call returns. Required GPU peer
+access is enabled automatically; unavailable links are rejected before launch.
+Unsupported or failed multi-destination reads report failure rather than taking
+a single-destination fallback. Existing single-destination and standalone APIs
+are unchanged.
 
 ## Testing
 
