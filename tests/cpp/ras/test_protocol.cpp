@@ -21,6 +21,7 @@
 // SOFTWARE.
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <cstring>
 #include <msgpack.hpp>
 #include <random>
@@ -401,6 +402,55 @@ TEST(RasProtocol, RejectsHelloFieldsOutOfRange) {
   bad = h;
   bad.identity.topology.nics.assign(kMaxNics + 1, h.identity.topology.nics[0]);
   EXPECT_EQ(DecodeBytes(encodeHello(bad)), DecodeStatus::kBadField);
+}
+
+// kMaxTopologyBytes must leave room for every other field at its limit. A field added to HELLO
+// uses up that room, and fails here before it can fail a handshake.
+TEST(RasProtocol, AHelloFitsWithTheLargestTopologyAndEveryOtherFieldAtItsLimit) {
+  const std::string longest(kMaxIdentityString, 's');
+  Hello h;
+  h.minVersion = h.maxVersion = UINT16_MAX;
+  h.status = HelloStatus::kDegraded;
+  h.capabilities = UINT64_MAX;
+  h.token.assign(kMaxTokenBytes, 't');
+  h.expectedPeer = RuntimeUuid{UINT64_MAX, UINT64_MAX};
+  RasProcessId& id = h.identity;
+  id.uuid = h.expectedPeer;
+  id.nodeId = id.hostname = id.host = id.bootId = longest;
+  id.pid = INT32_MAX;
+  id.pidNamespace = id.startTimeTicks = UINT64_MAX;
+  for (size_t i = 0; i < kMaxLabels; ++i) {
+    std::string key = std::to_string(i) + "_";
+    key.resize(kMaxLabelKey, 'k');
+    id.labels[key].assign(kMaxLabelValue, 'v');
+  }
+  // Whole NICs while they fit, then one that takes what is left.
+  Topology& topo = id.topology;
+  topo.rack = topo.leaf = topo.source = longest;
+  const NicAttachment whole{longest, UINT32_MAX, longest, longest, longest, longest, longest};
+  while (EncodedSize(topo) <= kMaxTopologyBytes) topo.nics.push_back(whole);
+  NicAttachment& last = topo.nics.back();
+  for (std::string* s : {&last.device, &last.netdev, &last.address, &last.rail, &last.switchName,
+                         &last.switchPort}) {
+    while (!s->empty() && EncodedSize(topo) > kMaxTopologyBytes) s->pop_back();
+  }
+  ASSERT_LE(EncodedSize(topo), kMaxTopologyBytes);
+  ASSERT_GE(EncodedSize(topo), kMaxTopologyBytes - 1);  // a string's header can skip a size
+
+  std::vector<uint8_t> frame = EncodeFrame(LinkHeader(1, kSender, 1), h);
+  EXPECT_LE(frame.size() - kHeaderSize, kMaxPayload);
+  Frame f;
+  ASSERT_EQ(DecodeFrame(frame.data(), frame.size(), kV1, &f), DecodeStatus::kOk);
+  EXPECT_TRUE(std::get<Hello>(f.message) == h);
+
+  // What the NICs and Slurm fill in without a topology file always fits: names clipped to the
+  // limit, and the longest address with the longest prefix.
+  Topology noFile;
+  noFile.leaf = longest;
+  noFile.source = "sysfs,slurm";
+  noFile.nics.assign(kMaxNics, NicAttachment{longest, UINT32_MAX, longest, std::string(45, 'a'),
+                                             std::string(49, 'r'), "", ""});
+  EXPECT_LE(EncodedSize(noFile), kMaxTopologyBytes);
 }
 
 TEST(RasProtocol, HelloToleratesTrailingFieldsFromANewerPeer) {

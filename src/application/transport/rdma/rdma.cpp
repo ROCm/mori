@@ -37,6 +37,7 @@
 
 #include "infiniband/verbs.h"
 #include "mori/application/memory/hip_gem_allocator.hpp"
+#include "mori/application/transport/rdma/gid_rank.hpp"
 #include "mori/application/transport/rdma/providers/bnxt/bnxt.hpp"
 #include "mori/application/transport/rdma/providers/dv_loader.hpp"
 #include "mori/application/transport/rdma/providers/ibverbs/ibverbs.hpp"
@@ -93,24 +94,6 @@ std::string TrimWhitespace(const std::string& input) {
   return std::string(begin, end);
 }
 
-bool IsZeroGid(const union ibv_gid& gid) {
-  for (const auto byte : gid.raw) {
-    if (byte != 0) return false;
-  }
-  return true;
-}
-
-bool IsIpv4MappedGid(const union ibv_gid& gid) {
-  for (int i = 0; i < 10; ++i) {
-    if (gid.raw[i] != 0) return false;
-  }
-  return gid.raw[10] == 0xff && gid.raw[11] == 0xff;
-}
-
-bool IsLinkLocal(const union ibv_gid& gid) {
-  return gid.raw[0] == 0xfe && (gid.raw[1] & 0xc0) == 0x80;
-}
-
 bool ReadGidTypeFromSysfs(ibv_context* context, uint32_t portId, int index,
                           ibv_gid_type* out_type) {
   if (!context || !context->device || !out_type || index < 0) return false;
@@ -129,23 +112,12 @@ bool ReadGidTypeFromSysfs(ibv_context* context, uint32_t portId, int index,
   line = TrimWhitespace(line);
   if (line.empty()) return false;
 
-  std::transform(line.begin(), line.end(), line.begin(),
-                 [](unsigned char ch) { return std::tolower(ch); });
-
-  if (line.find("v2") != std::string::npos) {
-    *out_type = IBV_GID_TYPE_ROCE_V2;
-    return true;
-  }
-  if (line.find("v1") != std::string::npos) {
-    *out_type = IBV_GID_TYPE_ROCE_V1;
-    return true;
-  }
-  if (line.find("ib") != std::string::npos) {
-    *out_type = IBV_GID_TYPE_IB;
-    return true;
-  }
-
-  return false;
+  std::optional<GidType> type = ParseSysfsGidType(line);
+  if (!type) return false;
+  *out_type = *type == GidType::kRoceV2   ? IBV_GID_TYPE_ROCE_V2
+              : *type == GidType::kRoceV1 ? IBV_GID_TYPE_ROCE_V1
+                                          : IBV_GID_TYPE_IB;
+  return true;
 }
 
 bool QueryGidAtIndex(ibv_context* context, uint32_t portId, int index,
@@ -181,30 +153,10 @@ bool QueryGidAtIndex(ibv_context* context, uint32_t portId, int index,
 }
 
 int ScoreGidCandidate(const union ibv_gid& gid, ibv_gid_type gidType, int index) {
-  if (IsZeroGid(gid)) return INT_MIN;
-
-  bool isIpv4 = IsIpv4MappedGid(gid);
-  bool isLinkLocalGid = IsLinkLocal(gid);
-  bool isGlobalIpv6 = !isIpv4 && !isLinkLocalGid;
-
-  int score = 0;
-
-  if (gidType == IBV_GID_TYPE_ROCE_V2) {
-    score += 1000;
-  } else if (gidType == IBV_GID_TYPE_ROCE_V1) {
-    score += 500;
-  } else {
-    score += 100;
-  }
-
-  if (isIpv4) {
-    score += 200;
-  } else if (isGlobalIpv6) {
-    score += 100;
-  }
-
-  score -= index;  // Prefer smaller indices for deterministic behavior
-  return score;
+  GidType type = gidType == IBV_GID_TYPE_ROCE_V2   ? GidType::kRoceV2
+                 : gidType == IBV_GID_TYPE_ROCE_V1 ? GidType::kRoceV1
+                                                   : GidType::kIb;
+  return ScoreGid(gid.raw, type, index);
 }
 
 }  // namespace

@@ -62,8 +62,9 @@
 // misrouted job, or a port scanner. It isn't authentication. EngineDesc travels in clear text
 // over framework side channels, and links aren't encrypted. A v1 runtime advertises the
 // capabilities kCapToken | kCapReadOnly: it accepts no commands from peers, so a connection that
-// passes the token check can read heartbeats and identity, nothing more. Remote control (P5)
-// needs authenticated control, which v1 doesn't offer.
+// passes the token check can read heartbeats and identity, nothing more. One that is refused
+// reads only the runtime's UUID, which is what tells it that an endpoint was reused. Remote
+// control (P5) needs authenticated control, which v1 doesn't offer.
 
 #include <cstddef>
 #include <cstdint>
@@ -154,6 +155,9 @@ enum class HelloStatus : uint8_t {
   kRejectedCapability = 7,  // no common security capability
 };
 constexpr uint8_t kMaxHelloStatus = 7;
+constexpr bool Accepts(HelloStatus s) {
+  return s == HelloStatus::kOk || s == HelloStatus::kDegraded;
+}
 
 enum class LeaveReason : uint8_t {
   kProcessExit = 0,   // the sender's runtime is shutting down; its UUID is gone for good
@@ -172,7 +176,7 @@ struct Hello {
   uint64_t capabilities{kCapToken | kCapReadOnly};
   std::string token;         // request: the acceptor's token from its EngineDesc; reply: empty
   RuntimeUuid expectedPeer;  // request: the runtime the initiator expects; reply: zero
-  RasProcessId identity;     // the sender
+  RasProcessId identity;     // the sender; a reply that refuses has only its UUID
 
   bool operator==(const Hello& o) const {
     return minVersion == o.minVersion && maxVersion == o.maxVersion && role == o.role &&
@@ -218,6 +222,11 @@ constexpr size_t kMaxNics = 64;
 constexpr size_t kMaxLabels = 32;
 constexpr size_t kMaxLabelKey = 64;
 constexpr size_t kMaxLabelValue = 256;
+
+// The most a sender's topology may take in a HELLO. The 12 KiB it leaves hold every other field
+// at its limit, so labels within theirs fit whatever the topology.
+constexpr size_t kMaxTopologyBytes = kMaxPayload - 12 * 1024;
+size_t EncodedSize(const Topology& t);
 
 // Writes the kHeaderSize-byte wire form.
 void EncodeHeader(const RasHeader& h, uint8_t* out);

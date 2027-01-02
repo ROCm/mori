@@ -107,6 +107,48 @@ RuntimeUuid UuidBeside(const RuntimeUuid& u, bool lower) {
   return RuntimeUuid{u.hi, lower ? u.lo - 1 : u.lo + 1};
 }
 
+// A runtime's links without its thread. The test runs the loop, so it decides what is already
+// waiting when the loop next looks. The identity has a topology, whatever the test host has.
+struct HandDrivenLinks {
+  HandDrivenLinks() {
+    self.uuid = NewRuntimeUuid();
+    self.nodeId = "node-m";
+    self.hostname = "host-m";
+    self.host = "127.0.0.1";
+    self.pid = getpid();
+    self.bootId = "boot-m";
+    self.topology.rack = "r1";
+    self.topology.leaf = "leaf-1";
+    self.topology.source = "sysfs,file,lldp";
+    self.topology.nics = {
+        {"ionic_0", 1, "enp9s0", "10.3.0.7", "10.3.0.0/24", "leaf-1", "Ethernet7"}};
+    LinkManager::Options o;
+    o.uuid = self.uuid;
+    o.token = token;
+    links = std::make_unique<LinkManager>(std::move(o));
+    std::string error;
+    EXPECT_TRUE(links->Listen("127.0.0.1", &error) && links->InitLoop(&error)) << error;
+    links->SetIdentity(self);
+  }
+
+  RasEndpoint Endpoint() const { return RasEndpoint{"127.0.0.1", links->Port(), token, self.uuid}; }
+
+  // Runs the loop until `fake` can read the answer to the HELLO it sent on `fd`.
+  std::optional<proto::Hello> Answer(FakePeer& fake, int fd) {
+    std::optional<proto::Frame> f;
+    for (int i = 0; i < 200 && !f; ++i) {
+      links->RunOnce(10);
+      f = fake.Recv(fd, 10);
+    }
+    if (!f || !std::holds_alternative<proto::Hello>(f->message)) return std::nullopt;
+    return std::get<proto::Hello>(f->message);
+  }
+
+  RasProcessId self;
+  std::string token = NewToken();
+  std::unique_ptr<LinkManager> links;
+};
+
 }  // namespace
 
 TEST(RasLinks, TwoRuntimesThatRegisterEachOtherShareOneLinkAndExchangeHeartbeats) {
@@ -263,6 +305,90 @@ TEST(RasLinks, ANewerOnlyPeerIsRejectedForItsVersion) {
   EXPECT_TRUE(WaitLink(*core, fake.identity.uuid, [](const LinkInfo& l) {
     return l.lastError == LinkError::kVersionMismatch && l.state == LinkState::kGaveUp;
   }));
+}
+
+// A peer that is refused may be a stranger, such as one holding another job's stale EngineDesc.
+// It learns which runtime answered, so it can tell a reused endpoint, and nothing else.
+TEST(RasLinks, ARefusedPeerLearnsOnlyTheRuntimesUuid) {
+  HandDrivenLinks a;
+  const Labels labels{{"role", "decode"}};
+  ASSERT_TRUE(a.links->SetLabels(labels));
+  const RasEndpoint ea = a.Endpoint();
+  FakePeer fake(UuidBeside(ea.uuid, true), "fake-token");
+  RasProcessId onlyUuid;
+  onlyUuid.uuid = ea.uuid;
+
+  struct Case {
+    const char* what;
+    proto::HelloStatus status;
+    uint16_t headerVersion;
+    std::function<void(proto::Hello&)> spoil;
+  };
+  const Case cases[] = {
+      {"wrong token", proto::HelloStatus::kRejectedToken, 1,
+       [](proto::Hello& h) { h.token = "wrong"; }},
+      {"stale endpoint", proto::HelloStatus::kRejectedNotMe, 1,
+       [](proto::Hello& h) { h.expectedPeer.lo ^= 4; }},
+      {"no common capability", proto::HelloStatus::kRejectedCapability, 1,
+       [](proto::Hello& h) { h.capabilities = 0; }},
+      {"no common version", proto::HelloStatus::kRejectedVersion, 1,
+       [](proto::Hello& h) { h.minVersion = h.maxVersion = 2; }},
+      // Refused from its header alone, on a path of its own.
+      {"newer header", proto::HelloStatus::kRejectedVersion, 2, [](proto::Hello&) {}},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.what);
+    int fd = fake.Connect(ea.port);
+    ASSERT_GE(fd, 0);
+    proto::Hello request = fake.RequestTo(ea);
+    c.spoil(request);
+    ASSERT_TRUE(fake.Send(fd, 1, request, c.headerVersion));
+    std::optional<proto::Hello> reply = a.Answer(fake, fd);
+    ASSERT_TRUE(reply.has_value());
+    EXPECT_EQ(reply->status, c.status);
+    EXPECT_TRUE(reply->identity.topology == Topology{}) << reply->identity.topology.rack;
+    EXPECT_TRUE(reply->identity.labels.empty());
+    EXPECT_TRUE(reply->identity == onlyUuid);
+  }
+
+  // The same peer with a valid HELLO gets the whole identity.
+  int fd = fake.Connect(ea.port);
+  ASSERT_TRUE(fake.Send(fd, 1, fake.RequestTo(ea)));
+  std::optional<proto::Hello> reply = a.Answer(fake, fd);
+  ASSERT_TRUE(reply.has_value());
+  EXPECT_EQ(reply->status, proto::HelloStatus::kOk);
+  RasProcessId whole = a.self;
+  whole.labels = labels;
+  EXPECT_TRUE(reply->identity == whole);
+}
+
+// SetLabels can return while a connection still waits for its HELLO. Here that HELLO is queued
+// before the loop next runs, so the loop reads it ahead of anything else it has to do.
+TEST(RasLinks, AHelloAnsweredAfterSetLabelsCarriesTheNewLabels) {
+  HandDrivenLinks a;
+  ASSERT_TRUE(a.links->SetLabels({{"role", "old"}}));
+  const RasEndpoint ea = a.Endpoint();
+  FakePeer fake(UuidBeside(ea.uuid, true), "fake-token");
+  int fd = fake.Connect(ea.port);
+  ASSERT_GE(fd, 0);
+  auto runUntil = [&](const std::function<bool(const RuntimeSnapshot&)>& pred) {
+    return WaitFor(
+        [&] {
+          a.links->RunOnce(10);
+          return pred(a.links->Snapshot());
+        },
+        2000);
+  };
+  ASSERT_TRUE(runUntil([](const RuntimeSnapshot& s) { return s.inboundAccepted == 1; }));
+
+  const Labels updated{{"role", "new"}};
+  ASSERT_TRUE(a.links->SetLabels(updated));
+  ASSERT_TRUE(fake.Send(fd, 1, fake.RequestTo(ea)));
+  std::optional<proto::Hello> reply = a.Answer(fake, fd);
+  ASSERT_TRUE(reply.has_value());
+  EXPECT_EQ(reply->status, proto::HelloStatus::kOk);
+  EXPECT_EQ(reply->identity.labels, updated);
+  EXPECT_TRUE(runUntil([&](const RuntimeSnapshot& s) { return s.self.labels == updated; }));
 }
 
 TEST(RasLinks, GarbageAndSilenceAreDroppedWithoutHurtingTheRuntime) {
