@@ -291,8 +291,10 @@ void Context::InitializeTopologyAndTransports(bool deferRdma) {
   // GPU-free ops (MORI_EP_SIM_ENABLE): no device to probe, and one host holds the ranks of several
   // simulated nodes.
   const bool sim = env::IsEnvVarEnabled("MORI_EP_SIM_ENABLE");
-  // rankInNode was derived in CollectHostNames from the exchanged nodeId ordering.
-  assert(sim || peerInfos[LocalRank()].rankInNode < 8);
+  // rankInNode was derived in CollectHostNames from the exchanged nodeId ordering. A simulated
+  // MORI-IO runs the ranks of several nodes on one host too.
+  assert(sim || env::IsEnvVarEnabled("MORI_IO_SIM_ENABLE") ||
+         peerInfos[LocalRank()].rankInNode < 8);
   if (sim) rdmaInitDone = true;
 
   int numQpPerPe = 4;
