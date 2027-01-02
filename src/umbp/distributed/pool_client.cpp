@@ -1687,29 +1687,36 @@ bool PoolClient::BuildLocalPageTransfers(MediumBackend* backend,
   // than LocalCopyEngine.  One classification per batch, not per page.
   // Keep a per-key view so whole-object copy parallelism stays unchanged.
   const auto user_ref = LocalUserBytes(user, size);
-  items->reserve(pages.size());
-  for (size_t i = 0; i < pages.size(); ++i) {
+  // Pages that follow each other in one buffer make one item.  The plan builders merge
+  // them anyway, but an item carries both endpoints: with one per 64 KiB page, a batch of
+  // large objects spent a third of its time building items rather than copying.
+  constexpr uint64_t kMaxItemBytes = 1ULL << 30;  // a size every engine takes as one segment
+  for (size_t i = 0; i < pages.size();) {
     TransferRef buf = backend->BufferRef(pages[i].buffer_index);
     if (!buf.HasHostPtr()) {
       MORI_UMBP_WARN("[PoolClient] local transfer: tier={} publishes no endpoint for buffer {}",
                      static_cast<int>(backend->Tier()), pages[i].buffer_index);
       return false;
     }
+    const uint64_t page_offset = PageOffset(pages[i], page_size);
+    uint64_t bytes = 0;
+    const size_t next = PageRunEnd(pages, i, page_size, size, kMaxItemBytes, &bytes);
     TransferItem item;
-    item.size = LogicalPageBytes(i, pages.size(), page_size, size);
+    item.size = bytes;
     item.tag = i;
     if (to_backend) {
       item.src = user_ref;
       item.src_offset = i * page_size;
       item.dst = std::move(buf);
-      item.dst_offset = PageOffset(pages[i], page_size);
+      item.dst_offset = page_offset;
     } else {
       item.src = std::move(buf);
-      item.src_offset = PageOffset(pages[i], page_size);
+      item.src_offset = page_offset;
       item.dst = user_ref;
       item.dst_offset = i * page_size;
     }
     items->push_back(std::move(item));
+    i = next;
   }
   return true;
 }

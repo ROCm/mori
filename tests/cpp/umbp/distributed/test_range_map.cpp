@@ -228,4 +228,40 @@ TEST(RangeMapTest, RangeOutsideTheWindowIsRejectedAndLeftUntouched) {
 }
 
 }  // namespace
+// Walks the runs of an object the way PoolClient does and returns {first page, bytes} of each.
+std::vector<std::pair<size_t, uint64_t>> Runs(const std::vector<PageLocation>& pages,
+                                              uint64_t page_size, size_t size,
+                                              uint64_t max_bytes = 1ULL << 30) {
+  std::vector<std::pair<size_t, uint64_t>> runs;
+  for (size_t i = 0; i < pages.size();) {
+    uint64_t bytes = 0;
+    const size_t next = PageRunEnd(pages, i, page_size, size, max_bytes, &bytes);
+    EXPECT_GT(next, i);
+    runs.emplace_back(i, bytes);
+    i = next;
+  }
+  return runs;
+}
+
+using RunList = std::vector<std::pair<size_t, uint64_t>>;
+
+TEST(PageRunEnd, ConsecutivePagesAreOneRunWithAShortTail) {
+  EXPECT_EQ(Runs({{0, 7}, {0, 8}, {0, 9}}, 100, 230), (RunList{{0, 230}}));
+  EXPECT_EQ(Runs({{0, 7}}, 100, 30), (RunList{{0, 30}}));
+}
+
+TEST(PageRunEnd, AGapAStepBackOrAnotherBufferEndsTheRun) {
+  EXPECT_EQ(Runs({{0, 7}, {0, 9}, {0, 10}}, 100, 300), (RunList{{0, 100}, {1, 200}}));
+  EXPECT_EQ(Runs({{0, 7}, {0, 6}}, 100, 200), (RunList{{0, 100}, {1, 100}}));
+  EXPECT_EQ(Runs({{0, 7}, {0, 7}}, 100, 200), (RunList{{0, 100}, {1, 100}}));
+  EXPECT_EQ(Runs({{0, 7}, {1, 8}, {1, 9}}, 100, 250), (RunList{{0, 100}, {1, 150}}));
+}
+
+TEST(PageRunEnd, ARunStopsBeforeTheLimit) {
+  const std::vector<PageLocation> pages = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}};
+  EXPECT_EQ(Runs(pages, 100, 450, 200), (RunList{{0, 200}, {2, 200}, {4, 50}}));
+  // A page above the limit is still a run of its own: pages are not split here.
+  EXPECT_EQ(Runs(pages, 100, 500, 50).size(), pages.size());
+}
+
 }  // namespace mori::umbp

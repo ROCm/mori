@@ -519,8 +519,8 @@ class PoolClient {
                          std::vector<size_t>* busy = nullptr,
                          const std::vector<ObjectExtent>* extents = nullptr);
 
-  // One TransferItem per page between a caller buffer and `backend`'s own
-  // buffers.  `to_backend` is Put (user -> pages), false is Get (pages -> user).
+  // One TransferItem per run of consecutive pages between a caller buffer and
+  // `backend`'s own buffers.  `to_backend` is Put (user -> pages), false is Get (pages -> user).
   // False when the backend publishes no in-process endpoint for a referenced
   // buffer — that medium cannot serve the access here, and the caller routes
   // elsewhere rather than reporting a miss.
